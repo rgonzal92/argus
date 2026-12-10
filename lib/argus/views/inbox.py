@@ -5,11 +5,10 @@ import sqlite3
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
-from argus.core.enums import DraftStatus
-from argus.core.models import Bug, Draft, JsonValue
+from argus.core.models import Bug, JsonValue
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
-from argus.store import decisions, drafts, events, runs
+from argus.store import decisions, drafts, runs
 
 
 class Ticket(NamedTuple):
@@ -36,20 +35,13 @@ def tickets(found: JsonValue) -> list[Ticket]:
     return out
 
 
-def staged(conn: sqlite3.Connection) -> list[Draft]:
-    """STAGED Drafts a `run report` staged (its run.transition event names the Draft)."""
-    named = events.of_type(conn, fsm.TRANSITION_EVENT)
-    ids = dict.fromkeys(str(e.payload["draft_id"]) for e in named if e.payload.get("draft_id"))
-    return [d for d in (drafts.get(conn, i) for i in ids) if d and d.status is DraftStatus.STAGED]
-
-
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'s' * (n != 1)}"
 
 
 def inbox(conn: sqlite3.Connection, assigned: Sequence[Ticket] | str, fixed: Sequence[Bug]) -> tuple[str, str]:
     """(INBOX.md, its one-line summary). `assigned` is the search's tickets, or why Jira could not be read."""
-    open_runs, waiting = runs.open_runs(conn), staged(conn)
+    open_runs, waiting = runs.open_runs(conn), drafts.staged(conn)
     asked = {
         d.decision_id: (d, r.run_id) for r in open_runs for d in decisions.open_blocking(conn, r.ticket_key, r.run_id)
     }

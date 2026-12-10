@@ -211,6 +211,15 @@ def test_a_draft_is_claimed_once_and_a_claimed_draft_still_finishes(conn: sqlite
     assert got(b.draft_id) == (DraftStatus.PUBLISHED, 9)
 
 
+def test_staged_lists_the_drafts_waiting_for_a_publish(conn: sqlite3.Connection) -> None:
+    first = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"body": "a"}, ts_ms=1)
+    gone = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"body": "b"}, ts_ms=2)
+    later = drafts.stage(conn, DraftAction.COMMENT, "DEMO-8", {"body": "c"}, ts_ms=3)
+    with db.write(conn):
+        drafts.mark_failed(conn, gone.draft_id)
+    assert drafts.staged(conn) == [first, later]
+
+
 # ---------------------------------------------------------------- pages
 
 

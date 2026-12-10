@@ -69,8 +69,16 @@ def stage(
 
 def get(conn: sqlite3.Connection, draft_id: str) -> Draft | None:
     r = conn.execute(f"SELECT {_COLS} FROM jira_drafts WHERE draft_id = ?", (draft_id,)).fetchone()
-    if not r:
-        return None
+    return _draft(r) if r else None
+
+
+def staged(conn: sqlite3.Connection) -> list[Draft]:
+    """Every STAGED Draft, oldest first: those waiting for a preview, an approval and a publish."""
+    rows = conn.execute(f"SELECT {_COLS} FROM jira_drafts WHERE status = 'STAGED' ORDER BY created_ms, draft_id")
+    return [_draft(r) for r in rows]
+
+
+def _draft(r: sqlite3.Row) -> Draft:
     return Draft(
         draft_id=r["draft_id"],
         action=DraftAction(r["action"]),

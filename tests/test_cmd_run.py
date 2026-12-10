@@ -456,6 +456,12 @@ def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path)
         bugs.set_status(conn, bug_id, BugStatus.CONFIRMED)
         filed = triage.stage(conn, bug_id, project_key="DEMO")
         drafts.mark_published(conn, filed, FILED_KEY)
+        blank = BugObservation(
+            route_pattern="/dashboard", title="Chart blank", symptom="empty", severity=Severity.LOW, http_status=500
+        )
+        other = triage.observe(conn, run_id, blank, own_change=False, page_id=page, actor="coordinator")
+        bugs.set_status(conn, other, BugStatus.CONFIRMED)
+        new_bug = triage.stage(conn, other, project_key="DEMO")  # a create_bug draft names no run.transition
         decisions.ask(conn, f"{KEY} {AC9} is not settled: TBD", ticket_key=KEY, blocking=True)
         staged = drafts.stage(conn, DraftAction.COMMENT, KEY, {"body": "QA Status: PASSED"}, run_id=run_id)
         events.append(conn, run_id, "human", "run.transition", {"transition": "T13", "draft_id": staged.draft_id})
@@ -476,6 +482,7 @@ def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path)
     assert f"{KEY}: Show the overdue count on the dashboard" in text
     assert f"{run_id} CREATED: argus plan hydrate {run_id}" in text
     assert f"{staged.draft_id} comment on {KEY}" in text and f"{AC9} is not settled" in text
+    assert f"{new_bug} create_bug on DEMO" in text and "2 staged drafts" in out
     assert f"{bug_id} FILED -> FIXED ({FILED_KEY})" in text
     assert "1 bug FIXED" not in ok(ctx, cmd_run.inbox)  # already FIXED: nothing changes the second time
 
