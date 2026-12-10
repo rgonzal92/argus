@@ -27,7 +27,7 @@ packages = ["lib/argus"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-addopts = "-q -n 4 --dist worksteal"  # 4 workers measured fastest here; -n0 runs serially for debugging
+addopts = "-q -rf -n 4 --dist worksteal"  # 4 workers measured fastest here; -n0 runs serially for debugging
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]
