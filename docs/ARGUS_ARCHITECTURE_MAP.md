@@ -64,13 +64,13 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.fixtures`: The fixtures ledger: every record argus creates in the app, so it can be removed again, newest first.
   - public: `register`, `live`, `remote_ids`, `mark`
 - `argus.store.grafana`: The Loki and Tempo datasources `admin setup --grafana` read from the Grafana MCP server's datasource list.
-  - public: `GrafanaSource`, `put_sources`, `source`, `sources`
+  - public: `GrafanaSource`, `put_sources`, `source`
 - `argus.store.migrate_v1`: admin migrate-v1: import bugs (with sightings and Jira keys), confirmed locators and answered questions from a v1 database.
   - public: `MigrateReport`, `parse_locator`, `migrate`
 - `argus.store.navigation`: Locator cache and navigation macros.
   - public: `save_locator`, `get_locator`, `locators_for_page`, `has_navigation`, `record_hit`, `record_heal`, `save_macro`, `macro_for_page`, `macro_by_name`, `cached_page_ids`, `macro_names`, `record_replay`
 - `argus.store.pages`: Pages and Sections.
-  - public: `section_route`, `ensure_page`, `page_for_path`, `route`, `listing`, `map_counts`, `mutation_names`
+  - public: `section_route`, `ensure_page`, `page_for_path`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
 - `argus.store.run_pages`: The run-page claim-lease queue (spec section 6.6).
   - public: `add`, `for_run`, `set_prepass`, `reset_prepass`, `set_status_many`, `expire`, `live_leases`, `claim_next`, `heartbeat`, `finish`, `release`, `blocked_since`, `requeue`
 - `argus.store.runs`: Runs.
@@ -154,7 +154,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.admin`: `admin setup`: guard_policy.json (0600, atomic), the Claude Code permission rules (printed; merged with --write-settings) and, with `--grafana -`, the datasources.
   - public: `WHEELS`, `LOCAL_SETTINGS`, `CHANNELS`, `admin_setup`, `admin_doctor`
 - `argus.surface.browser`: The daemon's browser commands (spec section 8.3).
-  - public: `BREAKER`, `STEP_OPS`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `States`, `page_check`, `BrowserHub`, `hub_for`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `auth_login`, `auth_status`
+  - public: `BREAKER`, `STEP_OPS`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `LOGIN_TIMEOUT_S`, `States`, `page_check`, `BrowserHub`, `hub_for`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `auth_login`, `auth_status`
 - `argus.surface.cli`: `argus`, the thin client (spec section 12.2).
   - public: `DAEMON_ONLY`, `READS_STDIN`, `OPS`, `PKG`, `daemon_only`, `reads_stdin`, `split`, `resolve`, `socket_path`, `private`, `head`, `version`, `ask`, `main`
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
@@ -173,7 +173,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.dossier`: `map dossier`: one page's dossier (what an explorer should know before it looks), and the app dossier, the dark features of every page as APP_DOSSIER.md.
   - public: `DOSSIER_TOKENS`, `MAX_DEPS`, `page_dossier`, `app_dossier`
 - `argus.views.inbox`: INBOX.md (`inbox`, spec 4.1): the tickets assigned in Jira, the open Runs with their next step, STAGED Drafts, open blocking questions, and the bug status changes this read of Jira made.
-  - public: `Ticket`, `tickets`, `inbox`
+  - public: `Ticket`, `tickets`, `warning`, `inbox`
 - `argus.views.run`: What the run ops print, and the REPORT file (spec 6.7, 7, 10.3).
   - public: `ROWS`, `EVENTS`, `ended`, `run_of`, `gate`, `status`, `env`, `reverified`, `paused`, `drift`, `recorded`, `claimed`, `sweep`, `sweep_calls`, `sweep_results`, `report_md`, `reported`, `written`
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: guard_policy.json (spec section 11.3), the Claude Code permission rules, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
@@ -241,7 +241,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.surface.cmd_misc` | `argus.codemap.impact`, `argus.codemap.sync`, `argus.core.enums`, `argus.core.sanitize`, `argus.engine.ci_triage`, `argus.engine.feedback`, `argus.engine.triage`, `argus.integrations.jira`, `argus.store.approvals`, `argus.store.bugs`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.migrate_v1`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals`, `argus.surface.context`, `argus.views.dossier`, `argus.views.inbox`, `argus.views.setup`, `argus.views.tables` |
 | `argus.surface.cmd_run` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.planner`, `argus.engine.spec_compiler`, `argus.engine.triage`, `argus.integrations.jira`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.run_pages`, `argus.store.runs`, `argus.surface.context`, `argus.surface.envcheck`, `argus.views.inbox`, `argus.views.run` |
 | `argus.surface.context` | `argus.core.config`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.vault`, `argus.store.cas`, `argus.store.db` |
-| `argus.surface.daemon` | `argus.store.db`, `argus.surface.cli`, `argus.surface.context` |
+| `argus.surface.daemon` | `argus.core.sanitize`, `argus.store.db`, `argus.surface.cli`, `argus.surface.context` |
 | `argus.surface.envcheck` | `argus.core.config`, `argus.engine.ports` |
 | `argus.views.dossier` | `argus.codemap.impact`, `argus.core.sanitize`, `argus.store.bugs`, `argus.store.decisions`, `argus.store.navigation`, `argus.store.pages`, `argus.store.signals` |
 | `argus.views.inbox` | `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.store.decisions`, `argus.store.drafts`, `argus.store.runs` |
