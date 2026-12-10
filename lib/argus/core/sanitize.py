@@ -14,16 +14,17 @@ _INVISIBLE = re.compile(
 _FENCE_TAG = re.compile(r"<(/?)untrusted_evidence", re.I)
 MASK = "[masked]"
 _QUOTED = r"""(?P<q>["'])(?:\\.|(?!(?P=q))[^\\\r\n])*(?P=q)?"""  # a quoted value, up to its closing quote
+# A value starts on its label's line: a bare `Password:` ending a page never takes the next line (a fence's close tag).
 _SECRETS = (
     re.compile(
         r"(?i)(?P<head>\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token)"
-        rf"[\"']?\s*[:=]\s*)(?:{_QUOTED}|[^\r\n]+)"
+        rf"[\"']?\s*[:=][ \t]*)(?:{_QUOTED}|[^\r\n]+)"
     ),
     re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),  # JWT
     re.compile(
         r"(?i)(?P<head>(?:[?&;\s\"']|^)(?:(?:access|refresh|id|auth)_?token|token|api_?key|passw(?:or)?d"
-        rf"|(?:client_)?secret|session_?id|csrf(?:_?token)?)[\"']?\s*[:=]\s*)(?:{_QUOTED}|[^&\s\"',;}}]+)"
+        rf"|(?:client_)?secret|session_?id|csrf(?:_?token)?)[\"']?\s*[:=][ \t]*)(?:{_QUOTED}|[^&\s\"',;}}]+)"
     ),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)[^/\s:@]+:[^/\s@]+@"),  # user:password@host
 )
