@@ -344,7 +344,7 @@ class RunMachine(RuleBasedStateMachine):
         hydrator.check_drift(self.conn, run.run_id, ticket)
         if run.status in planner.GATES and data.draw(st.booleans()):
             with contextlib.suppress(*REFUSED):
-                planner.replan(self.conn, self.cas, run.run_id, self.facts, ticket)
+                planner.replan(self.conn, self.cas, run.run_id, self.facts, ticket, personas=["admin"])
 
     def _fault(self, run: RunRecord, data: st.DataObject) -> None:
         targets = [to for (frm, to) in fsm.TRANSITIONS if frm is run.status]

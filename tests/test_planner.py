@@ -224,7 +224,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides when empty\nAC5: is round", KEY)
     assert hydrator.check_drift(conn, run.run_id, new)
 
-    after = planner.replan(conn, cas, run.run_id, facts, new)
+    after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
 
     assert after.status is RunStatus.PREPASS_RUNNING  # the drift is re-planned: nothing left to decide
     assert after.ticket_hash == hydrator.ticket_hash(new)
@@ -251,5 +251,16 @@ def test_replan_is_refused_outside_a_gate(conn: sqlite3.Connection, cas: CAS) ->
     run = _hydrated(conn, cas, facts, "Badge\nAC1: x")
     new = hydrator.ticket_from_paste("Badge\nAC1: y", KEY)
     with pytest.raises(PlanError, match="HYDRATED"):
-        planner.replan(conn, cas, run.run_id, facts, new)
+        planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
     assert runs.get(conn, run.run_id) == run
+
+
+def test_replan_asks_about_roles_against_the_same_personas_as_hydrate(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: x")
+    planner.plan(conn, cas, run.run_id, facts)
+    conn.execute("UPDATE runs SET status = 'AWAITING_PLAN_APPROVAL' WHERE run_id = ?", (run.run_id,))
+    new = hydrator.ticket_from_paste("Badge\nAC1: As an auditor, I see the count", KEY)
+    after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin", "auditor"])
+    assert not [a for a in hydrator.load(cas, after).ambiguities if "auditor" in a.question]

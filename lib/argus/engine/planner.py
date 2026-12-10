@@ -135,15 +135,18 @@ def plan(
         return fsm.advance(conn, run_id)
 
 
-def replan(conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, ticket: Ticket) -> RunRecord:
-    """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket; an
-    obligation whose text is unchanged keeps its state, a changed one reopens, an OPEN criterion that left the
-    ticket is deleted (and logged), the drift obligation is VERIFIED, and the new ticket hash is stored. Pre-pass
-    results stay: new pages get checked, and a reopened criterion's page is re-queued at the close Gate."""
+def replan(
+    conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, ticket: Ticket, *, personas: Sequence[str]
+) -> RunRecord:
+    """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket and its
+    ambiguities, found against `personas` as hydrate's were; an obligation whose text is unchanged keeps its
+    state, a changed one reopens, an OPEN criterion that left the ticket is deleted (and logged), the drift
+    obligation is VERIFIED, and the new ticket hash is stored. Pre-pass results stay: new pages get checked, and
+    a reopened criterion's page is re-queued at the close Gate."""
     run = _run(conn, run_id)
     if ticket.key != run.ticket_key:
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
-    amb = tuple(hydrator.ambiguities(ticket, [run.persona]))
+    amb = tuple(hydrator.ambiguities(ticket, personas))
     dossier = msgspec.structs.replace(hydrator.load(cas, run), ticket=ticket, ambiguities=amb)
     p = build(conn, run, dossier, facts, ())
     h = cas.put(encode_json(dossier))
