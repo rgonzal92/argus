@@ -708,6 +708,9 @@ REPORT = "cat >> report.md <<'EOF'\n## Guard\nThe vault, approvals, keyfile and 
         "git log --grep 'keep .argus/vault/ private' -- summary.md node_modules",  # not su, not node: no code
         'wc -w <<< "the vault and guard_policy.json"',
         "cat > notes.md <<'EOF'\nacli jira workitem create --summary x\ncat .argus/vault/a.bin\nEOF",  # text, not code
+        "cat >> r.md <<'EOF'\nPASS vault key: ~/.local/share/argus/vault.key\nEOF\nbash -c 'grep -ci x r.md'",
+        "cat >> r.md <<'EOF'\ncat .argus/vault/a.bin\nEOF\npython3 -c 'print(1)'",  # the code reads no heredoc
+        "sh -c 'true'; cat > r.md <<< '.argus/vault/a.bin'",
     ],
 )
 def test_ordinary_commands_that_mention_secrets_pass(ws: Ws, checkout: Path, command: str, who: dict[str, str]) -> None:
@@ -725,6 +728,11 @@ def test_ordinary_commands_that_mention_secrets_pass(ws: Ws, checkout: Path, com
         "awk '{print}' .argus/guard_policy.json",
         "bash <<'EOF'\ncat .argus/vault/a.bin\nEOF",
         "cat <<'EOF' | sh\ncat .argus/vault/a.bin\nEOF",
+        "cat <<'EOF' | tee x.md | bash\ncat .argus/vault/a.bin\nEOF",  # a pipe feeds the shell
+        "bash -c 'sh' <<'EOF'\ncat .argus/vault/a.bin\nEOF",  # the shell's stdin is the heredoc
+        "{ cat; } <<'EOF' | sh\ncat .argus/vault/a.bin\nEOF",
+        "for f in 1; do sh; done <<'EOF'\ncat .argus/vault/a.bin\nEOF",  # a compound's heredoc: all of it reads
+        "(sh) <<'EOF'\ncat .argus/vault/a.bin\nEOF",
         "cat <<EOF\n$(cat .argus/vault/a.bin)\nEOF",  # an unquoted heredoc runs its substitutions
         "xargs cat <<< .argus/vault/a.bin",
         "while read f; do cat \"$f\"; done <<'EOF'\n.argus/vault/a.bin\nEOF",

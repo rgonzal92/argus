@@ -190,7 +190,7 @@ A layer imports only from layers of a lower level, and surface also from views
 ### hooks (standard library only)
 
 - `hooks/guard.py`: The argus guard (spec 11) for every hook event, via hooks/gate.sh; json, os, re, sys and time only (spec 12.4).
-  - public: `Hit`, `PASS`, `field`, `emit`, `Policy`, `glob`, `split_host`, `host_allowed`, `rfc3339`, `lex`, `runs`, `parse`, `opt`, `safe_id`, `Call`, `main`
+  - public: `Hit`, `Doc`, `PASS`, `field`, `emit`, `Policy`, `glob`, `split_host`, `host_allowed`, `rfc3339`, `lex`, `runs`, `parse`, `opt`, `safe_id`, `Call`, `main`
 - `hooks/gate.sh`: Pre-gate for every argus hook (spec 11.1): no .argus/ at or above $PWD or $CLAUDE_PROJECT_DIR exits 0 at once.
 
 ## Imports between argus modules

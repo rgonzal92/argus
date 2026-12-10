@@ -8,6 +8,7 @@ import sys
 import time
 
 Hit = tuple[str, str, str]  # (pass | deny | ask, rule, reason)
+Doc = tuple[str, list[list[str]]]  # a heredoc or here-string text, and the commands that may read it
 PASS: Hit = ("pass", "", "")
 
 
@@ -122,30 +123,33 @@ def rfc3339(v: object) -> float | None:
     return (days - 719468) * 86400 + h * 3600 + mi * 60 + s + float("0." + frac) - off_s
 
 
-def lex(text: str) -> tuple[list[list[str]], list[str], list[str], list[str]]:
-    """(commands, redirection targets, $(...) and `...` bodies, heredoc and here-string texts); '$' is dynamic."""
-    segs, words, cur, docs = list[list[str]](), list[str](), list[str](), list[tuple[str, bool, str]]()
-    redirs, subs, texts = list[str](), list[str](), list[str]()
+def lex(text: str) -> tuple[list[list[str]], list[int], list[str], list[str], list[tuple[int, str]]]:
+    """(commands, their pipelines, redirect targets, $(...) and `...` bodies, (pipeline, heredoc)); '$' is dynamic."""
+    segs, words, cur, docs = list[list[str]](), list[str](), list[str](), list[tuple[str, bool, str, int]]()
+    redirs, subs, texts, pids, pid = list[str](), list[str](), list[tuple[int, str]](), list[int](), 0
     redir, i, n, started, quoted = "", 0, len(text), False, False
     while i <= n:
         c = text[i] if i < n else "\n"
         if c in " \t<>;&|()\n":
             if started and not (c in "<>" and "".join(cur).isdigit()):  # not the 2 of 2>&1
                 if redir in ("<<", "<<-"):  # a heredoc's delimiter: its body starts on the next line
-                    docs.append(("".join(cur), quoted, redir))
+                    docs.append(("".join(cur), quoted, redir, pid))
+                elif redir == "<<<":
+                    texts.append((pid, "".join(cur)))
                 else:
-                    (texts if redir == "<<<" else redirs if redir else words).append("".join(cur))
+                    (redirs if redir else words).append("".join(cur))
             cur, started, quoted, redir = ["$"] * (c == ")"), False, False, "" if started else redir  # $(..)x: dynamic
             if c in "<>":
                 redir = re.findall(r"<<-|[<>][<>&|]*", text[i : i + 9])[0]  # <<- strips the body's leading tabs
                 i += len(redir) - 1
             elif c not in " \t":
-                segs += [words] if words else []
+                segs, pids = segs + [words] * bool(words), pids + [pid] * bool(words)
+                pid += c != "|" or "|" in text[max(i - 1, 0) : i + 2].replace("|", "", 1)  # a pipe (not ||) keeps it
                 words, redir = [], ""
-                for delim, q, op in docs if c == "\n" else []:  # each body runs to its delimiter's own line
+                for delim, q, op, p in docs if c == "\n" else []:  # each body runs to its delimiter's own line
                     m = re.compile(("^\t*" if op == "<<-" else "^") + re.escape(delim) + "$", re.M).search(text, i + 1)
                     body, i = (text[i + 1 : m.start()], m.end()) if m else (text[i + 1 :], n)
-                    texts.append(body)  # an unquoted delimiter: the body's $(...) runs
+                    texts.append((p, body))  # an unquoted delimiter: the body's $(...) runs
                     subs += [body] if not q and ("$(" in body or "`" in body) else []
                 docs = [] if c == "\n" else docs
             i += 1
@@ -170,7 +174,7 @@ def lex(text: str) -> tuple[list[list[str]], list[str], list[str], list[str]]:
         else:
             cur.append(c)
             started, i = True, i + 1
-    return segs, redirs, subs, texts
+    return segs, pids, redirs, subs, texts
 
 
 def runs(c: list[str], *progs: str) -> list[list[str]]:
@@ -180,20 +184,23 @@ def runs(c: list[str], *progs: str) -> list[list[str]]:
     return [c[k:] for k in hits]
 
 
-def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[str]]:
+def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[Doc]]:
     """Commands, redirection targets and heredoc texts, two levels into sh -c, eval, $(...), `...` and shell input."""
-    cmds, redirs, subs, texts = lex(text)
+    cmds, pids, redirs, subs, texts = lex(text)
     for c in cmds:
         subs += [" ".join(a) for a in runs(c, "eval")]
         for a in runs(c, *_SHELLS):
             at = [k for k, w in enumerate(a[:-1]) if w[:1] == "-" and w[1:2] != "-" and "c" in w]
             subs += [a[at[0] + 1]] if at else []
-    shell = any(runs(c, *_SHELLS) or c[0] in (".", "source") for c in cmds)  # a shell's input is code
-    subs += texts if shell or "((" in text or "$[" in text else []  # arithmetic: its << was read as a heredoc
+    own = {p: [c for c, q in zip(cmds, pids, strict=True) if q == p] for p, _ in texts}  # a heredoc's readers:
+    own = {p: m if m and m[0][0] not in ("done", "fi", "}", "esac") else cmds for p, m in own.items()}  # its pipe
+    fed = [t for p, t in texts if any(runs(c, *_SHELLS) or c[0] in (".", "source") for c in own[p])]  # shell input
+    subs += [t for _, t in texts] if "((" in text or "$[" in text else fed  # arithmetic: its << was read as one
+    pairs = [(t, own[p]) for p, t in texts]  # (text, the commands that may read it)
     for s in subs if depth < 2 else []:
         more, r, t = parse(s, depth + 1)
-        cmds, redirs, texts = cmds + more, redirs + r, texts + t
-    return cmds, redirs, texts
+        cmds, redirs, pairs = cmds + more, redirs + r, pairs + t
+    return cmds, redirs, pairs
 
 
 def opt(a: list[str], name: str) -> str | None:
@@ -417,7 +424,7 @@ class Call:
             got += [(w, 0) for k, w in enumerate(c) if k not in patterns]
             (firsts if n < lone else pairs).extend(got)
         code = [c for c in self.cmds if c[0] == "." or any(re.fullmatch(_CODE, os.path.basename(w)) for w in c)]
-        given = [w for c in code for w in c] + (self.texts if code else [])  # their heredocs and here-strings too
+        given = [w for c in code for w in c] + [t for t, rs in self.texts if any(c in code for c in rs)]  # theirs too
         names = [t for x in given for t in re.split(r"[^\w./~$*?@%-]+", x) if t.strip("*?")]  # the path-like runs
         pairs += [(n, 0) for n in names] + [("$/" + n, 0) for n in names]  # code may join a name to any folder
         judged = [(p, self.bases) for p in dict.fromkeys(pairs)] + [(p, first) for p in dict.fromkeys(firsts)]

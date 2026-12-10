@@ -11,7 +11,7 @@ BUDGETS = {  # total 18,000: the 13,500 split scaled by 4/3, then 130 moved from
     "views": 1040,
     "surface": 2460,
 }
-HOOKS_BUDGET = 580
+HOOKS_BUDGET = 590
 
 
 def _lines(directory: str) -> int:
