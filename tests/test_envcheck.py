@@ -22,7 +22,8 @@ def test_a_version_without_the_build_key_is_a_warning_not_a_hold() -> None:
     with serving("127.0.0.1") as srv:  # every path answers 200 'ok', which holds no Build
         r = env_report(srv.origin, EnvConfig())
     assert (r.build, r.healthy) == (None, True)
-    assert f"no 'build' in {srv.origin}/version" in r.warning and OFF in r.warning
+    assert f"{srv.origin}/version: HTTP 200 with a page, not JSON" in r.warning and OFF in r.warning
+    assert "set [env] version_path" in r.warning
 
 
 def test_an_empty_path_skips_its_request() -> None:

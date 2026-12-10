@@ -182,11 +182,14 @@ def test_cookies_show_only_the_apps_and_sign_in_hosts_and_skip_nonces() -> None:
     text = setup.cookie_hosts(jar, ["app.staging.example.com", "login.example.com"], now)
     assert text == (
         "cookies: app.staging.example.com earliest 22:10; login.example.com session only"
-        " (2 cookies ending within 2 min skipped: sign-in nonces)"
+        " (2 cookies ending within 2 min skipped)"
     )
     later = setup.cookie_hosts([("app.staging.example.com", now + 36 * 3600)], ["app.staging.example.com"], now)
-    assert later == "cookies: app.staging.example.com earliest 2026-12-12 00:20"
-    assert setup.cookie_hosts([], ["app.staging.example.com"], now) == "cookies: app.staging.example.com none"
+    assert later == "cookies: app.staging.example.com earliest 2026-12-12 00:20 (0 cookies ending within 2 min skipped)"
+    assert (
+        setup.cookie_hosts([], ["app.staging.example.com"], now)
+        == "cookies: app.staging.example.com none (0 cookies ending within 2 min skipped)"
+    )
 
 
 def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() -> None:

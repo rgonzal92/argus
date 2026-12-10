@@ -105,7 +105,7 @@ def test_env_report_reads_the_build_and_health_and_reports_a_failure(twin: Twin)
     assert (down.build, down.healthy) == ("a", False) and "HTTP 401" in down.detail
     html = env_report(twin.origin("app"), EnvConfig(build_key="build.id", health_path="/catalog"))
     assert (html.build, html.healthy) == (None, True)  # build.id is not in the version JSON: unknown, a warning
-    assert "no 'build.id' in" in html.warning and "/catalog: HTTP 302" in html.warning  # no session: not judged
+    assert "JSON with no 'build.id'" in html.warning and "/catalog: HTTP 302" in html.warning  # no session: not judged
 
 
 @BROWSER
@@ -481,12 +481,13 @@ async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
     lines = out.splitlines()
     assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
     assert [f"readonly {o}: signed in (HTTP 200)" for o in ctx.config.auth.origins] == lines[2:4]  # checked, really
-    assert "cookies: 127.0.0.1 session only" in lines and "suggested" not in out
+    assert "cookies: 127.0.0.1 session only (0 cookies ending within 2 min skipped)" in lines and "suggested" not in out
     assert lines[-2].startswith("argus keeps the profile warm until ") and "headless" not in out
     assert "readonly" in ctx.vault.names() and (ctx.data_dir / "profiles" / "readonly" / "Default").is_dir()
     out = await _ok(browser.auth_status, ctx, "readonly")
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
-    assert "readonly: cookies: 127.0.0.1 session only; argus keeps the profile warm until " in out
+    skipped = "(0 cookies ending within 2 min skipped)"
+    assert f"readonly: cookies: 127.0.0.1 session only {skipped}; argus keeps the profile warm until " in out
     log = capsys.readouterr().err  # the daemon's stderr is .argus/daemon.log
     assert "argusd: session readonly:" in log and "127.0.0.1" in log
     state = json.loads(ctx.vault.get("readonly"))

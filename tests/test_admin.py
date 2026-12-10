@@ -374,12 +374,12 @@ def test_doctor_fails_on_a_non_empty_argus_browser_dir(ctx: Ctx) -> None:
     assert _line(r.out, "browser dir").startswith("FAIL") and r.exit == 1
 
 
-def test_doctor_warns_on_a_playwright_cache_and_leaves_it_alone(ctx: Ctx, home: Path) -> None:
+def test_doctor_notes_a_playwright_cache_and_leaves_it_alone(ctx: Ctx, home: Path) -> None:
     cache = home / ".cache" / "ms-playwright"
     (cache / "chromium-1").mkdir(parents=True)
     before = (cache.stat().st_mtime_ns, sorted(p.name for p in cache.iterdir()))
     r = call(ctx, doctor=True)
-    assert _line(r.out, "ms-playwright").startswith("WARN")
+    assert _line(r.out, "ms-playwright").startswith("PASS ms-playwright: ") and "never used" in r.out
     assert (cache.stat().st_mtime_ns, sorted(p.name for p in cache.iterdir())) == before
 
 

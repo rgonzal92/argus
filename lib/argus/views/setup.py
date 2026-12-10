@@ -45,7 +45,7 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "policy": ("WARN", "guard_policy.json is stale: run argus admin setup"),
     "deny list": ("WARN", "check [deny] in config.toml, then argus admin setup --deny-reviewed"),
     "browser dir": ("FAIL", "must be empty: only the system browser channel is used"),
-    "ms-playwright": ("WARN", "exists: Playwright's browser cache is never used, and left alone"),
+    "ms-playwright": ("PASS", "exists: Playwright's browser cache is never used, and left alone"),  # information
     "browser channel": ("FAIL", "not installed: install it, or set [browser] channel"),
     "acli": ("WARN", "not on PATH: Jira reads fail"),
     "jira fields": ("WARN", f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}"),
@@ -271,7 +271,7 @@ def cookie_hosts(jar: Sequence[tuple[str, float]], hosts: Sequence[str], now: fl
         ends = [e for i, e in mine if i not in nonces and e > 0]
         kept = any(i not in nonces for i, _ in mine)
         parts.append(f"{host} {f'earliest {when(min(ends))}' if ends else 'session only' if kept else 'none'}")
-    skipped = f" ({len(nonces)} cookies ending within 2 min skipped: sign-in nonces)" if nonces else ""
+    skipped = f" ({len(nonces)} cookies ending within 2 min skipped)"  # sign-in nonces; 0 says it was checked
     return f"cookies: {'; '.join(parts)}{skipped}"
 
 

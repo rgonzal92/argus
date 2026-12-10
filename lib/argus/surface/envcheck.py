@@ -88,7 +88,8 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
         for key in env.build_key.split("."):
             doc = doc.get(key) if isinstance(doc, dict) else None
         build = None if doc is None or isinstance(doc, (dict, list)) else str(doc)
-        why = why or ("" if build else f"no {env.build_key!r} in {version.url}")
+        what = f"JSON with no {env.build_key!r}" if _json(version) is not None else "a page, not JSON"
+        why = why or ("" if build else f"{version.url}: HTTP {version.status} with {what}")
         if level == "down":
             down.append(why)
     if health is not None:
@@ -97,7 +98,8 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
             level, said = "failed", f'{health.url}: "ok": false'
         if said:
             (warn if level == "warn" else down).append(said)
-    warn = ([] if build else [f"build unknown ({why}): {OFF}"]) + warn
+    fix = "" if version is None else '; set [env] version_path to the app\'s version endpoint, or "" to skip it'
+    warn = ([] if build else [f"build unknown ({why}): {OFF}{fix}"]) + warn
     return EnvReport(build=build, healthy=not down, detail="; ".join(down)[:400], warning="; ".join(warn)[:400])
 
 

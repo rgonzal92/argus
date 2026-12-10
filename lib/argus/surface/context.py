@@ -184,7 +184,7 @@ class Ctx:
             except db.SchemaError as e:
                 raise Unavailable(
                     str(e),
-                    next_step=f"argus admin daemon stop, then move {STORE_FILE} and its -wal and -shm files out "
+                    next_step=f"argus admin daemon-stop, then move {STORE_FILE} and its -wal and -shm files out "
                     f"of {self.argus_dir} to keep them, then start a new store with argus map sync",
                 ) from None
         return conn
