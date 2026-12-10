@@ -23,14 +23,14 @@ from playwright.async_api import Page, StorageState
 import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, EnvConfig, GuardPolicy, Persona, SeedCall, SeedConfig, WorkspaceConfig
+from argus.core.config import ANON, EnvConfig, GuardPolicy, JiraFields, Persona, SeedCall, SeedConfig, WorkspaceConfig
 from argus.core.enums import BugStatus, FixtureStatus, MacroOp, PrepassResult, RunStatus, SignalKind
 from argus.core.models import MacroStep, NavMacro
 from argus.core.sanitize import MASK
-from argus.engine import leases, prepass, triage
+from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask, ac_macro_name
-from argus.integrations import audits, env_seed, monitors, probes
+from argus.integrations import audits, env_seed, jira, monitors, probes
 from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
@@ -172,6 +172,25 @@ async def test_run_prepass_reaches_dispatched_and_resumes_after_its_time_bound(c
     checked = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
     assert {e.payload["result"] for e in checked} <= {"clean", "anomaly"}, [e.payload for e in checked]
     assert len(checked) == 3  # /dashboard and /catalog from the ticket, the item page from the code search
+
+
+@BROWSER
+async def test_run_prepass_reads_the_ticket_with_the_mapped_jira_fields(ctx: Ctx, acli: Path) -> None:
+    """[jira.fields]: the pre-pass checks drift on the ticket as plan hydrate read it, the mapped fields included,
+    so an unchanged ticket is no drift."""
+    jira_cfg = msgspec.structs.replace(ctx.config.jira, fields=JiraFields(acceptance_criteria="customfield_10001"))
+    _reconfigure(ctx, jira=jira_cfg)
+    issue = json.loads((acli / f"{e2e.KEY}.json").read_text(encoding="utf-8"))
+    issue["fields"]["customfield_10001"] = "- the catalog lists the items"
+    (acli / f"{e2e.KEY}.json").write_text(json.dumps(issue), encoding="utf-8")
+    conn, mapped = ctx.db(), ctx.config.jira.fields.mapped()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    with db.write(conn):
+        ticket = hydrator.ticket_from_json(jira.view(e2e.KEY, list(mapped.values())), mapped)
+        runs.set_fields(conn, run_id, {"ticket_hash": hydrator.ticket_hash(ticket)})  # as plan hydrate stores it
+    await _ok(browser.run_prepass, ctx, run_id, "--max-s", "0")
+    drift = conn.execute("SELECT COUNT(*) FROM coverage_obligations WHERE run_id = ? AND kind = 'drift'", (run_id,))
+    assert drift.fetchone()[0] == 0
 
 
 @BROWSER

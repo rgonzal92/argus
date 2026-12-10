@@ -430,9 +430,10 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     if (run := runs.get(conn, run_id)) is None:
         raise Refused(f"no run {run_id}", next_step="argus run status")
     env = await asyncio.to_thread(env_report, cfg.app.base_url, cfg.env)
-    if run.ticket_key:
-        ticket = hydrator.ticket_from_json(await asyncio.to_thread(jira.view, run.ticket_key))
-        hydrator.check_drift(conn, run_id, ticket)
+    if run.ticket_key:  # read as plan hydrate read it, with the [jira.fields] ids, or the hash differs
+        mapped = cfg.jira.fields.mapped()
+        raw = await asyncio.to_thread(jira.view, run.ticket_key, list(mapped.values()))
+        hydrator.check_drift(conn, run_id, hydrator.ticket_from_json(raw, mapped))
     try:
         async with asyncio.timeout(max_s):
             n = cfg.browser.max_explorers
