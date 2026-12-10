@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal, Protocol
-from urllib.parse import parse_qs, unquote_plus, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote, unquote_plus, urljoin, urlsplit
 
 import msgspec
 from playwright.async_api import APIResponse, BrowserContext, Error, Request, Response, Route
@@ -104,8 +104,8 @@ def origin_of(url: str) -> str:
 
 @lru_cache(maxsize=512)
 def _glob(pattern: str) -> re.Pattern[str]:
-    """'*' matches any run of characters, '/' included; nothing else is special."""
-    return re.compile(".*".join(re.escape(p) for p in pattern.split("*")))
+    """'*' matches any run of characters, '/' included; nothing else is special. Case is ignored, as many servers do."""
+    return re.compile(".*".join(re.escape(p) for p in pattern.split("*")), re.I)
 
 
 def graphql_ops(path: str, body: bytes | None, query: str) -> list[tuple[str, bool]]:
@@ -151,8 +151,9 @@ def check(policy: GuardPolicy, method: str, url: str, body: bytes | None, *, sig
 
     if ambiguous_url(url):
         return block("url", "ambiguous")
+    paths = (path, unquote(path))  # '/api/%63ommands' is '/api/commands' to the server
     for pattern in policy.deny.routes:
-        if _glob(pattern).fullmatch(path):
+        if any(_glob(pattern).fullmatch(p) for p in paths):
             return block("deny.routes", pattern)
     if policy.deny.graphql_operations:  # fail closed: the name as a token anywhere, whatever the encoding
         text = unquote_plus((body or b"").decode(errors="replace") + "\n" + parts.query)
@@ -161,7 +162,7 @@ def check(policy: GuardPolicy, method: str, url: str, body: bytes | None, *, sig
             if re.search(rf"(?<![_0-9A-Za-z]){re.escape(op)}(?![_0-9A-Za-z])", text):
                 return block("deny.graphql_operations", op)
     for h in policy.deny.http:
-        if h.method in ("*", m) and _glob(h.path).fullmatch(path):
+        if h.method in ("*", m) and any(_glob(h.path).fullmatch(p) for p in paths):
             return block("deny.http", f"{h.method} {h.path}")
     if m in READ_METHODS:
         return None

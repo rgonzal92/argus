@@ -96,6 +96,12 @@ def test_a_denied_http_method_and_path_glob_is_blocked() -> None:
     assert any_method is not None and any_method.entry == "* /admin/wipe"
 
 
+@pytest.mark.parametrize("path", ["/API/Commands/run", "/api/%63ommands/run", "/api/commands%2Frun"])
+def test_a_deny_glob_holds_against_case_and_percent_encoding(path: str) -> None:
+    block = check(POLICY, "POST", f"{API}{path}", b"{}", signing_in=False)
+    assert block is not None and block.rule == "deny.http"
+
+
 def test_the_deny_list_applies_while_signing_in_too() -> None:
     assert check(POLICY, "POST", f"{APP}/graphql", _gql("PurgeAllRecords"), signing_in=True) is not None
 

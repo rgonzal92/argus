@@ -293,6 +293,8 @@ async def auth_matrix(
             ok = accepted(status, raw)
             if ok and creates and (rid := value_at(parse_json(raw), recipe.id_path)):
                 created.append(enter(w.conn, recipe, rid, w.base_url, run).remote_id)
+            elif ok and creates:
+                notes.append(f"{cap.key} as {persona}: created a record with no readable id; remove it by hand")
             if ok and (persona == ANON or persona in denied):
                 symptom = f"{method} {endpoint} as {persona} returned {status}; it must be refused (401 or 403)"
                 findings.append(_bug(endpoint, f"{persona} can {cap.key}", symptom, Severity.HIGH, status))
