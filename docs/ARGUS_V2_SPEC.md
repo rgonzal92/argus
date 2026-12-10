@@ -718,7 +718,7 @@ At the plan Gate the human answers ambiguities (`run plan --answer`, which store
 
 Decided once, at T11, for a VERIFY Run. An EXPLORE Run has none; its report lists bugs and signals.
 
-1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` bug whose sighting in this Run has `own_change = 1`.
+1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` (or since `FILED`, or `REGRESSED`) bug whose sighting in this Run has `own_change = 1`.
 2. Otherwise `BLOCKED` when any obligation is not `VERIFIED`: it was waived, or it failed for a bug that is only `SUSPECTED` or is not the ticket's own.
 3. Otherwise `PASSED`.
 
