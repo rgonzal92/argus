@@ -131,7 +131,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux, Zod. Their ru
 | `hotspots` | `map impact --top` | Ranked by the risk score. |
 | `bug-match` | `bug search` | |
 | `questions` | `plan hydrate --decisions` | |
-| `search` | `bug search` | Typed searches replace one generic search. The code-node search, `map impact --query`, was cut for the surface line budget (pending the user's sign-off, with the budget shift in section 13). |
+| `search` | `bug search` | Typed searches replace one generic search. There is no code-node search. |
 | `bugs` | `bug search --status` | |
 | `hash` | Retired | The fingerprint is internal. |
 | `gaps` | `map impact --top` | Pages most worth exploring, by risk. |
@@ -1040,7 +1040,7 @@ All values below are fictional.
 | Browser (new) | `browser goto`, `browser snapshot`, `browser click`, `browser fill`, `browser select`, `browser press`, `browser wait`, `browser eval`, `browser screenshot`, `probe` |
 | Code map | `map sync`, `map impact`, `map dossier` |
 | Bugs and Jira | `bug search`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
-| CI and navigation | `ci triage`, `nav stats` (`nav heal` was cut for the surface line budget, pending the user's sign-off with the budget shift in section 13) |
+| CI and navigation | `ci triage`, `nav stats` |
 | Sign-in | `auth login`, `auth status` |
 | Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
 
@@ -1074,16 +1074,16 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | Layer | Budget |
 |---|---|
 | `lib/argus/core/` | 1,300 |
-| `lib/argus/store/` | 2,400 (2,050 pending sign-off*) |
+| `lib/argus/store/` | 2,050* |
 | `lib/argus/codemap/` | 1,800 |
 | `lib/argus/integrations/` | 3,300 |
-| `lib/argus/engine/` | 2,700 (2,600 pending sign-off*) |
+| `lib/argus/engine/` | 2,600* |
 | `lib/argus/views/` | 800 |
-| `lib/argus/surface/` | 1,200 (1,650 pending sign-off*) |
+| `lib/argus/surface/` | 1,650* |
 | **Total** | **13,500** |
 | `hooks/` (separate) | 500 |
 
-\* Pending user sign-off: Phase 5 integration measured surface at 1,639 lines after moving formatting to views and run-page and inbox rules to the engine, with no feature cut beyond the surface cut order. Store lends 350 lines and engine 100 so tests/test_line_budgets.py passes; the total is unchanged. Undo or confirm.
+\* Shifted in Phase 5 with the user's sign-off: surface took 350 lines from store (2,400 → 2,050) and 100 from engine (2,700 → 2,600); the total is unchanged.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 

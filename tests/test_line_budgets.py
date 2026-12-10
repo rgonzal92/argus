@@ -4,12 +4,12 @@ from conftest import ROOT
 
 BUDGETS = {
     "core": 1300,
-    "store": 2050,  # lent 350 to surface, pending the user's sign-off (spec 13)
+    "store": 2050,  # lent 350 to surface with the user's sign-off (spec 13)
     "codemap": 1800,
     "integrations": 3300,
-    "engine": 2600,  # lent 100 to surface, pending the user's sign-off (spec 13)
+    "engine": 2600,  # lent 100 to surface with the user's sign-off (spec 13)
     "views": 800,
-    "surface": 1650,  # 1,200 plus 450 lent by store and engine, pending the user's sign-off (spec 13)
+    "surface": 1650,  # 1,200 plus 450 lent by store and engine with the user's sign-off (spec 13)
 }
 HOOKS_BUDGET = 500
 
