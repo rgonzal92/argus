@@ -124,20 +124,22 @@ def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 def plan(
     conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, *, extra_routes: Sequence[str] = ()
 ) -> RunRecord:
-    """T3 then T4 in one write: queue the pages, add the obligations, and wait at the plan Gate."""
+    """T3 then the plan Gate in one write: queue the pages, add the obligations, take T4, and T5 when the Gate
+    has nothing to decide (6.4)."""
     run = _run(conn, run_id)
     p = build(conn, run, hydrator.load(cas, run), facts, extra_routes)
     with db.write(conn):
         _apply(conn, run_id, p)
         body = {"pages": len(p.pages), "obligations": len(p.obligations)}
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload=body)
-        return fsm.transition(conn, run_id, RunStatus.AWAITING_PLAN_APPROVAL, actor=ACTOR)
+        return fsm.advance(conn, run_id)
 
 
 def replan(conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, ticket: Ticket) -> RunRecord:
-    """T15 then T4 in one write, after drift: the dossier takes the fresh ticket; an obligation whose text is
-    unchanged keeps its state, a changed one reopens, an OPEN criterion that left the ticket is deleted (and
-    logged), the drift obligation is VERIFIED, and the new ticket hash is stored."""
+    """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket; an
+    obligation whose text is unchanged keeps its state, a changed one reopens, an OPEN criterion that left the
+    ticket is deleted (and logged), the drift obligation is VERIFIED, and the new ticket hash is stored. Pre-pass
+    results stay: new pages get checked, and a reopened criterion's page is re-queued at the close Gate."""
     run = _run(conn, run_id)
     if ticket.key != run.ticket_key:
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
@@ -156,4 +158,4 @@ def replan(conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, ti
         _apply(conn, run_id, p)
         for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.DRIFT):
             coverage.resolve(conn, o.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
-        return fsm.transition(conn, run_id, RunStatus.AWAITING_PLAN_APPROVAL, actor=ACTOR)
+        return fsm.advance(conn, run_id)

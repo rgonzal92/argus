@@ -86,16 +86,17 @@ def _transitions(conn: sqlite3.Connection, run_id: str) -> list[str]:
     return [str(e.payload["transition"]) for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)]
 
 
-# ---------------------------------------------------------------- plan (T3, T4)
+# ---------------------------------------------------------------- plan (T3, then the Gate)
 
 
-def test_pages_get_reasons_and_priorities_and_the_run_awaits_approval(conn: sqlite3.Connection, cas: CAS) -> None:
+def test_pages_get_reasons_and_priorities_and_an_empty_gate_passes(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard", "/inbox", "/settings", risk={"/dashboard": 0.25, "/settings": 0.5})
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 4.0), _hit(p["/inbox"], "/inbox", 2.0)])
     run = _hydrated(conn, cas, facts, "Badge\nAC1: the badge on /inbox shows the count")
     after = planner.plan(conn, cas, run.run_id, facts, extra_routes=["/settings"])
-    assert after.status is RunStatus.AWAITING_PLAN_APPROVAL
-    assert _transitions(conn, run.run_id) == ["T2", "T3", "T4"]
+    assert after.status is RunStatus.PREPASS_RUNNING  # nothing to decide: the plan Gate passes on its own (6.4)
+    assert _transitions(conn, run.run_id) == ["T2", "T3", "T4", "T5"]
+    assert len(events.of_type(conn, fsm.AUTO_PASS_EVENT, run_id=run.run_id)) == 1
     got = {rp.route: (rp.reason, rp.priority) for rp in run_pages.for_run(conn, run.run_id)}
     assert got == {
         "/inbox": (PageReason.TICKET, 0.5 + 1.0),
@@ -194,6 +195,15 @@ def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -
     assert coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION) == []
 
 
+def test_a_blocking_ambiguity_holds_the_plan_gate(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD")
+    after = planner.plan(conn, cas, run.run_id, facts)
+    assert after.status is RunStatus.AWAITING_PLAN_APPROVAL
+    assert _transitions(conn, run.run_id) == ["T2", "T3", "T4"]
+
+
 # ---------------------------------------------------------------- replan (T15)
 
 
@@ -216,9 +226,9 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
 
     after = planner.replan(conn, cas, run.run_id, facts, new)
 
-    assert after.status is RunStatus.AWAITING_PLAN_APPROVAL
+    assert after.status is RunStatus.PREPASS_RUNNING  # the drift is re-planned: nothing left to decide
     assert after.ticket_hash == hydrator.ticket_hash(new)
-    assert _transitions(conn, run.run_id)[-2:] == ["T15", "T4"]
+    assert _transitions(conn, run.run_id)[-3:] == ["T15", "T4", "T5"]
     acs = {o.ref: (o.status, o.text) for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     assert acs == {
         AC[1]: (ObligationStatus.VERIFIED, "shows the count"),
