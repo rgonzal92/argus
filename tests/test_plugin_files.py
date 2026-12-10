@@ -273,6 +273,12 @@ def test_every_command_argus_prints_parses_with_its_handler(parse_ctx: Ctx) -> N
     assert not _refusals(parse_ctx, commands), "\n".join(_refusals(parse_ctx, commands))
 
 
+def test_every_op_usage_parses_with_its_handler(parse_ctx: Ctx) -> None:
+    """`argus <op> --help` prints `usage: argus <op> <synopsis>`; its first form must be one the handler takes."""
+    commands = [f"argus {op} {synopsis}".strip() for op, (synopsis, _) in cli.USAGE.items()]
+    assert not _refusals(parse_ctx, commands), "\n".join(_refusals(parse_ctx, commands))
+
+
 def test_the_handler_parse_catches_what_a_handler_does_not_take(parse_ctx: Ctx) -> None:
     assert command_argv("argus run start PROJ-123 [--budget <mode>] < <log file>") == [
         "run",

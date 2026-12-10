@@ -35,6 +35,78 @@ OPS: dict[str, tuple[str, int]] = {
     for op in ops.split(",")
 }
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; the checkout is two folders up
+USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op> --help`; a test parses each synopsis
+    "env check": ("", "GET the app's Build and health paths on staging"),
+    "run start": (
+        "<ticket> [--persona <p>] [--budget <mode>] [--tenant <t>] [--review] | --explore --target <route>",
+        "start a Run: verify a ticket, or explore pages",
+    ),
+    "run plan": (
+        "<run> [--page <route>] [--approve | --replan | --answer <id> <text>] "
+        "| --ask <question> | --answer <id> <text>",
+        "plan a Run's pages or settle its plan Gate; or park or answer a question",
+    ),
+    "run claim-page": ("<run>", "claim the Run's next page for an explorer"),
+    "run record-page": (
+        "--lease <lease> [--verified <ids>] [--failed <ids> --bug <title> --symptom <text> --severity <level>] "
+        "[--expect-text <text>] --done | --blocked | --release",
+        "record an explorer's page and end its lease",
+    ),
+    "run status": ("[<run>] [--events]", "a Run's state and next step (the newest open Run by default)"),
+    "run report": ("<run>", "a Run's report"),
+    "run compile-spec": ("[<run>] [--macro <name>]", "a Playwright spec from a Run's or the named macros"),
+    "inbox": ("", "your tickets, open Runs and staged drafts (INBOX.md)"),
+    "plan hydrate": ("<run> [--paste -]", "read the Run's ticket (or pasted text) and find the pages it reaches"),
+    "run close": ("<run> [--sweep [--results -] | --requeue | --waive <id> <reason>]", "close a Run at its Gate"),
+    "seed setup": ("<run> <kind>", "create one test record by the kind's recipe"),
+    "seed teardown": ("<run>", "remove the Run's test records"),
+    "run prepass": ("<run> [--max-s <seconds>]", "the zero-token browser pre-pass over the Run's pages"),
+    "run abort": ("<run> <reason>", "abort a Run and remove its test records (also: run close --abort)"),
+    "probe": ("<name> --lease <lease> [--form <form>]", "run one named probe on the lease's page"),
+    "bug reverify": ("<bug>", "replay a bug's steps in a fresh browser"),
+    "auth login": ("<persona>", "sign a persona in, in a browser window; close it when the app has loaded"),
+    "auth status": ("[<persona>]", "check each persona's sign-in"),
+    "browser goto": ("<route> --lease <lease>", "open a route"),
+    "browser snapshot": ("--lease <lease> [--scope <ref>] [--depth <n>]", "the page's elements"),
+    "browser click": ("<ref> --lease <lease>", "click an element"),
+    "browser fill": ("<ref> <text> --lease <lease>", "fill a field"),
+    "browser select": ("<ref> <option> --lease <lease>", "choose an option"),
+    "browser press": ("<key> --lease <lease>", "press a key"),
+    "browser wait": ("<text|idle> --lease <lease>", "wait for text, or for the network to settle"),
+    "browser eval": ("<expression> --lease <lease>", "evaluate a JavaScript expression in the page"),
+    "browser screenshot": ("--lease <lease> [--scope <ref>]", "a screenshot of the page or one element"),
+    "map impact": ("[<ticket>] [--top <n>]", "the pages a ticket's change reaches, or the riskiest pages"),
+    "map dossier": ("[--route <route>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
+    "map explain": ("<target> [--jira] [--tenant <t>]", "explain a ticket, a page or a code symbol"),
+    "bug search": ("[<words>] [--status <status>] [--route <route>] [--signals] [--jira]", "find bugs or signals"),
+    "bug update": (
+        "<bug> --status <status> | <bug> --stage | --ignore <signal>",
+        "set a bug's status, stage its Jira draft, or ignore a signal",
+    ),
+    "bug publish": (
+        "<draft> --preview | <draft> --mint | <draft> --approve-token <token>",
+        "publish a staged draft to Jira: preview, the human's approval, then the publish",
+    ),
+    "nav stats": ("", "how well locators and navigation hold up, per page"),
+    "feedback analyze": ("[--days <n>]", "what recent Runs' outcomes say"),
+    "ping": ("", "check that argus answers"),
+    "admin quota": ("[--days <n>]", "tokens used and disk taken"),
+    "admin gc": ("", "remove stored data past its retention"),
+    "admin migrate-v1": ("<v1 store>", "import a v1 store"),
+    "admin clean-diag": ("", "counts-only diagnostics to share (CLEAN_DIAG.json)"),
+    "map sync": (
+        "[--full] [--drop <repo>] | --status | --resolve -",
+        "build or refresh the code map; --status: totals and unresolved edges",
+    ),
+    "bug attach-logs": ("<bug> - [--run <run>]", "attach masked logs from standard input to a bug"),
+    "ci triage": ("- [--tests-root <dir>]", "triage a CI test log from standard input"),
+    "admin doctor": ("[--bench]", "check the install and the workspace; changes nothing"),
+    "admin setup": (
+        "--grafana - [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings]",
+        "store the Grafana datasources; or write the guard policy and the permission rules",
+    ),
+    "admin daemon-stop": ("", "stop the daemon once its requests in flight are done"),
+}
 
 
 def daemon_only(op: str) -> bool:
@@ -96,6 +168,26 @@ def head(root: str) -> str:
     return _text(os.path.join(common, ref[5:])) or "".join(packed[:1]) if ref.startswith("ref: ") else ref
 
 
+def about() -> str:
+    """`argus --version`: the package version in the checkout's pyproject.toml and its commit, both read as files."""
+    root = os.path.dirname(os.path.dirname(PKG))
+    found = [
+        ln.split('"')[1]
+        for ln in _text(os.path.join(root, "pyproject.toml")).splitlines()
+        if ln.startswith("version = ")
+    ]
+    return f"argus {''.join(found[:1]) or 'unknown'} (commit {head(root)[:12] or 'unknown'})"
+
+
+def usage(op: str | None) -> str:
+    """`argus <op> --help`: its usage line and summary; `argus help`: every op, one line each."""
+    if op is not None:
+        synopsis, summary = USAGE.get(op, ("", ""))
+        return f"usage: argus {op} {synopsis}".rstrip() + f"\n{summary}\n"
+    lines = [about(), "usage: argus <command> [options]; argus <command> --help shows its options", "commands:"]
+    return "\n".join([*lines, *(f"  {op:<19} {USAGE.get(op, ('', ''))[1]}" for op in OPS)]) + "\n"
+
+
 def version() -> str:
     """The code version (spec 12.1): the commit id and schema.sql's size and mtime. A daemon on another one reloads."""
     st = os.stat(os.path.join(PKG, "store", "schema.sql"))
@@ -123,11 +215,18 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     cut = args.index("--") if "--" in args else len(args)
     local = "--no-daemon" in args[:cut] or os.environ.get("ARGUS_NO_DAEMON") == "1"
+    words = [a for i, a in enumerate(args) if i >= cut or a != "--no-daemon"]
+    if words[:1] in (["--version"], ["help"], ["--help"], ["-h"]):  # answered here: no workspace, store or daemon
+        sys.stdout.write(about() + "\n" if words[0] == "--version" else usage(None))
+        return 0
     try:
-        op, rest = split([a for i, a in enumerate(args) if i >= cut or a != "--no-daemon"])
+        op, rest = split(words)
     except ValueError as e:
-        sys.stderr.write(f"argus: {e}\n")
+        sys.stderr.write(f"argus: {e}\nnext: argus help\n")
         return 2
+    if {"--help", "-h"} & set(rest[: rest.index("--")] if "--" in rest else rest):
+        sys.stdout.write(usage(op))
+        return 0
     stdin = sys.stdin.buffer.read() if reads_stdin(op) and "-" in rest else None
     ws, reply = os.getcwd(), None
     while not os.path.isdir(os.path.join(ws, ".argus")) and ws != os.path.dirname(ws):

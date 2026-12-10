@@ -67,6 +67,11 @@ def test_the_ops_table_covers_every_command_once() -> None:
     assert {op for op in cli.OPS if cli.reads_stdin(op)} == READS_STDIN
 
 
+def test_every_op_has_a_one_line_usage() -> None:
+    assert set(cli.USAGE) == set(cli.OPS)
+    assert all(summary and "\n" not in synopsis + summary for synopsis, summary in cli.USAGE.values())
+
+
 def test_every_target_names_a_surface_function() -> None:
     pattern = re.compile(r"argus\.surface\.(cmd_run|cmd_misc|browser|admin|daemon):[a-z][a-z0-9_]*")
     bad = [op for op, (target, flags) in cli.OPS.items() if not pattern.fullmatch(target) or flags & ~3]

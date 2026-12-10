@@ -12,6 +12,7 @@ import pytest
 import test_daemon
 from argus.surface import cli
 from argus.surface.context import Args, Ctx, Reply, Usage
+from conftest import ROOT
 from test_daemon import running
 
 runtime = test_daemon.runtime  # a fixture: a short XDG_RUNTIME_DIR
@@ -204,3 +205,68 @@ def test_a_daemon_log_over_one_mib_is_rotated_before_a_daemon_starts(
     log.write_bytes(b"small")
     assert cli.main(["test", "echo", "hi"]) == 0
     assert log.read_bytes() == b"small"  # under the limit: left alone
+
+
+# ---------------------------------------------------------------- --version, help, <op> --help
+
+
+def _package_version() -> str:
+    line = next(ln for ln in (ROOT / "pyproject.toml").read_text().splitlines() if ln.startswith("version = "))
+    return line.split('"')[1]
+
+
+@pytest.mark.parametrize("argv", [["--version"], ["--version", "--no-daemon"], ["--no-daemon", "--version"]])
+def test_version_prints_the_package_version_and_the_commit(
+    ws: Path, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    head = cli.head(str(ROOT))
+    assert out == f"argus {_package_version()} (commit {head[:12]})\n" == cli.about() + "\n"
+    assert not (ws / ".argus" / "daemon.log").exists()  # answered by the client: no daemon was started
+
+
+@pytest.mark.parametrize("argv", [["help"], ["--help"], ["-h"], ["--no-daemon", "help"]])
+def test_help_lists_every_op_once(ws: Path, capsys: pytest.CaptureFixture[str], argv: list[str]) -> None:
+    assert cli.main(argv) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == cli.about()
+    for op in cli.OPS:
+        assert sum(ln.split("  ")[1:2] == [op] for ln in lines) == 1, op
+    assert any("argus <command> --help" in ln for ln in lines)
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_an_op_help_prints_its_usage_without_running_it(
+    ws: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    for argv in (["map", "sync", flag], ["--no-daemon", "map", "sync", "--full", flag]):
+        assert cli.main(argv) == 0
+        out = capsys.readouterr().out
+        assert out.startswith(f"usage: argus map sync {cli.USAGE['map sync'][0]}\n")
+        assert cli.USAGE["map sync"][1] in out
+    assert not (ws / ".argus" / "argus.db").exists()  # the store was never opened
+    assert not (ws / ".argus" / "daemon.log").exists()  # nor a daemon started
+    assert cli.main(["test", "echo", flag]) == 0
+    assert "from ws" not in capsys.readouterr().out  # the handler never ran
+    assert cli.main(["test", "echo", "--no-daemon", "--", flag]) == 0  # after --, it is an argument
+    assert capsys.readouterr().out == f"{flag} from ws\n"
+
+
+def test_op_help_works_outside_a_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], runtime: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["run", "close", "--abort", "--help"]) == 0
+    assert capsys.readouterr().out.startswith("usage: argus run abort ")
+
+
+def test_op_help_loads_no_handler_module(ws: Path) -> None:
+    code = (
+        "import sys; from argus.surface import cli; rc = cli.main(['map', 'sync', '--help']); print(rc, *sys.modules)"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ws).stdout
+    rc, *imported = out.splitlines()[-1].split()
+    assert rc == "0"
+    assert {m for m in imported if m.startswith("argus")} == {"argus", "argus.surface", "argus.surface.cli"}
+    assert not {m for m in imported if m.split(".")[0] in {"asyncio", "playwright"}}
