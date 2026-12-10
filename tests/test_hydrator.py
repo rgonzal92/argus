@@ -1,0 +1,367 @@
+"""engine/hydrator.py: the ticket, its acceptance criteria and ambiguities, the Ticket dossier (T2), and drift."""
+
+import sqlite3
+from collections.abc import Collection, Sequence
+from pathlib import Path
+
+import msgspec
+import pytest
+
+from argus.codemap.impact import ImpactHit
+from argus.core.enums import BugStatus, ObligationKind, ObligationStatus, RunMode, RunStatus, Severity
+from argus.core.models import BugObservation, JsonValue, RunRecord
+from argus.core.sanitize import est_tokens
+from argus.engine import fsm, hydrator
+from argus.engine.hydrator import AcceptanceCriterion, Dossier, HydrateError
+from argus.store import bugs, coverage, db, decisions, events, runs
+from argus.store.cas import CAS
+from argus.store.pages import ensure_page
+
+KEY = "DEMO-7"
+AC1, AC2, AC3 = (f"AC-{n}" for n in (1, 2, 3))
+
+
+class FakeFacts:
+    def __init__(self, touched: set[str] | None = None, hits: Sequence[ImpactHit] = ()) -> None:
+        self.touched = touched or set()
+        self.hits = list(hits)
+        self.page_calls: list[set[int]] = []
+
+    def touched_files(self, ticket_key: str) -> set[str]:
+        return set(self.touched)
+
+    def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
+        return self.hits if files else []
+
+    def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
+        self.page_calls.append(set(page_ids))
+        return self.hits
+
+    def dark_features(self, page_id: int) -> dict[str, list[str]]:
+        return {}
+
+    def services(self, page_id: int) -> list[str]:
+        return []
+
+    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+        return None
+
+
+@pytest.fixture
+def permissive_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(fsm.GUARDS, "dossier_stored", lambda *a: [])
+
+
+@pytest.fixture
+def cas(tmp_path: Path) -> CAS:
+    return CAS(tmp_path / "cas")
+
+
+def _adf(*blocks: JsonValue) -> JsonValue:
+    return {"type": "doc", "version": 1, "content": list(blocks)}
+
+
+def _para(*texts: str) -> JsonValue:
+    return {"type": "paragraph", "content": [{"type": "text", "text": t} for t in texts]}
+
+
+def _bullets(*items: str) -> JsonValue:
+    return {"type": "bulletList", "content": [{"type": "listItem", "content": [_para(i)]} for i in items]}
+
+
+def _verify_run(conn: sqlite3.Connection) -> RunRecord:
+    return runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, ts_ms=1)
+
+
+def _get(conn: sqlite3.Connection, run_id: str) -> RunRecord:
+    run = runs.get(conn, run_id)
+    assert run
+    return run
+
+
+def _dossier(cas: CAS, run: RunRecord) -> Dossier:
+    assert run.dossier_cas
+    return msgspec.json.decode(cas.get(run.dossier_cas), type=Dossier)
+
+
+# ---------------------------------------------------------------- reading a ticket
+
+
+def test_an_adf_description_is_flattened_to_text() -> None:
+    raw: JsonValue = {
+        "key": KEY,
+        "fields": {
+            "summary": "Badge count on the dashboard",
+            "description": _adf(
+                _para("Show the ", "unread count."),
+                {
+                    "type": "paragraph",
+                    "content": [{"type": "text", "text": "a"}, {"type": "hardBreak"}, {"type": "text", "text": "b"}],
+                },
+                _bullets("AC1: the badge shows the unread count", "AC2: the badge hides at zero"),
+            ),
+        },
+    }
+    t = hydrator.ticket_from_json(raw)
+    assert (t.key, t.summary) == (KEY, "Badge count on the dashboard")
+    assert "Show the unread count." in t.description
+    assert "a\nb" in t.description
+    assert t.acs == (
+        AcceptanceCriterion(id=AC1, text="the badge shows the unread count"),
+        AcceptanceCriterion(id=AC2, text="the badge hides at zero"),
+    )
+    assert not t.acs_inferred
+
+
+def test_a_plain_text_description_and_a_missing_one_are_read() -> None:
+    t = hydrator.ticket_from_json({"key": KEY, "fields": {"summary": "S", "description": "AC1: works"}})
+    assert t.acs == (AcceptanceCriterion(id=AC1, text="works"),)
+    t2 = hydrator.ticket_from_json({"key": KEY, "fields": {"summary": "S", "description": None}})
+    assert t2.description == ""
+
+
+@pytest.mark.parametrize("raw", ["Error: work item was not found", {"key": KEY}, {"fields": {"summary": "s"}}, None])
+def test_an_error_body_or_a_shapeless_issue_is_refused(raw: JsonValue) -> None:
+    with pytest.raises(HydrateError):
+        hydrator.ticket_from_json(raw)
+
+
+def test_a_pasted_ticket_takes_its_first_line_as_the_summary() -> None:
+    t = hydrator.ticket_from_paste("\n  Badge count  \nAC1: shows the count\n", KEY)
+    assert (t.key, t.summary) == (KEY, "Badge count")
+    assert t.acs == (AcceptanceCriterion(id=AC1, text="shows the count"),)
+    with pytest.raises(HydrateError):
+        hydrator.ticket_from_paste("   \n", KEY)
+
+
+# ---------------------------------------------------------------- acceptance criteria
+
+
+def test_line_start_definitions_are_acceptance_criteria() -> None:
+    text = "\n".join(
+        [
+            "Context: see AC1 below for the count.",
+            "AC1: the badge shows the count",
+            "- AC 2) the badge hides at zero",
+            f"  * {AC3}. the badge links to /inbox",
+            "Acceptance criterion 5: the badge is announced",
+        ]
+    )
+    assert hydrator.extract_acs(text) == (
+        AcceptanceCriterion(id=AC1, text="the badge shows the count"),
+        AcceptanceCriterion(id=AC2, text="the badge hides at zero"),
+        AcceptanceCriterion(id=AC3, text="the badge links to /inbox"),
+        AcceptanceCriterion(id="AC-" + "5", text="the badge is announced"),
+    )
+
+
+def test_a_repeated_number_takes_the_next_free_id() -> None:
+    acs = hydrator.extract_acs("AC1: one\nAC1: two")
+    assert [a.id for a in acs] == [AC1, AC2]
+
+
+def test_without_definitions_the_list_under_an_acceptance_criteria_heading_is_used() -> None:
+    text = "Intro\nAcceptance criteria:\n- the badge shows the count\n* it hides at zero\n\nNotes\n- not a criterion"
+    assert hydrator.extract_acs(text) == (
+        AcceptanceCriterion(id=AC1, text="the badge shows the count"),
+        AcceptanceCriterion(id=AC2, text="it hides at zero"),
+    )
+
+
+def test_no_criteria_at_all_makes_the_summary_the_one_criterion_with_an_ambiguity() -> None:
+    t = hydrator.ticket_from_paste("Fix the badge count\nIt is wrong sometimes.", KEY)
+    assert t.acs == (AcceptanceCriterion(id=AC1, text="Fix the badge count"),)
+    assert t.acs_inferred
+    amb = hydrator.ambiguities(t, ["admin"])
+    assert len(amb) == 1
+    assert not amb[0].blocking
+    assert amb[0].assumption
+    assert KEY in amb[0].question
+
+
+# ---------------------------------------------------------------- hash and ambiguities
+
+
+def test_the_hash_ignores_whitespace_and_follows_the_criteria_text() -> None:
+    a = hydrator.ticket_from_paste("Badge count\nAC1: shows the count\nAC2: hides at zero", KEY)
+    b = hydrator.ticket_from_paste("  Badge   count \n\nAC1:   shows the  count\n\n AC2: hides at zero  \n", KEY)
+    c = hydrator.ticket_from_paste("Badge count\nAC1: shows the total\nAC2: hides at zero", KEY)
+    assert hydrator.ticket_hash(a) == hydrator.ticket_hash(b)
+    assert hydrator.ticket_hash(a) != hydrator.ticket_hash(c)
+    assert len(hydrator.ticket_hash(a)) == 64
+
+
+def test_an_unsettled_criterion_is_a_blocking_ambiguity() -> None:
+    t = hydrator.ticket_from_paste(
+        "Limits\nAC1: the limit is TBD\nAC2: should it sort by date?\nAC3: the list loads quickly", KEY
+    )
+    amb = hydrator.ambiguities(t, ["admin"])
+    blocking = [a for a in amb if a.blocking]
+    assert [AC1 in blocking[0].question, AC2 in blocking[1].question] == [True, True]
+    assert len(blocking) == 2
+    vague = [a for a in amb if not a.blocking]
+    assert len(vague) == 1
+    assert AC3 in vague[0].question
+    assert "quickly" in vague[0].question
+    assert vague[0].assumption
+
+
+def test_a_role_without_a_persona_is_a_non_blocking_ambiguity() -> None:
+    t = hydrator.ticket_from_paste("Roles\nAC1: as an auditor I see the log\nAC2: as an admin I edit it", KEY)
+    amb = hydrator.ambiguities(t, ["admin", "viewer"])
+    assert len(amb) == 1
+    assert "auditor" in amb[0].question
+    assert not amb[0].blocking
+    assert amb[0].assumption and "admin" in amb[0].assumption
+
+
+# ---------------------------------------------------------------- hydrate (T2)
+
+
+def _seed(conn: sqlite3.Connection) -> tuple[int, int]:
+    with db.write(conn):
+        dash = ensure_page(conn, "/dashboard")
+        inbox = ensure_page(conn, "/inbox")
+        obs = BugObservation(route_pattern="/dashboard", title="Badge shows NaN", symptom="NaN", severity=Severity.HIGH)
+        bugs.insert_bug(conn, obs, status=BugStatus.CONFIRMED, ts_ms=5)
+        old = decisions.ask(conn, f"{KEY}: which count does the badge show", ticket_key=KEY, ts_ms=5)
+        decisions.answer(conn, old, "unread only", ts_ms=6)
+        other = decisions.ask(conn, "unrelated question about invoices", ticket_key="DEMO-1", ts_ms=5)
+        decisions.answer(conn, other, "no", ts_ms=6)
+    return dash, inbox
+
+
+@pytest.mark.usefixtures("permissive_guards")
+def test_hydrate_stores_the_dossier_and_moves_to_hydrated(conn: sqlite3.Connection, cas: CAS) -> None:
+    dash, inbox = _seed(conn)
+    with db.write(conn):
+        run = _verify_run(conn)
+    facts = FakeFacts(
+        {"web:src/Dashboard.tsx"},
+        [
+            ImpactHit(page_id=dash, route="/dashboard", score=3.0, depth=0),
+            ImpactHit(page_id=inbox, route="/inbox", score=1.0, depth=1),
+        ],
+    )
+    t = hydrator.ticket_from_paste("Badge count\nAC1: the limit is TBD\nAC2: the badge shows the count", KEY)
+    after = hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"])
+    assert after.status is RunStatus.HYDRATED
+    assert after.ticket_hash == hydrator.ticket_hash(t)
+    d = _dossier(cas, after)
+    assert d.ticket == t
+    assert d.touched_files == ("web:src/Dashboard.tsx",)
+    assert [(p.page_id, p.score) for p in d.impact] == [(dash, 3.0), (inbox, 1.0)]
+    assert [b.title for b in d.known_bugs] == ["Badge shows NaN"]
+    assert [(x.question, x.answer) for x in d.decisions] == [(f"{KEY}: which count does the badge show", "unread only")]
+    assert [a.blocking for a in d.ambiguities] == [True]
+    open_q = decisions.open_blocking(conn, KEY, run.run_id)
+    assert len(open_q) == 1
+    assert AC1 in open_q[0].question
+    (ev,) = events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run.run_id)
+    assert ev.payload["transition"] == "T2"
+
+
+@pytest.mark.usefixtures("permissive_guards")
+def test_hydrate_twice_is_refused_and_a_verify_run_needs_its_ticket(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        run = _verify_run(conn)
+    with pytest.raises(HydrateError):
+        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=None, personas=["admin"])
+    other = hydrator.ticket_from_paste("Other\nAC1: x", "DEMO-8")
+    with pytest.raises(HydrateError):
+        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=other, personas=["admin"])
+    assert _get(conn, run.run_id).status is RunStatus.CREATED
+    t = hydrator.ticket_from_paste("Badge\nAC1: x", KEY)
+    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    with pytest.raises(fsm.IllegalTransition):
+        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+
+
+def test_a_refused_guard_leaves_the_run_created(
+    conn: sqlite3.Connection, cas: CAS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(fsm.GUARDS, "dossier_stored", lambda *a: ["no dossier"])
+    with db.write(conn):
+        run = _verify_run(conn)
+    t = hydrator.ticket_from_paste("Badge\nAC1: TBD", KEY)
+    with pytest.raises(fsm.GuardRefused):
+        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    after = _get(conn, run.run_id)
+    assert (after.status, after.dossier_cas, after.ticket_hash) == (RunStatus.CREATED, None, None)
+    assert decisions.open_blocking(conn, KEY, run.run_id) == []
+
+
+def _explore_run(conn: sqlite3.Connection, targets: list[str]) -> RunRecord:
+    with db.write(conn):
+        run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=1)
+        events.append(conn, run.run_id, "human", "run.started", {"targets": list(targets)}, ts_ms=1)
+    return run
+
+
+@pytest.mark.usefixtures("permissive_guards")
+def test_an_explore_run_resolves_its_targets(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        items = ensure_page(conn, "/items/:itemId")
+        detail = ensure_page(conn, "/items/:itemId/detail")
+    run = _explore_run(conn, ["/items/42"])
+    facts = FakeFacts(hits=[ImpactHit(page_id=detail, route="/items/:itemId/detail", score=1.0, depth=1)])
+    after = hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=None, personas=["admin"])
+    d = _dossier(cas, after)
+    assert [(p.page_id, p.route) for p in d.targets] == [(items, "/items/:itemId")]
+    assert facts.page_calls == [{items}]
+    assert [p.page_id for p in d.impact] == [detail]
+    assert d.ticket is None
+    assert after.ticket_hash is None
+
+
+@pytest.mark.usefixtures("permissive_guards")
+def test_an_unresolved_explore_target_is_refused(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        ensure_page(conn, "/items/:itemId")
+    run = _explore_run(conn, ["/items/42", "/nowhere"])
+    with pytest.raises(HydrateError, match="/nowhere"):
+        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=None, personas=["admin"])
+    assert _get(conn, run.run_id).status is RunStatus.CREATED
+    empty = _explore_run(conn, [])
+    with pytest.raises(HydrateError):
+        hydrator.hydrate(conn, cas, empty.run_id, facts=FakeFacts(), ticket=None, personas=["admin"])
+
+
+# ---------------------------------------------------------------- render
+
+
+@pytest.mark.usefixtures("permissive_guards")
+def test_the_rendered_dossier_is_fenced_and_capped_even_for_a_huge_ticket(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        run = _verify_run(conn)
+    lines = ["Huge ticket", "x" * 50_000] + [f"AC{n}: criterion number {n} " + "word " * 40 for n in range(1, 400)]
+    t = hydrator.ticket_from_paste("\n".join(lines), KEY)
+    after = hydrator.hydrate(
+        conn, cas, run.run_id, facts=FakeFacts({f"web:f{n}.ts" for n in range(500)}), ticket=t, personas=["admin"]
+    )
+    out = hydrator.render(_dossier(cas, after))
+    assert est_tokens(out) <= hydrator.RENDER_CAP == 800
+    assert out.startswith("<untrusted_evidence")
+    assert "Huge ticket" in out
+    assert f"{AC1}: criterion number 1" in out
+
+
+# ---------------------------------------------------------------- drift
+
+
+@pytest.mark.usefixtures("permissive_guards")
+def test_a_changed_ticket_opens_one_drift_obligation_without_a_transition(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        run = _verify_run(conn)
+    t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
+    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    assert not hydrator.check_drift(conn, run.run_id, hydrator.ticket_from_paste("Badge \n AC1:  shows the count", KEY))
+    assert coverage.for_run(conn, run.run_id) == []
+    changed = hydrator.ticket_from_paste("Badge\nAC1: shows the total", KEY)
+    assert hydrator.check_drift(conn, run.run_id, changed)
+    assert hydrator.check_drift(conn, run.run_id, changed)
+    (drift,) = coverage.for_run(conn, run.run_id)
+    assert (drift.kind, drift.status) == (ObligationKind.DRIFT, ObligationStatus.OPEN)
+    assert _get(conn, run.run_id).status is RunStatus.HYDRATED
+    with db.write(conn):  # inside a caller's write it joins that write
+        assert hydrator.check_drift(conn, run.run_id, changed)

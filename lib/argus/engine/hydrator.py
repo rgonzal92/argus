@@ -1,0 +1,269 @@
+"""T2: read the ticket (acli JSON or pasted text), find its acceptance criteria and ambiguities, and store the
+Ticket dossier in the CAS. An EXPLORE Run has no ticket; each of its targets must resolve to a page.
+runs.ticket_hash is what drift is checked against (spec 6.7). The code map is asked before the write opens."""
+
+import re
+import sqlite3
+from collections.abc import Collection, Sequence
+from contextlib import nullcontext
+from typing import NamedTuple
+
+import msgspec
+
+from argus.core.enums import BugStatus, ObligationKind, RunMode, RunStatus
+from argus.core.fingerprint import content_hash
+from argus.core.models import Bug, Decision, JsonValue, RunRecord, Struct, encode_json
+from argus.core.sanitize import est_tokens, fence, for_model
+from argus.engine import fsm
+from argus.engine.ports import CodeFacts
+from argus.store import bugs, coverage, db, decisions, events, pages, runs
+from argus.store.cas import CAS
+
+ACTOR = "coordinator"
+RUN_STARTED = "run.started"  # its payload's "targets" are an EXPLORE Run's routes
+RENDER_CAP = 800
+DRIFT_REF = "ticket"
+_FENCE_TOKENS = est_tokens(fence("")) + 1
+_LIVE_BUGS = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
+_AC_DEF = re.compile(r"^\s*(?:[-*]\s*)?(?:AC|acceptance\s+criteri(?:on|a))\s*[-#]?\s*(\d+)\s*[:.)-]\s*(\S.*)$", re.I)
+_AC_HEADING = re.compile(r"^\s*#*\s*acceptance\s+criteri(?:a|on)s?\b\W*$", re.I)
+_LIST_ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(\S.*)$")
+_UNSETTLED = re.compile(r"\bTB[DC]\b|\?", re.I)
+_VAGUE = re.compile(
+    r"\b(quickly|fast|slow(?:ly)?|appropriate(?:ly)?|properly|correctly|user[- ]friendly|intuitive|reasonabl[ey]"
+    r"|as expected|etc|easy|easily|seamless(?:ly)?|nicer?|better|clean(?:ly)?)\b",
+    re.I,
+)
+_ROLE = re.compile(r"\bas an? ([a-z][\w-]*)(?:\s+user)?,?\s+I\b", re.I)
+_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]{2,}")
+_STOP = frozenset({"the", "and", "for", "with", "that", "this", "when", "then", "should", "page", "user", "from"})
+_ADF_BLOCKS = frozenset({"paragraph", "heading", "blockquote", "codeBlock", "rule", "panel", "tableRow", "mediaSingle"})
+
+
+class HydrateError(Exception):
+    pass
+
+
+class AcceptanceCriterion(Struct, frozen=True):
+    id: str  # 'AC-<n>'
+    text: str
+
+
+class Ticket(Struct, frozen=True):
+    key: str
+    summary: str
+    description: str = ""
+    acs: tuple[AcceptanceCriterion, ...] = ()
+    acs_inferred: bool = False  # the ticket states none: the summary stands in as the one criterion
+
+
+class Ambiguity(NamedTuple):
+    question: str
+    blocking: bool
+    assumption: str | None
+
+
+class PageRef(Struct, frozen=True):
+    page_id: int
+    route: str
+    score: float = 0.0
+
+
+class Dossier(Struct, frozen=True):
+    run_id: str
+    mode: RunMode
+    ticket: Ticket | None = None
+    targets: tuple[PageRef, ...] = ()
+    touched_files: tuple[str, ...] = ()
+    impact: tuple[PageRef, ...] = ()  # best first
+    known_bugs: tuple[Bug, ...] = ()
+    decisions: tuple[Decision, ...] = ()  # answered ones
+    ambiguities: tuple[Ambiguity, ...] = ()
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.split())
+
+
+def flatten_adf(node: JsonValue) -> str:
+    """Atlassian Document Format to plain text: one line per block, '- ' before each list item."""
+    if isinstance(node, str | list):
+        return node if isinstance(node, str) else "".join(flatten_adf(n) for n in node)
+    if not isinstance(node, dict):
+        return ""
+    kind = node.get("type")
+    if kind in ("text", "hardBreak"):
+        return str(node.get("text", "")) if kind == "text" else "\n"
+    inner = flatten_adf(node.get("content", []))
+    if kind == "listItem":
+        return "- " + inner.strip() + "\n"
+    return inner.rstrip("\n") + "\n" if kind in _ADF_BLOCKS else inner
+
+
+def extract_acs(text: str) -> tuple[AcceptanceCriterion, ...]:
+    """Lines that define a criterion ('AC1: ...', '- AC 2) ...'); failing those, the list under an 'Acceptance
+    criteria' heading. A number already taken gets the next free one."""
+    lines = text.splitlines()
+    found = [(int(m[1]), _norm(m[2])) for line in lines if (m := _AC_DEF.match(line))]
+    start = next((i for i, line in enumerate(lines) if _AC_HEADING.match(line)), None)
+    for line in lines[start + 1 :] if start is not None and not found else []:
+        if m := _LIST_ITEM.match(line):
+            found.append((0, _norm(m[1])))
+        elif line.strip() or found:
+            break
+    taken: list[int] = []
+    for n, _ in found:
+        free = next(i for i in range(1, 2 * len(found) + 1) if i not in taken)
+        taken.append(n if n >= 1 and n not in taken else free)
+    return tuple(AcceptanceCriterion(id=f"AC-{n}", text=body) for n, (_, body) in zip(taken, found, strict=True))
+
+
+def _ticket(key: str, summary: str, description: str) -> Ticket:
+    summary, description = _norm(summary), description.strip()
+    if not key or not summary:
+        raise HydrateError("a ticket needs a key and a summary")
+    if acs := extract_acs(description):
+        return Ticket(key=key, summary=summary, description=description, acs=acs)
+    only = (AcceptanceCriterion(id=f"AC-{len(acs) + 1}", text=summary),)
+    return Ticket(key=key, summary=summary, description=description, acs=only, acs_inferred=True)
+
+
+def ticket_from_json(raw: JsonValue) -> Ticket:
+    """A ticket from the issue JSON `acli jira workitem view` prints. An error body is refused."""
+    fields = raw.get("fields") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(fields, dict) or not isinstance(raw.get("key"), str):
+        raise HydrateError(f"not a Jira issue: {str(raw)[:120]!r}")
+    summary = fields.get("summary")
+    return _ticket(raw["key"], summary if isinstance(summary, str) else "", flatten_adf(fields.get("description")))
+
+
+def ticket_from_paste(text: str, key: str) -> Ticket:
+    """A pasted ticket: its first non-blank line is the summary, the rest the description."""
+    lines = text.strip().splitlines()
+    return _ticket(key, lines[0] if lines else "", "\n".join(lines[1:]))
+
+
+def ticket_hash(ticket: Ticket) -> str:
+    """BLAKE3 of the summary, description and criteria with whitespace collapsed."""
+    parts = [ticket.summary, ticket.description, *(f"{a.id} {a.text}" for a in ticket.acs)]
+    return content_hash("\n".join(_norm(p) for p in parts).encode())
+
+
+def ambiguities(ticket: Ticket, personas: Sequence[str]) -> list[Ambiguity]:
+    """TBD or a question mark in a criterion blocks; a vague word or a role no persona has does not, and comes
+    with the assumption the Run makes meanwhile."""
+    k, known = ticket.key, {p.lower() for p in personas}
+    none = Ambiguity(f"{k} states no acceptance criteria", False, f"The summary is the criterion: {ticket.summary}")
+    out = [none] if ticket.acs_inferred else []
+    as_whom = f"Check as persona '{personas[0]}'" if personas else "Check as the Run's persona"
+    for ac in ticket.acs:
+        if _UNSETTLED.search(ac.text):
+            out.append(Ambiguity(f"{k} {ac.id} is not settled: {ac.text}", True, None))
+        elif m := _VAGUE.search(ac.text):
+            q = f"{k} {ac.id} says '{m[1]}', which is vague: {ac.text}"
+            out.append(Ambiguity(q, False, f"'{m[1]}' means no worse than the page behaves today"))
+        roles = sorted({r.lower() for r in _ROLE.findall(ac.text)} - known)
+        out += [Ambiguity(f"{k} {ac.id} names the role '{r}', no persona's", False, as_whom) for r in roles]
+    return out
+
+
+def ask(conn: sqlite3.Connection, ticket_key: str | None, amb: Sequence[Ambiguity]) -> None:
+    """Record the ambiguities as the ticket's open questions, inside the caller's write."""
+    for a in amb:
+        decisions.ask(conn, a.question, ticket_key=ticket_key, assumption=a.assumption, blocking=a.blocking)
+
+
+def page_route(conn: sqlite3.Connection, page_id: int) -> str:
+    row = conn.execute("SELECT route_pattern FROM pages WHERE page_id = ?", (page_id,)).fetchone()
+    return str(row[0]) if row else ""
+
+
+def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
+    started = events.of_type(conn, RUN_STARTED, run_id=run_id)
+    raw = started[-1].payload.get("targets") if started else None
+    if not isinstance(raw, list) or not raw:
+        raise HydrateError(f"{run_id}: an EXPLORE run needs target pages (run.started names none)")
+    ids = {t: pages.page_for_path(conn, t) for t in map(str, raw)}
+    if missing := [t for t, p in ids.items() if p is None]:
+        raise HydrateError(f"{run_id}: no page for target(s) {', '.join(missing)}; sync the map or fix the route")
+    return tuple(dict.fromkeys(PageRef(page_id=p, route=page_route(conn, p)) for p in ids.values() if p is not None))
+
+
+def _words(text: str) -> set[str]:
+    return {w.lower() for w in _WORD.findall(text)} - _STOP
+
+
+def _answered(conn: sqlite3.Connection, run: RunRecord, t: Ticket | None, ids: Collection[int]) -> list[Decision]:
+    """Answered Decisions about the ticket or its pages, or sharing three words with the ticket's text."""
+    words = _words(" ".join([t.summary, *(a.text for a in t.acs)])) if t else set()
+    found = decisions.answered_for(conn, tenant=run.tenant)
+    return [
+        d for d in found if (t and d.ticket_key == t.key) or d.page_id in ids or len(words & _words(d.question)) > 2
+    ]
+
+
+def hydrate(
+    conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
+) -> RunRecord:
+    """T2. Builds the dossier, stores it, sets dossier_cas and ticket_hash, asks the ticket's ambiguities and
+    moves the Run to HYDRATED, all in one write. Raises HydrateError (nothing written) or an FsmError."""
+    run = runs.get(conn, run_id)
+    if run is None:
+        raise HydrateError(f"no run {run_id}")
+    targets: tuple[PageRef, ...] = ()
+    if run.mode is RunMode.VERIFY:
+        if ticket is None or ticket.key != run.ticket_key:
+            raise HydrateError(f"{run_id} needs ticket {run.ticket_key}, read through acli or pasted")
+        touched = tuple(sorted(facts.touched_files(ticket.key)))
+        hits, amb = facts.impact_of_files(touched), tuple(ambiguities(ticket, personas))
+    else:
+        targets, touched, amb, ticket = _targets(conn, run_id), (), (), None
+        hits = facts.impact_of_pages([t.page_id for t in targets])
+    impact = tuple(PageRef(page_id=h.page_id, route=h.route, score=h.score) for h in hits)
+    page_ids = {p.page_id for p in (*targets, *impact)}
+    known = tuple(bugs.for_pages(conn, page_ids, statuses=_LIVE_BUGS)[:20])
+    d = Dossier(run_id=run_id, mode=run.mode, ticket=ticket, targets=targets, touched_files=touched, impact=impact)
+    d = msgspec.structs.replace(
+        d, known_bugs=known, decisions=tuple(_answered(conn, run, ticket, page_ids)), ambiguities=amb
+    )
+    h = cas.put(encode_json(d))
+    with db.write(conn):
+        runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": ticket_hash(ticket) if ticket else None})
+        ask(conn, run.ticket_key, amb)
+        return fsm.transition(conn, run_id, RunStatus.HYDRATED, actor=ACTOR, payload={"cas": [h]})
+
+
+def load(cas: CAS, run: RunRecord) -> Dossier:
+    if run.dossier_cas is None:
+        raise HydrateError(f"{run.run_id} has no dossier; run plan hydrate first")
+    return msgspec.json.decode(cas.get(run.dossier_cas), type=Dossier)
+
+
+def render(dossier: Dossier) -> str:
+    """The dossier as fenced evidence for a model, at most RENDER_CAP tokens, most important lines first."""
+    t, d = dossier.ticket, dossier
+    lines = [f"Ticket {t.key}: {t.summary}", "Acceptance criteria:"] if t else []
+    lines += [f"  {a.id}: {a.text}" for a in t.acs] if t else []
+    lines += [f"Targets: {', '.join(p.route for p in d.targets)}"] if d.targets else []
+    lines += [
+        f"{'Blocking' if a.blocking else 'Assumed'}: {a.question} -> {a.assumption or 'ask'}" for a in d.ambiguities
+    ]
+    lines += [f"Decision: {x.question} -> {x.answer}" for x in d.decisions]
+    lines += [f"Known bug {b.bug_id} [{b.status}] {b.title}" for b in d.known_bugs]
+    lines += [f"Impacted pages: {', '.join(f'{p.route} ({p.score:g})' for p in d.impact)}"] if d.impact else []
+    lines += [f"Touched files ({len(d.touched_files)}): {', '.join(d.touched_files)}"] if d.touched_files else []
+    lines += ["Description:", *t.description[:1500].splitlines()] if t and t.description else []
+    return for_model("\n".join(line[:240] for line in lines), RENDER_CAP - _FENCE_TOKENS)
+
+
+def check_drift(conn: sqlite3.Connection, run_id: str, ticket: Ticket) -> bool:
+    """True when a fresh read of the ticket no longer matches runs.ticket_hash; then a 'drift' obligation is
+    opened (once per changed text). Joins the caller's write if one is open. Never transitions."""
+    run = runs.get(conn, run_id)
+    if run is None:
+        raise HydrateError(f"no run {run_id}")
+    if run.ticket_hash in (None, now := ticket_hash(ticket)):
+        return False
+    with nullcontext(conn) if conn.in_transaction else db.write(conn):
+        coverage.add(conn, run_id, ObligationKind.DRIFT, DRIFT_REF, f"{ticket.key} changed since planned ({now[:12]})")
+    return True
