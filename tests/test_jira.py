@@ -77,25 +77,78 @@ def test_view_and_search_parse_json(fake_dir: Path) -> None:
     assert jira.search("project = DEMO") == [{"key": "DEMO-1", "fields": {"summary": "s"}}]
 
 
+def test_view_asks_for_mapped_fields_only_when_there_are_some(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--fields` (unverified) is passed only for [jira.fields]; it names what the hydrator reads besides them."""
+    _stub(tmp_path, monkeypatch, 'import json, sys; print(json.dumps({"argv": sys.argv[1:]}))')
+    assert jira.view("DEMO-1") == {"argv": ["jira", "workitem", "view", "DEMO-1", "--json"]}
+    got = jira.view("DEMO-1", ["customfield_10001", "environment"])
+    fields = "summary,description,customfield_10001,environment"
+    assert got == {"argv": ["jira", "workitem", "view", "DEMO-1", "--fields", fields, "--json"]}
+    with pytest.raises(JiraError, match="field id"):
+        jira.view("DEMO-1", ["customfield_1,summary"])
+
+
+def test_the_fake_view_keeps_only_the_fields_asked_for(fake_dir: Path) -> None:
+    issue = {"key": "DEMO-1", "fields": {"summary": "s", "description": "d", "customfield_10001": "AC1: x", "o": 1}}
+    (fake_dir / "issues" / "DEMO-1.json").write_text(json.dumps(issue))
+    want = {"key": "DEMO-1", "fields": {"summary": "s", "description": "d", "customfield_10001": "AC1: x"}}
+    assert jira.view("DEMO-1", ["customfield_10001"]) == want
+
+
 def test_search_pages_through_every_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub(tmp_path, monkeypatch, "import json, sys; print(json.dumps(sys.argv[1:]))")
     argv = jira.search("project = DEMO")
     assert argv == ["jira", "workitem", "search", "--jql", "project = DEMO", "--paginate", "--json"]
 
 
-def test_a_key_search_returns_only_those_keys_and_fails_on_a_missing_one(fake_dir: Path) -> None:
-    """The fake acli answers `key in (...)` as Jira does: those issues, or an error when one does not exist."""
+def test_a_key_search_drops_a_missing_key_and_fails_on_a_missing_key_alone(fake_dir: Path) -> None:
+    """The fake acli answers `key in (...)` as the real one does: a missing key among others is dropped silently
+    (exit 0); a missing key alone fails the query (exit 1) with Jira's not-found message."""
     one, two, gone = (f"DEMO-{n}" for n in (1, 2, 404))
     for key in (one, two):
         (fake_dir / "issues" / f"{key}.json").write_text(json.dumps({"key": key}))
-    assert jira.search(f"key in ({one})") == [{"key": one}]
-    with pytest.raises(JiraError, match=gone):
-        jira.search(f"key in ({one}, {gone})")
+    assert jira.search(f"key in ({one}, {gone}, {two})") == [{"key": one}, {"key": two}]
+    with pytest.raises(JiraError, match="failed to parse JQL query: issue does not exist") as raised:
+        jira.search(f"key in ({gone})")
+    assert jira.not_found(raised.value)
 
 
-def test_view_of_a_missing_key_is_an_error_even_though_acli_exits_zero(fake_dir: Path) -> None:
-    with pytest.raises(JiraError, match="DEMO-404"):
+def test_search_keys_reports_the_keys_jira_did_not_return(fake_dir: Path) -> None:
+    one, two, gone, lost = (f"DEMO-{n}" for n in (1, 2, 404, 405))
+    for key in (one, two):
+        (fake_dir / "issues" / f"{key}.json").write_text(json.dumps({"key": key}))
+    assert jira.search_keys([one, gone, two]) == ([{"key": one}, {"key": two}], [gone])
+    assert jira.search_keys([gone]) == ([], [gone])  # exit 1 for a missing key alone: not found, not an error
+    assert jira.search_keys([gone, lost]) == ([], [gone, lost])  # a list of only missing keys fails as one does
+    assert jira.search_keys([]) == ([], [])
+    with pytest.raises(JiraError, match="ticket key"):
+        jira.search_keys([one, "DEMO-1) OR (project = X"])
+
+
+def test_search_keys_reads_an_issues_object_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, 'import json; print(json.dumps({"issues": [{"key": "DEMO-1"}]}))')
+    assert jira.search_keys(["DEMO-1", "DEMO-2"]) == ([{"key": "DEMO-1"}], ["DEMO-2"])
+
+
+def test_search_keys_raises_any_other_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, "import sys; print('✗ Error: unauthorized', file=sys.stderr); sys.exit(1)")
+    with pytest.raises(JiraError, match="unauthorized") as raised:
+        jira.search_keys(["DEMO-1"])
+    assert not jira.not_found(raised.value)
+
+
+def test_view_of_a_missing_key_says_it_was_not_found(fake_dir: Path) -> None:
+    with pytest.raises(JiraError, match="DEMO-404 was not found in Jira") as raised:
         jira.view("DEMO-404")
+    assert jira.not_found(raised.value)
+
+
+def test_an_error_body_with_exit_zero_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some acli versions print an error and exit 0; newer ones mark it with a cross."""
+    for body in ("Error: work item DEMO-404 was not found", "✗ Error: something failed"):
+        _stub(tmp_path, monkeypatch, f"print({body!r})", name=f"stub{len(body)}")
+        with pytest.raises(JiraError, match="reported an error"):
+            jira.view("DEMO-404")
 
 
 def test_view_rejects_a_malformed_key(fake_dir: Path) -> None:
@@ -165,9 +218,35 @@ def test_a_comment_is_published_to_its_ticket(conn: sqlite3.Connection, tmp_path
     token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
     assert jira.publish(conn, directory, draft.draft_id, token.token_id) == "DEMO-7"
     (write,) = _writes(fake_dir)
-    assert write["payload"] == {"body": "Verified on b2"}
-    assert "DEMO-7" in _argv(write)
+    assert write["body"] == "Verified on b2"  # --body-file takes the text itself, not the Draft's JSON
+    argv = _argv(write)
+    assert argv[:-1] == ["jira", "workitem", "comment", "create", "--key", "DEMO-7", "--body-file"]
+    assert not Path(argv[-1]).exists()  # the temp body file is removed
     assert _draft(conn, draft.draft_id).status is DraftStatus.PUBLISHED
+
+
+def test_the_fake_acli_refuses_the_old_comment_form(fake_dir: Path, tmp_path: Path) -> None:
+    """acli's `comment` is a group whose only flag is -h, and `comment create` has no --from-json."""
+    body = tmp_path / "body.json"
+    body.write_text('{"body": "x"}')
+    for argv in (
+        ["comment", "--key", "DEMO-7", "--from-json", str(body)],
+        ["comment", "create", "--key", "DEMO-7", "--from-json", str(body)],
+        ["comment", "create", "--key", "DEMO-7", "--edit-last"],
+    ):
+        with pytest.raises(JiraError, match="unknown flag"):
+            jira._run(["jira", "workitem", *argv], 10)
+    assert _writes(fake_dir) == []
+
+
+def test_a_comment_draft_without_a_text_body_fails(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    with db.write(conn):
+        draft = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"text": "Verified on b2"})
+    directory = tmp_path / "approvals"
+    token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    with pytest.raises(JiraError, match="body"):
+        jira.publish(conn, directory, draft.draft_id, token.token_id)
+    assert _writes(fake_dir) == [] and _draft(conn, draft.draft_id).status is DraftStatus.FAILED
 
 
 def test_reusing_a_token_is_refused_and_runs_nothing(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:

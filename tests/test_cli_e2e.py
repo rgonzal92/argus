@@ -232,8 +232,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     out = ws.out(*publish.split()[1:])
     assert out.strip() == f"published {draft}: {KEY}"
     (write,) = ws.jira_writes()
-    assert write["argv"][:3] == ["jira", "workitem", "comment"]  # type: ignore[index]
-    assert "QA Status: FAILED" in json.dumps(write["payload"])
+    assert write["argv"][:4] == ["jira", "workitem", "comment", "create"]  # type: ignore[index]
+    assert "QA Status: FAILED" in str(write["body"])
 
     for command, text in ws.outputs:
         if command.startswith(RUN_OPS) or command.startswith("bug reverify"):

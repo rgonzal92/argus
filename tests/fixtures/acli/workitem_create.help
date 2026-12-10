@@ -1,0 +1,10 @@
+# RECONSTRUCTED from the user's report, not captured. Replace this whole file, header included, with the output of: acli jira workitem create --help > tests/fixtures/acli/workitem_create.help
+Create a work item.
+
+Usage:
+  acli jira workitem create [flags]
+
+Flags:
+      --from-json string   Read the work item from a JSON file
+      --generate-json      Print a JSON template for --from-json
+  -h, --help               help for create

@@ -19,6 +19,7 @@ from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigat
 from argus.surface.context import Args, Ctx, Refused, Usage, write_file
 from argus.views import dossier, tables
 from argus.views import explain as explain_view
+from argus.views import inbox as inbox_view
 from argus.views.inbox import tickets
 from argus.views.setup import clean_diag_text
 
@@ -101,7 +102,8 @@ def map_explain(ctx: Ctx, args: Args) -> str:
             t = hydrator.ticket_from_json(jira.view(target))
             ticket = (t.summary, t.description)
         except (jira.JiraError, hydrator.HydrateError) as e:
-            warnings.append(f"Jira ticket read skipped: {e}")
+            gone = isinstance(e, jira.JiraError) and jira.not_found(e)
+            warnings.append(f"not found in Jira: {target}" if gone else f"Jira ticket read skipped: {e}")
     if in_jira:
         try:
             history = [(t.key, t.summary, t.status) for t in tickets(jira.search(_text_jql(ctx, target)))][:5]
@@ -115,15 +117,19 @@ def map_explain(ctx: Ctx, args: Args) -> str:
 
 
 def bug_search(ctx: Ctx, args: Args) -> str:
-    """Bugs by words (three tiers), --status or active --signals; `--jira <words>`: a read-only Jira text search."""
+    """Bugs by words (three tiers), --status or active --signals; `--jira <words>`: a read-only Jira text search,
+    or when every word is a ticket key, a lookup of those keys that names any Jira does not have."""
     status, route = args.opt("--status"), args.opt("--route")
     sigs, in_jira = args.flag("--signals"), args.flag("--jira")
     words = " ".join(args.finish())
     conn = ctx.db()
+    keys = list(dict.fromkeys(words.replace(",", " ").split()))
     if in_jira and words:
         with _refused():
-            found = jira.search(_text_jql(ctx, words))
-        return tables.jira_hits(words, tickets(found))
+            if all(TICKET_KEY_RE.fullmatch(k) for k in keys):
+                issues, missing = jira.search_keys(keys)
+                return inbox_view.not_found(missing) + tables.jira_hits(words, tickets(issues))
+            return tables.jira_hits(words, tickets(jira.search(_text_jql(ctx, words))))
     if words and not (status or sigs or in_jira):
         return tables.bug_hits(words, bugs.search(conn, words))
     if sigs:

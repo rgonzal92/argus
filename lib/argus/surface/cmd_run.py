@@ -55,11 +55,17 @@ def env_check(ctx: Ctx, args: Args) -> Reply:
     return Reply(out=view.env(report), exit=0 if report.healthy else EXIT_FAILED)
 
 
+def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
+    """The ticket read from Jira with the [jira.fields] the workspace maps."""
+    mapped = ctx.config.jira.fields.mapped()
+    return hydrator.ticket_from_json(jira.view(key, list(mapped.values())), mapped)
+
+
 def _drift(ctx: Ctx, run: RunRecord) -> str:
     if run.ticket_key is None or run.ticket_hash is None:
         return ""
     try:
-        ticket = hydrator.ticket_from_json(jira.view(run.ticket_key))
+        ticket = _ticket(ctx, run.ticket_key)
     except (jira.JiraError, hydrator.HydrateError) as e:
         return f"drift not checked: {e}"
     return view.drift(run) if hydrator.check_drift(ctx.db(), run.run_id, ticket) else ""
@@ -74,7 +80,7 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
         if run.mode is RunMode.VERIFY:
             key = run.ticket_key or ""
             raw = args.stdin().decode(errors="replace") if paste else ""
-            ticket = hydrator.ticket_from_paste(raw, key) if paste else hydrator.ticket_from_json(jira.view(key))
+            ticket = hydrator.ticket_from_paste(raw, key) if paste else _ticket(ctx, key)
         run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, personas=names)
         return view.status(conn, run_id, head=hydrator.render(hydrator.load(ctx.cas, run)))
 
@@ -147,7 +153,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
         elif approve:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
-            ticket = hydrator.ticket_from_json(jira.view(run.ticket_key or ""))
+            ticket = _ticket(ctx, run.ticket_key or "")
             planner.replan(conn, ctx.cas, run_id, facts, ticket, personas=[p.name for p in ctx.config.auth.personas])
         else:
             planner.plan(conn, ctx.cas, run_id, facts, extra_routes=extra)
@@ -256,24 +262,27 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
         return view.written(paths, fsm.next_step(conn, run_id) if run_id else "argus run status")
 
 
-def _fixed(conn: sqlite3.Connection, keys: list[str]) -> tuple[list[Bug], str]:
-    """The FILED bugs whose ticket is done, asked KEY_BATCH keys at a time, now FIXED; and why any batch could
-    not be read ('' when every one was)."""
-    done, failed = [], []
+def _fixed(conn: sqlite3.Connection, keys: list[str]) -> tuple[list[Bug], str, list[str]]:
+    """The FILED bugs whose ticket is done, asked KEY_BATCH keys at a time, now FIXED; why any batch could not be
+    read ('' when every one was); and the keys Jira does not have."""
+    done, failed, missing = [], [], []
     for batch in (keys[i : i + KEY_BATCH] for i in range(0, len(keys), KEY_BATCH)):
         try:
-            done += [t.key for t in inbox_view.tickets(jira.search(f"key in ({', '.join(batch)})")) if t.done]
+            found, gone = jira.search_keys(batch)
         except jira.JiraError as e:
             failed.append(f"{len(batch)} key(s) from {batch[0]}: {e}")
+            continue
+        done += [t.key for t in inbox_view.tickets(found) if t.done]
+        missing += gone
     with db.write(conn):
         fixed = triage.fixed_in_jira(conn, done)
-    return fixed, f"FILED bugs not checked for FIXED: {'; '.join(failed)}" if failed else ""
+    return fixed, f"FILED bugs not checked for FIXED: {'; '.join(failed)}" if failed else "", missing
 
 
 def inbox(ctx: Ctx, args: Args) -> str:
     """INBOX.md; a FILED bug whose Jira ticket is in the Done status category becomes FIXED (v1's rule). When
     Jira cannot be read, the local work is listed all the same, under a warning, and no bug is marked FIXED; a
-    batch of FILED keys that cannot be read (a ticket deleted in Jira fails its query) leaves only its own."""
+    batch of FILED keys that cannot be read leaves only its own. A FILED key Jira does not have is named."""
     args.finish(0, 0)
     with _engine(ctx) as conn:
         assigned: list[inbox_view.Ticket] | str
@@ -282,9 +291,9 @@ def inbox(ctx: Ctx, args: Args) -> str:
         except jira.JiraError as e:
             assigned = str(e)
         fixed: list[Bug] | str = "Jira was not read" if isinstance(assigned, str) else []
-        unchecked = ""
+        unchecked, missing = "", list[str]()
         if isinstance(fixed, list) and (keyed := triage.filed(conn)):
-            fixed, unchecked = _fixed(conn, sorted(keyed))
-        text, summary = inbox_view.inbox(conn, assigned, fixed, unchecked)
+            fixed, unchecked, missing = _fixed(conn, sorted(keyed))
+        text, summary = inbox_view.inbox(conn, assigned, fixed, unchecked, missing)
         path = write_file(ctx.views_dir / "INBOX.md", text)
-        return f"{inbox_view.warning(assigned, fixed, unchecked)}inbox: {path}\n{summary}\n"
+        return f"{inbox_view.warning(assigned, fixed, unchecked, missing)}inbox: {path}\n{summary}\n"

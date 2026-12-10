@@ -265,6 +265,19 @@ def test_bug_search_jira_is_a_read_only_text_search(ctx: Ctx, acli: Path, monkey
     assert call(ctx, cmd_misc.bug_search, "--jira").exit == 2
 
 
+def test_bug_search_jira_by_keys_names_the_keys_jira_does_not_have(ctx: Ctx, acli: Path) -> None:
+    """Words that are all ticket keys are one `key in (...)` lookup; a key Jira drops is named, not a failure."""
+    (acli / "issues" / f"{KEY}.json").write_text(json.dumps(tw.TICKET), encoding="utf-8")
+    gone, lost = "DEMO-404", "DEMO-405"
+    r = call(ctx, cmd_misc.bug_search, "--jira", f"{KEY}, {gone}")
+    assert r.exit == 0, r.err
+    assert r.out.startswith(f"[WARN] not found in Jira: {gone}\n1 Jira ticket for '{KEY}, {gone}'") and KEY in r.out
+    alone = call(ctx, cmd_misc.bug_search, "--jira", gone, lost)  # acli exits 1 when none exists
+    assert alone.exit == 0, alone.err
+    assert alone.out.startswith(f"[WARN] not found in Jira: {gone}, {lost}\n0 Jira tickets for")
+    assert _writes(acli) == []
+
+
 def test_bug_attach_logs_masks_and_stores_the_logs(ctx: Ctx) -> None:
     bug_id = _bug(ctx)
     conn = ctx.db()

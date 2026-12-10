@@ -31,6 +31,7 @@ BENCH_ROWS = (
     ("Locator cache hit", "5 ms", "n/a", "locator"),
     ("Bug search, three tiers", "1.5 ms", "n/a", "bug_search"),
 )
+FIELD_EXPORT = "jira_fields.json"  # Jira's field list as the user saved it, in .argus/: doctor checks ids against it
 CHECKS = {  # doctor check, in report order -> (status when it fails, what to do)
     "python": ("FAIL", "3.12 or newer is needed"),
     "sqlite": ("FAIL", "SQLite 3.38+ with the FTS5 trigram tokenizer is needed"),
@@ -43,6 +44,7 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "ms-playwright": ("WARN", "exists: Playwright's browser cache is never used, and left alone"),
     "browser channel": ("FAIL", "not installed: install it, or set [browser] channel"),
     "acli": ("WARN", "not on PATH: Jira reads fail"),
+    "jira fields": ("WARN", f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}"),
     "vault key": ("FAIL", "must be mode 0600 and yours"),
     "persona sign-ins": ("WARN", "not signed in: argus auth login <persona>, for each one listed"),
     "socket dir": ("FAIL", "must be mode 0700 and yours"),
@@ -172,6 +174,17 @@ def doctor_report(found: Mapping[str, tuple[bool, str]], *, version: str = "") -
     tally = ", ".join(f"{sum(r[0] == s for r in rows)} {s}" for s in ("PASS", "WARN", "FAIL"))
     lines = [f"doctor: {tally}", *([version] if version else []), *(f"{s} {n}: {d}" for s, n, d in rows)]
     return "\n".join(lines), any(r[0] == "FAIL" for r in rows)
+
+
+def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:
+    """[jira.fields] (role -> id) against Jira's field list, a JSON list of {id, name}: each id must be in it."""
+    items = export if isinstance(export, list) else []
+    names = {d["id"]: str(d.get("name", "")) for d in items if isinstance(d, dict) and isinstance(d.get("id"), str)}
+    if not names:
+        return False, "not checked: expected a JSON list of {id, name}"
+    if missing := [f"{r} = {f}" for r, f in mapped.items() if f not in names]:
+        return False, f"not in Jira's field list: {', '.join(missing)}"
+    return True, ", ".join(f"{r} = {f} ({names[f]})" for r, f in mapped.items())
 
 
 def bench_table(measured: Mapping[str, float | None]) -> str:

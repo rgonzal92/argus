@@ -10,10 +10,12 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import msgspec
 
+from argus.core.config import FIELD_ID
 from argus.core.enums import DraftAction, DraftStatus
 from argus.core.models import JsonValue
 from argus.store import approvals, db, drafts
@@ -21,6 +23,8 @@ from argus.store import approvals, db, drafts
 TIMEOUT_S = 60.0
 _KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
 _FOUND_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]+-[0-9]+\b")
+VIEW_FIELDS = ("summary", "description")  # what the hydrator reads besides the mapped fields
+_NOT_FOUND = "issue does not exist or you do not have permission to see it"  # Jira's words, lower-cased
 
 
 class JiraError(Exception):
@@ -32,8 +36,11 @@ class JiraError(Exception):
 # ---------------------------------------------------------------- argv templates: the only place acli flags live
 
 
-def _view_argv(key: str) -> list[str]:
-    return ["jira", "workitem", "view", key, "--json"]
+def _view_argv(key: str, fields: Sequence[str] = ()) -> list[str]:
+    # UNVERIFIED: `--fields <a,b>` is assumed to make view return those fields, custom ones included (its default
+    # set holds none). Passed only when [jira.fields] maps one, so an unmapped workspace runs the verified form.
+    more = ["--fields", ",".join(dict.fromkeys([*VIEW_FIELDS, *fields]))] if fields else []
+    return ["jira", "workitem", "view", key, *more, "--json"]
 
 
 def _search_argv(jql: str) -> list[str]:
@@ -44,22 +51,56 @@ def _create_argv(payload_file: Path) -> list[str]:
     return ["jira", "workitem", "create", "--from-json", str(payload_file)]
 
 
-def _comment_argv(key: str, payload_file: Path) -> list[str]:
-    # Gap Card 7: the real comment flags are unconfirmed. Change them here, and nowhere else.
-    return ["jira", "workitem", "comment", "--key", key, "--from-json", str(payload_file)]
+def _comment_argv(key: str, body_file: Path) -> list[str]:
+    # `comment` is a group; `comment create` reads the body (plain text or ADF) from --body-file. Never --edit-last
+    # (it rewrites an older comment) or --editor (it waits on a terminal). tests/test_acli_contract.py pins these.
+    return ["jira", "workitem", "comment", "create", "--key", key, "--body-file", str(body_file)]
 
 
 # ---------------------------------------------------------------- reads
 
 
-def view(key: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
-    if not _KEY_RE.fullmatch(key):
-        raise JiraError(f"not a ticket key: {key!r}")
-    return _parse_json(_run(_view_argv(key), timeout_s))
+def not_found(err: JiraError) -> bool:
+    """Did acli fail because the issue does not exist (or this user may not see it)? Jira does not tell the two
+    apart. A `key in (...)` search fails so only when none of its keys exists; a view, for its one key."""
+    return _NOT_FOUND in f"{err}\n{err.output}".lower()
+
+
+def view(key: str, fields: Sequence[str] = (), *, timeout_s: float = TIMEOUT_S) -> JsonValue:
+    """The issue's JSON, with these field ids too ([jira.fields]). JiraError for any failure; not_found(e) holds
+    when Jira has no such issue."""
+    _check_keys([key])
+    if bad := [f for f in fields if not FIELD_ID.fullmatch(f)]:
+        raise JiraError(f"not a field id: {bad[0]!r}")
+    try:
+        return _parse_json(_run(_view_argv(key, fields), timeout_s))
+    except JiraError as e:
+        if not not_found(e):
+            raise
+        raise JiraError(f"{key} was not found in Jira (or you may not see it)", output=e.output) from None
 
 
 def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
     return _parse_json(_run(_search_argv(jql), timeout_s))
+
+
+def search_keys(keys: Sequence[str], *, timeout_s: float = TIMEOUT_S) -> tuple[list[JsonValue], list[str]]:
+    """One `key in (...)` search: (the issues Jira returned, the keys asked for that it did not return, in order).
+    acli drops a missing key from a list silently (exit 0), so a not-found failure means none of them exists.
+    Any other failure raises JiraError."""
+    _check_keys(keys)
+    if not keys:
+        return [], []
+    try:
+        found = search(f"key in ({', '.join(keys)})", timeout_s=timeout_s)
+    except JiraError as e:
+        if not not_found(e):
+            raise
+        return [], list(keys)
+    items = found.get("issues", []) if isinstance(found, dict) else found
+    issues = items if isinstance(items, list) else []
+    got = {i.get("key") for i in issues if isinstance(i, dict)}
+    return issues, [k for k in keys if k not in got]
 
 
 # ---------------------------------------------------------------- the one write path
@@ -93,12 +134,13 @@ def publish(
         with db.write(conn):
             drafts.release(conn, draft_id)
         raise
-    fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json")  # 0600
+    create = draft.action is DraftAction.CREATE_BUG
+    fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json" if create else ".txt")  # 0600
     payload_file = Path(name)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(msgspec.json.encode(draft.payload))
-        if draft.action is DraftAction.CREATE_BUG:
+        with os.fdopen(fd, "wb") as f:  # a comment's file is its body text: what the human previewed under "body"
+            f.write(msgspec.json.encode(draft.payload) if create else _body(draft.payload).encode())
+        if create:
             out = _run(_create_argv(payload_file), timeout_s)
             found = _FOUND_KEY_RE.search(out)
             if not found:
@@ -126,6 +168,18 @@ def publish(
 # ---------------------------------------------------------------- internals
 
 
+def _check_keys(keys: Sequence[str]) -> None:
+    if bad := [k for k in keys if not _KEY_RE.fullmatch(k)]:
+        raise JiraError(f"not a ticket key: {bad[0]!r}")
+
+
+def _body(payload: JsonValue) -> str:
+    body = payload.get("body") if isinstance(payload, dict) else None
+    if not isinstance(body, str) or not body.strip():
+        raise JiraError("the comment draft has no text body")
+    return body
+
+
 def _run(argv: list[str], timeout_s: float) -> str:
     """Run acli and return stdout. acli can print an error body and still exit 0, so that counts as failure too."""
     try:
@@ -139,7 +193,7 @@ def _run(argv: list[str], timeout_s: float) -> str:
     out, printed = done.stdout.strip(), f"{done.stdout}\n{done.stderr}"
     if done.returncode != 0:
         raise JiraError(f"acli exited {done.returncode}: {_clip(done.stderr.strip() or out)}", output=printed)
-    if out.startswith("Error"):
+    if out.removeprefix("✗").lstrip().startswith("Error"):
         raise JiraError(f"acli reported an error: {_clip(out)}", output=printed)
     return out
 
