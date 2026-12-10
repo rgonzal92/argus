@@ -113,6 +113,47 @@ def test_csharp_counts_each_match_and_each_trigger_it_could_not_read() -> None:
     assert set(counts) <= CLEAN_DIAG_KEYS
 
 
+def test_a_request_message_the_client_builds_is_a_cs_rest_client_match_or_miss() -> None:
+    src = """
+public partial class ThingClient
+{
+    public async Task<Thing> GetThingAsync(int id, CancellationToken ct)
+    {
+        using var request_ = new HttpRequestMessage();
+        request_.Method = new HttpMethod("PATCH");
+        var urlBuilder_ = new System.Text.StringBuilder();
+        urlBuilder_.Append("api/things/").Append(id).Append("/state");
+        return await Send(request_, urlBuilder_, ct);
+    }
+    public Task Move(string path)
+    {
+        var b = new StringBuilder();
+        b.Append(path);
+        return _http.SendAsync(new HttpRequestMessage { Method = HttpMethod.Put });
+    }
+    public Task Ping() => _http.SendAsync(new HttpRequestMessage(HttpMethod.Head, "api/ping"));
+    public Task Plain() => _http.SendAsync(request);
+    public virtual async Task PurgeAsync(string tenant)
+    {
+        var urlBuilder_ = new System.Text.StringBuilder();
+        if (!string.IsNullOrEmpty(_baseUrl)) urlBuilder_.Append(_baseUrl);
+        urlBuilder_.Append(System.Uri.EscapeDataString(ConvertToString(tenant, CultureInfo.InvariantCulture)));
+        urlBuilder_.Append("/things");
+        using var request_ = new HttpRequestMessage { Method = new HttpMethod("DELETE") };
+        await client_.SendAsync(request_);
+    }
+    public Task<Thing> GetAsync(int id) => GetAsync(id, CancellationToken.None);
+}
+"""
+    facts = csharp.extract(src, "ThingClient.g.cs", "svc:ThingClient.g.cs")
+    nodes = {(n.name, tuple(n.attrs["cs_method"])) for n in facts.nodes}
+    assert nodes == {
+        ("PATCH /api/things/:p/state", ("ThingClient.GetThing",)),
+        ("DELETE /:p/things", ("ThingClient.Purge",)),  # the base URL is no part of the path; a parameter is
+    }
+    assert _counts(facts.counts, "cs-rest-client") == (2, 2)  # Move: no literal path; Ping: HEAD is not read
+
+
 def test_graphql_files_count_documents_and_inputs() -> None:
     facts = sync._graphql_facts("query Q { a }\nquery { b }\ninput In { x: Int! }\n")
     assert _counts(facts.counts, "gql-document") == (1, 1)

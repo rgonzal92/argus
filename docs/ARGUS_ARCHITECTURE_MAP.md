@@ -82,8 +82,8 @@ A layer imports only from layers of a lower level, and surface also from views
 
 ### codemap (level 2)
 
-- `argus.codemap.csharp`: C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients, mediator handlers, FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2).
-  - public: `RESOLVER_ATTRS`, `RESOLVER_SUFFIXES`, `HTTP_ATTRS`, `CLIENT_CALL`, `SEND`, `RULE_FOR`, `RULE_CALL`, `extract`
+- `argus.codemap.csharp`: C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients (hand-written or NSwag-generated), mediator handlers, FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2).
+  - public: `RESOLVER_ATTRS`, `RESOLVER_SUFFIXES`, `HTTP_ATTRS`, `CLIENT_CALL`, `VERB`, `URL_BUILDER`, `SEND`, `RULE_FOR`, `RULE_CALL`, `extract`
 - `argus.codemap.explain`: `map explain`'s packet (docs/EXPLAIN_SKILL_SPEC.md): what the code map and the store know about a ticket, a page or Section, or a code symbol, gathered in one pure read for the explain skill.
   - public: `MAX_PAGES`, `MAX_ROWS`, `MAX_PER_GROUP`, `MAX_TEXT`, `FETCH`, `SEARCH_NODES`, `GROUPS`, `GROUP_OF`, `COUNTED`, `RULE_RANK`, `Node`, `PageInfo`, `Rule`, `E2eTest`, `BugInfo`, `ExplainPacket`, `mode_of`, `step_text`, `build`
 - `argus.codemap.facts`: What an extractor returns for one file.

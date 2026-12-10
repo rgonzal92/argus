@@ -1,5 +1,5 @@
-"""C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients, mediator handlers,
-FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2)."""
+"""C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients (hand-written or NSwag-generated), mediator
+handlers, FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2)."""
 
 import re
 
@@ -10,7 +10,9 @@ from argus.codemap.facts import FileFacts, NodeFact, graphql_field, rest_key, ro
 RESOLVER_ATTRS = {"ExtendObjectType", "ObjectType", "QueryType", "MutationType", "SubscriptionType"}
 RESOLVER_SUFFIXES = ("Queries", "Mutations", "Subscriptions", "Resolver", "Resolvers")
 HTTP_ATTRS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpDelete": "DELETE", "HttpPatch": "PATCH"}
-CLIENT_CALL = re.compile(r"^(Get|Post|Put|Delete|Patch)(?:AsJson|FromJson)?Async$")
+CLIENT_CALL = re.compile(r"^(Get|Post|Put|Delete|Patch)(?:AsJson|FromJson|String|Stream|ByteArray)?Async$")
+VERB = re.compile(r'HttpMethod(?:\(\s*"(GET|POST|PUT|DELETE|PATCH)"\s*\)|\.(Get|Post|Put|Delete|Patch)\b)')
+URL_BUILDER = re.compile(r"\b(\w+)\s*=\s*new\s+(?:System\.Text\.)?StringBuilder\(")
 SEND = re.compile(r"\bSend\(\s*new\s+(\w+(?:\.\w+)*)")  # Send(new GetLoan.Query(id)): a nested type
 RULE_FOR = re.compile(r"^RuleFor\(\s*\w+\s*=>\s*\w+\.(\w+)\s*\)")
 RULE_CALL = re.compile(r"\.(\w+)\(([^()]*)\)")
@@ -37,6 +39,58 @@ def _string(node: SgNode | None) -> str | None:
         return None
     m = _STRING.match(node.text().strip())
     return re.sub(r"\{[^}]*\}", ":p", m.group(1)) if m else None
+
+
+def _type_name(text: str) -> str:
+    """'IItemsClient' for 'Toolshed.Lending.Client.IItemsClient?'."""
+    return text.rstrip("?").rsplit(".", 1)[-1]
+
+
+def _first_arg(call: SgNode) -> SgNode | None:
+    args = call.field("arguments")
+    return next((a for a in args.children() if a.kind() == "argument"), None) if args else None
+
+
+def _built_url(m: SgNode, builder: str) -> str | None:
+    """The path a method appends to its StringBuilder, as NSwag clients build it, in source order: a literal as is,
+    the base URL (`_baseUrl`, `BaseUrl`) not at all, anything else (an escaped parameter) as ':p'. None without a
+    literal. The query is cut later, by rest_key."""
+    appends: list[tuple[int, SgNode | None]] = []
+    for call in m.find_all(kind="invocation_expression"):
+        fn = call.field("function")
+        name = fn.field("name") if fn is not None and fn.kind() == "member_access_expression" else None
+        if name is not None and name.text() == "Append" and call.text().startswith(builder + "."):
+            appends.append((name.range().start.index, _first_arg(call)))  # a chain is found outermost first
+    parts: list[str | None] = []
+    for _, arg in sorted(appends, key=lambda a: a[0]):
+        text = arg.text() if arg else ""
+        char = re.fullmatch(r"'(.)'", text)
+        if char or not re.search(r"base_?url", text, re.I):
+            parts.append(char.group(1) if char else _string(arg))
+    return "".join(p if p is not None else ":p" for p in parts) if any(p is not None for p in parts) else None
+
+
+def _request(m: SgNode) -> tuple[str, str | None] | None:
+    """(verb, path) of a method that sends an HttpRequestMessage it creates, None if it creates none. The verb is
+    HttpMethod("GET") or HttpMethod.Get, '' if neither; the path is the message's literal URI argument or what the
+    method appends to a StringBuilder (NSwag's urlBuilder_), None if neither is static."""
+    news = [
+        n
+        for n in m.find_all(kind="object_creation_expression")
+        if (t := n.field("type")) is not None and t.text().endswith("HttpRequestMessage")
+    ]
+    if not news:
+        return None
+    text = m.text()
+    verb = VERB.search(text)
+    builder = URL_BUILDER.search(text)
+    path = _built_url(m, builder.group(1)) if builder else None
+    for new in news:
+        arg_list = new.field("arguments")
+        args = [a for a in arg_list.children() if a.kind() == "argument"] if arg_list else []
+        if path is None and len(args) == 2:  # new HttpRequestMessage(HttpMethod.Get, $"api/items/{id}")
+            path = _string(args[1])
+    return ((verb.group(1) or verb.group(2)).upper() if verb else "", path)
 
 
 def _bases(cls: SgNode) -> list[tuple[str, list[str]]]:
@@ -74,19 +128,21 @@ def _sends(node: NodeFact, body: SgNode) -> None:
 
 
 def _client_vars(cls: SgNode) -> dict[str, str]:
-    """Variable name -> type for fields and parameters whose type is a typed HTTP client."""
+    """Variable name -> type for fields and parameters (constructor, primary constructor, or method injection as in
+    `[Service] IItemsClient items`) whose type is a typed HTTP client, its namespace and `?` dropped."""
     out = {}
     for decl in cls.find_all(kind="variable_declaration"):
         kids = [c for c in decl.children() if c.is_named()]
-        if kids and kids[0].text().endswith("Client"):
+        if kids and _type_name(kids[0].text()).endswith("Client"):
             for d in (c for c in kids[1:] if c.kind() == "variable_declarator"):
                 ident = d.find(kind="identifier")
                 if ident:
-                    out[ident.text()] = kids[0].text()
+                    out[ident.text()] = _type_name(kids[0].text())
     for p in cls.find_all(kind="parameter"):
-        ids = [c for c in p.children() if c.kind() in ("identifier", "generic_name", "qualified_name")]
-        if len(ids) >= 2 and ids[-2].text().endswith("Client"):
-            out[ids[-1].text()] = ids[-2].text()
+        kinds = ("identifier", "generic_name", "qualified_name", "nullable_type")
+        ids = [c for c in p.children() if c.kind() in kinds]
+        if len(ids) >= 2 and _type_name(ids[-2].text()).endswith("Client"):
+            out[ids[-1].text()] = _type_name(ids[-2].text())
     return out
 
 
@@ -168,33 +224,33 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                     if fn is not None and fn.kind() == "member_access_expression":
                         target = fn.field("expression")
                         method = fn.field("name")
-                        if target and method and target.text() in clients:
+                        var = target.text().removeprefix("this.") if target else ""
+                        if method and var in clients:
                             h.refs.append(
-                                (
-                                    "invokes",
-                                    f"csclient:{clients[target.text()]}.{method.text().removesuffix('Async')}",
-                                    "",
-                                )
+                                ("invokes", f"csclient:{clients[var]}.{method.text().removesuffix('Async')}", "")
                             )
                 _sends(h, m)
                 _guard_branches(h, m)
                 _authorize(facts, h, attrs + _attrs(m), h.line, key)
         elif cname.endswith("Client"):
             for m, mname, _ in _methods(cls):
+                sends = [(m, *req)] if (req := _request(m)) else []  # NSwag: SendAsync of a message it builds
                 for call in m.find_all(kind="invocation_expression"):
                     fn = call.field("function")
-                    called = fn.field("name") if fn is not None and fn.kind() == "member_access_expression" else None
+                    member = fn is not None and fn.kind() == "member_access_expression"
+                    called = fn.field("name") if fn is not None and member else fn
                     match = CLIENT_CALL.match(re.sub(r"<.*>$", "", called.text())) if called else None
-                    arg_list = call.field("arguments")
-                    first = next((a for a in arg_list.children() if a.kind() == "argument"), None) if arg_list else None
-                    path = _string(first)
-                    facts.tally("cs-rest-client", path is not None, n=bool(match))
-                    if match and path is not None:
-                        rk = rest_key(match.group(1), path)
+                    path = _string(_first_arg(call))
+                    if match and (member or path is not None):  # a call of the class's own GetAsync: only a literal
+                        sends.append((call, match.group(1), path))
+                for at, verb, path in sends:
+                    facts.tally("cs-rest-client", bool(verb) and path is not None)
+                    if verb and path is not None:
+                        rk = rest_key(verb, path)
                         node = facts.node(
                             "api_client",
                             rk,
-                            call.range().start.line + 1,
+                            at.range().start.line + 1,
                             cs_method=f"{cname}.{mname.removesuffix('Async')}",
                         )
                         node.refs.append(("served_by", f"rest:{rk}", ""))
