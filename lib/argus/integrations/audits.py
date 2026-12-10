@@ -118,7 +118,8 @@ return out;
 """
 
 LAYOUT_JS = """
-await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+// two frames for layout to settle; a hidden frame never paints, so a timer ends the wait there
+await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); setTimeout(r, 100); });
 const root = document.scrollingElement || document.documentElement;
 const width = root.clientWidth;
 if (!document.body || root.scrollWidth <= width + 1) return out;
