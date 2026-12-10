@@ -53,12 +53,6 @@ class FakeFacts:
 
 
 @pytest.fixture
-def permissive_guards(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("dossier_stored", "plan_complete"):
-        monkeypatch.setitem(fsm.GUARDS, name, lambda *a: [])
-
-
-@pytest.fixture
 def cas(tmp_path: Path) -> CAS:
     return CAS(tmp_path / "cas")
 
@@ -95,7 +89,6 @@ def _transitions(conn: sqlite3.Connection, run_id: str) -> list[str]:
 # ---------------------------------------------------------------- plan (T3, T4)
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_pages_get_reasons_and_priorities_and_the_run_awaits_approval(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard", "/inbox", "/settings", risk={"/dashboard": 0.25, "/settings": 0.5})
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 4.0), _hit(p["/inbox"], "/inbox", 2.0)])
@@ -115,7 +108,6 @@ def test_pages_get_reasons_and_priorities_and_the_run_awaits_approval(conn: sqli
     assert coverage.for_run(conn, run.run_id, kind=K.DARK_FEATURE) == []
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_an_acceptance_criterion_page_is_its_route_then_word_overlap_then_the_top_hit(
     conn: sqlite3.Connection, cas: CAS
 ) -> None:
@@ -144,7 +136,6 @@ def test_an_acceptance_criterion_page_is_its_route_then_word_overlap_then_the_to
 
 
 @pytest.mark.parametrize(("budget", "expected"), [(BudgetMode.STANDARD, 0), (BudgetMode.DEEP, 3)])
-@pytest.mark.usefixtures("permissive_guards")
 def test_only_a_deep_run_owes_its_dark_features(
     conn: sqlite3.Connection, cas: CAS, budget: BudgetMode, expected: int
 ) -> None:
@@ -163,7 +154,6 @@ def test_only_a_deep_run_owes_its_dark_features(
         }
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_no_page_at_all_is_refused_with_a_hint(conn: sqlite3.Connection, cas: CAS) -> None:
     run = _hydrated(conn, cas, FakeFacts(), "Badge\nAC1: the badge shows the count")
     with pytest.raises(PlanError, match="--page"):
@@ -178,7 +168,6 @@ def test_no_page_at_all_is_refused_with_a_hint(conn: sqlite3.Connection, cas: CA
 def test_a_refused_plan_guard_writes_nothing(
     conn: sqlite3.Connection, cas: CAS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(fsm.GUARDS, "dossier_stored", lambda *a: [])
     monkeypatch.setitem(fsm.GUARDS, "plan_complete", lambda *a: ["not complete"])
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
@@ -189,7 +178,6 @@ def test_a_refused_plan_guard_writes_nothing(
     assert coverage.for_run(conn, run.run_id) == []
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/items/:itemId", "/items/:itemId/detail")
     with db.write(conn):
@@ -210,7 +198,6 @@ def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -
 
 
 @pytest.mark.parametrize("waiting", [RunStatus.AWAITING_PLAN_APPROVAL, RunStatus.AWAITING_CLOSE_DECISION])
-@pytest.mark.usefixtures("permissive_guards")
 def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     conn: sqlite3.Connection, cas: CAS, waiting: RunStatus
 ) -> None:
@@ -248,7 +235,6 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     assert d.ticket == new
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_replan_is_refused_outside_a_gate(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])

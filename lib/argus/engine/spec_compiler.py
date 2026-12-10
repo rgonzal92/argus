@@ -16,9 +16,10 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from argus.core.enums import MacroOp
 from argus.core.models import FRAME_SEP, ApiCall, JsonValue, Locator, NavMacro, Struct
 from argus.core.sanitize import mask, mask_json
+from argus.engine.ports import ac_macro_name
 from argus.store import runs
 from argus.store.cas import CAS
-from argus.store.navigation import get_locator, macro_by_name
+from argus.store.navigation import get_locator, macro_by_name, macro_names
 from argus.store.pages import page_for_path
 from argus.store.signals import calls_for_page
 
@@ -84,11 +85,8 @@ def compile(
 
 def _run_macros(conn: sqlite3.Connection, run_id: str) -> list[str]:
     run = runs.get(conn, run_id)
-    ac_prefix = f"ac:{run.ticket_key}:%" if run and run.ticket_key else None
-    rows = conn.execute(
-        "SELECT name FROM nav_macros WHERE source_run = ? OR name LIKE ? ORDER BY macro_id", (run_id, ac_prefix)
-    )
-    return [r[0] for r in rows]
+    prefix = ac_macro_name(run.ticket_key, "") if run and run.ticket_key else None
+    return macro_names(conn, source_run=run_id, prefix=prefix)
 
 
 def _steps(conn: sqlite3.Connection, macro: NavMacro, base_url: str) -> tuple[list[_Step], list[int]]:

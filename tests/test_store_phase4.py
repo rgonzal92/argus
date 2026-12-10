@@ -9,6 +9,7 @@ from argus.core import allowlists
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
+    FixtureStatus,
     MacroOp,
     ObligationKind,
     ObligationStatus,
@@ -22,8 +23,8 @@ from argus.core.enums import (
     Severity,
     TokenKind,
 )
-from argus.core.models import ApiCall, BugObservation, Locator, MacroStep, NavMacro, RunRecord
-from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs, signals
+from argus.core.models import ApiCall, BugObservation, Fixture, Locator, MacroStep, NavMacro, RunRecord
+from argus.store import bugs, coverage, db, decisions, events, fixtures, navigation, pages, run_pages, runs, signals
 from argus.store.pages import ensure_page
 
 AC1, AC2 = (f"AC-{n}" for n in (1, 2))
@@ -502,3 +503,48 @@ def test_rule_names_and_clean_diag_keys() -> None:
     keys = allowlists.CLEAN_DIAG_KEYS
     assert {"rule.route-jsx.matches", "rule.route-jsx.missed", "package.zod"} <= keys
     assert all(k.isascii() and " " not in k for k in keys)
+
+
+# ---------------------------------------------------------------- reads moved out of the engine
+
+
+def test_page_reads(conn: sqlite3.Connection) -> None:
+    a, b = _pages(conn, "/items/:itemId", "/dashboard")
+    conn.execute("UPDATE pages SET title = 'Dashboard', risk = 0.5 WHERE page_id = ?", (b,))
+    assert (pages.route(conn, a), pages.route(conn, 999)) == ("/items/:itemId", None)
+    assert pages.listing(conn) == [(a, "/items/:itemId", "", 0.0), (b, "/dashboard", "Dashboard", 0.5)]
+    assert pages.map_counts(conn) == {"files": 0, "nodes": 0, "edges": 0, "unresolved_edges": 0}
+
+
+def test_fixture_remote_ids_cover_live_and_torn_down(conn: sqlite3.Connection, run_id: str) -> None:
+    ids = [
+        fixtures.register(conn, Fixture(run_id=run_id, kind="item", remote_id=r, teardown_op="x", teardown_args={}))
+        for r in ("42", "43")
+    ]
+    fixtures.mark(conn, ids[0], FixtureStatus.TORN_DOWN)
+    assert fixtures.remote_ids(conn, run_id) == ["42", "43"]
+    assert fixtures.remote_ids(conn, "run_other") == []
+
+
+def test_cached_pages_and_macro_names(conn: sqlite3.Connection, run_id: str) -> None:
+    p, q = _pages(conn, "/a", "/b")
+    navigation.save_locator(conn, Locator(page_id=q, intent="save button", test_id="save"), "b1")
+    navigation.save_locator(conn, Locator(page_id=p, intent="save button", test_id="save"), "b1")
+    assert navigation.cached_page_ids(conn) == [p, q]
+    step = (MacroStep(op=MacroOp.GOTO, target="/b"),)
+    navigation.save_macro(conn, NavMacro(name="to-b", target_page_id=q, steps=step), source_run=run_id)
+    navigation.save_macro(conn, NavMacro(name="ac:DEMO-7:x", target_page_id=q, steps=step))
+    navigation.save_macro(conn, NavMacro(name="other", target_page_id=q, steps=step))
+    assert navigation.macro_names(conn, source_run=run_id, prefix="ac:DEMO-7:") == ["to-b", "ac:DEMO-7:x"]
+    assert navigation.macro_names(conn, source_run=run_id) == ["to-b"]
+    assert navigation.macro_names(conn, source_run="run_other", prefix="ac:DEMO_7") == []  # '_' is literal
+
+
+def test_blocked_pages_since(conn: sqlite3.Connection) -> None:
+    old, new = _verify(conn, ts_ms=100), _verify(conn, ts_ms=500)
+    for run in (old, new):
+        (p,) = _pages(conn, "/a")
+        run_pages.add(conn, run.run_id, p, PageReason.TICKET, 1.0)
+        run_pages.set_status_many(conn, run.run_id, {p: PageQueueStatus.BLOCKED})
+    assert run_pages.blocked_since(conn, 0) == 2
+    assert run_pages.blocked_since(conn, 200) == 1

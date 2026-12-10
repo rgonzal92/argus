@@ -43,6 +43,26 @@ def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
     return int(row[0]) if row else None
 
 
+def route(conn: sqlite3.Connection, page_id: int) -> str | None:
+    row = conn.execute("SELECT route_pattern FROM pages WHERE page_id = ?", (page_id,)).fetchone()
+    return str(row[0]) if row else None
+
+
+def listing(conn: sqlite3.Connection) -> list[tuple[int, str, str, float]]:
+    """Every page as (page_id, route pattern, title or '', risk), by page id."""
+    rows = conn.execute("SELECT page_id, route_pattern, coalesce(title, ''), risk FROM pages ORDER BY page_id")
+    return [(int(r[0]), str(r[1]), str(r[2]), float(r[3])) for r in rows]
+
+
+def map_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Code-map totals: indexed files, nodes, edges and unresolved edges."""
+    row = conn.execute(
+        "SELECT (SELECT count(*) FROM indexed_files), (SELECT count(*) FROM code_nodes),"
+        " (SELECT count(*) FROM code_edges), (SELECT count(*) FROM unresolved_edges)"
+    ).fetchone()
+    return dict(zip(("files", "nodes", "edges", "unresolved_edges"), map(int, row), strict=True))
+
+
 def mutation_names(conn: sqlite3.Connection) -> set[str]:
     """Names of the GraphQL mutations the code map found (code_nodes of kind 'operation', op_type 'mutation')."""
     rows = conn.execute(

@@ -37,6 +37,12 @@ def live(conn: sqlite3.Connection, run_id: str) -> list[Fixture]:
     ]
 
 
+def remote_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """The remote ids of every fixture the Run created, live or torn down, oldest first."""
+    rows = conn.execute("SELECT remote_id FROM fixtures_ledger WHERE run_id = ? ORDER BY fixture_id", (run_id,))
+    return [str(r[0]) for r in rows]
+
+
 def mark(conn: sqlite3.Connection, fixture_id: int, status: FixtureStatus) -> None:
     if status is FixtureStatus.LIVE:
         raise ValueError("a fixture never returns to LIVE")

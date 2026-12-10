@@ -19,7 +19,7 @@ from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
 from argus.core.observability import LogQuery
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
-from argus.store import bugs, coverage, decisions, drafts, events, run_pages, runs
+from argus.store import bugs, coverage, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 
 BUG_OBSERVED = "bug.observed"
@@ -170,12 +170,6 @@ def record_reverify(
     return _bug(conn, bug_id).status
 
 
-def _sweep_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
-    # Every fixture the Run created, live or torn down: a record's id shows up in logs either way.
-    fixture_ids = conn.execute("SELECT remote_id FROM fixtures_ledger WHERE run_id = ? ORDER BY fixture_id", (run_id,))
-    return events.trace_ids(conn, run_id) + [r[0] for r in fixture_ids]
-
-
 def sweep_plan(
     conn: sqlite3.Connection, run_id: str, services: list[str], service_label: str, *, now: int | None = None
 ) -> list[LogQuery]:
@@ -183,7 +177,8 @@ def sweep_plan(
     from the pre-pass start (or the Run's creation) to now. Empty when the Run has no ids."""
     run = _run(conn, run_id)
     start = run.prepass_started_ms or run.created_ms
-    return observability.sweep(service_label, services, _sweep_ids(conn, run_id), start, now or now_ms())
+    ids = events.trace_ids(conn, run_id) + fixtures.remote_ids(conn, run_id)  # a torn-down record's id still logs
+    return observability.sweep(service_label, services, ids, start, now or now_ms())
 
 
 def _sweep_bugs(conn: sqlite3.Connection, run: RunRecord, lines: list[str], facts: CodeFacts) -> list[str]:

@@ -13,7 +13,7 @@ import msgspec
 from argus.core.models import Locator, Struct
 from argus.core.sanitize import cap, clean, mask
 from argus.store import events
-from argus.store.navigation import get_locator, locators_for_page
+from argus.store.navigation import cached_page_ids, get_locator, locators_for_page
 
 EVIDENCE_TOKENS = 200
 MIN_OVERLAP = 0.5  # share of the failing locator's words a cached intent must hold
@@ -167,7 +167,7 @@ def _current(conn: sqlite3.Connection, g: dict[str, str]) -> Locator | None:
             if p.get("old_test_id") == g["id"] and (loc := get_locator(conn, e.page_id or 0, str(p.get("intent")))):
                 return loc  # its anchors now, healed again since or not
     want = _words(" ".join(g.get(k) or "" for k in ("id", "role", "name")))
-    page_ids = [r[0] for r in conn.execute("SELECT DISTINCT page_id FROM locator_cache ORDER BY page_id")]
+    page_ids = cached_page_ids(conn)
     n = max(len(want), 1)
     scored = [(len(want & _words(loc.intent)) / n, loc) for p in page_ids for loc in locators_for_page(conn, p)]
     best = max(scored, key=lambda t: t[0], default=None)

@@ -48,11 +48,6 @@ class FakeFacts:
 
 
 @pytest.fixture
-def permissive_guards(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(fsm.GUARDS, "dossier_stored", lambda *a: [])
-
-
-@pytest.fixture
 def cas(tmp_path: Path) -> CAS:
     return CAS(tmp_path / "cas")
 
@@ -231,7 +226,6 @@ def _seed(conn: sqlite3.Connection) -> tuple[int, int]:
     return dash, inbox
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_hydrate_stores_the_dossier_and_moves_to_hydrated(conn: sqlite3.Connection, cas: CAS) -> None:
     dash, inbox = _seed(conn)
     with db.write(conn):
@@ -261,7 +255,6 @@ def test_hydrate_stores_the_dossier_and_moves_to_hydrated(conn: sqlite3.Connecti
     assert ev.payload["transition"] == "T2"
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_hydrate_twice_is_refused_and_a_verify_run_needs_its_ticket(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
         run = _verify_run(conn)
@@ -298,7 +291,6 @@ def _explore_run(conn: sqlite3.Connection, targets: list[str]) -> RunRecord:
     return run
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_an_explore_run_resolves_its_targets(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
         items = ensure_page(conn, "/items/:itemId")
@@ -314,7 +306,6 @@ def test_an_explore_run_resolves_its_targets(conn: sqlite3.Connection, cas: CAS)
     assert after.ticket_hash is None
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_an_unresolved_explore_target_is_refused(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
         ensure_page(conn, "/items/:itemId")
@@ -330,7 +321,6 @@ def test_an_unresolved_explore_target_is_refused(conn: sqlite3.Connection, cas: 
 # ---------------------------------------------------------------- render
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_the_rendered_dossier_is_fenced_and_capped_even_for_a_huge_ticket(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
         run = _verify_run(conn)
@@ -349,7 +339,6 @@ def test_the_rendered_dossier_is_fenced_and_capped_even_for_a_huge_ticket(conn: 
 # ---------------------------------------------------------------- drift
 
 
-@pytest.mark.usefixtures("permissive_guards")
 def test_a_changed_ticket_opens_one_drift_obligation_without_a_transition(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
         run = _verify_run(conn)

@@ -2,7 +2,6 @@
 
 import sqlite3
 import threading
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -18,7 +17,7 @@ from argus.core.enums import (
     RunMode,
     RunStatus,
 )
-from argus.engine import fsm, leases
+from argus.engine import leases
 from argus.engine.leases import StaleLease
 from argus.store import coverage, db, events, run_pages, runs
 from argus.store.pages import ensure_page
@@ -26,20 +25,6 @@ from argus.store.pages import ensure_page
 S, P = RunStatus, PageQueueStatus
 TTL = leases.LEASE_TTL_MS
 AC1 = f"AC-{1}"
-
-
-@pytest.fixture(autouse=True)
-def permissive_guards(monkeypatch: pytest.MonkeyPatch) -> None:
-    """T8's guard is filled by the FSM stream; Stage 2 removes this."""
-    monkeypatch.setitem(fsm.GUARDS, "page_queued", lambda *a: [])
-
-
-@pytest.fixture(autouse=True)
-def advance_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    """fsm.advance is written by the FSM stream; Stage 2 removes this stub."""
-    calls: list[str] = []
-    monkeypatch.setattr(fsm, "advance", lambda conn, run_id: calls.append(run_id), raising=False)
-    yield calls
 
 
 def _run(
@@ -234,9 +219,7 @@ def test_release_requeues_then_blocks_on_the_second_attempt(conn: sqlite3.Connec
 # ---------------------------------------------------------------- record_page
 
 
-def test_record_page_resolves_obligations_finishes_the_page_and_advances(
-    conn: sqlite3.Connection, advance_calls: list[str]
-) -> None:
+def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
@@ -255,9 +238,12 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(
         ac: (ObligationStatus.VERIFIED, ResolvedBy.EXPLORER, None, "cas1"),
         odd: (ObligationStatus.FAILED, ResolvedBy.EXPLORER, "bug_1", None),
     }
-    assert advance_calls == [run_id]
     (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
     assert ev.payload["outcome"] == "done"
+    run = runs.get(conn, run_id)  # nothing left to explore or decide: T10, then the close Gate passes (T11)
+    assert run and run.status is S.CLOSED
+    moves = [e.payload["transition"] for e in events.of_type(conn, "run.transition", run_id=run_id)]
+    assert moves == ["T8", "T10", "T11"]
 
 
 def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
@@ -267,7 +253,7 @@ def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) ->
     assert page.status is P.BLOCKED
 
 
-def test_a_stale_lease_cannot_record(conn: sqlite3.Connection, advance_calls: list[str]) -> None:
+def test_a_stale_lease_cannot_record(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
     old = _claim(conn, run_id, 1_000)
@@ -281,7 +267,8 @@ def test_a_stale_lease_cannot_record(conn: sqlite3.Connection, advance_calls: li
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.OPEN
     assert _status(conn, run_id) == {ids["/a"]: P.CLAIMED}
-    assert advance_calls == []
+    run = runs.get(conn, run_id)
+    assert run and run.status is S.EXPLORING
 
 
 def test_record_page_refuses_an_obligation_of_another_run_and_rolls_back(conn: sqlite3.Connection) -> None:

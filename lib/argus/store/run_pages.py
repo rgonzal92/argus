@@ -144,6 +144,16 @@ def release(conn: sqlite3.Connection, lease_id: str, *, to: PageQueueStatus = Pa
     return _end_lease(conn, lease_id, to, None)
 
 
+def blocked_since(conn: sqlite3.Connection, since_ms: int) -> int:
+    """BLOCKED pages of the Runs updated at or after `since_ms`."""
+    row = conn.execute(
+        "SELECT count(*) FROM run_pages rp JOIN runs r USING (run_id)"
+        " WHERE rp.status = 'BLOCKED' AND r.updated_ms >= ?",
+        (since_ms,),
+    ).fetchone()
+    return int(row[0])
+
+
 def requeue(conn: sqlite3.Connection, run_id: str, page_ids: Iterable[int]) -> int:
     """Put pages back in the queue with their attempts reset (the close Gate's re-queue, T12). Returns rows changed."""
     cur = conn.executemany(

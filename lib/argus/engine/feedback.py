@@ -15,7 +15,7 @@ from pathlib import Path
 
 from argus.core.allowlists import CLEAN_DIAG_KEYS, DETECTED_PACKAGES
 from argus.core.models import Struct
-from argus.store import events
+from argus.store import events, pages, run_pages
 
 TOP = 3  # names per hint
 # A dependency name that means the package is used, per DETECTED_PACKAGES entry.
@@ -26,10 +26,6 @@ _PACKAGES = {
     "openapi": re.compile(r".*openapi.*"),
 }
 _DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
-_MAP_COUNTS = (
-    "SELECT (SELECT count(*) FROM indexed_files), (SELECT count(*) FROM code_nodes),"
-    " (SELECT count(*) FROM code_edges), (SELECT count(*) FROM unresolved_edges)"
-)
 
 
 class Report(Struct, frozen=True):
@@ -49,11 +45,6 @@ def analyze(conn: sqlite3.Connection, since_ms: int) -> Report:
         return [dict(e.payload) for e in events.of_type(conn, kind, since_ms=since_ms)]
 
     heals = of("locator.healed")
-    blocked = conn.execute(
-        "SELECT count(*) FROM run_pages rp JOIN runs r ON r.run_id = rp.run_id"
-        " WHERE rp.status = 'BLOCKED' AND r.updated_ms >= ?",
-        (since_ms,),
-    ).fetchone()[0]
     return Report(
         since_ms=since_ms,
         heals=len(heals),
@@ -61,7 +52,7 @@ def analyze(conn: sqlite3.Connection, since_ms: int) -> Report:
         heals_by_intent=dict(Counter(str(p.get("intent")) for p in heals)),
         macro_failures=dict(Counter(str(p.get("name")) for p in of("macro.replayed") if p.get("ok") is False)),
         lease_expiries=len(of("lease.expired")),
-        blocked_pages=int(blocked),
+        blocked_pages=run_pages.blocked_since(conn, since_ms),
         net_blocked=dict(Counter(str(p.get("rule")) for p in of("net.blocked"))),
         tokens={t.kind.value: t.est_tokens for t in events.token_totals(conn, since_ms)},
     )
@@ -116,8 +107,7 @@ def clean_diag(conn: sqlite3.Connection, rule_counts: Mapping[str, int], repos: 
     deps = {name for repo in repos for name in _dependencies(repo)}
     for package in DETECTED_PACKAGES:
         out[f"package.{package}"] = int(any(_PACKAGES[package].fullmatch(d) for d in deps))
-    files, nodes, edges, unresolved = conn.execute(_MAP_COUNTS).fetchone()
-    out |= {"map.files": files, "map.nodes": nodes, "map.edges": edges, "map.unresolved_edges": unresolved}
+    out |= {f"map.{k}": v for k, v in pages.map_counts(conn).items()}
     return {k: int(v) for k, v in out.items() if k in CLEAN_DIAG_KEYS}
 
 

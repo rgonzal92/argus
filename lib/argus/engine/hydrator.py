@@ -173,11 +173,6 @@ def ask(conn: sqlite3.Connection, ticket_key: str | None, amb: Sequence[Ambiguit
         decisions.ask(conn, a.question, ticket_key=ticket_key, assumption=a.assumption, blocking=a.blocking)
 
 
-def page_route(conn: sqlite3.Connection, page_id: int) -> str:
-    row = conn.execute("SELECT route_pattern FROM pages WHERE page_id = ?", (page_id,)).fetchone()
-    return str(row[0]) if row else ""
-
-
 def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
     started = events.of_type(conn, RUN_STARTED, run_id=run_id)
     raw = started[-1].payload.get("targets") if started else None
@@ -186,7 +181,9 @@ def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
     ids = {t: pages.page_for_path(conn, t) for t in map(str, raw)}
     if missing := [t for t, p in ids.items() if p is None]:
         raise HydrateError(f"{run_id}: no page for target(s) {', '.join(missing)}; sync the map or fix the route")
-    return tuple(dict.fromkeys(PageRef(page_id=p, route=page_route(conn, p)) for p in ids.values() if p is not None))
+    return tuple(
+        dict.fromkeys(PageRef(page_id=p, route=pages.route(conn, p) or "") for p in ids.values() if p is not None)
+    )
 
 
 def _words(text: str) -> set[str]:

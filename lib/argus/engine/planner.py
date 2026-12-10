@@ -51,8 +51,8 @@ def _words(text: str) -> frozenset[str]:
 
 
 def _page_table(conn: sqlite3.Connection) -> dict[int, _Page]:
-    rows = conn.execute("SELECT page_id, route_pattern, coalesce(title, ''), risk FROM pages ORDER BY page_id")
-    return {r[0]: _Page(r[1], _words(re.sub(r":\w+", " ", r[1]) + " " + r[2]), float(r[3])) for r in rows}
+    rows = pages.listing(conn)
+    return {p: _Page(route, _words(re.sub(r":\w+", " ", route) + " " + title), risk) for p, route, title, risk in rows}
 
 
 def _ac_page(

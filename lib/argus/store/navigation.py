@@ -94,6 +94,20 @@ def macro_by_name(conn: sqlite3.Connection, name: str) -> NavMacro | None:
     return NavMacro(name=name, target_page_id=row[0], steps=_decode_steps(row[1]), writes=bool(row[2]))
 
 
+def cached_page_ids(conn: sqlite3.Connection) -> list[int]:
+    """Pages with at least one cached locator."""
+    return [int(r[0]) for r in conn.execute("SELECT DISTINCT page_id FROM locator_cache ORDER BY page_id")]
+
+
+def macro_names(conn: sqlite3.Connection, *, source_run: str, prefix: str | None = None) -> list[str]:
+    """Names of the macros a Run recorded, and of those whose name starts with `prefix`, oldest first."""
+    rows = conn.execute(
+        "SELECT name FROM nav_macros WHERE source_run = ? OR substr(name, 1, length(?)) = ? ORDER BY macro_id",
+        (source_run, prefix, prefix),
+    )
+    return [str(r[0]) for r in rows]
+
+
 def record_replay(conn: sqlite3.Connection, name: str, ok: bool, build: str | None) -> None:
     if ok:
         conn.execute(
