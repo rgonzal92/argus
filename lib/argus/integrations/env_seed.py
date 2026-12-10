@@ -68,7 +68,8 @@ def _fill(value: JsonValue, remote_id: str) -> JsonValue:
     return value
 
 
-def _register(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
+def enter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
+    """Enter a created record in the ledger with the recipe's teardown call, its '{id}' resolved."""
     call = recipe.teardown
     url = urljoin(base_url, call.url.replace("{id}", remote_id))
     args: dict[str, JsonValue] = {"method": call.method, "url": url, "body": _fill(call.body, remote_id)}
@@ -79,11 +80,12 @@ def _register(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base
         return msgspec.structs.replace(fx, fixture_id=fixtures.register(conn, fx))
 
 
-def _json(raw: bytes) -> object:
+def parse_json(raw: bytes) -> JsonValue:
     try:
-        return msgspec.json.decode(raw)
+        doc: JsonValue = msgspec.json.decode(raw)
     except msgspec.DecodeError:
         return None
+    return doc
 
 
 async def send(net: Net, method: str, url: str, body: JsonValue = None) -> tuple[int, bytes]:
@@ -107,10 +109,10 @@ async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, ba
         status, raw = await send(lease.network, call.method, urljoin(base_url, call.url), call.body)
     except (Blocked, Error) as e:
         raise SeedError(f"seed {recipe.kind}: {e}") from None
-    remote_id = value_at(_json(raw), recipe.id_path) if 200 <= status < 300 else None
+    remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None
     if remote_id is None:
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")
-    return _register(conn, recipe, remote_id, base_url, run_id)
+    return enter(conn, recipe, remote_id, base_url, run_id)
 
 
 class CreateWatch:
@@ -136,13 +138,13 @@ class CreateWatch:
 
     async def _record(self, response: Response, recipe: SeedRecipe) -> None:
         try:
-            remote_id = value_at(_json(await response.body()), recipe.id_path)
+            remote_id = value_at(parse_json(await response.body()), recipe.id_path)
         except Error:
             remote_id = None
         if remote_id is None:
             self.missed.append(f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path}")
         else:
-            self.created.append(_register(self.conn, recipe, remote_id, self.base_url, self.run_id))
+            self.created.append(enter(self.conn, recipe, remote_id, self.base_url, self.run_id))
 
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.get_running_loop().create_task(coro)
