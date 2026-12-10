@@ -9,12 +9,12 @@ from urllib.parse import urlsplit
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, host_allowed
-from argus.core.enums import BudgetMode, BugStatus, ObligationStatus, RunMode, Severity
+from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
 from argus.core.models import BugObservation, JsonValue, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, pages, run_pages, runs
+from argus.store import bugs, db, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, write_file
 from argus.surface.envcheck import env_report
@@ -214,12 +214,9 @@ def inbox(ctx: Ctx, args: Args) -> str:
     """INBOX.md; a FILED bug whose Jira ticket is in the Done status category becomes FIXED (v1's rule)."""
     args.finish(0, 0)
     with _engine(ctx) as conn:
-        filed = bugs.for_pages(conn, [p[0] for p in pages.listing(conn)], statuses=[BugStatus.FILED])
-        keyed = {b.jira_key: b for b in filed if b.jira_key}
-        assigned = inbox_view.tickets(jira.search(ctx.config.jira.inbox_jql))
+        assigned, keyed = inbox_view.tickets(jira.search(ctx.config.jira.inbox_jql)), triage.filed(conn)
         done = inbox_view.tickets(jira.search(f"key in ({', '.join(keyed)})")) if keyed else []
         with db.write(conn):
-            fixed = [keyed[t.key] for t in done if t.done and t.key in keyed]
-            fixed = [b for b in fixed if bugs.set_status(conn, b.bug_id, BugStatus.FIXED, frm=[BugStatus.FILED])]
+            fixed = triage.fixed_in_jira(conn, [t.key for t in done if t.done])
         text, summary = inbox_view.inbox(conn, assigned, fixed)
         return f"inbox: {write_file(ctx.views_dir / 'INBOX.md', text)}\n{summary}\n"

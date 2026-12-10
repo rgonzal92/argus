@@ -104,6 +104,21 @@ def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
     return bug
 
 
+def test_a_filed_bug_whose_ticket_is_done_becomes_fixed(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    filed, other, open_ = (_observe(conn, run.run_id, replace(OBS, http_status=code)) for code in (500, 502, 503))
+    with db.write(conn):
+        for bug_id, key in ((filed, "DEMO-100"), (other, "DEMO-101")):
+            conn.execute("UPDATE bugs SET status = 'FILED', jira_key = ? WHERE bug_id = ?", (key, bug_id))
+    assert set(triage.filed(conn)) == {"DEMO-100", "DEMO-101"}
+    with db.write(conn):
+        assert [b.bug_id for b in triage.fixed_in_jira(conn, ["DEMO-100", "DEMO-999"])] == [filed]
+    statuses = [_bug(conn, b).status for b in (filed, other, open_)]
+    assert statuses == [BugStatus.FIXED, BugStatus.FILED, BugStatus.SUSPECTED]
+    with db.write(conn):
+        assert triage.fixed_in_jira(conn, ["DEMO-100"]) == []  # already FIXED: nothing changes the second time
+
+
 # ---------------------------------------------------------------- observe: identity
 
 

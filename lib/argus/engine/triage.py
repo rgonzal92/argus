@@ -266,6 +266,20 @@ def record_sweep(
     return outcome
 
 
+def filed(conn: sqlite3.Connection) -> dict[str, Bug]:
+    """The FILED bugs, by their Jira key: those `inbox` asks Jira about."""
+    found = bugs.for_pages(conn, [p[0] for p in pages.listing(conn)], statuses=[BugStatus.FILED])
+    return {b.jira_key: b for b in found if b.jira_key}
+
+
+def fixed_in_jira(conn: sqlite3.Connection, done_keys: Sequence[str]) -> list[Bug]:
+    """v1's rule, inside the caller's write: a FILED bug whose ticket is in Jira's Done status category is FIXED.
+    Returns those that changed."""
+    _in_write(conn, "fixed_in_jira")
+    found = [b for k, b in filed(conn).items() if k in done_keys]
+    return [b for b in found if bugs.set_status(conn, b.bug_id, BugStatus.FIXED, frm=[BugStatus.FILED])]
+
+
 def stage(conn: sqlite3.Connection, bug_id: str, *, project_key: str) -> str:
     """Stage a create_bug Draft for a CONFIRMED bug and return its id; call inside a write. The text is cleaned,
     masked and capped. Publishing it needs the human's approval token (jira.publish); nothing here calls acli."""
