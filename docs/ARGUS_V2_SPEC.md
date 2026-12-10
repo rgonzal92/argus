@@ -966,10 +966,10 @@ The tool names and argument keys come from `[grafana.tools]` in configuration. T
 
 | # | Fence | `PreToolUse` behaviour |
 |---|---|---|
-| 1 | Jira writes | `bug publish --approve-token`: allow only with a valid token (section 7). `bug publish --preview` with neither `--mint` nor a token: no decision. Every other `bug publish`, `--mint` included and any whose flags a shell word (`$M`, `$'--mint'`, `$(...)`) may hide: always ask the human, deny in a subagent. `admin setup`, which rewrites `guard_policy.json`: ask, deny in a subagent; with a malformed policy it still asks, since it is the fix. Raw `acli` write verbs and Jira MCP write tools: deny. Explorers and mappers: deny all three. |
+| 1 | Jira writes | `bug publish --approve-token`: allow only with a valid token (section 7). `bug publish --preview` with neither `--mint` nor a token: no decision. Every other `bug publish`, `--mint` included and any whose flags or op a shell word (`$M`, `$'--mint'`, `$(...)`, `{a,b}`, a glob) may hide: always ask the human, deny in a subagent. `admin setup`, which rewrites `guard_policy.json`: ask, deny in a subagent; with a malformed policy it still asks, since it is the fix. Raw `acli`: only a command whose first words are `jira` and one of `acli_read_commands` runs (an option before them may take the next word as its value); every other `acli` command, and every Jira MCP tool outside `mcp_read_tools`: deny. Python (`-c`, stdin, a heredoc) whose code names argus: deny in a subagent, and in the coordinator when the command also names `publish`, `mint`, `approvals`, `setup` or `vault`; `python -m argus...` is the argus command, judged as one. Explorers and mappers: deny all three. |
 | 2 | Staging only | A shell command that sends a mutating HTTP request to a host outside `staging_hosts`: deny. An httpie or xh method counts in any case (`http post host`). |
 | 3 | Grafana | A Grafana MCP tool outside `read_tools`: deny. A query with no limit, a limit above 50, or a range above 1 hour: deny, and say which bound was broken. |
-| 4 | Secrets | Any tool call that reads the vault, the approvals directory or the keyfile, or that names `guard_policy.json` at all (read, edit, write, or a shell word): deny. Everything the guard itself logs is masked with `mask_patterns`; its denial log moves to `denials.log.1` above 1 MiB. |
+| 4 | Secrets | Any tool call that reads the vault, the approvals directory or the keyfile, or that names `guard_policy.json` at all (read, edit, write, or a shell word): deny. A relative path in a shell command is resolved from the working folder and from every folder a `cd` or `pushd` anywhere in the command may lead to, each from every earlier one, since a subshell may undo a `cd`; past 64 such folders the command is denied. Everything the guard itself logs is masked with `mask_patterns`; its denial log moves to `denials.log.1` above 1 MiB. |
 | 5 | Circuit breaker | A call under a lease whose failure count has reached the limit: deny, and tell the explorer to record the page as blocked. Counters are files on tmpfs, created with exclusive open and replaced by rename. |
 
 A guard error on a fenced call denies it. A guard error on any other call steps aside.
@@ -994,7 +994,7 @@ All values below are fictional.
     "http": [{"method": "POST", "path": "/api/commands/*"}]
   },
   "jira": {
-    "acli_write_verbs": ["create", "edit", "delete", "transition", "assign", "comment", "link", "attachment", "clone"],
+    "acli_read_commands": ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list", "workitem attachment list", "project list", "project view", "auth status"],
     "mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
     "mcp_read_tools": []
   },
@@ -1016,6 +1016,7 @@ All values below are fictional.
 ```
 
 - `deny.reviewed_ms` is 0 until the human runs `admin setup --deny-reviewed`. While it is 0, probes that can write do not run (D10).
+- `jira.acli_read_commands` are leaf read commands of `acli jira`, taken from `acli jira <group> --help`: no word after one is a subcommand. A policy written before this key existed gets the guard's built-in list.
 - `routes` match route patterns with `*`. `graphql_operations` match operation names exactly. `http` entries match a method and a path with `*`.
 - The file is untracked. The deny entries are app-specific and never reach git.
 
@@ -1097,7 +1098,7 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | `lib/argus/views/` | 960 |
 | `lib/argus/surface/` | 2,410 |
 | **Total** | **18,000** |
-| `hooks/` (separate) | 500 |
+| `hooks/` (separate) | 510 |
 
 History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface (core 1,210, store 2,050, codemap 2,000, integrations 3,300, engine 2,410, views 720, surface 1,810), each with the user's sign-off. The user then raised the total to 18,000; every layer's budget was scaled by the same factor, 4/3, and rounded to a multiple of 5.
 

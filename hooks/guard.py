@@ -22,9 +22,10 @@ def emit(decision: str, reason: str) -> None:
     sys.stdout.write(json.dumps({"hookSpecificOutput": out}))
 
 
-_ACLI = ["create", "edit", "delete", "transition", "assign", "comment", "link", "attachment", "clone"]
+_ACLI = ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list"]
+_ACLI += ["workitem attachment list", "project list", "project view", "auth status"]  # leaf commands of `acli jira`
 _LISTS = {
-    "jira.acli_write_verbs": _ACLI,
+    "jira.acli_read_commands": _ACLI,
     "jira.mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
     "jira.mcp_read_tools": [],
     "grafana.mcp_tool_patterns": ["mcp__*grafana*"],
@@ -192,6 +193,10 @@ def safe_id(s: str) -> bool:
     return 0 < len(s) <= 128 and s[0] != "." and all(ch.isascii() and (ch.isalnum() or ch in "_-.") for ch in s)
 
 
+def _resolve(base: str, path: str) -> str:
+    return os.path.normpath(os.path.join(base, os.path.expanduser(os.path.expandvars(path))))
+
+
 _CURL_SHORT = "XdFTHouAebcKwmxrEDUYyzCPQt"  # curl short options that take a value
 _VALUED = " --request --method --url --header --output --user --user-agent --referer --cookie --cookie-jar --config "
 _VALUED += "--write-out --max-time --proxy --range --cert --key --cacert --dump-header --retry --connect-timeout "
@@ -215,9 +220,11 @@ class Call:
     def hits(self) -> list[Hit]:
         self.cmds, self.redirs = parse(self.text)  # here, not in __init__: a lexer error reaches on_pre's rule
         out = [self.fence_mcp()] + [h for c in self.cmds for h in (self.fence_jira(c), self.fence_staging(c))]
-        py = any(os.path.basename(w).startswith("python") for c in self.cmds for w in c)
-        if py and ("approvals" in self.text or ("jira" in self.text and "publish" in self.text)):
-            out.append(("deny", "jira.python", "Python may not reach the approval tokens or the Jira publisher"))
+        progs = {w for c in self.cmds for w in c if "python" in os.path.basename(w)}
+        code = set(self.text.replace(".argus", "").replace("-m argus", "").split()) - progs  # -m argus...: the CLI
+        ops = self.agent or any(m in self.text for m in ("publish", "mint", "approvals", "setup", "vault"))
+        if progs and ops and any("argus" in w for w in code):  # Python naming argus code, not the workspace folder
+            out.append(("deny", "jira.python", "drive argus with the `argus` command, not Python: `argus bug publish`"))
         return [h for h in [*out, self.fence_secrets(), self.fence_breaker()] if h]
 
     def fence_mcp(self) -> Hit | None:
@@ -245,13 +252,14 @@ class Call:
 
     def fence_jira(self, c: list[str]) -> Hit | None:
         """Fence 1 for one shell command: raw acli writes, the agents' scope, mint, and the approval token."""
-        if any(set(a) & set(self.pol.lists["jira.acli_write_verbs"]) for a in runs(c, "acli")):
-            return "deny", "jira.acli_write", "raw acli writes are denied; stage a draft and use `argus bug publish`"
+        reads = [["jira", *r.split()] for r in self.pol.lists["jira.acli_read_commands"]]  # leaf commands
+        if any(all(a[: len(r)] != r for r in reads) for a in runs(c, "acli")):  # first, as an option takes a value
+            return "deny", "jira.acli_write", "raw acli may only run the listed Jira reads; use `argus bug publish`"
         lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
         for a in runs(c, "argus"):  # (family, verb) is any two adjacent non-option words: options may come first
             nf, token = [w for w in a if w[:1] != "-"], opt(a, "--approve-token")
             ops = {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)}
-            publish = ("bug", "publish") in ops
+            publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2])  # or the op is hidden
             if lane and ({"admin", "auth", "seed"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
                 return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is for the coordinator, not this agent"
             if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
@@ -336,9 +344,13 @@ class Call:
 
     def fence_secrets(self) -> Hit | None:
         """Fence 4: no tool reaches the vault, the approval tokens, the keyfile or the guard's own policy."""
-        deny, inp = self.pol.lists["secrets.deny_paths"], self.inp
+        deny, inp, self.bases = self.pol.lists["secrets.deny_paths"], self.inp, {self.cwd}
         dirs = [os.path.normpath(os.path.join(self.ws, os.path.expanduser(p))) for p in deny]
         dirs, marks = [*dirs, *map(os.path.realpath, dirs)], [m for p in deny if "/" in (m := p.strip("~/"))]
+        for a in (a for c in self.cmds for a in runs(c, "cd", "pushd")):  # every folder a later word may start in
+            self.bases |= {_resolve(b, a[-1] if a else "~") for b in self.bases}  # from each: subshells may undo a cd
+        if len(self.bases) > 64:
+            return "deny", "secrets.path", "too many folder changes to check this command's paths; split it up"
         words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
         words += [os.path.join(field(inp, "path") or self.cwd, field(inp, "pattern"))] if self.tool == "Glob" else []
         if any(self.is_secret(w, dirs, marks) for c in [*self.cmds, words] for w in c):
@@ -350,15 +362,15 @@ class Call:
         for w in {word, word.partition("=")[2]} - {""}:
             if "vault.key" in w or "guard_policy.json" in w or any(m in w for m in marks):
                 return True
-            w = "/".join("*" if "{" in x or "[" in x else x for x in w.split("/"))  # braces, classes: any name
-            p = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(w.lstrip("@"))))
-            if "*" in p or "?" in p:  # component-wise, and like the shell a '*' never matches a leading dot
-                for want in (d.split("/") for d in dirs):
-                    pairs, n = zip(p.split("/"), want, strict=False), len(p.split("/"))
-                    if n >= len(want) and all(glob(x, y) and (x[:1] == "." or y[:1] != ".") for x, y in pairs):
-                        return True
-            elif any(q == d or q.startswith(d + "/") for q in (p, os.path.realpath(p)) for d in dirs):
-                return True
+            for p in {_resolve(b, w.lstrip("@")) for b in self.bases}:  # braces and classes, here or in a cd: any name
+                p = "/".join("*" if "{" in x or "[" in x else x for x in p.split("/"))
+                if "*" in p or "?" in p:  # component-wise, and like the shell a '*' never matches a leading dot
+                    for want in (d.split("/") for d in dirs):
+                        pairs, n = zip(p.split("/"), want, strict=False), len(p.split("/"))
+                        if n >= len(want) and all(glob(x, y) and (x[:1] == "." or y[:1] != ".") for x, y in pairs):
+                            return True
+                elif any(q == d or q.startswith(d + "/") for q in (p, os.path.realpath(p)) for d in dirs):
+                    return True
         return False
 
     def runtime_dir(self, sub: str) -> str:

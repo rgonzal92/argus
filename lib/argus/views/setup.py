@@ -12,8 +12,11 @@ from argus.store.approvals import TTL_MS
 from argus.store.grafana import GrafanaSource
 
 MASK_PATTERNS = ("(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+")
+# The only `acli jira` commands the guard lets run raw: leaf reads, so no word after one is a subcommand.
+_ACLI_READS = ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list"]
+_ACLI_READS += ["workitem link list", "workitem attachment list", "project list", "project view", "auth status"]
 JIRA = {
-    "acli_write_verbs": ["create", "edit", "delete", "transition", "assign", "comment", "link", "attachment", "clone"],
+    "acli_read_commands": _ACLI_READS,
     "mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
     "mcp_read_tools": [],
 }

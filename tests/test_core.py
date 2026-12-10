@@ -424,7 +424,7 @@ POLICY = """{
     "graphql_operations": ["PurgeAllRecords"],
     "http": [{"method": "POST", "path": "/api/commands/*"}]
   },
-  "jira": {"acli_write_verbs": ["create"], "mcp_tool_patterns": ["mcp__*jira*"], "mcp_read_tools": []},
+  "jira": {"acli_read_commands": ["workitem view"], "mcp_tool_patterns": ["mcp__*jira*"], "mcp_read_tools": []},
   "grafana": {"mcp_tool_patterns": ["mcp__*grafana*"], "read_tools": [], "limit_key": "limit", "max_limit": 50},
   "secrets": {"deny_paths": [".argus/vault/"], "mask_patterns": []},
   "approvals": {"dir": ".argus/approvals", "ttl_s": 300},

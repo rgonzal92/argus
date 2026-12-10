@@ -22,6 +22,7 @@ import pytest
 from argus.core.config import GuardPolicy, host_allowed, parse_policy
 from argus.core.enums import DraftAction
 from argus.store import approvals
+from argus.views import setup
 from conftest import ROOT
 
 GUARD = ROOT / "hooks" / "guard.py"
@@ -119,6 +120,85 @@ def test_acli_reads_pass(ws: Ws) -> None:
     assert ws.bash("acli jira workitem search --jql 'project = PROJ' | head") is None
 
 
+KEY = f"{'PROJ'}-1"
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "create --project PROJ --summary x",
+        "create-bulk --from-json issues.json",
+        f"edit --key {KEY} --summary x",
+        f"transition --key {KEY} --status Done",
+        f"assign --key {KEY} --assignee @me",
+        f"comment create --key {KEY} --body hi",
+        f"comment update --key {KEY} --id 1 --body hi",
+        f"comment delete --key {KEY} --id 1",
+        f"attachment delete --key {KEY} --id 1",
+        f"archive --key {KEY}",
+        f"unarchive --key {KEY}",
+        f"watcher add --key {KEY}",
+        f"watcher remove --key {KEY} --user me",
+        f"link create --out {KEY} --in {KEY}",
+        "link delete --id 1",
+        f"delete --key {KEY}",
+        f"clone --key {KEY}",
+        "--summary view create --project PROJ",  # a flag before the action: cobra takes `view` as its value
+        f"view$X --key {KEY}",
+        f"$ACTION --key {KEY}",
+    ],
+)
+def test_every_acli_workitem_action_but_the_reads_is_denied(ws: Ws, action: str) -> None:
+    assert ws.bash(f"acli jira workitem {action}") == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.acli_write"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "acli jira project create --key NEW",
+        "acli jira project archive --key PROJ",
+        "acli jira filter update --id 1",
+        "acli jira sprint delete --id 1",
+        "acli jira field create --name x",
+        "acli jira board create --name x",
+        "acli --summary x jira workitem create --project PROJ",  # a root flag swallows a word
+        "acli confluence page create --title x",
+        "echo jira workitem create | xargs acli",  # the action arrives on stdin
+        "acli",
+        'acli "jira workitem view" create',
+    ],
+)
+def test_other_acli_commands_are_denied(ws: Ws, command: str) -> None:
+    assert ws.bash(command) == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.acli_write"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"acli jira workitem view {KEY} --fields summary,comment",
+        f"acli jira workitem view {KEY} create",  # `view` takes no subcommand: `create` is a key
+        "acli jira workitem search --jql 'project = PROJ' --paginate --json",
+        f"acli jira workitem list-watchers --key {KEY}",
+        f"acli jira workitem comment list --key {KEY}",
+        f"acli jira workitem attachment list --key {KEY}",
+        f"acli jira workitem link list --key {KEY}",
+        "acli jira project list --json",
+        "acli jira project view --key PROJ",
+        "acli jira auth status",
+    ],
+)
+def test_listed_acli_reads_pass(ws: Ws, command: str) -> None:
+    assert ws.bash(command) is None
+
+
+def test_setup_writes_the_guards_own_jira_lists() -> None:
+    lists = {k.split(".")[1]: v for k, v in _guard()._LISTS.items() if k.startswith("jira.")}
+    assert lists == setup.JIRA
+    assert {"workitem view", "workitem search"} <= set(lists["acli_read_commands"])
+
+
 def test_jira_mcp_tools_are_denied_unless_listed_as_reads(ws: Ws) -> None:
     assert ws.pre("mcp__atlassian__createJiraIssue", {"summary": "x"}) == "deny"
     assert ws.pre("mcp__claude_ai_Jira__editJiraIssue", {}) == "deny"
@@ -139,6 +219,9 @@ def test_mint_asks_the_human_and_is_denied_in_a_subagent(ws: Ws) -> None:
     assert ws.bash("argus bug publish --preview draft_1", agent_id="a1", agent_type="general-purpose") is None
     assert ws.bash("argus bug publish --mint draft_1", agent_id="a1", agent_type="general-purpose") == "deny"
     assert ws.bash("argus bug publish $M draft_1", agent_id="a1", agent_type="general-purpose") == "deny"
+    for hidden in ("bug $V draft_1", "admin $(echo setup)", "bug {publish,x} --mint draft_1", "bug pub?ish draft_1"):
+        assert ws.bash(f"argus {hidden}") == "ask", hidden  # the op itself may be `bug publish --mint`
+        assert ws.bash(f"argus {hidden}", agent_id="a1", agent_type="general-purpose") == "deny", hidden
     assert ws.denials() == [] or ws.denials()[-1]["rule"] == "jira.subagent"
 
 
@@ -201,6 +284,47 @@ def test_python_may_not_reach_approvals_or_the_publisher(ws: Ws) -> None:
     assert ws.bash("uv run python -c 'import argus.store.approvals as a; a.mint()'") == "deny"
     assert ws.bash("python3 - <<EOF\nfrom argus.integrations import jira\njira.publish()\nEOF") == "deny"
     assert ws.bash("python3 -c 'print(1)'") is None
+
+
+SUBAGENT = {"agent_id": "a1", "agent_type": "general-purpose"}
+MINT = "['bug', 'publish', '--mint', 'd1']"
+
+
+@pytest.mark.parametrize("who", [{}, SUBAGENT], ids=["coordinator", "subagent"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'python3 -c "from argus.surface import cli; cli.main({MINT})"',
+        f"python - <<EOF\nfrom argus.surface import cli\ncli.main({MINT})\nEOF",
+        f'uv run python -c "from argus.surface import cli; cli.main({MINT})"',
+        f'env python3 -c "import argus.surface.cli as c; c.main({MINT})"',
+        f"sh -c \"python3 -c 'from argus.surface import cli; cli.main({MINT})'\"",
+        f'echo "from argus.surface.cli import main; main({MINT})" | python3',
+        f'python3 <<< "from argus.surface.cli import main; main({MINT})"',
+        "python3 -c \"from argus.surface import cli; cli.main(['admin', 'setup'])\"",
+        "python3 -c 'from argus.integrations import vault; print(vault)'",
+        "python3 -margus.surface.cli bug publish --mint d1",  # -m glued to its module
+        "ipython -c 'import argus.store.approvals'",
+    ],
+)
+def test_python_may_not_drive_argus_writes_or_secrets(ws: Ws, command: str, who: dict[str, str]) -> None:
+    assert ws.bash(command, **who) == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.python"
+
+
+def test_a_subagents_python_may_not_name_argus_code_at_all(ws: Ws) -> None:
+    read = "python3 -c 'from argus.store import runs; print(runs)'"
+    assert ws.bash(read, **SUBAGENT) == "deny" and ws.denials()[-1]["rule"] == "jira.python"
+    assert ws.bash(read) is None  # the coordinator may read through Python
+    assert ws.bash("python3 tools/report.py .argus/views/REPORT.md", **SUBAGENT) is None  # the workspace folder
+    # `python -m argus...` is the argus command itself: the argus fences judge it, as for `argus ...`
+    assert ws.bash("python3 -m argus.surface.cli bug publish --mint d1", **SUBAGENT) == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.subagent"
+    assert ws.bash("python3 -m argus.surface.cli bug publish --mint d1") == "ask"
+    assert ws.bash("python3 -m argus.surface.cli map dossier /items", **SUBAGENT) is None
+    venv = "/opt/argus/.venv/bin/python3"  # an interpreter's own path names no argus code
+    assert ws.bash(f"{venv} -m argus.surface.cli bug publish --mint d1") == "ask"
+    assert ws.bash(f"{venv} -c 'print(1)'", **SUBAGENT) is None
 
 
 def test_post_tool_use_unlinks_the_used_token_and_sweeps_expired_ones(ws: Ws) -> None:
@@ -326,6 +450,40 @@ def test_vault_reads_are_denied_through_any_tool(ws: Ws) -> None:
     assert ws.bash("cat link/persona.bin") == "deny"
     assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
     assert all(set(d) == {"ts", "event", "tool", "rule"} for d in ws.denials())
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd .argus && cat vault/x.bin",
+        "cd .argus/vault; cat *",
+        "cd ~/.local/share && base64 argus/v*",
+        "cd $HOME/.local/share && base64 argus/v*",
+        "cd && base64 .local/share/ar*/v*",  # a bare cd goes home
+        "pushd .argus && tar -cf - vault",
+        "cd .argus && tar -cf - vault | base64",
+        "cd .. && cat ws/.argus/vault/a.bin",
+        "cd .. && cat ws/.ar*/va*/a.bin",
+        "cd .ar* && cat vault/a.bin",
+        "cd .argus/{vault,x} && cat a.bin",
+        "cd .argus && cat < vault/a.bin",
+        "builtin cd .argus && cat vault/a.bin",
+        "bash -c 'cd .argus && cat vault/a.bin'",
+        "cd .argus && cat $(echo vault/a.bin)",
+        "(cd src); cd .argus; (cd x); cd vault; cat a.bin",  # a subshell's cd may or may not count: both are checked
+        "; ".join(f"cd d{i}" for i in range(7)) + "; cat a.bin",  # too many places to follow: fails closed
+    ],
+)
+def test_paths_after_a_cd_are_resolved_against_it(ws: Ws, command: str) -> None:
+    assert ws.bash(command) == "deny"
+    assert ws.denials()[-1]["rule"] == "secrets.path"
+
+
+def test_harmless_paths_after_a_cd_pass(ws: Ws) -> None:
+    assert ws.bash("cd src && cat main.py") is None
+    assert ws.bash("cd .argus/views && cat REPORT.md") is None
+    assert ws.bash("cd /tmp && ls *") is None
+    assert ws.bash("cd a && make && cd ../b && make && cd ../c && make") is None
 
 
 def test_the_guard_policy_is_off_limits_and_admin_setup_asks(ws: Ws) -> None:
