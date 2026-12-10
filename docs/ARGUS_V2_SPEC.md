@@ -897,7 +897,7 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 
 Edges point from the dependent node to what it depends on; impact walks them backwards and a page's dependencies forwards. An unresolvable import (static or dynamic) in a file that declares no node has nowhere to record its unresolved edge and is not counted.
 
-`admin clean-diag` reports, per rule, the integer number of matches and of files where a rule was expected and did not match. Those counts are how rules are tuned from the build PC without reading work source.
+`admin clean-diag` reports, per rule, the integer number of matches (facts the rule recorded) and of misses (its trigger was seen but a part it needs was not static, such as a computed path, key or name; defined per rule in `codemap/sync.py`). `map sync` keeps them per repo in `meta` (`rule_counts:<repo>`). Those counts are how rules are tuned from the build PC without reading work source.
 
 ### 9.3 Impact (`map impact`)
 
