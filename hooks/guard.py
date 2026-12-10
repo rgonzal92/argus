@@ -1,9 +1,10 @@
-"""The argus guard (spec 11): every Claude Code hook event, through hooks/gate.sh. Only json, os, sys and time (spec
-12.4): a hand shell lexer, glob and host matcher replace shlex, fnmatch and urllib. A malformed policy denies every
-fenced call, a guard error denies calls that look fenced, all else steps aside. It never approves; logs no input."""
+"""The argus guard (spec 11): every Claude Code hook event, through hooks/gate.sh. Only json, os, re, sys and time
+(spec 12.4): a hand shell lexer, glob and host matcher replace shlex, fnmatch and urllib. A malformed policy denies
+every fenced call, a guard error denies calls that look fenced, all else steps aside. It never approves."""
 
 import json
 import os
+import re
 import sys
 import time
 
@@ -24,6 +25,7 @@ def emit(decision: str, reason: str) -> None:
 
 _ACLI = ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list"]
 _ACLI += ["workitem attachment list", "project list", "project view", "auth status"]  # leaf commands of `acli jira`
+_MASKS = [r"(?i)(authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*\S+", r"(?i)bearer\s+[a-z0-9._-]+"]  # setup's
 _LISTS = {
     "jira.acli_read_commands": _ACLI,
     "jira.mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
@@ -33,6 +35,7 @@ _LISTS = {
     "grafana.bounded_tools": ["query_loki_logs"],  # tools whose calls need a limit and a time range
     "grafana.range_keys": ["startRfc3339", "endRfc3339"],
     "secrets.deny_paths": [".argus/vault/", ".argus/approvals/", "~/.local/share/argus/"],
+    "secrets.mask_patterns": _MASKS,
 }
 _INTS = {"grafana.max_limit": 50, "grafana.max_range_s": 3600, "breaker.max_consecutive_failures": 5}
 _TEXTS = {"grafana.limit_key": "limit", "approvals.dir": ".argus/approvals"}
@@ -120,24 +123,32 @@ def rfc3339(v: object) -> float | None:
     return (days - 719468) * 86400 + h * 3600 + mi * 60 + s + float("0." + frac) - off_s
 
 
-def lex(text: str) -> tuple[list[list[str]], list[str], list[str]]:
-    """(simple commands, redirection targets, $(...) and `...` bodies). '$' and '`' stay in a word: dynamic."""
-    segs, redirs, subs, words, cur = list[list[str]](), list[str](), list[str](), list[str](), list[str]()
-    started = redir = False
-    i, n = 0, len(text)
+def lex(text: str) -> tuple[list[list[str]], list[str], list[str], list[str]]:
+    """(commands, redirection targets, $(...) and `...` bodies, heredoc and here-string texts); '$' is dynamic."""
+    segs, words, cur, docs = list[list[str]](), list[str](), list[str](), list[tuple[str, bool, str]]()
+    redirs, subs, texts = list[str](), list[str](), list[str]()
+    redir, i, n, started, quoted = "", 0, len(text), False, False
     while i <= n:
         c = text[i] if i < n else "\n"
         if c in " \t<>;&|()\n":
             if started and not (c in "<>" and "".join(cur).isdigit()):  # not the 2 of 2>&1
-                (redirs if redir else words).append("".join(cur))
-            cur, started, redir = [], False, redir and not started
+                if redir in ("<<", "<<-"):  # a heredoc's delimiter: its body starts on the next line
+                    docs.append(("".join(cur), quoted, redir))
+                else:
+                    (texts if redir == "<<<" else redirs if redir else words).append("".join(cur))
+            cur, started, quoted, redir = ["$"] * (c == ")"), False, False, "" if started else redir  # $(..)x: dynamic
             if c in "<>":
-                while i + 1 < n and text[i + 1] in "<>&|":
-                    i += 1
-                redir = True
+                redir = re.findall(r"<<-|[<>][<>&|]*", text[i : i + 9])[0]  # <<- strips the body's leading tabs
+                i += len(redir) - 1
             elif c not in " \t":
                 segs += [words] if words else []
-                words, redir = [], False
+                words, redir = [], ""
+                for delim, q, op in docs if c == "\n" else []:  # each body runs to its delimiter's own line
+                    m = re.compile(("^\t*" if op == "<<-" else "^") + re.escape(delim) + "$", re.M).search(text, i + 1)
+                    body, i = (text[i + 1 : m.start()], m.end()) if m else (text[i + 1 :], n)
+                    texts.append(body)  # an unquoted delimiter: the body's $(...) runs
+                    subs += [body] if not q and ("$(" in body or "`" in body) else []
+                docs = [] if c == "\n" else docs
             i += 1
         elif c == "#" and not started:
             i = n if (j := text.find("\n", i)) < 0 else j
@@ -148,19 +159,19 @@ def lex(text: str) -> tuple[list[list[str]], list[str], list[str]]:
             body = text[i + 1 : j]
             cur.append(body.replace('\\"', '"'))
             subs += [body] if "$(" in body or "`" in body else []
-            started, i = True, min(j + 1, n)
+            started, quoted, i = True, True, min(j + 1, n)
         elif c in "'`":
             j = n if (j := text.find(c, i + 1)) < 0 else j
             cur.append(text[i + 1 : j] if c == "'" else text[i : j + 1])
             subs += [text[i + 1 : j]] if c == "`" else []
-            started, i = True, min(j + 1, n)
+            started, quoted, i = True, True, min(j + 1, n)
         elif c == "\\":
             cur.append(text[i + 1 : i + 2].strip("\n"))
-            started, i = started or text[i + 1 : i + 2] != "\n", min(i + 2, n)
+            started, quoted, i = started or text[i + 1 : i + 2] != "\n", True, min(i + 2, n)
         else:
             cur.append(c)
             started, i = True, i + 1
-    return segs, redirs, subs
+    return segs, redirs, subs, texts
 
 
 def runs(c: list[str], *progs: str) -> list[list[str]]:
@@ -170,18 +181,21 @@ def runs(c: list[str], *progs: str) -> list[list[str]]:
     return [c[k:] for k in hits]
 
 
-def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str]]:
-    """Every simple command in a shell string, looking two levels into `sh -c`, eval, $(...) and backticks."""
-    cmds, redirs, subs = lex(text)
+def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[str]]:
+    """Commands, redirection targets and heredoc texts, two levels into sh -c, eval, $(...), `...` and a shell's input
+    (also into each heredoc when the text holds arithmetic, whose << would have been read as one)."""
+    cmds, redirs, subs, texts = lex(text)
     for c in cmds:
         subs += [" ".join(a) for a in runs(c, "eval")]
-        for a in runs(c, "sh", "bash", "zsh", "dash", "ksh"):
+        for a in runs(c, *_SHELLS):
             at = [k for k, w in enumerate(a[:-1]) if w[:1] == "-" and w[1:2] != "-" and "c" in w]
             subs += [a[at[0] + 1]] if at else []
+    shell = any(runs(c, *_SHELLS) or c[0] in (".", "source") for c in cmds)  # a shell's input is code
+    subs += texts if shell or "((" in text or "$[" in text else []
     for s in subs if depth < 2 else []:
-        more, r = parse(s, depth + 1)
-        cmds, redirs = cmds + more, redirs + r
-    return cmds, redirs
+        more, r, t = parse(s, depth + 1)
+        cmds, redirs, texts = cmds + more, redirs + r, texts + t
+    return cmds, redirs, texts
 
 
 def opt(a: list[str], name: str) -> str | None:
@@ -195,7 +209,29 @@ def safe_id(s: str) -> bool:
     return 0 < len(s) <= 128 and s[0] != "." and all(ch.isascii() and (ch.isalnum() or ch in "_-.") for ch in s)
 
 
-def _resolve(base: str, path: str) -> str:
+def _asks_help(a: list[str]) -> bool:
+    """Assumed, as acli is a cobra program: a --help or -h makes it print help and run nothing, and no acli command
+    uses -h for anything else. Not when an earlier option may take the flag as its value or a computed word hide it."""
+    a = a[: a.index("--")] if "--" in a else a  # after `--` it is an argument
+    free = any(w in ("--help", "-h") and (k == 0 or a[k - 1][:1] != "-" or "=" in a[k - 1]) for k, w in enumerate(a))
+    return free and not any(set(w) & set("$`*?[{") for w in a)
+
+
+def _operands(prog: str, a: list[str]) -> tuple[list[int], int]:
+    """Indexes of the path operands of a grep, rg, ag or find, and of a grep's pattern (-1 when -e or -f gives it)."""
+    if prog == "find":  # the paths come before the expression; -H, -L and -P may come first
+        end = next((k for k, w in enumerate(a) if w[:1] in "-(!)," and w not in ("-H", "-L", "-P")), len(a))
+        return [k for k in range(end) if a[k] not in ("-H", "-L", "-P")], -1
+    s = {"rg": "ABCEMTdefgjmrt", "ag": "ABCGgmpW"}.get(prog, "ABCDdefgmtJKMNO")  # short options that take a value
+    end = a.index("--") if "--" in a else len(a)
+    vals = {k + 1 for k, w in enumerate(a[:end]) if f" {w} " in _LONG or re.fullmatch(f"-[^-{s}]*[{s}]", w)}  # -rnm 1
+    pos = [k for k, w in enumerate(a) if k not in vals and (w[:1] != "-" or w == "-" or k > end)]
+    given = prog != "ag" and any(re.match(f"--(regexp|files?)(=|$)|-[^-{s}]*[ef]", w) for w in a[:end])  # -e, -f
+    return (pos, -1) if given else (pos[1:], pos[0] if pos else -1)
+
+
+def _resolve(base: str, path: str) -> str:  # $PWD is the folder the word is resolved from, not the hook's own
+    path = path.replace("${PWD}", base).replace("$PWD", base)
     return os.path.normpath(os.path.join(base, os.path.expanduser(os.path.expandvars(path))))
 
 
@@ -208,10 +244,16 @@ _DATA = " --json --form --form-string --upload-file --post-data --post-file --bo
 _LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report")} | {("bug", "update")}
 _METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
-_GREPS = ("grep", "egrep", "fgrep", "rg", "ag")  # the first operand is the pattern; no path: their folder
+_WALKS = ("grep", "egrep", "fgrep", "rg", "ag", "find")  # with no path operand they read the folder they run in
 _TREES = {"tar": "", "zip": "", "7z": "", "rsync": "", "find": "", "cp": "rRa", "scp": "r", "rg": "u.", "ag": "u."}
 _TREES |= {"grep": "rR", "egrep": "rR", "fgrep": "rR"}  # recursive readers: always, or by one of these short options
 _WIDE = " --recursive --dereference-recursive recurse --archive --hidden --unrestricted --no-ignore-hidden "  # long
+_LONG = " --after-context --before-context --context --devices --directories --regexp --file --max-count --include "
+_LONG += "--exclude --exclude-dir --glob --iglob --type --type-not --replace --max-depth --ignore-dir --and --not "
+_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish")
+_CODE = "(python|pypy|ipython|perl|ruby|node(js)?|deno|bun|php|lua(jit)?|julia|Rscript|[gmn]?awk|g?sed|sqlite|duckdb|"
+_CODE += "psql|mysql|n?vim|env|ssh|su|watch|xargs|parallel|read(array)?|mapfile|source|tar|cpio|rsync|zip|7z|sh|bash|"
+_CODE += r"zsh|dash|ksh|fish)[\d.]*"  # with a version: python3.12; they run code or shell strings, or read file lists
 
 
 class Call:
@@ -224,7 +266,7 @@ class Call:
         self.text = field(self.inp, "command") if self.tool == "Bash" else ""
 
     def hits(self) -> list[Hit]:
-        self.cmds, self.redirs = parse(self.text)  # here, not in __init__: a lexer error reaches on_pre's rule
+        self.cmds, self.redirs, self.texts = parse(self.text)  # here, not in __init__: a lexer error reaches on_pre
         out = [self.fence_mcp()] + [h for c in self.cmds for h in (self.fence_jira(c), self.fence_staging(c))]
         progs = {w for c in self.cmds for w in c if "python" in os.path.basename(w)}
         code = set(self.text.replace(".argus", "").replace("-m argus", "").split()) - progs  # -m argus...: the CLI
@@ -259,7 +301,7 @@ class Call:
     def fence_jira(self, c: list[str]) -> Hit | None:
         """Fence 1 for one shell command: raw acli writes, the agents' scope, mint, and the approval token."""
         reads = [["jira", *r.split()] for r in self.pol.lists["jira.acli_read_commands"]]  # leaf commands
-        if any(all(a[: len(r)] != r for r in reads) for a in runs(c, "acli")):  # first, as an option takes a value
+        if any(all(a[: len(r)] != r for r in reads) and not _asks_help(a) for a in runs(c, "acli")):  # words first
             return "deny", "jira.acli_write", "raw acli may only run the listed Jira reads; use `argus bug publish`"
         lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
         for a in runs(c, "argus"):  # (family, verb) is any two adjacent non-option words: options may come first
@@ -349,41 +391,50 @@ class Call:
         return method or ("POST" if data and not get else None), urls
 
     def fence_secrets(self) -> Hit | None:
-        """Fence 4: no tool reaches the vault, tokens, keyfile or guard policy, or walks a folder holding one."""
+        """Fence 4: no path reaches the vault, approvals, data folder or guard policy, or walks a folder holding one."""
         deny, inp, self.bases = self.pol.lists["secrets.deny_paths"], self.inp, {self.cwd}
-        dirs = [os.path.normpath(os.path.join(self.ws, os.path.expanduser(p))) for p in deny]
-        dirs, marks = [*dirs, *map(os.path.realpath, dirs)], [m for p in deny if "/" in (m := p.strip("~/"))]
+        dirs = [_resolve(self.ws, p) for p in [*deny, ".argus/guard_policy.json"]]  # the keyfile's folder: deny_paths
+        dirs += list(map(os.path.realpath, dirs))
         for d in (cds := [a[-1] if a else "~" for c in self.cmds for a in runs(c, "cd", "pushd")]):  # every folder a
             self.bases |= {_resolve(b, d) for b in self.bases}  # later word may start in, from each: subshells undo cds
         alone = not set(self.text.replace("&&", "")) & set(";|&()\n$`")  # an && chain: nothing undoes or skips a cd
-        if alone and self.cmds[:1] == [["cd", *cds]] and cds[0][:1] not in "-~":  # so `cd D && ...` runs only in D
-            self.bases = {_resolve(self.cwd, cds[0])}
+        if alone and self.cmds[:1] == [["cd", *cds]] and ((cds[0] + "/")[:2] == "~/" or cds[0][:1] not in "-~"):
+            self.bases = {_resolve(self.cwd, cds[0])}  # so `cd D && ...` runs only in D (~ and ~/... too, not ~+ ~-)
         if len(self.bases) > 64:
             return "deny", "secrets.path", "too many folder changes to check this command's paths; split it up"
         words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
         words += [os.path.join(field(inp, "path") or self.cwd, field(inp, "pattern"))] if self.tool == "Glob" else []
-        pairs = [(w, 0) for c in [*self.cmds, words] for w in c]  # (word, 0) or a folder a reader walks: (word, 1 | 2)
+        pairs = [(w, 0) for w in words]  # (word, 0) or a folder a reader walks: (word, 1 | 2)
         pairs += [(field(inp, "path") or ".", 1)] if self.tool == "Grep" else []  # ripgrep: 1, it skips hidden ones
-        for prog, opts, a in ((p, o, a) for p, o in _TREES.items() for c in self.cmds for a in runs(c, p)):
-            on = any(f" {w.rpartition('=')[2]} " in _WIDE or (w[:1] == "-" != w[1:2] and set(w) & set(opts)) for w in a)
-            ps = [w for w in a if w[:1] != "-"][prog in _GREPS :]  # a grep's first operand is its pattern
-            here = prog in (*_GREPS, "find") and not any(os.path.exists(_resolve(b, w)) for b in self.bases for w in ps)
-            pairs += [(w, 1 + on if "." in opts else 2 * (on or not opts)) for w in ps + ["."] * here]
-        if any(self.is_secret(w, dirs, marks, up) for w, up in pairs):
+        for c in self.cmds:
+            patterns = set()  # a grep's pattern is no path
+            for prog, o, a in ((p, o, a) for p, o in _TREES.items() for a in runs(c, p)):  # o: its short options
+                on = any(f" {w.split('=')[-1]} " in _WIDE or (w[:1] == "-" != w[1:2] and set(w) & set(o)) for w in a)
+                ps, pat = _operands(prog, a) if prog in _WALKS else ([k for k, w in enumerate(a) if w[:1] != "-"], -1)
+                up = 1 + on if "." in o else 2 * (on or not o)
+                patterns |= {len(c) - len(a) + pat} if pat >= 0 else set()
+                pairs += [(a[k], up) for k in ps] + [(".", up)] * (prog in _WALKS and up > 0 and not ps)
+            pairs += [(w, 0) for k, w in enumerate(c) if k not in patterns]
+        code = [c for c in self.cmds if c[0] == "." or any(re.fullmatch(_CODE, os.path.basename(w)) for w in c)]
+        given = [w for c in code for w in c] + (self.texts if code else [])  # their heredocs and here-strings too
+        names = [t for x in given for t in re.split(r"[^\w./~$*?@%-]+", x) if t.strip("*?")]  # the path-like runs
+        pairs += [(n, 0) for n in names] + [("$/" + n, 0) for n in names]  # code may join a name to any folder
+        if any(self.is_secret(w, dirs, up) for w, up in dict.fromkeys(pairs)):
             return "deny", "secrets.path", "the vault, approval tokens, keyfile and guard policy are off limits"
         return None
 
-    def is_secret(self, word: str, dirs: list[str], marks: list[str], up: int = 0) -> bool:
-        """Does a path (or a glob, --opt=path, @path) name a secret dir or the key, or, walked (up), hold one?"""
+    def is_secret(self, word: str, dirs: list[str], up: int = 0) -> bool:
+        """Is a path (also a glob, --opt=path or @path) a secret or inside one or, walked (up), above one? A folder
+        from `$`, a backtick or $(...) on is any folder: the names after it must spell a secret's last two on."""
         for w in {word, word.partition("=")[2]} - {""}:
-            if "vault.key" in w or "guard_policy.json" in w or any(m in w for m in marks):
-                return True
-            for p in {_resolve(b, w.lstrip("@")) for b in self.bases}:  # braces and classes, here or in a cd: any name
-                p = "/".join("*" if "{" in x or "[" in x else x for x in p.split("/"))
-                for q, t in ((r.rstrip("/").split("/"), d.split("/")) for r in {p, os.path.realpath(p)} for d in dirs):
-                    deep = len(q) >= len(t) or up > any(x[:1] == "." for x in t[len(q) :])  # 1: not past a dot-name
-                    if deep and all(glob(x, y) for x, y in zip(q, t, strict=False)):
-                        return True
+            for r in {s for b in self.bases for p in [_resolve(b, w.lstrip("@"))] for s in (p, os.path.realpath(p))}:
+                q = ["*" if {"{", "["} & set(x) and "$" not in x else x for x in r.rstrip("/").split("/")]
+                cut = max((k + 1 for k, x in enumerate(q) if "$" in x or "`" in x), default=0)  # {a,b}, [ab]: any
+                for t in (d.split("/") for d in dirs):
+                    for p in [t[:k] + q[cut:] for k in range(len(t) - 1)] if cut and q[cut:] else [q]:
+                        deep = len(p) >= len(t) or up > any(x[:1] == "." for x in t[len(p) :])  # 1: not past a dot
+                        if deep and all(glob(x, y) for x, y in zip(p, t, strict=False)):
+                            return True
         return False
 
     def runtime_dir(self, sub: str) -> str:
@@ -426,8 +477,17 @@ class Call:
         return "deny", "breaker", f"too many failures; run `argus run record-page --lease {lease} --blocked`"
 
     def log(self, event: str, rule: str) -> None:
-        """One JSON line in .argus/guard/denials.log, never any tool input; a decision stands without its line."""
-        line = json.dumps({"ts": int(time.time() * 1000), "event": event, "tool": self.tool, "rule": rule}) + "\n"
+        """One JSON line in .argus/guard/denials.log. Of the tool input only the cwd and a preview: the first 200
+        characters of the command (or the tool's path), masked with mask_patterns. A decision stands without it."""
+        text = (self.text or field(self.inp, "file_path") or field(self.inp, "path"))[:4096]  # where a match ends
+        try:
+            spans = [m.span() for p in self.pol.lists["secrets.mask_patterns"] for m in re.finditer(p, text)]
+        except (re.error, OverflowError):
+            spans = [(0, len(text))]
+        hide = {k for a, b in spans for k in range(a, b)}  # overlapping matches make one masked run
+        preview = "".join("[masked]" * (k - 1 not in hide) if k in hide else ch for k, ch in enumerate(text))[:200]
+        rec = {"ts": int(time.time() * 1000), "event": event, "tool": self.tool, "rule": rule, "cwd": self.cwd}
+        line = json.dumps({**rec, "preview": preview}) + "\n"
         try:
             os.makedirs(d := os.path.join(self.ws, ".argus", "guard"), mode=0o700, exist_ok=True)
             path = os.path.join(d, "denials.log")
@@ -447,13 +507,13 @@ class Call:
         if hits and malformed and any(h[1] != "policy.setup" for h in hits):  # setup is how a policy is fixed
             hits = [("deny", "policy", ".argus/guard_policy.json is missing or malformed; run `argus admin setup`")]
         if verdict := max((h for h in hits if h[0] != "pass"), default=None):  # a deny outranks an ask
+            emit(verdict[0], f"argus guard [{verdict[1]}]: {verdict[2]}")
             if verdict[0] == "deny":
                 self.log("PreToolUse", verdict[1])
-            emit(verdict[0], f"argus guard [{verdict[1]}]: {verdict[2]}")
 
     def on_post(self, failed: bool) -> None:
         """Fence 5's count, and the token backstop after a publish (spec 7, step 6)."""
-        self.cmds, self.redirs = parse(self.text)
+        self.cmds, self.redirs, self.texts = parse(self.text)
         if lease := self.lease(record=False):
             path = os.path.join(self.runtime_dir("leases"), lease)
             if failed:  # exclusive create, then rename over the old count
