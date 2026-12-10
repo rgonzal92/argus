@@ -4,8 +4,11 @@ callers read and write the files."""
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+import msgspec
 
 from argus.core.config import DenyConfig, GuardPolicy, WorkspaceConfig
 from argus.store.approvals import TTL_MS
@@ -46,7 +49,7 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "acli": ("WARN", "not on PATH: Jira reads fail"),
     "jira fields": ("WARN", f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}"),
     "vault key": ("FAIL", "must be mode 0600 and yours"),
-    "persona sign-ins": ("WARN", "not signed in: argus auth login <persona>, for each one listed"),
+    "persona sign-ins": ("WARN", "argus auth login <persona>, sign in, then close the window when the app has loaded"),
     "socket dir": ("FAIL", "must be mode 0700 and yours"),
     "daemon": ("WARN", "any argus command starts it"),
     "python3 for hooks": ("FAIL", "not on PATH: the guard cannot run"),
@@ -165,11 +168,17 @@ def setup_report(
 
 
 def doctor_report(found: Mapping[str, tuple[bool, str]], *, version: str = "") -> tuple[str, bool]:
-    """('doctor: N PASS, ...', the argus version, and one line per check, whether any check FAILed)."""
+    """('doctor: N PASS, ...', the argus version, and one line per check, whether any check FAILed). A persona's
+    own check, 'persona <name>', reports as a 'persona sign-ins' check."""
+
+    def kind(name: str) -> str:
+        return "persona sign-ins" if name.startswith("persona ") else name
+
     rows = [
-        ("PASS", n, found[n][1]) if found[n][0] else (*CHECKS[n][:1], n, f"{found[n][1]}: {CHECKS[n][1]}")
-        for n in CHECKS
-        if n in found
+        ("PASS", n, found[n][1]) if found[n][0] else (CHECKS[k][0], n, f"{found[n][1]}: {CHECKS[k][1]}")
+        for k in CHECKS
+        for n in found
+        if kind(n) == k
     ]
     tally = ", ".join(f"{sum(r[0] == s for r in rows)} {s}" for s in ("PASS", "WARN", "FAIL"))
     lines = [f"doctor: {tally}", *([version] if version else []), *(f"{s} {n}: {d}" for s, n, d in rows)]
@@ -203,10 +212,95 @@ def clean_diag_text(counts: Mapping[str, int]) -> str:
     return json.dumps(dict(counts), indent=2, sort_keys=True) + "\n"
 
 
-def auth_status(found: Mapping[str, Sequence[tuple[str, bool, int]]]) -> str:
-    """`auth status`: per persona, each origin's check (origin, signed in, HTTP status); none when not signed in."""
+# ---------------------------------------------------------------- sign-in (`auth login`, `auth status`)
+
+SIGNED_IN, CHECK_FAILED = "signed in", "check failed"  # browser_pool's verdicts (views cannot import it)
+IN_PROGRESS = "sign-in in progress: close the browser window to finish"
+
+
+def login_next(persona: str) -> str:
+    return f"argus auth login {persona}, sign in in its window, then close the window when the app has loaded"
+
+
+class SignIn(msgspec.Struct, frozen=True, kw_only=True):
+    """One persona's `auth status`: its checks as (origin, verdict, detail), or `state` when it has none."""
+
+    name: str
+    checks: tuple[tuple[str, str, str], ...] = ()
+    expiry: str = ""  # expiry_text
+    warm_until: str = ""  # when its browser cools down, when it is kept warm
+    state: str = ""  # IN_PROGRESS, or 'not signed in'
+
+
+def expiry_text(cookies: Mapping[str, tuple[int, float | None]], now: float) -> str:
+    """The earliest expiry of a sign-in's cookies (domain -> (count, earliest expiry or None)), local time."""
+    ends = [e for _, e in cookies.values() if e is not None]
+    if not ends:
+        return "session cookie (it ends when the browser closes)" if cookies else "no cookies"
+    left = min(ends) - now
+    when = datetime.fromtimestamp(min(ends)).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    return f"{when} ({'expired' if left <= 0 else f'in {left // 3600:.0f} h {left % 3600 // 60:.0f} min'})"
+
+
+def session_text(cookies: Mapping[str, tuple[int, float | None]], storage: Mapping[str, int], now: float) -> str:
+    """The masked summary of a sign-in argus logs: per cookie domain its count and earliest expiry, the origins with
+    localStorage and their key counts. Never a value or a name."""
+    jar = [
+        f"{domain} {n} ({'session' if e is None else expiry_text({domain: (n, e)}, now)})"
+        for domain, (n, e) in sorted(cookies.items())
+    ]
+    kept = [f"{origin} {n} keys" for origin, n in sorted(storage.items())]
+    return (
+        f"cookies: {'; '.join(jar) or 'none'}; localStorage: {'; '.join(kept) or 'none'}; "
+        f"earliest cookie expiry: {expiry_text(cookies, now)}"
+    )
+
+
+def refused_hosts(blocked: Sequence[tuple[str, str, str]]) -> list[str]:
+    """What sign-in's network layer refused, as (rule, host, method): one line per host, the host only. A write
+    refused for not being on a staging host is a sign-in host missing from [app] auth_hosts (every host of a
+    single sign-on chain must be listed)."""
     lines = []
-    for p, checks in found.items():
-        lines += [f"{p} {origin}: {'signed in' if ok else 'signed out'} (HTTP {code})" for origin, ok, code in checks]
-        lines += [] if checks else [f"{p}: not signed in\nnext: argus auth login {p}"]
-    return "\n".join(lines) + "\n"
+    for host in dict.fromkeys(h for _, h, _ in blocked):
+        rules = {r for r, h, _ in blocked if h == host}
+        methods = ", ".join(sorted({m for _, h, m in blocked if h == host}))
+        if "staging_hosts" in rules:
+            lines.append(f"{methods} to {host} refused: add {host} to [app] auth_hosts")
+        else:
+            lines.append(f"{methods} to {host} refused by {', '.join(sorted(rules))}")
+    return lines
+
+
+def signed_in(persona: str, expiry: str, warm_until: str, refused: Sequence[str]) -> str:
+    """`auth login`'s reply, once the window is closed and every origin visited."""
+    kept = f", kept warm until {warm_until}" if warm_until else ""
+    return "\n".join(
+        [
+            "visiting origins to capture sessions (headless: no window opens)",
+            "done",
+            f"signed in as {persona}; the state is in the vault and the browser profile in argus's data folder{kept}",
+            f"earliest cookie expiry: {expiry}",
+            *refused,
+            f"next: argus auth status {persona}",
+        ]
+    )
+
+
+def auth_status(rows: Sequence[SignIn]) -> tuple[str, bool]:
+    """`auth status`: per persona, each origin's check, its earliest cookie expiry and how long it is kept warm, or
+    why it has no check; and whether every persona is signed in on every origin."""
+    lines, ok = [], True
+    for p in rows:
+        if p.state:
+            lines += [f"{p.name}: {p.state}"] + ([] if p.state == IN_PROGRESS else [f"next: {login_next(p.name)}"])
+            ok = False
+            continue
+        lines += [
+            f"{p.name} {o}: {v} ({d})" if v != CHECK_FAILED else f"{p.name} {o}: {v}: {d}" for o, v, d in p.checks
+        ]
+        warm = f"; kept warm until {p.warm_until}" if p.warm_until else ""
+        lines.append(f"{p.name}: earliest cookie expiry: {p.expiry}{warm}")
+        if any(v != SIGNED_IN for _, v, _ in p.checks):
+            ok = False
+            lines.append(f"next: {login_next(p.name)}, or check [auth] check_path and check_method if it is signed in")
+    return "\n".join(lines or ["no personas: add [[auth.personas]] to .argus/config.toml"]) + "\n", ok

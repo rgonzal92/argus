@@ -15,7 +15,17 @@ from playwright.async_api import StorageState
 
 from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
 from argus.integrations import browser_pool
-from argus.integrations.browser_pool import Pool, auth_status, find_channel, launch_args, sign_in
+from argus.integrations.browser_pool import (
+    CHECK_FAILED,
+    SIGNED_IN,
+    SIGNED_OUT,
+    Lease,
+    Pool,
+    check_sign_in,
+    find_channel,
+    launch_args,
+    sign_in,
+)
 from argus.integrations.netlayer import NetConfig
 from redirect_server import serving
 from synthetic_twin.app.server import Twin
@@ -170,20 +180,19 @@ async def test_sign_in_exports_a_session_per_origin_and_hands_it_over(
 
 
 @BROWSER
-async def test_auth_status(pool: Pool, personas: dict[str, StorageState], twin_ws: WorkspaceConfig) -> None:
-    signed = await auth_status(pool, personas["admin"], twin_ws.auth)
+async def test_check_sign_in(admin: Lease, anon: Lease, twin_ws: WorkspaceConfig) -> None:
+    signed = await check_sign_in(admin, twin_ws.auth)
     assert [c.origin for c in signed] == list(twin_ws.auth.origins)
-    assert all(c.signed_in for c in signed), signed
-    anon = await auth_status(pool, None, twin_ws.auth)
-    assert [(c.status, c.signed_in) for c in anon] == [(302, False), (302, False)]
+    assert [(c.status, c.verdict) for c in signed] == [(200, SIGNED_IN), (200, SIGNED_IN)], signed
+    out = await check_sign_in(anon, twin_ws.auth)
+    assert [(c.status, c.verdict) for c in out] == [(302, SIGNED_OUT), (302, SIGNED_OUT)]
 
 
 @BROWSER
-async def test_auth_status_reads_a_same_origin_redirect_to_sign_in_as_signed_out(pool: Pool) -> None:
+async def test_check_sign_in_reads_a_same_origin_redirect_to_sign_in_as_signed_out(anon: Lease) -> None:
     with serving("127.0.0.1") as app:
-        (login,) = await auth_status(
-            pool, None, AuthConfig(origins=(app.origin,), check_path="/r302?to=/Account/Login?ReturnUrl=%2F")
-        )
-        (home,) = await auth_status(pool, None, AuthConfig(origins=(app.origin,), check_path="/r302?to=/home"))
-    assert (login.status, login.signed_in) == (302, False)
-    assert (home.status, home.signed_in) == (302, True)
+        to_login = AuthConfig(origins=(app.origin,), check_path="/r302?to=/Account/Login?ReturnUrl=%2F")
+        (login,) = await check_sign_in(anon, to_login)
+        (home,) = await check_sign_in(anon, AuthConfig(origins=(app.origin,), check_path="/r302?to=/home"))
+    assert (login.status, login.verdict) == (302, SIGNED_OUT)
+    assert (home.status, home.verdict, home.detail) == (302, CHECK_FAILED, "302")  # a redirect elsewhere is no proof

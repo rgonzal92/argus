@@ -1,0 +1,175 @@
+"""Persona browser profiles (spec section 8.1), in real headless Chrome on the synthetic twin: a sign-in into a
+profile survives a fresh pool (a daemon restart), the session cookies a closing browser drops come back from the
+saved state, two leases of one persona share its context but not their pages, events or calls, a keep-alive tick
+reloads the origins and exports the state, and sign-in names the hosts it refused writes to. Also the POST check
+against the twin's GraphQL endpoint (`[auth] check_method`). Skips without Chrome or Edge, like twin_browser."""
+
+import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import msgspec
+import pytest
+from playwright.async_api import Page
+
+from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
+from argus.integrations.browser_pool import (
+    CHECK_FAILED,
+    SIGNED_IN,
+    SIGNED_OUT,
+    Lease,
+    Pool,
+    check_sign_in,
+    sign_in,
+)
+from argus.integrations.netlayer import Block, NetConfig
+from synthetic_twin.app.server import Twin
+from twin_browser import *  # noqa: F403
+from twin_browser import BROWSER, DENY_OPERATION, app_url, click_sign_in, require_channel
+
+GQL = '{"operationName": "CatalogItems", "query": "query CatalogItems { items { id } }", "variables": {}}'
+
+
+@asynccontextmanager
+async def started(net_cfg: NetConfig, tmp_path: Path, profiles: Path) -> AsyncIterator[Pool]:
+    """A pool with persona profiles under `profiles`, its own empty browser folder, stopped on the way out."""
+    pool = Pool(net_cfg, profiles=profiles)
+    await pool.start(require_channel(), tmp_path / f"browsers-{secrets.token_hex(3)}")
+    try:
+        yield pool
+    finally:
+        await pool.stop()
+
+
+async def verdicts(lease: Lease, auth: AuthConfig) -> list[str]:
+    return [c.verdict for c in await check_sign_in(lease, auth)]
+
+
+@BROWSER
+async def test_a_sign_in_into_a_profile_survives_a_fresh_pool(
+    twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twin, "cookie_max_age", 3600)  # cookies a browser keeps on disk, as "stay signed in" sets
+    profiles = tmp_path / "profiles"
+    async with started(net_cfg, tmp_path, profiles) as first:
+        await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
+        assert first.warm() == ["admin"]  # reopened headless after the sign-in, and kept open
+    assert (profiles / "admin" / "Default").is_dir() and (profiles / "admin").stat().st_mode & 0o777 == 0o700
+    async with started(net_cfg, tmp_path, profiles) as second:  # a restarted daemon opens it on first use
+        assert second.warm() == []
+        lease = await second.lease("after-restart", None, persona="admin")  # no saved state: the profile alone
+        assert await verdicts(lease, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
+        assert second.warm() == ["admin"]
+
+
+@BROWSER
+async def test_session_cookies_come_back_from_the_saved_state_when_the_profile_reopens(
+    twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    profiles = tmp_path / "profiles"
+    async with started(net_cfg, tmp_path, profiles) as first:  # the twin's cookies are session cookies
+        state = await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
+    async with started(net_cfg, tmp_path, profiles) as second:
+        bare = await second.lease("bare", None, persona="admin")
+        assert await verdicts(bare, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]  # the closed browser dropped them
+        await second.release("bare")
+        await second.close_profile("admin")
+        restored = await second.lease("restored", state, persona="admin")
+        assert await verdicts(restored, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
+
+
+@BROWSER
+async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_or_calls(
+    twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    async with started(net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
+        a, b = await pool.lease("a", None, persona="admin"), await pool.lease("b", None, persona="admin")
+        pa, pb = await a.page(), await b.page()
+        assert pa is not pb and pa.context is pb.context  # one browser context, a page each
+        assert a.context.pages == [pa] and b.context.pages == [pb]
+        heard: dict[str, list[str]] = {"a": [], "b": []}
+        a.context.on("console", lambda m: heard["a"].append(m.text))
+        b.context.on("console", lambda m: heard["b"].append(m.text))
+        await pa.goto(app_url(twin, "/catalog"))
+        await pb.goto(app_url(twin, "/dashboard"))
+        await pa.evaluate("console.log('said in a')")
+        await pb.evaluate("console.log('said in b')")
+        await a.network.idle()
+        await b.network.idle()
+        assert "said in a" in heard["a"] and "said in a" not in heard["b"]
+        assert "said in b" in heard["b"] and "said in b" not in heard["a"]
+        ops_a, ops_b = {c.operation for c in a.network.calls}, {c.operation for c in b.network.calls}
+        assert "CatalogItems" in ops_a and "DashboardStats" in ops_b
+        assert "DashboardStats" not in ops_a and "CatalogItems" not in ops_b
+        assert "/dashboard" in pb.url and "/sign" not in pb.url  # signed in through the shared cookies
+        await pool.release("a")
+        assert pa.is_closed() and not pb.is_closed() and pool.warm() == ["admin"]
+
+
+@BROWSER
+async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
+    twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    async with started(net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
+        used = pool.used["admin"]
+        state = await pool.keep_alive("admin", twin_ws.auth.origins)
+        assert {"idp_sid", "app_sid", "members_sid"} <= {c["name"] for c in state["cookies"]}
+        again = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
+        assert {c["name"] for c in again["cookies"]} == {c["name"] for c in state["cookies"]}
+        assert pool.used["admin"] == used  # a keep-alive is not a use: the persona still cools down
+        lease = await pool.lease("worker", None, persona="admin")
+        assert lease.context.pages == []  # the keep-alive's pages are its own
+
+
+@BROWSER
+async def test_sign_in_names_the_hosts_it_refused_writes_to(
+    twin: Twin, twin_ws: WorkspaceConfig, twin_policy: GuardPolicy, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    """The sign-in host left out of auth_hosts: its form POST is refused, and sign-in says which host and method."""
+    no_login = msgspec.structs.replace(net_cfg, policy=msgspec.structs.replace(twin_policy, auth_hosts=()))
+
+    async def tries(page: Page) -> None:
+        await page.get_by_test_id("login-admin").click()
+        await page.wait_for_timeout(300)
+
+    blocked: list[Block] = []
+    async with started(no_login, tmp_path, tmp_path / "profiles") as pool:
+        await sign_in(pool, "admin", twin_ws.auth.origins, tries, blocked=blocked)
+    login = f"127.0.0.1:{twin.ports['login']}"
+    assert ("staging_hosts", login, "POST") in {(b.rule, b.entry, b.method) for b in blocked}
+
+
+# ---------------------------------------------------------------- the POST check ([auth] check_method)
+
+
+def _gql(twin: Twin, **kw: str) -> AuthConfig:
+    fields = {"check_path": "/graphql", "check_method": "POST", "check_body": GQL, "check_expect": "data.items"}
+    return AuthConfig(origins=(twin.origin("app"),), **(fields | kw))  # type: ignore[arg-type]
+
+
+@BROWSER
+async def test_a_post_check_reads_the_twins_graphql_reply(twin: Twin, admin: Lease, anon: Lease) -> None:
+    (signed,) = await check_sign_in(admin, _gql(twin))
+    assert (signed.verdict, signed.status) == (SIGNED_IN, 200)
+    (out,) = await check_sign_in(anon, _gql(twin))
+    assert (out.verdict, out.status, out.detail) == (CHECK_FAILED, 401, "401")  # not a redirect to sign-in
+    (shape,) = await check_sign_in(admin, _gql(twin, check_expect="data.member"))
+    assert shape.verdict == CHECK_FAILED and "data.member" in shape.detail
+
+
+@BROWSER
+async def test_a_post_check_stays_under_the_deny_list(twin: Twin, admin: Lease) -> None:
+    body = GQL.replace("CatalogItems", DENY_OPERATION)
+    (denied,) = await check_sign_in(admin, _gql(twin, check_body=body))
+    assert (denied.verdict, denied.status) == (CHECK_FAILED, None) and "deny.graphql_operations" in denied.detail
+
+
+@BROWSER
+async def test_a_get_check_reads_a_redirect_to_the_sign_in_host_as_signed_out(
+    twin_ws: WorkspaceConfig, admin: Lease, anon: Lease
+) -> None:
+    assert await verdicts(admin, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
+    assert await verdicts(anon, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]

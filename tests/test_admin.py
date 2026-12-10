@@ -391,11 +391,11 @@ def test_doctor_checks_the_vault(ctx: Ctx) -> None:
     key.chmod(0o644)
     r = call(ctx, doctor=True)
     assert _line(r.out, "vault key").startswith("FAIL")
-    assert _line(r.out, "persona sign-ins").startswith("WARN") and "admin" in _line(r.out, "persona sign-ins")
+    assert _line(r.out, "persona admin").startswith("WARN") and "not signed in" in _line(r.out, "persona admin")
     key.chmod(0o600)
     ctx.vault.put("admin", b"{}")  # auth login's entry: named for the persona
     r = call(ctx, doctor=True)
-    assert _line(r.out, "vault key").startswith("PASS") and _line(r.out, "persona sign-ins").startswith("PASS")
+    assert _line(r.out, "vault key").startswith("PASS") and _line(r.out, "persona admin").startswith("PASS")
     (ctx.argus_dir / "vault").chmod(0o755)
     assert "wider than 0700" in _line(call(ctx, doctor=True).out, "persona sign-ins")
 

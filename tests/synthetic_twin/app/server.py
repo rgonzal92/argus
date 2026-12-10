@@ -123,6 +123,7 @@ class Twin:
         self.reservations: dict[str, dict[str, str]] = {}
         self.members = {str(i): {"id": str(i), "name": f"Member {i}"} for i in range(1, 4)}
         self.last_id = 100  # created items and members take the next id: never reused, unique across branches
+        self.cookie_max_age: int | None = None  # None: session cookies; else cookies kept that long, on disk
         self._servers: list[asyncio.Server] = []
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -191,6 +192,8 @@ class Twin:
         if persona is None:
             back = f"{self.origin(role)}/auth/callback?next={quote(req.path)}"
             return Response.redirect(f"{self.origin('login')}/authorize?return={quote(back)}")
+        if req.path == "/me":  # the cheap authenticated GET `auth status` makes on each origin
+            return Response.json({"persona": persona})
         if role == "app" and req.path.startswith("/modules/catalog"):
             return self._catalog_page(req.path.removeprefix("/modules/catalog") or "/")
         if role == "members" and req.path.startswith("/modules/members"):
@@ -220,7 +223,7 @@ class Twin:
             sid = secrets.token_hex(8)
             self.idp_sessions[sid] = persona
             resp = self._issue(persona, (form.get("return") or [""])[0])
-            resp.headers["set-cookie"] = f"idp_sid={sid}; Path=/; HttpOnly; SameSite=Lax"
+            resp.headers["set-cookie"] = self._cookie("idp_sid", sid)
             return resp
         if req.path == "/login":
             buttons = "".join(
@@ -246,8 +249,12 @@ class Twin:
         self.sessions[sid] = (role, persona)
         nxt = (req.query.get("next") or ["/"])[0]
         return Response.redirect(
-            nxt if nxt.startswith("/") else "/", **{"set-cookie": f"{role}_sid={sid}; Path=/; HttpOnly; SameSite=Lax"}
+            nxt if nxt.startswith("/") else "/", **{"set-cookie": self._cookie(f"{role}_sid", sid)}
         )
+
+    def _cookie(self, name: str, sid: str) -> str:
+        kept = "" if self.cookie_max_age is None else f"; Max-Age={self.cookie_max_age}"
+        return f"{name}={sid}; Path=/; HttpOnly; SameSite=Lax{kept}"
 
     # ---------------------------------------------------------------- GraphQL (catalog)
     async def _graphql(self, req: Request) -> Response:

@@ -128,8 +128,8 @@ A layer imports only from layers of a lower level, and surface also from views
 
 - `argus.integrations.audits`: Audits run on demand (roadmap 3.D): built-in WCAG checks, horizontal overflow at the two layout viewports, and a Pillow perceptual diff against the page's visual baseline.
   - public: `VIEWPORTS`, `LIMIT`, `THUMB_WIDTH`, `PIXEL_TOLERANCE`, `DRIFT_RATIO`, `Finding`, `PRELUDE`, `WCAG_JS`, `LAYOUT_JS`, `run_in_frames`, `wcag`, `layout`, `DiffResult`, `changed_ratio`, `perceptual_diff`
-- `argus.integrations.browser_pool`: The browser pool (spec section 8.1, `system_channel`): one system Chrome or Edge per process, driven through Playwright's async API, and one isolated, network-guarded context per lease.
-  - public: `Channel`, `CHANNELS`, `CHANNEL_PATHS`, `SaveState`, `WaitForHuman`, `find_channel`, `launch_args`, `Lease`, `Pool`, `sign_in`, `AuthCheck`, `auth_status`
+- `argus.integrations.browser_pool`: The browser pool (spec section 8.1, `system_channel`): one system Chrome or Edge per process, driven through Playwright's async API, and one network-guarded context per lease.
+  - public: `Channel`, `CHANNELS`, `CHANNEL_PATHS`, `SaveState`, `WaitForHuman`, `RouteHandler`, `PROFILE_NAME`, `POLL_S`, `SIGNED_IN`, `SIGNED_OUT`, `CHECK_FAILED`, `ProfileError`, `find_channel`, `launch_args`, `profile_dir`, `Share`, `Warm`, `Lease`, `Pool`, `ANCHOR`, `sign_in`, `SessionSummary`, `summarize`, `AuthCheck`, `verdict`, `check_sign_in`
 - `argus.integrations.env_seed`: Environment seeding (spec section 8.6): records argus creates in the app, and their removal.
   - public: `GONE`, `JSON_HEADERS`, `WARM_QUIET_MS`, `SeedError`, `call_matches`, `value_at`, `enter`, `parse_json`, `accepted`, `send`, `seed`, `CreateWatch`, `watch_creates`, `teardown`
 - `argus.integrations.jira`: Jira through the `acli` binary (spec section 7): synchronous subprocess calls, no shell, no stored credential.
@@ -158,7 +158,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.admin`: `admin setup`: guard_policy.json (0600, atomic), the Claude Code permission rules (printed; merged with --write-settings) and, with `--grafana -`, the datasources.
   - public: `WHEELS`, `LOCAL_SETTINGS`, `CHANNELS`, `CHECKOUT`, `admin_setup`, `admin_doctor`
 - `argus.surface.browser`: The daemon's browser commands (spec section 8.3).
-  - public: `BREAKER`, `COMMAND_S`, `STEP_OPS`, `AUTHORIZE`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `LOGIN_TIMEOUT_S`, `States`, `oracles`, `look_key`, `page_check`, `BrowserHub`, `hub_for`, `stop_sessions`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `auth_login`, `auth_status`
+  - public: `BREAKER`, `COMMAND_S`, `STEP_OPS`, `AUTHORIZE`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `LOGIN_TIMEOUT_S`, `KEEP_ALIVE_S`, `States`, `oracles`, `look_key`, `page_check`, `BrowserHub`, `hub_for`, `stop_sessions`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `log`, `session_text`, `auth_login`, `auth_status`
 - `argus.surface.cli`: `argus`, the thin client (spec section 12.2).
   - public: `DAEMON_ONLY`, `READS_STDIN`, `OPS`, `PKG`, `USAGE`, `daemon_only`, `reads_stdin`, `split`, `resolve`, `socket_path`, `private`, `head`, `about`, `usage`, `version`, `ask`, `main`
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
@@ -183,7 +183,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.run`: What the run ops print, and the REPORT file (spec 6.7, 7, 10.3).
   - public: `ROWS`, `EVENTS`, `ended`, `run_of`, `gate`, `status`, `env`, `reverified`, `paused`, `drift`, `recorded`, `claimed`, `sweep`, `sweep_calls`, `sweep_results`, `report_md`, `reported`, `written`
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: guard_policy.json (spec section 11.3), the Claude Code permission rules, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
-  - public: `MASK_PATTERNS`, `JIRA`, `BENCH_ROWS`, `FIELD_EXPORT`, `CHECKS`, `deny_entries`, `guard_policy`, `settings_rules`, `merge_settings`, `grafana_sources`, `grafana_stored`, `setup_report`, `doctor_report`, `jira_fields`, `bench_table`, `clean_diag_text`, `auth_status`
+  - public: `MASK_PATTERNS`, `JIRA`, `BENCH_ROWS`, `FIELD_EXPORT`, `CHECKS`, `deny_entries`, `guard_policy`, `settings_rules`, `merge_settings`, `grafana_sources`, `grafana_stored`, `setup_report`, `doctor_report`, `jira_fields`, `bench_table`, `clean_diag_text`, `SIGNED_IN`, `CHECK_FAILED`, `IN_PROGRESS`, `login_next`, `SignIn`, `expiry_text`, `session_text`, `refused_hosts`, `signed_in`, `auth_status`
 - `argus.views.tables`: Short tables for the code-map, bug, CI, navigation and store commands.
   - public: `BODY_TOKENS`, `HEALTHY_SHARE`, `TABLE_ROWS`, `counts`, `unresolved`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
 

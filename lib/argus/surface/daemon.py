@@ -111,9 +111,13 @@ class Daemon:
             while not self._stopping.is_set():  # the watchdog
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), min(30.0, self.idle_s / 4))
+                warm = False
                 if (browser := _browser()) is not None:
-                    await _tend("drop dead sessions", browser.hub_for(self.ctx).drop_dead(now_ms()))
-                if not self.busy and time.monotonic() - self.last > self.idle_s:
+                    hub = browser.hub_for(self.ctx)
+                    await _tend("drop dead sessions", hub.drop_dead(now_ms()))
+                    await _tend("keep personas warm", hub.keep_warm(time.monotonic()))
+                    warm = bool(hub.warm(time.monotonic()))  # a warm persona's browser keeps the daemon up
+                if not self.busy and not warm and time.monotonic() - self.last > self.idle_s:
                     self.stop()
             if (browser := _browser()) is not None:  # a browser command in flight may never end on its own
                 await _tend("stop sessions", browser.stop_sessions())

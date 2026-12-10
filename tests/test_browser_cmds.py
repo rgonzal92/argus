@@ -12,6 +12,7 @@ under ARGUS_REQUIRE_BROWSER=1."""
 import asyncio
 import json
 import shutil
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
@@ -436,16 +437,103 @@ async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_s
 
 @BROWSER
 async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
     monkeypatch.setattr(browser, "human_signs_in", lambda _policy: click_sign_in("readonly"))
     ctx.vault.delete("readonly")
-    assert "readonly: not signed in" in await _ok(browser.auth_status, ctx, "readonly")
-    await _ok(browser.auth_login, ctx, "readonly")
-    assert "readonly" in ctx.vault.names()
+    before = await _call(browser.auth_status, ctx, "readonly")
+    assert before.exit == EXIT_FAILED and "readonly: not signed in" in before.out
+    assert "close the window when the app has loaded" in before.out  # the next step says how sign-in ends
+    out = await _ok(browser.auth_login, ctx, "readonly")
+    assert out.index("visiting origins to capture sessions") < out.index("done") < out.index("signed in as readonly")
+    assert "readonly" in ctx.vault.names() and (ctx.data_dir / "profiles" / "readonly" / "Default").is_dir()
     out = await _ok(browser.auth_status, ctx, "readonly")
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
+    assert "readonly: earliest cookie expiry: session cookie" in out and "kept warm until" in out
+    log = capsys.readouterr().err  # the daemon's stderr is .argus/daemon.log
+    assert "argusd: session readonly:" in log and "127.0.0.1" in log
+    state = json.loads(ctx.vault.get("readonly"))
+    assert not [c["value"] for c in state["cookies"] if c["value"] in log], "a cookie value reached the log"
+
+
+@BROWSER
+async def test_auth_status_exits_non_zero_for_a_signed_out_persona(ctx: Ctx) -> None:
+    ctx.vault.put("readonly", json.dumps({"cookies": [], "origins": []}).encode())
+    r = await _call(browser.auth_status, ctx, "admin", "readonly")
+    assert r.exit == EXIT_FAILED and "readonly" in r.out and "signed out (HTTP 302" in r.out
+    assert "readonly: earliest cookie expiry: no cookies" in r.out
+    assert (await _call(browser.auth_status, ctx, "admin")).exit == 0
+
+
+@BROWSER
+async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    go = asyncio.Event()
+
+    async def slow_person(page: Page) -> None:
+        await go.wait()
+        await _signs_in_and_closes(page)
+
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "human_signs_in", _person(slow_person))
+    login = asyncio.ensure_future(_call(browser.auth_login, ctx, "readonly"))
+    hub = browser.hub_for(ctx)
+    for _ in range(200):
+        if "readonly" in hub.signing_in:
+            break
+        await asyncio.sleep(0.02)
+    during = await _call(browser.auth_status, ctx, "readonly")
+    assert during.exit == EXIT_FAILED
+    assert during.out == "readonly: sign-in in progress: close the browser window to finish\n"
+    again = await _call(browser.auth_login, ctx, "readonly")
+    assert again.exit == EXIT_FAILED and "already in progress" in again.err
+    go.set()
+    assert (await login).exit == 0
+    assert (await _call(browser.auth_status, ctx, "readonly")).exit == 0
+
+
+@BROWSER
+async def test_auth_login_names_the_hosts_it_refused_writes_to(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, twin: Twin, twin_policy: GuardPolicy
+) -> None:
+    """The sign-in host missing from auth_hosts: the person's sign-in POST is refused, they give up and close the
+    window on the sign-in page, and auth login says which host to add."""
+    policy = msgspec.structs.replace(twin_policy, auth_hosts=())
+    (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(policy))
+
+    async def gives_up(page: Page) -> None:
+        await page.get_by_test_id("login-readonly").click()
+        await page.wait_for_timeout(300)
+        await page.close()
+
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "human_signs_in", _person(gives_up))
+    r = await _call(browser.auth_login, ctx, "readonly")
+    login = f"127.0.0.1:{twin.ports['login']}"
+    assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
+    assert f"POST to {login} refused: add {login} to [app] auth_hosts" in r.err
+    assert "/login" not in r.err  # the host only, never the path
+
+
+@BROWSER
+async def test_the_hub_keeps_a_signed_in_persona_warm_then_lets_it_cool(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "human_signs_in", lambda _policy: click_sign_in("readonly"))
+    await _ok(browser.auth_login, ctx, "readonly")
+    hub, now = browser.hub_for(ctx), time.monotonic()
+    assert hub.warm(now) == ["readonly"]
+    ctx.vault.put("readonly", b"{}")  # the keep-alive must write the state over this
+    await hub.keep_warm(now + 1)  # too soon for a keep-alive
+    assert ctx.vault.get("readonly") == b"{}"
+    await hub.keep_warm(now + browser.KEEP_ALIVE_S + 2)
+    state = json.loads(ctx.vault.get("readonly"))
+    assert {"idp_sid", "app_sid"} <= {c["name"] for c in state["cookies"]}
+    later = now + ctx.config.auth.keep_warm_hours * 3600 + 1  # no sign-in or use since: it cools down
+    assert hub.warm(later) == []
+    await hub.keep_warm(later)
+    assert (await hub.pool()).warm() == []
 
 
 @BROWSER

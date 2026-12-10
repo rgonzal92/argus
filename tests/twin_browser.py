@@ -14,7 +14,7 @@ Fixtures (scope):
   twin        (module)    the served twin, build a, on dynamic ports
   twin_ws     (module)    WorkspaceConfig: tests/synthetic_twin/config.toml plus the twin's ports. Staging hosts and
                           API origins are the app and members origins, the sign-in host is the login origin,
-                          auth.origins are app and members, personas are admin and readonly.
+                          auth.origins are app and members (checked on /me), personas are admin and readonly.
   twin_policy (module)    GuardPolicy with the same hosts and the fictional deny entries DENY_ROUTE, DENY_OPERATION
                           and DENY_HTTP; `deny.reviewed_ms` is 0 (replace it in a test that needs reviewed)
   twin_store  (module)    TwinStore(conn, cas, run_id): a store holding the twin's code map (pages, mutations)
@@ -193,7 +193,7 @@ def twin_ws(twin: Twin) -> WorkspaceConfig:
             api_origins=(app, members),
             base_url=app,
         ),
-        auth=AuthConfig(origins=(app, members), check_path="/", personas=tuple(Persona(name=p) for p in PERSONAS)),
+        auth=AuthConfig(origins=(app, members), check_path="/me", personas=tuple(Persona(name=p) for p in PERSONAS)),
     )
 
 

@@ -138,12 +138,33 @@ def _daemon(ws: Path) -> tuple[bool, str]:
     return ok, "running, same version" if ok else reply[1].strip() or f"ping exited {reply[2]}"
 
 
-def _signed_out(ctx: Ctx, personas: list[str]) -> tuple[bool, str]:
+def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> dict[str, tuple[bool, str]]:
+    """'persona <name>' -> (passed, detail): the daemon's own `auth status <name>`, a live check, when it runs;
+    else 'stored, not checked'. A persona without a vault entry is not signed in; one whose profile folder is not
+    a private one of ours fails. 'persona sign-ins' stands in when the vault cannot be read or none is listed."""
     try:
-        missing = [p for p in personas if p not in ctx.vault.names()]
+        saved = set(ctx.vault.names())
     except VaultError as e:
-        return False, str(e)
-    return not missing, ", ".join(missing) or "every persona signed in"
+        return {"persona sign-ins": (False, str(e))}
+    found = {} if personas else {"persona sign-ins": (True, "no personas listed in [auth]")}
+    for p in personas:
+        profile = ctx.data_dir / "profiles" / p
+        if p not in saved:
+            found[f"persona {p}"] = (False, "not signed in")
+        elif not _private(profile, 0o700):
+            found[f"persona {p}"] = (False, f"{profile} must be a folder of yours with mode 0700")
+        elif not daemon:
+            found[f"persona {p}"] = (True, "stored, not checked (no argus daemon to check it)")
+        else:
+            ask = {"v": cli.version(), "op": "auth status", "argv": [p], "cwd": str(ctx.workspace), "stdin": None}
+            out, err, code = cli.ask(cli.socket_path(str(ctx.workspace)), json.dumps(ask).encode()) or ("", "", 3)
+            bad = [line for line in out.splitlines() if ": signed in (" not in line]  # the first check not passed
+            said = (bad or err.removeprefix("argus: ").splitlines() or ["no reply"])[0]
+            if code == context.EXIT_UNAVAILABLE:  # the daemon has no browser to check with
+                found[f"persona {p}"] = (True, f"stored, not checked: {said}")
+            else:
+                found[f"persona {p}"] = (True, "signed in, checked live") if code == 0 else (False, said)
+    return found
 
 
 def _guard(ctx: Ctx) -> dict[str, tuple[bool, str]]:
@@ -231,7 +252,7 @@ def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
         "policy": (same, "agrees with config.toml" if same else "differs from config.toml"),
         "deny list": (policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
         "browser channel": (any(map(shutil.which, CHANNELS[cfg.browser.channel])), cfg.browser.channel),
-        "persona sign-ins": _signed_out(ctx, [p.name for p in cfg.auth.personas]),
+        **_sign_ins(ctx, [p.name for p in cfg.auth.personas], found["daemon"][0]),
         "jira fields": _jira_fields(ctx, cfg.jira.fields.mapped()),
     }
 

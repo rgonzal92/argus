@@ -105,7 +105,12 @@ class Persona(_Cfg, frozen=True):
 
 class AuthConfig(_Cfg, frozen=True):
     origins: tuple[str, ...] = ()  # every origin signed into at `auth login`, each checked by `auth status`
-    check_path: str = "/"  # a cheap authenticated GET, requested on each origin by `auth status`
+    check_path: str = "/"  # a cheap authenticated request, made on each origin by `auth status`
+    check_method: Literal["GET", "POST"] = "GET"
+    check_body: str = ""  # sent with a POST check, e.g. a read-only GraphQL query as JSON
+    # What a 2xx check reply must hold to count as signed in: a dotted key with a value in a JSON body, else text.
+    check_expect: str = ""
+    keep_warm_hours: int = 10  # the daemon keeps a persona's browser warm this long after its last sign-in or use
     personas: tuple[Persona, ...] = ()
 
     def __post_init__(self) -> None:
@@ -114,6 +119,12 @@ class AuthConfig(_Cfg, frozen=True):
             raise ValueError(f"auth.personas: names must be unique, non-empty and not {ANON!r} (built in)")
         if not self.check_path.startswith("/"):
             raise ValueError("auth.check_path: must start with '/'")
+        if self.check_body and self.check_method != "POST":
+            raise ValueError("auth.check_body: only a POST check sends a body (set check_method = 'POST')")
+        if self.check_expect != self.check_expect.strip():
+            raise ValueError("auth.check_expect: must not be blank or start or end with a space")
+        if not 1 <= self.keep_warm_hours <= 24:
+            raise ValueError("auth.keep_warm_hours: must be 1 to 24")
         for o in self.origins:
             parts = urlsplit(o)
             if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):

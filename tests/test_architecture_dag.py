@@ -165,29 +165,33 @@ def test_declared_dependencies_are_allowed() -> None:
     assert "mcp" not in names
 
 
+PERSISTENT = re.compile(r"\blaunch_persistent_context\b")
+# The persona profiles (spec 8.1; user decision 2026-12-10) are the one use of a persistent context: the pool's.
+PROFILE_MODULE = LIB / "integrations" / "browser_pool.py"
 BROWSER_TEXT_RULES = (
     (re.compile(r"\bsync_api\b"), "Playwright's sync API; use playwright.async_api"),
-    (re.compile(r"\blaunch_persistent_context\b"), "launch_persistent_context; argus needs several contexts"),
+    (PERSISTENT, "launch_persistent_context outside the pool's persona profiles (integrations/browser_pool.py)"),
     (re.compile(r"\bplaywright\s+install\b"), "a browser download; argus only uses the system channel"),
 )
 
 
-def browser_rule_findings(source: str) -> list[str]:
-    """The browser hard rules (spec section 8.1, ADR 0003), by line."""
+def browser_rule_findings(source: str, *, profiles: bool = False) -> list[str]:
+    """The browser hard rules (spec section 8.1, ADR 0003), by line. `profiles`: the module that may open a
+    persona profile with launch_persistent_context, on a system channel like any launch."""
     found = [
         f"{n}: {why}"
         for n, line in enumerate(source.splitlines(), 1)
         for pattern, why in BROWSER_TEXT_RULES
-        if pattern.search(line)
+        if pattern.search(line) and not (profiles and pattern is PERSISTENT)
     ]
     for node in ast.walk(ast.parse(source)):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "launch"
+            and node.func.attr in ("launch", "launch_persistent_context")
             and not any(k.arg == "channel" for k in node.keywords)
         ):
-            found.append(f"{node.lineno}: .launch( without channel=; only a system channel may be launched")
+            found.append(f"{node.lineno}: .{node.func.attr}( without channel=; only a system channel may be launched")
     return found
 
 
@@ -195,9 +199,14 @@ def test_browser_rules_hold_in_lib() -> None:
     problems = [
         f"{path.relative_to(ROOT)}:{finding}"
         for path in _py(LIB)
-        for finding in browser_rule_findings(path.read_text(encoding="utf-8"))
+        for finding in browser_rule_findings(path.read_text(encoding="utf-8"), profiles=path == PROFILE_MODULE)
     ]
     assert not problems, "\n".join(problems)
+
+
+def test_only_the_pool_opens_a_persistent_context() -> None:
+    users = [p.relative_to(ROOT) for p in _py(LIB) if PERSISTENT.search(p.read_text(encoding="utf-8"))]
+    assert users == [PROFILE_MODULE.relative_to(ROOT)], users
 
 
 def test_browser_text_rules_hold_in_scripts_skills_and_agents() -> None:
@@ -223,8 +232,11 @@ def test_the_browser_rules_fire() -> None:
         "    await pw.chromium.launch_persistent_context('dir')\n"
         "    run('playwright install chromium')\n"
         "    await pw.chromium.launch(channel='chrome')\n"
+        "    await pw.chromium.launch_persistent_context('dir', channel='chrome')\n"
     )
-    assert sorted(int(f.split(":")[0]) for f in browser_rule_findings(bad)) == [1, 3, 4, 5, 6]
+    assert sorted(int(f.split(":")[0]) for f in browser_rule_findings(bad)) == [1, 3, 4, 5, 5, 6, 8]
+    pool = [int(f.split(":")[0]) for f in browser_rule_findings(bad, profiles=True)]
+    assert sorted(pool) == [1, 3, 4, 5, 6]  # the pool may persist a profile, but on a system channel only
 
 
 def test_the_checker_catches_violations(tmp_path: Path) -> None:

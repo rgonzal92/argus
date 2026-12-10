@@ -122,6 +122,7 @@ class FakeHub:
 
     def __init__(self, broken: bool = False) -> None:
         self.calls: list[tuple[object, ...]] = []
+        self.warm_personas: list[str] = []  # a persona kept warm keeps the daemon up
         self.broken = broken
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
 
@@ -135,6 +136,14 @@ class FakeHub:
         if self.broken:
             raise RuntimeError("the browser is gone")
         return []
+
+    async def keep_warm(self, now: float) -> None:
+        self.calls.append(("keep_warm",))
+        if self.broken:
+            raise RuntimeError("the browser is gone")
+
+    def warm(self, now: float) -> list[str]:
+        return self.warm_personas
 
 
 def fake_browser(hub: FakeHub, closed: list[bool]) -> types.ModuleType:
@@ -367,7 +376,22 @@ def test_a_stop_closes_the_browser_sessions_before_it_waits_for_requests_in_flig
         assert ask(d.path, request("admin daemon-stop"))
         t.join(10)
     assert result == [0] and in_flight == [{"ok": True, "out": "ended by the stop\n", "err": "", "exit": 0}]
-    assert [c for c in hub.calls if c != ("drop_dead",)] == [("stop_sessions",), ("shutdown",)] and closed == [True]
+    chores = [c for c in hub.calls if c not in (("drop_dead",), ("keep_warm",))]
+    assert chores == [("stop_sessions",), ("shutdown",)] and closed == [True]
+
+
+def test_it_stays_up_while_a_persona_is_kept_warm_then_exits_when_idle(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub, closed = FakeHub(), list[bool]()
+    hub.warm_personas = ["admin"]
+    monkeypatch.setitem(sys.modules, BROWSER, fake_browser(hub, closed))
+    with running(ws, idle_s=0.2) as (d, result):  # the watchdog ticks every idle_s / 4
+        wait_for(lambda: hub.calls.count(("keep_warm",)) >= 6)  # well past idle_s: still serving
+        assert not result and listening(d.path)
+        hub.warm_personas = []  # the persona cooled down
+        wait_for(lambda: bool(result), timeout=5)
+    assert result == [0] and closed == [True]
 
 
 def test_a_daemon_without_a_browser_op_never_loads_the_browser(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
