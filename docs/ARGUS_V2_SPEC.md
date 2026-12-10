@@ -1142,7 +1142,7 @@ A fictional tool-lending library, "Toolshed". The domain is unrelated to the wor
 | A field that accepts a value the validator forbids | `probe_boundary_inputs` |
 | A layout that overflows at 390 px | Pre-pass layout check |
 
-**Parse-only source** (`tests/synthetic_twin/src/`): a fictional source tree that is parsed and never built. `web/` holds TSX with both route styles, MobX stores, `.graphql` documents and their hooks, flag reads, a permission wrapper, query parameters, storage keys and overlays. `gateway/` holds C# resolver classes and typed REST clients. `services/` holds C# controllers, mediator commands and FluentValidation validators. `tests/synthetic_twin/config.toml` presents them as three repos in the shape of a real workspace config, so cross-repo edges are tested.
+**Parse-only source** (`tests/synthetic_twin/src/`): a fictional source tree that is parsed and never built. `web/` holds TSX with both route styles, MobX stores, `.graphql` documents and their hooks, flag reads, a permission wrapper, query parameters, storage keys and overlays. `gateway/` holds C# resolver classes and typed REST clients. `services/` holds C# controllers, mediator commands and FluentValidation validators. `e2e/` holds Playwright specs that name routes, test ids and operations (role `tests`). `tests/synthetic_twin/config.toml` presents them as four repos in the shape of a real workspace config, so cross-repo edges are tested.
 
 A test pins the two halves together: every route in the parsed source exists in the served app and the reverse, and every operation the pages call exists in the source.
 
