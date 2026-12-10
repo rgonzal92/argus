@@ -7,6 +7,7 @@ import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+from argus.core import sanitize
 from argus.core.enums import BudgetMode, BugStatus, DraftAction, QAStatus, ResolvedBy, RunMode
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
@@ -382,11 +383,12 @@ def _comment(conn: Conn, run: RunRecord) -> str:
 
 
 def report(conn: Conn, run_id: str, actor: str, *, project_key: str | None = None) -> tuple[RunRecord, Draft | None]:
-    """T13; stages a VERIFY Run's comment Draft (section 7 step 1), publishes nothing. project_key: unused yet."""
+    """T13; stages a VERIFY Run's comment Draft (section 7 step 1), cleaned and masked; publishes nothing.
+    project_key: unused yet."""
     with db.write(conn):
         run, draft = _get(conn, run_id, live=True), None
         if run.mode is RunMode.VERIFY and run.ticket_key:
-            body: dict[str, JsonValue] = {"body": _comment(conn, run)}
+            body: dict[str, JsonValue] = {"body": sanitize.mask(sanitize.clean(_comment(conn, run)))}
             draft = drafts.stage(conn, DraftAction.COMMENT, run.ticket_key, body, run_id=run_id)
         payload: dict[str, JsonValue] = {"draft_id": draft.draft_id} if draft else {}
         return transition(conn, run_id, S.REPORTED, actor=actor, payload=payload), draft

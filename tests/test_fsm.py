@@ -819,6 +819,16 @@ def test_report_stages_the_verification_comment_and_publishes_nothing(conn: sqli
     assert events.for_run(conn, run_id)[-1].payload["draft_id"] == draft.draft_id
 
 
+def test_report_cleans_and_masks_the_comment(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.CLOSED)
+    _bug(conn, run_id, title="Badge leaks token=s3cr3tvalue​ and ‮flips")
+    _, draft = fsm.report(conn, run_id, "coordinator")
+    assert draft is not None
+    body = str(draft.payload["body"])
+    assert "s3cr3tvalue" not in body and "token=[masked]" in body
+    assert "​" not in body and "‮" not in body and "flips" in body
+
+
 def test_report_is_refused_while_a_fixture_is_live(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.CLOSED)
     _fixture(conn, run_id)
