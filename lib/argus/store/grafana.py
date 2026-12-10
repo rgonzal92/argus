@@ -39,7 +39,3 @@ def _source(r: sqlite3.Row) -> GrafanaSource:
 def source(conn: sqlite3.Connection, kind: str) -> GrafanaSource | None:
     row = conn.execute(f"SELECT {_COLS} FROM grafana_sources WHERE kind = ?", (kind,)).fetchone()
     return _source(row) if row else None
-
-
-def sources(conn: sqlite3.Connection) -> list[GrafanaSource]:
-    return [_source(r) for r in conn.execute(f"SELECT {_COLS} FROM grafana_sources ORDER BY kind")]

@@ -443,7 +443,9 @@ def test_compile_spec_writes_the_bundle_under_views(ctx: Ctx) -> None:
     assert "no macro named 'nope'" in call(ctx, cmd_run.run_compile_spec, "--macro", "nope", exit=1).err
 
 
-def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path) -> None:
+def _inbox_work(ctx: Ctx, acli: Path) -> tuple[str, str, str, str]:
+    """An open Run with a FILED bug that Jira has as done, a staged bug, a staged comment and a blocking question:
+    (run id, the FILED bug, the staged bug's draft, the comment's draft)."""
     conn = ctx.db()
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     page = pages.page_for_path(conn, "/dashboard")
@@ -468,7 +470,12 @@ def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path)
         "fields": {"summary": "Badge NaN", "status": {"name": "Closed", "statusCategory": {"key": "done"}}},
     }
     (acli / f"{FILED_KEY}.json").write_text(json.dumps(done))
+    return run_id, bug_id, new_bug, staged.draft_id
 
+
+def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path) -> None:
+    conn = ctx.db()
+    run_id, bug_id, new_bug, staged = _inbox_work(ctx, acli)
     out = ok(ctx, cmd_run.inbox)
     path = ctx.views_dir / "INBOX.md"
     assert out.splitlines()[0] == f"inbox: {path}"
@@ -479,10 +486,45 @@ def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path)
     assert text.startswith("# Inbox\n")
     assert f"{KEY}: Show the overdue count on the dashboard" in text
     assert f"{run_id} CREATED: argus plan hydrate {run_id}" in text
-    assert f"{staged.draft_id} comment on {KEY}" in text and f"{AC9} is not settled" in text
+    assert f"{staged} comment on {KEY}" in text and f"{AC9} is not settled" in text
     assert f"{new_bug} create_bug on DEMO" in text and "2 staged drafts" in out
     assert f"{bug_id} FILED -> FIXED ({FILED_KEY})" in text
     assert "1 bug FIXED" not in ok(ctx, cmd_run.inbox)  # already FIXED: nothing changes the second time
+
+
+def test_inbox_without_jira_still_lists_the_local_work_under_a_warning(
+    ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, bug_id, new_bug, staged = _inbox_work(ctx, acli)
+    monkeypatch.setenv("PATH", str(ctx.workspace / "no-acli-here"))
+    out = ok(ctx, cmd_run.inbox)
+    assert out.startswith("[WARN] Jira sync skipped: the acli binary was not found on PATH\n")
+    assert "0 assigned tickets, 1 open run, 2 staged drafts, 1 open question" in out and "FIXED" not in out
+    text = (ctx.views_dir / "INBOX.md").read_text()
+    assert "Jira was not read: the acli binary was not found on PATH" in text
+    assert f"{run_id} CREATED: argus plan hydrate {run_id}" in text and f"{AC9} is not settled" in text
+    assert f"{staged} comment on {KEY}" in text and f"{new_bug} create_bug on DEMO" in text
+    bug = bugs.get(ctx.db(), bug_id)
+    assert bug and bug.status is BugStatus.FILED
+
+
+def test_inbox_skips_fixed_marking_when_the_filed_keys_cannot_be_read(
+    ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, bug_id, _, _ = _inbox_work(ctx, acli)
+    search = jira.search
+
+    def no_key_search(jql: str, **kw: Any) -> JsonValue:
+        if jql.startswith("key in"):
+            raise jira.JiraError("acli timed out after 60s")
+        return search(jql, **kw)
+
+    monkeypatch.setattr(jira, "search", no_key_search)
+    out = ok(ctx, cmd_run.inbox)
+    assert out.startswith("[WARN] Jira sync skipped: FILED bugs not checked for FIXED: acli timed out after 60s\n")
+    assert "2 assigned tickets" in out and "FIXED" not in out.splitlines()[-1]  # the fake acli lists every issue
+    bug = bugs.get(ctx.db(), bug_id)
+    assert bug and bug.status is BugStatus.FILED
 
 
 # ---------------------------------------------------------------- views on their own

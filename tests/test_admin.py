@@ -169,7 +169,7 @@ def test_grafana_sources_are_stored_from_the_datasource_list(ctx: Ctx) -> None:
     ]
     r = call(ctx, "--grafana", "-", stdin=json.dumps(listing).encode())
     assert r.exit == 0, r.err
-    found = {s.kind: s for s in grafana.sources(ctx.db())}
+    found = {k: s for k in ("loki", "tempo", "prometheus") if (s := grafana.source(ctx.db(), k))}
     assert set(found) == {"loki", "tempo"}
     assert found["loki"].datasource_uid == "loki-1" and found["loki"].service_label == "service_name"
     wrapped = call(ctx, "--grafana", "-", stdin=json.dumps({"datasources": listing[:1]}).encode())

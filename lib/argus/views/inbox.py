@@ -39,13 +39,23 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'s' * (n != 1)}"
 
 
-def inbox(conn: sqlite3.Connection, assigned: Sequence[Ticket] | str, fixed: Sequence[Bug]) -> tuple[str, str]:
-    """(INBOX.md, its one-line summary). `assigned` is the search's tickets, or why Jira could not be read."""
+def warning(assigned: Sequence[Ticket] | str, fixed: Sequence[Bug] | str) -> str:
+    """The banner line over `inbox`'s output when a Jira read failed, else ''."""
+    why = assigned if isinstance(assigned, str) else fixed if isinstance(fixed, str) else ""
+    return f"[WARN] Jira sync skipped: {why}\n" if why else ""
+
+
+def inbox(conn: sqlite3.Connection, assigned: Sequence[Ticket] | str, fixed: Sequence[Bug] | str) -> tuple[str, str]:
+    """(INBOX.md, its one-line summary). `assigned` is the search's tickets, `fixed` the bugs that became FIXED;
+    either is instead why Jira could not be read for it. The local work is listed either way."""
     open_runs, waiting = runs.open_runs(conn), drafts.staged(conn)
     asked = {
         d.decision_id: (d, r.run_id) for r in open_runs for d in decisions.open_blocking(conn, r.ticket_key, r.run_id)
     }
-    lines = ["# Inbox", "", "## Assigned in Jira", ""]
+    lines = ["# Inbox", ""]
+    if banner := warning(assigned, fixed):
+        lines += [banner.strip(), ""]
+    lines += ["## Assigned in Jira", ""]
     if isinstance(assigned, str):
         lines.append(f"Jira was not read: {assigned}")
     else:
@@ -60,8 +70,13 @@ def inbox(conn: sqlite3.Connection, assigned: Sequence[Ticket] | str, fixed: Seq
     rows = [f"- {d.question} -> argus run plan {r} --answer {i} <answer>" for i, (d, r) in asked.items()]
     lines += [fence("\n".join(rows))] if rows else ["None."]
     lines += ["", "## Bug status changes", ""]
-    lines += [f"- {b.bug_id} FILED -> FIXED ({b.jira_key}): {b.title}" for b in fixed] or ["None."]
+    if isinstance(fixed, str):
+        lines.append(f"Not checked: {fixed}")
+    else:
+        lines += [f"- {b.bug_id} FILED -> FIXED ({b.jira_key}): {b.title}" for b in fixed] or ["None."]
     n = len(assigned) if not isinstance(assigned, str) else 0
     parts = [_plural(n, "assigned ticket"), _plural(len(open_runs), "open run"), _plural(len(waiting), "staged draft")]
-    parts += [_plural(len(asked), "open question")] + [_plural(len(fixed), "bug") + " FIXED"] * bool(fixed)
+    parts.append(_plural(len(asked), "open question"))
+    if fixed and not isinstance(fixed, str):
+        parts.append(f"{_plural(len(fixed), 'bug')} FIXED")
     return mask(clean("\n".join(lines))) + "\n", ", ".join(parts)

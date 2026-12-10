@@ -14,7 +14,7 @@ from argus.store.pages import ensure_page
 
 
 def test_grafana_sources_round_trip_and_replace_by_kind(conn: sqlite3.Connection) -> None:
-    assert grafana.sources(conn) == [] and grafana.source(conn, "loki") is None
+    assert grafana.source(conn, "loki") is None and grafana.source(conn, "tempo") is None
     loki = grafana.GrafanaSource(
         kind="loki", datasource_uid="loki-1", label_keys=("service_name", "level"), service_label="service_name"
     )
@@ -27,7 +27,7 @@ def test_grafana_sources_round_trip_and_replace_by_kind(conn: sqlite3.Connection
         service_label="service_name",
         cached_ms=10,
     )
-    assert [s.kind for s in grafana.sources(conn)] == ["loki", "tempo"]
+    assert [s and s.kind for s in (grafana.source(conn, "loki"), grafana.source(conn, "tempo"))] == ["loki", "tempo"]
     grafana.put_sources(
         conn, [grafana.GrafanaSource(kind="loki", datasource_uid="loki-2", service_label="app")], ts_ms=20
     )

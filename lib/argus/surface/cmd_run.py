@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, host_allowed
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
-from argus.core.models import BugObservation, JsonValue, RunRecord
+from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
@@ -212,12 +212,24 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
 
 
 def inbox(ctx: Ctx, args: Args) -> str:
-    """INBOX.md; a FILED bug whose Jira ticket is in the Done status category becomes FIXED (v1's rule)."""
+    """INBOX.md; a FILED bug whose Jira ticket is in the Done status category becomes FIXED (v1's rule). When
+    Jira cannot be read, the local work is listed all the same, under a warning, and no bug is marked FIXED."""
     args.finish(0, 0)
     with _engine(ctx) as conn:
-        assigned, keyed = inbox_view.tickets(jira.search(ctx.config.jira.inbox_jql)), triage.filed(conn)
-        done = inbox_view.tickets(jira.search(f"key in ({', '.join(keyed)})")) if keyed else []
-        with db.write(conn):
-            fixed = triage.fixed_in_jira(conn, [t.key for t in done if t.done])
+        assigned: list[inbox_view.Ticket] | str
+        try:
+            assigned = inbox_view.tickets(jira.search(ctx.config.jira.inbox_jql))
+        except jira.JiraError as e:
+            assigned = str(e)
+        fixed: list[Bug] | str = "Jira was not read" if isinstance(assigned, str) else []
+        if isinstance(fixed, list) and (keyed := triage.filed(conn)):
+            try:
+                done = inbox_view.tickets(jira.search(f"key in ({', '.join(keyed)})"))
+            except jira.JiraError as e:
+                fixed = f"FILED bugs not checked for FIXED: {e}"
+            else:
+                with db.write(conn):
+                    fixed = triage.fixed_in_jira(conn, [t.key for t in done if t.done])
         text, summary = inbox_view.inbox(conn, assigned, fixed)
-        return f"inbox: {write_file(ctx.views_dir / 'INBOX.md', text)}\n{summary}\n"
+        path = write_file(ctx.views_dir / "INBOX.md", text)
+        return f"{inbox_view.warning(assigned, fixed)}inbox: {path}\n{summary}\n"
