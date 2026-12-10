@@ -28,7 +28,7 @@ mapped = tw.mapped  # the twin's sources in one repo each, with a commit, synced
 
 @pytest.fixture(scope="module")
 def twin(tmp_path_factory: pytest.TempPathFactory) -> sqlite3.Connection:
-    conn = db.connect(tmp_path_factory.mktemp("map") / "store.db")
+    conn = db.connect(tmp_path_factory.mktemp("map") / "argus.db")
     sync.sync(conn, REPOS, TWIN, NAMES)
     return conn
 
@@ -718,8 +718,8 @@ def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
 
 @pytest.fixture
 def placed(mapped: tw.Mapped, tmp_path: Path) -> sqlite3.Connection:
-    shutil.copy(mapped.store, tmp_path / "store.db")
-    return db.connect(tmp_path / "store.db")
+    shutil.copy(mapped.store, tmp_path / "argus.db")
+    return db.connect(tmp_path / "argus.db")
 
 
 def _place(

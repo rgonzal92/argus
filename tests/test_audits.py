@@ -38,7 +38,7 @@ def _png(boxes: int = 0, size: tuple[int, int] = (1440, 900)) -> bytes:
 
 
 def test_perceptual_diff_stores_a_baseline_then_measures_drift(tmp_path: Path) -> None:
-    conn = db.connect(tmp_path / "store.db")
+    conn = db.connect(tmp_path / "argus.db")
     cas = CAS(tmp_path / "cas")
     with db.write(conn):
         page_id = ensure_page(conn, "/dashboard")
@@ -61,7 +61,7 @@ def test_perceptual_diff_stores_a_baseline_then_measures_drift(tmp_path: Path) -
 
 
 def test_a_baseline_another_process_stores_first_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    conn, other = db.connect(tmp_path / "store.db"), db.connect(tmp_path / "store.db")
+    conn, other = db.connect(tmp_path / "argus.db"), db.connect(tmp_path / "argus.db")
     cas = CAS(tmp_path / "cas")
     with db.write(conn):
         page_id = ensure_page(conn, "/dashboard")

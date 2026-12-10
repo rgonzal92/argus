@@ -263,7 +263,7 @@ def test_other_paths_are_not_auth_calls(path: str) -> None:
 
 @pytest.mark.asyncio
 async def test_sink_writes_never_wait_on_a_held_write_lock(tmp_path: Path) -> None:
-    conn, other = db.connect(tmp_path / "store.db"), db.connect(tmp_path / "store.db")
+    conn, other = db.connect(tmp_path / "argus.db"), db.connect(tmp_path / "argus.db")
     with db.write(conn):
         page_id = ensure_page(conn, "/catalog")
     sink = StoreSink(conn, run_id="run_x")
@@ -285,7 +285,7 @@ async def test_sink_writes_never_wait_on_a_held_write_lock(tmp_path: Path) -> No
 def test_the_sink_looks_a_page_up_once_per_route_misses_included(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    conn = db.connect(tmp_path / "store.db")
+    conn = db.connect(tmp_path / "argus.db")
     with db.write(conn):
         ensure_page(conn, "/items/:itemId")
     lookups: list[str] = []

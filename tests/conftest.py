@@ -11,6 +11,6 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.fixture
 def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
-    c = db.connect(tmp_path / "store.db")
+    c = db.connect(tmp_path / "argus.db")
     yield c
     c.close()

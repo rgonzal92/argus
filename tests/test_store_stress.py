@@ -21,7 +21,7 @@ def _writer(path: str, n: int, worker: int) -> None:
 
 
 def test_concurrent_writers_lose_nothing(tmp_path: Path) -> None:
-    path = tmp_path / "store.db"
+    path = tmp_path / "argus.db"
     conn = db.connect(path)
     with db.write(conn):
         conn.execute("INSERT INTO meta VALUES ('counter', '0')")

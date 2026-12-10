@@ -33,7 +33,7 @@ CONFIG = parse_config((TWIN / "config.toml").read_text())
 
 @pytest.fixture(scope="module")
 def source(tmp_path_factory: pytest.TempPathFactory) -> sqlite3.Connection:
-    conn = db.connect(tmp_path_factory.mktemp("pin") / "store.db")
+    conn = db.connect(tmp_path_factory.mktemp("pin") / "argus.db")
     sync.sync(conn, CONFIG.source_repos, TWIN, CONFIG.codemap.names)
     return conn
 

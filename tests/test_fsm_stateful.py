@@ -128,7 +128,7 @@ class RunMachine(RuleBasedStateMachine):
         super().__init__()
         setattr(db, "time", Clock())  # noqa: B010  (a module attribute; restored in teardown)
         self.tmp = tempfile.TemporaryDirectory()
-        self.conn = db.connect(Path(self.tmp.name) / "store.db")
+        self.conn = db.connect(Path(self.tmp.name) / "argus.db")
         self.cas = CAS(Path(self.tmp.name) / "cas")
         with db.write(self.conn):
             self.ids = {r: ensure_page(self.conn, r) for r in ROUTES}

@@ -62,8 +62,8 @@ Look = Callable[[str], Awaitable[bool]]  # an explorer's look at a route: True w
 
 @pytest.fixture
 def store(mapped: tw.Mapped, tmp_path: Path) -> Iterator[tuple[sqlite3.Connection, CAS]]:
-    shutil.copy(mapped.store, tmp_path / "store.db")
-    conn = db.connect(tmp_path / "store.db")
+    shutil.copy(mapped.store, tmp_path / "argus.db")
+    conn = db.connect(tmp_path / "argus.db")
     yield conn, CAS(tmp_path / "cas")
     conn.close()
 

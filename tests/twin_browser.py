@@ -210,7 +210,7 @@ def twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
 @pytest.fixture(scope="module")
 def twin_store(tmp_path_factory: pytest.TempPathFactory, twin_ws: WorkspaceConfig) -> Iterator[TwinStore]:
     root = tmp_path_factory.mktemp("twin-store")
-    conn = db.connect(root / "store.db")
+    conn = db.connect(root / "argus.db")
     sync.sync(conn, twin_ws.source_repos, TWIN_DIR, twin_ws.codemap.names)
     yield TwinStore(conn, CAS(root / "cas"), RUN_ID)
     conn.close()
