@@ -213,7 +213,8 @@ async def test_seed_teardown_and_run_abort_remove_seeded_fixtures(ctx: Ctx) -> N
     await _ok(browser.seed_setup, ctx, run_id, "item")
     r = await _call(browser.run_abort, ctx, run_id)
     assert r.exit == EXIT_FAILED and fixtures.live(conn, run_id), "an abort without a reason tears nothing down"
-    await _ok(browser.run_abort, ctx, run_id, "--reason", "the test is over")
+    out = await _ok(browser.run_abort, ctx, run_id, "the test is over")  # as the skills write it
+    assert out.startswith(f"run {run_id}: ABORTED") and f"run {run_id} ABORTED" in out
     run = runs.get(conn, run_id)
     assert run is not None and run.status is RunStatus.ABORTED and not fixtures.live(conn, run_id)
     rows = conn.execute("SELECT status FROM fixtures_ledger WHERE run_id = ?", (run_id,)).fetchall()

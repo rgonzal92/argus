@@ -37,6 +37,8 @@ from argus.store.db import now_ms
 from argus.store.pages import mutation_names
 from argus.surface.context import Args, AsyncHandler, Ctx, Refused, Unavailable
 from argus.surface.envcheck import env_report
+from argus.views import run as view
+from argus.views import setup
 
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
 STEP_OPS = frozenset(op.value for op in MacroOp)
@@ -325,10 +327,6 @@ async def probe(ctx: Ctx, args: Args) -> str:
     return await hub_for(ctx).run(lease_id, "probe", rest, lambda s: s.probe(*rest))
 
 
-def _next(ctx: Ctx, run_id: str, head: str) -> str:
-    return f"{head}\nnext: {fsm.next_step(ctx.db(), run_id)}\n"
-
-
 async def run_prepass(ctx: Ctx, args: Args) -> str:
     """`run prepass <run> [--max-s 100]`: env check, ticket drift, then page checks until done or out of time;
     rerun to resume with the pages still without a result."""
@@ -346,9 +344,8 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
             check, n = hub_for(ctx).page_check, cfg.browser.max_explorers
             run = await prepass.run(conn, run_id, env, check, facts=MapFacts(conn), concurrency=n)
     except TimeoutError:
-        left = len(prepass.pending(conn, run_id))
-        return f"run {run_id}: pre-pass paused after {max_s} s, {left} pages left\nnext: argus run prepass {run_id}\n"
-    return _next(ctx, run_id, f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
+        return view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
+    return view.status(conn, run_id, head=f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
 
 
 async def _teardown(ctx: Ctx, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
@@ -378,13 +375,13 @@ async def seed_teardown(ctx: Ctx, args: Args) -> str:
 
 
 async def run_abort(ctx: Ctx, args: Args) -> str:
-    """`run close --abort <run> --reason R`: tear the Run's fixtures down, then T14."""
-    reason, (run_id,) = args.opt("--reason", "") or "", args.finish(1, 1)
+    """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14."""
+    (run_id, *why), conn = args.finish(1), ctx.db()
     try:
-        run = await fsm.abort_with_teardown(ctx.db(), run_id, reason, fsm.HUMAN, lambda: _teardown(ctx, run_id))
+        run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, lambda: _teardown(ctx, run_id))
     except fsm.FsmError as e:
-        raise Refused(str(e), next_step=f"argus run close --abort {run_id} --reason <why>") from None
-    return _next(ctx, run_id, f"run {run_id}: {run.status}")
+        raise Refused(str(e), next_step=f'argus run close --abort {run_id} "<why>"') from None
+    return view.status(conn, run_id, head=f"run {run_id}: {run.status}")
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
@@ -399,7 +396,7 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     with db.write(conn):
         status = triage.record_reverify(conn, run_id, bug_id, again)
         fsm.advance(conn, run_id)
-    return _next(ctx, run_id, f"bug {bug_id}: {status} (reproduced: {'to check' if again is None else again})")
+    return view.reverified(conn, run_id, bug_id, status, again)
 
 
 def human_signs_in(policy: GuardPolicy) -> WaitForHuman:
@@ -432,9 +429,8 @@ async def auth_login(ctx: Ctx, args: Args) -> str:
 
 async def auth_status(ctx: Ctx, args: Args) -> str:
     """`auth status [persona...]`: one cheap authenticated GET per origin and signed-in persona."""
-    hub, saved, lines = hub_for(ctx), ctx.vault.names(), list[str]()
+    hub, saved, found = hub_for(ctx), ctx.vault.names(), dict[str, list[tuple[str, bool, int]]]()
     for p in args.finish() or [p.name for p in ctx.config.auth.personas]:
         checks = await check_auth(await hub.pool(), hub.state(p), ctx.config.auth) if p in saved else []
-        lines += [f"{p} {c.origin}: {'signed in' if c.signed_in else 'signed out'} (HTTP {c.status})" for c in checks]
-        lines += [] if checks else [f"{p}: not signed in\nnext: argus auth login {p}"]
-    return "\n".join(lines) + "\n"
+        found[p] = [(c.origin, c.signed_in, c.status) for c in checks]
+    return setup.auth_status(found)

@@ -69,6 +69,15 @@ def env(report: EnvReport) -> str:
     return f"env: build {report.build or 'unknown'}, {state}\n" + f"{detail}\n" * bool(detail)
 
 
+def reverified(conn: sqlite3.Connection, run_id: str, bug_id: str, state: str, again: bool | None) -> str:
+    """`bug reverify`: the bug's status after the replay, whether it failed the same way, and the Run's status."""
+    return status(conn, run_id, head=f"bug {bug_id}: {state} (reproduced: {'to check' if again is None else again})")
+
+
+def paused(run_id: str, max_s: int, left: int) -> str:
+    return ended(f"run {run_id}: pre-pass paused after {max_s} s, {left} pages left", f"argus run prepass {run_id}")
+
+
 def drift(run: RunRecord) -> str:
     return f"drift: {run.ticket_key} changed since the Run was planned; it waits at its next Gate"
 

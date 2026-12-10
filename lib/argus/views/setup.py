@@ -147,3 +147,12 @@ def bench_table(measured: Mapping[str, float | None]) -> str:
 
 def clean_diag_text(counts: Mapping[str, int]) -> str:
     return json.dumps(dict(counts), indent=2, sort_keys=True) + "\n"
+
+
+def auth_status(found: Mapping[str, Sequence[tuple[str, bool, int]]]) -> str:
+    """`auth status`: per persona, each origin's check (origin, signed in, HTTP status); none when not signed in."""
+    lines = []
+    for p, checks in found.items():
+        lines += [f"{p} {origin}: {'signed in' if ok else 'signed out'} (HTTP {code})" for origin, ok, code in checks]
+        lines += [] if checks else [f"{p}: not signed in\nnext: argus auth login {p}"]
+    return "\n".join(lines) + "\n"
