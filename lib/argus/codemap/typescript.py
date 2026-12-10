@@ -18,7 +18,7 @@ OVERLAYS = {"Dialog", "Drawer", "Menu", "Popover", "Modal", "Window", "Popup"}
 OPEN_PROPS = {"open", "show", "visible", "isOpen"}
 STORE_INIT = {"makeAutoObservable", "makeObservable"}
 STORAGE = ("localStorage", "sessionStorage")
-RESOLVE_EXTS = (".tsx", ".ts", ".jsx", ".js", "/index.tsx", "/index.ts", ".json")
+RESOLVE_EXTS = (".tsx", ".ts", ".jsx", ".js", "/index.tsx", "/index.ts", "/index.jsx", "/index.js", ".json")
 JSX = ("jsx_element", "jsx_self_closing_element")
 
 
@@ -56,7 +56,9 @@ def _args(call: SgNode) -> list[SgNode]:
 def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> tuple[str | None, str | None]:
     """(repo-relative file, None) when found, (None, reason) when it should exist and does not,
     (None, None) for an external package. Indexed `files` are checked first; the disk only for files
-    the map does not index (JSON, styles, assets, a git-ignored generated client)."""
+    the map does not index (JSON, styles, assets, a git-ignored generated client). A bundler query
+    (`./icon.svg?raw`) names the file before it."""
+    spec = spec.split("?", 1)[0]
     candidates: list[str] = []
     if spec.startswith("."):
         candidates.append(os.path.normpath(os.path.join(os.path.dirname(rel_path), spec)))

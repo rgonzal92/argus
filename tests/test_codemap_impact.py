@@ -269,6 +269,21 @@ def test_a_full_sync_or_a_change_of_rules_reads_every_file_again(
     conn.close()
 
 
+def test_specs_with_a_query_doubled_slashes_or_a_javascript_folder_index_resolve(tmp_path: Path) -> None:
+    (tmp_path / "src/icons").mkdir(parents=True)
+    (tmp_path / "src/icons/Icon=Name.svg").write_text("<svg />")  # an asset: on disk, not indexed
+    files = {"src/a/b/c/x.ts", "src/Dir/File.tsx", "src/old/index.js", "src/older/index.jsx"}
+    ctx = typescript.TsContext(repo_id="r", root=str(tmp_path), aliases=(("@a/*", ("src/*",)),))
+    for spec, want in [
+        ("../../../icons/Icon=Name.svg?raw", "src/icons/Icon=Name.svg"),  # Vite's ?raw, ?url and the like
+        ("../../..//Dir/File", "src/Dir/File.tsx"),
+        ("@a//Dir/File", "src/Dir/File.tsx"),
+        ("../../../old", "src/old/index.js"),
+        ("@a/older", "src/older/index.jsx"),
+    ]:
+        assert typescript.resolve_spec(spec, "src/a/b/c/x.ts", ctx, files) == (want, None), spec
+
+
 def test_tsconfig_with_comments_and_trailing_commas(tmp_path: Path) -> None:
     jsonc = '{ // c\n "compilerOptions": { "baseUrl": "src", /* x */ "paths": {"@a/*": ["lib/*"],}, }, }'
     (tmp_path / "tsconfig.json").write_text(jsonc)
