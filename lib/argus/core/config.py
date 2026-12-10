@@ -14,6 +14,9 @@ from argus.core.models import JsonValue, encode_json
 HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 ANON = "anon"  # the built-in persona with empty sign-in state
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]+")
+_SERVER = re.compile(r"[A-Za-z0-9_-]+")
+_LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class _Cfg(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
@@ -181,6 +184,90 @@ class CodemapConfig(_Cfg, frozen=True):
     names: CodemapNames = CodemapNames()
 
 
+def _check_path(field: str, path: str) -> None:
+    if not path.startswith("/") or ambiguous_url(path):
+        raise ValueError(f"{field}: {path!r} must be an unambiguous path starting with '/'")
+
+
+class EnvConfig(_Cfg, frozen=True):
+    """`env check`: GET these paths on app.base_url."""
+
+    version_path: str = "/version"
+    build_key: str = "build"  # dotted path to the Build id in the version response's JSON
+    health_path: str = "/health"
+
+    def __post_init__(self) -> None:
+        _check_path("env.version_path", self.version_path)
+        _check_path("env.health_path", self.health_path)
+        if "" in self.build_key.split("."):
+            raise ValueError(f"env.build_key: {self.build_key!r} is not a dotted path such as 'build'")
+
+
+class JiraConfig(_Cfg, frozen=True):
+    project_key: str = ""  # where `bug update --stage` files new bugs; empty until configured
+    inbox_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
+
+    def __post_init__(self) -> None:
+        if self.project_key and not _PROJECT_KEY.fullmatch(self.project_key):
+            raise ValueError(f"jira.project_key: {self.project_key!r} is not a project key such as 'ABC'")
+        if not self.inbox_jql.strip():
+            raise ValueError("jira.inbox_jql: must not be empty")
+
+
+class GrafanaTools(_Cfg, frozen=True):
+    """Tool names and argument keys of the installed Grafana MCP server (spec section 10.3)."""
+
+    list_datasources: str = "list_datasources"
+    query_loki: str = "query_loki_logs"
+    datasource: str = "datasourceUid"
+    logql: str = "logql"
+    start: str = "startRfc3339"
+    end: str = "endRfc3339"
+    limit: str = "limit"
+    direction: str = "direction"
+
+    def __post_init__(self) -> None:
+        for name in self.__struct_fields__:
+            if not getattr(self, name):
+                raise ValueError(f"grafana.tools.{name}: must not be empty")
+
+
+class GrafanaConfig(_Cfg, frozen=True):
+    server: str = "grafana"  # the MCP server name: its tools are called mcp__<server>__<tool>
+    service_label: str = "service_name"  # the Loki label carrying the service name
+    tools: GrafanaTools = GrafanaTools()
+
+    def __post_init__(self) -> None:
+        if not _SERVER.fullmatch(self.server):
+            raise ValueError(f"grafana.server: {self.server!r} is not an MCP server name")
+        if not _LABEL.fullmatch(self.service_label):
+            raise ValueError(f"grafana.service_label: {self.service_label!r} is not a Loki label name")
+
+    def mcp_name(self, tool: str) -> str:
+        return f"mcp__{self.server}__{tool}"
+
+
+class HttpDeny(_Cfg, frozen=True):
+    method: str  # upper case, or '*' for any
+    path: str  # '*' matches any run of characters
+
+
+class DenyConfig(_Cfg, frozen=True):
+    """The app's deny list (spec section 11.3). `admin setup` copies it into guard_policy.json."""
+
+    routes: tuple[str, ...] = ()  # route patterns with '*'
+    graphql_operations: tuple[str, ...] = ()  # exact operation names
+    http: tuple[HttpDeny, ...] = ()
+
+    def __post_init__(self) -> None:
+        for r in self.routes:
+            if not r.startswith("/"):
+                raise ValueError(f"deny.routes: {r!r} must start with '/'")
+        for h in self.http:
+            if h.method != "*" and h.method not in HTTP_METHODS:
+                raise ValueError(f"deny.http: method {h.method!r} is not '*' or an upper-case HTTP method")
+
+
 class WorkspaceConfig(_Cfg, frozen=True):
     app: AppConfig
     source_repos: tuple[RepoConfig, ...] = ()
@@ -188,6 +275,10 @@ class WorkspaceConfig(_Cfg, frozen=True):
     codemap: CodemapConfig = CodemapConfig()
     auth: AuthConfig = AuthConfig()
     seed: SeedConfig = SeedConfig()
+    env: EnvConfig = EnvConfig()
+    jira: JiraConfig = JiraConfig()
+    grafana: GrafanaConfig = GrafanaConfig()
+    deny: DenyConfig = DenyConfig()
     budget: BudgetMode = BudgetMode.STANDARD
     retention_days: int = 14
 
@@ -221,21 +312,8 @@ def parse_config(text: str) -> WorkspaceConfig:
 # ---------------------------------------------------------------- guard_policy.json (network sections)
 
 
-class HttpDeny(_Cfg, frozen=True):
-    method: str  # upper case, or '*' for any
-    path: str  # '*' matches any run of characters
-
-
-class DenyPolicy(_Cfg, frozen=True):
+class DenyPolicy(DenyConfig, frozen=True):
     reviewed_ms: int = 0  # 0 until `admin setup --deny-reviewed`; probes that can write wait for it (D10)
-    routes: tuple[str, ...] = ()  # route patterns with '*'
-    graphql_operations: tuple[str, ...] = ()  # exact operation names
-    http: tuple[HttpDeny, ...] = ()
-
-    def __post_init__(self) -> None:
-        for h in self.http:
-            if h.method != "*" and h.method not in HTTP_METHODS:
-                raise ValueError(f"deny.http: method {h.method!r} is not '*' or an upper-case HTTP method")
 
 
 class GuardPolicy(msgspec.Struct, frozen=True, kw_only=True):

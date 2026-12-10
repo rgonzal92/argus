@@ -476,3 +476,102 @@ def test_phase3_models_round_trip() -> None:
     assert msgspec.json.decode(msgspec.json.encode(hit), type=MonitorHit) == hit
     res = ProbeResult(probe="double_submit", ran=False, reason="deny list not reviewed")
     assert res.findings == () and res.created_ids == ()
+
+
+# ---------------------------------------------------------------- Phase 5 config: env, jira, grafana, deny
+
+PHASE5 = (
+    CONFIG
+    + """
+[env]
+version_path = "/api/version"
+build_key = "meta.build"
+health_path = "/healthz"
+[jira]
+project_key = "DEMO"
+inbox_jql = "assignee = currentUser()"
+[grafana]
+server = "grafana-staging"
+service_label = "app"
+[grafana.tools]
+query_loki = "loki_query"
+limit = "max_lines"
+[deny]
+routes = ["/settings/danger/*"]
+graphql_operations = ["PurgeAllRecords"]
+http = [{ method = "POST", path = "/api/commands/*" }]
+"""
+)
+
+
+def test_config_reads_env_jira_grafana_and_deny() -> None:
+    cfg = parse_config(PHASE5)
+    assert (cfg.env.version_path, cfg.env.build_key, cfg.env.health_path) == ("/api/version", "meta.build", "/healthz")
+    assert (cfg.jira.project_key, cfg.jira.inbox_jql) == ("DEMO", "assignee = currentUser()")
+    assert (cfg.grafana.server, cfg.grafana.service_label) == ("grafana-staging", "app")
+    tools = cfg.grafana.tools
+    assert (tools.list_datasources, tools.query_loki, tools.limit, tools.datasource) == (
+        "list_datasources",
+        "loki_query",
+        "max_lines",
+        "datasourceUid",
+    )
+    assert cfg.grafana.mcp_name(tools.query_loki) == "mcp__grafana-staging__loki_query"
+    assert cfg.deny.routes == ("/settings/danger/*",) and cfg.deny.graphql_operations == ("PurgeAllRecords",)
+    assert [(h.method, h.path) for h in cfg.deny.http] == [("POST", "/api/commands/*")]
+
+
+def test_phase5_sections_default() -> None:
+    cfg = parse_config(CONFIG)
+    assert (cfg.env.version_path, cfg.env.build_key, cfg.env.health_path) == ("/version", "build", "/health")
+    assert cfg.jira.project_key == "" and "currentUser()" in cfg.jira.inbox_jql
+    assert (cfg.grafana.server, cfg.grafana.service_label) == ("grafana", "service_name")
+    t = cfg.grafana.tools
+    assert (t.list_datasources, t.query_loki) == ("list_datasources", "query_loki_logs")
+    assert (t.datasource, t.logql, t.start, t.end, t.limit, t.direction) == (
+        "datasourceUid",
+        "logql",
+        "startRfc3339",
+        "endRfc3339",
+        "limit",
+        "direction",
+    )
+    assert cfg.deny.routes == () and cfg.deny.graphql_operations == () and cfg.deny.http == ()
+
+
+def test_the_config_deny_entries_are_the_policy_deny_entries_without_the_review_stamp() -> None:
+    """admin setup copies [deny] into guard_policy.json and keeps reviewed_ms only while the entries are equal."""
+    cfg_deny = parse_config(PHASE5).deny
+    policy_deny = parse_policy(POLICY).deny
+    assert (cfg_deny.routes, cfg_deny.graphql_operations, cfg_deny.http) == (
+        policy_deny.routes,
+        policy_deny.graphql_operations,
+        policy_deny.http,
+    )
+    assert not hasattr(cfg_deny, "reviewed_ms")
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('version_path = "/api/version"', 'version_path = "api/version"'),
+        ('health_path = "/healthz"', 'health_path = "/a/../healthz"'),
+        ('build_key = "meta.build"', 'build_key = "meta..build"'),
+        ('build_key = "meta.build"', 'build_key = ""'),
+        ('project_key = "DEMO"', 'project_key = "demo"'),
+        ('project_key = "DEMO"', 'project_key = "DEMO-1"'),
+        ('inbox_jql = "assignee = currentUser()"', 'inbox_jql = ""'),
+        ('server = "grafana-staging"', 'server = "graf ana"'),
+        ('server = "grafana-staging"', 'server = ""'),
+        ('service_label = "app"', 'service_label = "service-name"'),
+        ('query_loki = "loki_query"', 'query_loki = ""'),
+        ('limit = "max_lines"', 'limtt = "max_lines"'),  # a typo is an error, never a silently dropped key
+        ('method = "POST"', 'method = "post"'),
+        ('routes = ["/settings/danger/*"]', 'route = ["/settings/danger/*"]'),
+        ('routes = ["/settings/danger/*"]', 'routes = ["settings"]'),
+    ],
+)
+def test_phase5_config_rejects(old: str, new: str) -> None:
+    assert old in PHASE5
+    with pytest.raises(ValueError):
+        parse_config(PHASE5.replace(old, new, 1))
