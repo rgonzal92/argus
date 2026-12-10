@@ -496,12 +496,14 @@ class Net:
         self._faults.clear()
 
     async def idle(self, quiet_ms: int = 500, timeout_ms: int = 10_000) -> bool:
-        """True once no request has been in flight for `quiet_ms`; False at the timeout."""
-        deadline = time.monotonic() + timeout_ms / 1000
+        """True once no request has been in flight for `quiet_ms`, counted from the call at the earliest (a request
+        an action is about to start may not have reached the route yet); False at the timeout."""
+        start = time.monotonic()
+        deadline = start + timeout_ms / 1000
         while True:
             self._inflight = {r for r in self._inflight if not _page_closed(r)}
             now = time.monotonic()
-            if not self._inflight and now - self._last_activity >= quiet_ms / 1000:
+            if not self._inflight and now - max(self._last_activity, start) >= quiet_ms / 1000:
                 return True
             if now >= deadline:
                 return False

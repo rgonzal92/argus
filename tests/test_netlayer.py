@@ -682,3 +682,15 @@ async def test_a_page_a_write_returned_may_still_call_a_loopback_origin(
         await _settle(net)
     assert [h.method for h in staging.hits if h.path.startswith("/html?fetch=") and "after-4" in h.path] == ["POST"]
     assert [h.method for h in other.hits if h.path == "/after-4"] == ["GET"]
+
+
+@BROWSER
+async def test_idle_waits_its_quiet_time_even_when_the_page_was_already_quiet(admin: Lease, twin: Twin) -> None:
+    """An action's request may not have reached the route yet when idle is called; idle must not return at once."""
+    page = await admin.page()
+    await page.goto(app_url(twin, "/"))
+    await _settle(admin.network)
+    await asyncio.sleep(0.3)
+    started = time.monotonic()
+    assert await admin.network.idle(quiet_ms=200, timeout_ms=5_000)
+    assert time.monotonic() - started >= 0.2
