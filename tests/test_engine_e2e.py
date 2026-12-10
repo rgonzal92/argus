@@ -187,7 +187,7 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
         return briefs
 
     briefs = asyncio.run(drive())
-    assert sorted(seen) == ["/catalog", "/dashboard"]
+    assert sorted(seen) == ["/catalog", "/catalog/items/:itemId", "/dashboard"]  # the code search adds one
     _assert_closed_failed_and_reported(conn, run_id, briefs)
 
 

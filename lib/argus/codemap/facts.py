@@ -29,6 +29,13 @@ class FileFacts(msgspec.Struct):
     unresolved: list[tuple[str, str]] = []  # (what the source wrote, reason), for imports no file can satisfy
     imports: list[str] = []  # every import spec, resolved later against the files indexed then
     reexports: dict[str, list[str]] = {}  # exported name -> [spec, original name]; '*' -> [specs]
+    counts: dict[str, int] = {}  # 'rule.<name>.matches' | 'rule.<name>.missed' -> times (sync.rule_counts)
+
+    def tally(self, rule: str, matched: bool = True, n: int = 1) -> None:
+        """Count `n` matches, or misses, of a section 9.2 rule in this file."""
+        key = f"rule.{rule}.{'matches' if matched else 'missed'}"
+        if n:
+            self.counts[key] = self.counts.get(key, 0) + n
 
     def node(self, kind: str, name: str, line: int, **attrs: Any) -> NodeFact:
         """The node of this kind and name, created on first use, so repeated hits merge."""

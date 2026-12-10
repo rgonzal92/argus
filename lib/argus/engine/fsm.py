@@ -24,7 +24,7 @@ TRANSITION_EVENT = "run.transition"
 AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
 WAIVED_EVENT, RELEASED_EVENT = "obligation.waived", "lease.released"
 AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
-CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED})  # a FILED bug was CONFIRMED first
+CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED})  # FILED: CONFIRMED first
 NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
 TERMINAL = frozenset({S.REPORTED, S.ABORTED})
 BEFORE_CLOSED = tuple(s for s in S if s not in (S.CLOSED, *TERMINAL))  # in declaration order
@@ -54,7 +54,9 @@ TRANSITIONS: dict[tuple[S | None, S], Transition] = {
     (S.PLANNED, S.AWAITING_PLAN_APPROVAL): T(id="T4", trigger="automatic"),
     (S.AWAITING_PLAN_APPROVAL, S.PREPASS_RUNNING): T(id="T5", trigger="automatic or --approve", guard="plan_gate"),
     (S.PREPASS_RUNNING, S.DISPATCHED): T(id="T6", trigger="run prepass completes", guard="prepass_complete"),
-    (S.PREPASS_RUNNING, S.AWAITING_PLAN_APPROVAL): T(id="T7", trigger="env check fails", guard="env_failure_recorded"),
+    (S.PREPASS_RUNNING, S.AWAITING_PLAN_APPROVAL): T(
+        id="T7", trigger="env check fails or the sign-in expires", guard="env_failure_recorded"
+    ),
     (S.DISPATCHED, S.EXPLORING): T(id="T8", trigger="first run claim-page that returns a lease", guard="page_queued"),
     (S.DISPATCHED, S.AWAITING_CLOSE_DECISION): T(id="T9", trigger="automatic", guard="nothing_queued"),
     (S.EXPLORING, S.AWAITING_CLOSE_DECISION): T(id="T10", trigger="last record-page", guard="exploration_done"),

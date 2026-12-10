@@ -181,7 +181,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         out = ws.out("run", "claim-page", run_id)
         lease, route = re.search(r"claimed lease (\S+): page (\S+)", out).groups()  # type: ignore[union-attr]
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
-        assert ids, out
+        assert ids or route == "/catalog/items/:itemId", out  # the code search's page: verified by the pre-pass
         assert next_step(out) in (f"argus run claim-page {run_id}", f"argus run record-page {lease}")
         ws.out("browser", "goto", route, "--lease", lease)
         snap = ws.out("browser", "snapshot", "--lease", lease)
@@ -193,8 +193,9 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
             out = ws.out("run", "record-page", "--lease", lease, "--done", *fail)
             bug_id = re.search(r"bug (\S+) SUSPECTED", out)[1]  # type: ignore[index]
         else:
-            ws.out("browser", "click", tw.ref(snap, r'textbox "Search"'), "--lease", lease)
-            out = ws.out("run", "record-page", "--lease", lease, "--done", "--verified", ids)
+            if route == "/catalog":
+                ws.out("browser", "click", tw.ref(snap, r'textbox "Search"'), "--lease", lease)
+            out = ws.out("run", "record-page", "--lease", lease, "--done", *(["--verified", ids] if ids else []))
         step = next_step(out)
 
     assert bug_id and step == f"argus bug reverify {bug_id}"

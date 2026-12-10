@@ -58,6 +58,9 @@ class Facts:
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[Hit]:
         return []
 
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[Hit]:
+        return []
+
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return {}
 
@@ -475,6 +478,16 @@ def test_stage_refuses_a_suspected_bug(conn: sqlite3.Connection) -> None:
     with db.write(conn), pytest.raises(ValueError, match="CONFIRMED"):
         triage.stage(conn, bug_id, project_key="DEMO")
     assert conn.execute("SELECT count(*) FROM jira_drafts").fetchone()[0] == 0
+
+
+def test_stage_drafts_a_regressed_bug(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id)
+    with db.write(conn):
+        bugs.set_status(conn, bug_id, BugStatus.REGRESSED, frm=(BugStatus.SUSPECTED,))
+        draft_id = triage.stage(conn, bug_id, project_key="DEMO")
+    d = drafts.get(conn, draft_id)
+    assert d and (d.action, d.bug_id) == (DraftAction.CREATE_BUG, bug_id)
 
 
 def test_stage_drafts_a_confirmed_bug_masked_and_capped_without_acli(

@@ -5,6 +5,23 @@ Only files whose BLAKE3 hash changed are parsed. With a recorded commit, the can
 paths now gone; without one, every file git lists is checked (the whole tree outside git). Imports are
 resolved afterwards against the files indexed then, so when an import target appears, moves or goes
 away, or tsconfig paths change, no importer needs a re-parse.
+
+Rule counts (spec 9.2, for `admin clean-diag`): each file's extraction counts, per rule, matches (each fact the
+rule records: a node, a ref, a constraint, an import spec) and misses (its syntactic trigger is there but a part it
+needs is not static, so it records nothing or a nameless fact). A target that does not resolve across files is not
+a miss: it is an unresolved edge. Misses, by rule: route-jsx and route-object, a non-literal `path` or an element
+naming nothing imported or declared; route-lazy, a non-literal `import()` inside `lazy(...)`; route-nesting, a
+child of a route whose `path` is not literal; component-def, an anonymous default export rendering JSX;
+component-use, a capitalized tag neither imported nor declared; import, a non-literal `import()`; store-mobx, a
+makeObservable call outside a class declaration; store-read and flag-read, a computed member (`store[key]`);
+gql-document, an anonymous operation or a `gql` call without a template; gql-hook, a hook whose document is not
+an identifier; rest-call, `fetch()` without a literal path from '/'; query-param and storage-key, a non-literal
+key; guard, a configured guard without a literal permission; cs-controller, a public action without an HTTP verb
+attribute; cs-rest-client, an HTTP call with a non-literal path; cs-mediator, a `Send(` not followed (no
+`new X(...)`, or outside a controller or resolver); cs-fluent, a rule outside the catalog or a RuleFor lambda that
+is not a plain member. overlay, ts-type, guard-branch, cs-resolver and gql-input never miss; the four inactive
+rules never run. Counts are kept per file in indexed_files.module and summed into meta `rule_counts:<repo>` at
+each sync that changes the map; rule_counts() adds the repos up.
 """
 
 import json
@@ -23,7 +40,8 @@ import msgspec
 
 from argus.codemap import csharp, graphql, typescript
 from argus.codemap.facts import FileFacts, file_key
-from argus.codemap.impact import recompute_risk
+from argus.codemap.impact import reapply_pairs, recompute_risk
+from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
 from argus.store.db import now_ms, write
@@ -128,6 +146,7 @@ def _graphql_facts(text: str) -> FileFacts:
         typescript.add_operation(facts, op)
     for inp in doc.inputs:
         v = facts.node("validator", inp.name, inp.line)
+        facts.tally("gql-input")
         for field, typ in inp.fields.items():
             if typ.endswith("!"):
                 v.constraints.append((field, "required", ""))
@@ -218,8 +237,8 @@ def sync(
         dropped = conn.execute("DELETE FROM repos WHERE repo_id NOT IN (SELECT value FROM json_each(?))", (ids,))
         changed |= dropped.rowcount > 0
         conn.execute(
-            "DELETE FROM meta WHERE (key GLOB 'dirty:*' OR key GLOB 'tsctx:*')"
-            " AND substr(key, 7) NOT IN (SELECT value FROM json_each(?))",
+            "DELETE FROM meta WHERE (key GLOB 'dirty:*' OR key GLOB 'tsctx:*' OR key GLOB 'rule_counts:*')"
+            " AND substr(key, instr(key, ':') + 1) NOT IN (SELECT value FROM json_each(?))",
             (ids,),
         )
     meta = dict(conn.execute("SELECT key, value FROM meta WHERE key GLOB 'dirty:*' OR key GLOB 'tsctx:*'").fetchall())
@@ -267,7 +286,9 @@ def sync(
             _insert(conn, (repo_id, rel, digest, lang, ts), facts)
         if changed:
             resolve_all(conn, contexts)
+            reapply_pairs(conn)  # the mapper's pairs outlive a re-resolve
             sync_pages(conn)
+            stale_meta += [(f"rule_counts:{r.id}", _encode(_repo_counts(conn, r.id)).decode()) for r in repos]
         for repo in repos:
             conn.execute(
                 "UPDATE repos SET head_sha = ?, last_synced_ms = ? WHERE repo_id = ?", (heads[repo.id], ts, repo.id)
@@ -298,9 +319,8 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
     """One indexed_files row (repo, path, hash, lang, time) with its import data, then its nodes."""
     repo_id, rel = file[:2]
     imports = list(dict.fromkeys(facts.imports))
-    module = {
-        k: v for k, v in (("imports", imports), ("reexports", facts.reexports), ("unresolved", facts.unresolved)) if v
-    }
+    parts = (("imports", imports), ("reexports", facts.reexports), ("unresolved", facts.unresolved))
+    module = {k: v for k, v in (*parts, ("rules", facts.counts)) if v}
     conn.execute(
         "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms, module) VALUES (?,?,?,?,?,?)",
         (*file, _encode(module).decode() if module else None),
@@ -421,6 +441,26 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
     conn.executemany("INSERT OR IGNORE INTO code_edges(src, dst, kind, variant) VALUES (?,?,?,?)", sorted(edges))
     conn.executemany("INSERT INTO unresolved_edges(src, kind, target_text, reason) VALUES (?,?,?,?)", unresolved)
     return len(edges), len(unresolved)
+
+
+def _repo_counts(conn: Any, repo_id: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    sql = "SELECT module FROM indexed_files WHERE repo_id = ? AND module IS NOT NULL"
+    for (module,) in conn.execute(sql, (repo_id,)):
+        for key, n in json.loads(module).get("rules", {}).items():
+            out[key] = out.get(key, 0) + n
+    return out
+
+
+def rule_counts(conn: Any) -> dict[str, int]:
+    """Matches and misses of every rule over all source repos, keyed 'rule.<name>.matches' and 'rule.<name>.missed'
+    (core.allowlists.CLEAN_DIAG_KEYS): integers only, never a path, name or source text."""
+    out = {f"rule.{r}.{c}": 0 for r in RULE_NAMES for c in ("matches", "missed")}
+    for (value,) in conn.execute("SELECT value FROM meta WHERE key GLOB 'rule_counts:*'"):
+        for key, n in json.loads(value).items():
+            if key in out and isinstance(n, int):
+                out[key] += n
+    return out
 
 
 def sync_pages(conn: Any) -> None:

@@ -658,7 +658,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 | T4 | `PLANNED` | `AWAITING_PLAN_APPROVAL` | automatic | None. |
 | T5 | `AWAITING_PLAN_APPROVAL` | `PREPASS_RUNNING` | automatic, or `run plan --approve` | Automatic when the plan Gate has nothing to decide (6.4). Otherwise a human approves. |
 | T6 | `PREPASS_RUNNING` | `DISPATCHED` | `run prepass` completes | Every run page holds a pre-pass result for the Run's Build. |
-| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails | Records a blocking ambiguity naming the failure. |
+| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails, or the persona's sign-in expires on a page | Records a blocking ambiguity naming the failure; for a sign-in, the persona and `argus auth login <persona>`. |
 | T8 | `DISPATCHED` | `EXPLORING` | first `run claim-page` that returns a lease | A page is `QUEUED`. |
 | T9 | `DISPATCHED` | `AWAITING_CLOSE_DECISION` | automatic | The dispatch policy left no page `QUEUED`. |
 | T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved. |
@@ -682,7 +682,7 @@ Zero LLM tokens. It runs in every budget.
    5. Compare each JSON response with the schema constraints of its operation.
    6. Run the probes the page is eligible for (8.6).
    7. Monitors watch throughout; any error records its trace id.
-3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached or the sign-in had expired).
+3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached or the sign-in had expired). An expired sign-in also stops the pre-pass: no further page is checked, the Run takes T7 and waits at the plan Gate until the human signs in again and answers yes, and the next `run prepass` re-checks the pages the expiry left in `error`.
 4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer.
 
 `plan hydrate` and `map impact`, which the roadmap lists as pre-pass steps, run earlier, at T2 and T3. They are also zero-token.
@@ -718,11 +718,11 @@ At the plan Gate the human answers ambiguities (`run plan --answer`, which store
 
 Decided once, at T11, for a VERIFY Run. An EXPLORE Run has none; its report lists bugs and signals.
 
-1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` bug whose sighting in this Run has `own_change = 1`.
+1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` (or since `FILED`, or `REGRESSED`) bug whose sighting in this Run has `own_change = 1`.
 2. Otherwise `BLOCKED` when any obligation is not `VERIFIED`: it was waived, or it failed for a bug that is only `SUSPECTED` or is not the ticket's own.
 3. Otherwise `PASSED`.
 
-A bug is the ticket's own when the code map connects it (its page, endpoint or top stack frame) to a file the ticket's change touched. When the code map cannot place it, the close Gate waits and the human decides. A bug that is not the ticket's own is listed in the report and never makes the Run `FAILED`. A Signal never changes QA Status.
+A bug is the ticket's own when the code map connects it to a file the ticket's change touched. A bug with an endpoint or a top stack frame is connected only to the files those name: the endpoint's operation (or its REST client and controller nodes), everything they lead to across repos, and the page code that calls them; and the page's file the frame names, by function or file name. A bug with neither is connected to the components its page is built from. When the code map cannot place it (nothing is found), the close Gate waits and the human decides. A bug that is not the ticket's own is listed in the report and never makes the Run `FAILED`. A Signal never changes QA Status.
 
 ### 6.6 Leases, strikes and recovery
 
@@ -897,7 +897,7 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 
 Edges point from the dependent node to what it depends on; impact walks them backwards and a page's dependencies forwards. An unresolvable import (static or dynamic) in a file that declares no node has nowhere to record its unresolved edge and is not counted.
 
-`admin clean-diag` reports, per rule, the integer number of matches and of files where a rule was expected and did not match. Those counts are how rules are tuned from the build PC without reading work source.
+`admin clean-diag` reports, per rule, the integer number of matches (facts the rule recorded) and of misses (its trigger was seen but a part it needs was not static, such as a computed path, key or name; defined per rule in `codemap/sync.py`). `map sync` keeps them per repo in `meta` (`rule_counts:<repo>`). Those counts are how rules are tuned from the build PC without reading work source.
 
 ### 9.3 Impact (`map impact`)
 
@@ -907,12 +907,13 @@ Edges point from the dependent node to what it depends on; impact walks them bac
 4. **Score.** For each reached route: the maximum over seeds of `irf(seed) × 0.7^depth`, multiplied by `1 + risk` of its page.
 5. **Covering set.** When a seed reaches more than 8 routes, its routes are grouped by the prop-variant signature of the last `renders` edge on the path, and the highest-risk route of each group is kept, at most 3. A change to a shared button yields 2 or 3 pages, not all of them.
 6. **Backend.** A seed in a backend repo walks `validates`, `invokes` and `served_by` backwards to operations, then to the frontend. The handler's repo gives the service name used for log queries.
+7. **Code search.** `plan hydrate` also matches the ticket's summary and criteria against code node names: `code_fts_stem` (stemmed terms) and `code_fts_tri` (words of 4 letters or more, so a fragment finds a longer name), each ranked by BM25 and fused by reciprocal rank (k = 60). Each of the best nodes reaches pages as above; a page scores the sum, over those nodes, of its score times the node's fused score. When the commits reach no page, the best 10 pages are the impact; otherwise up to 3 more pages are added after the commits' pages, scaled to score no higher than the weakest of them. Every word is quoted, so no ticket text is read as FTS5 syntax.
 
 `risk = 0.5 × bug_ewma + 0.3 × churn + 0.2 × heal_ewma`, each term scaled to 0–1 across pages. The two moving averages use a weight of 0.3 for the newest Run.
 
 ### 9.4 The mapper
 
-`argus-mapper` is called only when `unresolved_edges` is not empty and holds fewer than 5% of all edges. Above 5% the rule catalog is wrong for this codebase, and the fix is a rule, found through `clean-diag`, not an LLM. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Never in `lean`.
+`argus-mapper` is called only when `unresolved_edges` is not empty and holds fewer than 5% of all edges. Above 5% the rule catalog is wrong for this codebase, and the fix is a rule, found through `clean-diag`, not an LLM. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Each pair is also kept in `meta` (`resolved_pairs`, with the hash of the source node's file) and re-applied after every re-resolve; a pair whose source file changed or whose target node is gone is dropped, and its row goes back to the mapper. Never in `lean`.
 
 ## 10. Backend observability
 
@@ -1077,13 +1078,13 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | `lib/argus/store/` | 2,050* |
 | `lib/argus/codemap/` | 1,800 |
 | `lib/argus/integrations/` | 3,300 |
-| `lib/argus/engine/` | 2,600* |
+| `lib/argus/engine/` | 2,500* |
 | `lib/argus/views/` | 800 |
-| `lib/argus/surface/` | 1,650* |
+| `lib/argus/surface/` | 1,750* |
 | **Total** | **13,500** |
 | `hooks/` (separate) | 500 |
 
-\* Shifted in Phase 5 with the user's sign-off: surface took 350 lines from store (2,400 → 2,050) and 100 from engine (2,700 → 2,600); the total is unchanged.
+\* Shifted in Phase 5 with the user's sign-off: surface 1,750 = 1,200 + 350 from store (2,400 → 2,050) + 200 from engine (2,700 → 2,500); the total, 13,500, is unchanged.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 

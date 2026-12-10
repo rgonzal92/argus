@@ -2,6 +2,7 @@
 own blocking question (an env check failure, a Build change, a bug the code map cannot place) is scoped to
 the Run by starting with '[<run_id>] '; see run_question."""
 
+import re
 import sqlite3
 
 import msgspec
@@ -9,6 +10,7 @@ import msgspec
 from argus.core.models import Decision
 from argus.store.db import now_ms
 
+_RUN_SCOPED = re.compile(r"\[run_[0-9a-z]+\] ")
 _COLS = "decision_id, page_id, ticket_key, tenant, question, assumption, answer, blocking, asked_ms, answered_ms"
 
 
@@ -18,6 +20,11 @@ def _decision(row: sqlite3.Row) -> Decision:
 
 def run_question(run_id: str, text: str) -> str:
     return f"[{run_id}] {text}"
+
+
+def is_run_scoped(question: str) -> bool:
+    """A Run's own question (run_question): no other Run recalls its answer."""
+    return _RUN_SCOPED.match(question) is not None
 
 
 def ask(

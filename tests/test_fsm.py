@@ -557,6 +557,7 @@ def test_advance_needs_the_callers_write(conn: sqlite3.Connection) -> None:
         (OB.OPEN, None, False, QAStatus.BLOCKED),
         (OB.FAILED, BugStatus.CONFIRMED, True, QAStatus.FAILED),
         (OB.FAILED, BugStatus.FILED, True, QAStatus.FAILED),
+        (OB.FAILED, BugStatus.REGRESSED, True, QAStatus.FAILED),
         (OB.FAILED, BugStatus.CONFIRMED, False, QAStatus.BLOCKED),
         (OB.FAILED, BugStatus.SUSPECTED, True, QAStatus.BLOCKED),
     ],

@@ -4,7 +4,7 @@ leases, then claim_next. Attempts are only counted here; blocking a page claimed
 decision."""
 
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 
 import msgspec
 
@@ -55,12 +55,14 @@ def set_prepass(conn: sqlite3.Connection, run_id: str, page_id: int, result: Pre
     return cur.rowcount == 1
 
 
-def reset_prepass(conn: sqlite3.Connection, run_id: str) -> int:
-    """Discard every pre-pass result of the Run (a Build change, a re-plan) and put all its pages back in the
-    queue: QUEUED, no lease, no attempts. Explorer results (result_cas) stay. Returns the number of pages."""
+def reset_prepass(conn: sqlite3.Connection, run_id: str, page_ids: Collection[int] | None = None) -> int:
+    """Discard every pre-pass result of the Run (a Build change, a re-plan), or only those of `page_ids`, and put
+    the pages back in the queue: QUEUED, no lease, no attempts. Explorer results (result_cas) stay. Returns the
+    number of pages."""
     cur = conn.execute(
-        f"UPDATE run_pages SET prepass = NULL, status = 'QUEUED', attempts = 0, {_CLEAR_LEASE} WHERE run_id = ?",
-        (run_id,),
+        f"UPDATE run_pages SET prepass = NULL, status = 'QUEUED', attempts = 0, {_CLEAR_LEASE} WHERE run_id = ?"
+        " AND (? OR page_id IN (SELECT value FROM json_each(?)))",
+        (run_id, page_ids is None, msgspec.json.encode(sorted(page_ids or ())).decode()),
     )
     return cur.rowcount
 

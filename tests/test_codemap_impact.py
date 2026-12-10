@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import twin_workspace as tw
 from argus.codemap import graphql, impact, sync
 from argus.core.config import RepoConfig, parse_config
 from argus.core.enums import Severity
@@ -22,6 +23,7 @@ TWIN_SRC = TWIN / "src"
 CONFIG = parse_config((TWIN / "config.toml").read_text())
 NAMES = CONFIG.codemap.names
 REPOS = list(CONFIG.source_repos)
+mapped = tw.mapped  # the twin's sources in one repo each, with a commit, synced into a store
 
 
 @pytest.fixture(scope="module")
@@ -564,6 +566,33 @@ def test_map_facts_answer_from_the_map(twin: sqlite3.Connection) -> None:
     assert facts.place(9999, obs) is None
 
 
+def test_code_search_reaches_the_pages_built_from_the_matching_code(twin: sqlite3.Connection) -> None:
+    facts = impact.MapFacts(twin)
+    hits = facts.search_code("Staff can update the loan limits of an item")
+    assert hits and hits[0].route == "/catalog/items/:itemId/settings"
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+    assert len({h.page_id for h in hits}) == len(hits)
+    assert len(facts.search_code("Staff can update the loan limits of an item", limit=1)) == 1
+    by_fragment = facts.search_code("the overdue count from DashboardStat is wrong")  # a trigram: part of a name
+    assert by_fragment and by_fragment[0].route == "/dashboard"
+    assert facts.search_code("") == [] and facts.search_code("zzqx wvvy") == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'AND OR NOT NEAR(loan limits, 2) "unbalanced',
+        "terms: col:value ^start * -minus +plus {a b} (x OR",
+        "\"\" '' ` ;-- DROP TABLE code_nodes; \\ \x00 é ü 漢字 🙂",
+        "a b c _ __ snake_case_name",
+    ],
+)
+def test_code_search_takes_any_ticket_text(twin: sqlite3.Connection, text: str) -> None:
+    hits = impact.MapFacts(twin).search_code(text)
+    assert all(isinstance(h, impact.ImpactHit) for h in hits)
+    assert twin.execute("SELECT count(*) FROM code_nodes").fetchone()[0] > 0
+
+
 def test_map_facts_touched_files_come_from_commits_naming_the_ticket(tmp_path: Path) -> None:
     repo = tmp_path / "web"
     (repo / "src").mkdir(parents=True)
@@ -624,3 +653,118 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
     with db.write(conn):  # no name: every node the file declares
         assert impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=target)]) == (n, [])
     conn.close()
+
+
+def _mapped_copy(tmp_path: Path) -> tuple[sqlite3.Connection, Path]:
+    shutil.copytree(TWIN_SRC, tmp_path / "src")  # outside git: every sync hashes the whole tree
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    return conn, tmp_path / "src" / "web"
+
+
+def _resolve_the_retired_widget(conn: sqlite3.Connection) -> int:
+    """The twin's one unresolved row (ItemPage.tsx imports a retired alias), paired with CatalogStore."""
+    (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
+    with db.write(conn):
+        added, refused = impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=_file_of(conn, "CatalogStore"))])
+    assert (added, refused) == (1, [])
+    return int(added)
+
+
+def _mapper_edge(conn: sqlite3.Connection) -> bool:
+    return _edge(conn, "ItemPage", "CatalogStore", "imports")
+
+
+def test_a_mapper_pair_survives_a_resync_that_leaves_its_source_alone(tmp_path: Path) -> None:
+    conn, web = _mapped_copy(tmp_path)
+    _resolve_the_retired_widget(conn)
+    with (web / "src/shared/Badge.tsx").open("a") as f:
+        f.write("// unrelated\n")
+    assert sync.sync(conn, REPOS, tmp_path, NAMES).parsed == 1  # a re-resolve rebuilt every edge
+    assert _mapper_edge(conn)
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
+    sync.sync(conn, REPOS, tmp_path, NAMES, full=True)
+    assert _mapper_edge(conn)
+    conn.close()
+
+
+def test_a_mapper_pair_is_dropped_when_its_source_file_changes(tmp_path: Path) -> None:
+    conn, web = _mapped_copy(tmp_path)
+    _resolve_the_retired_widget(conn)
+    with (web / "src/catalog/ItemPage.tsx").open("a") as f:
+        f.write("// the import may have changed\n")
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    assert not _mapper_edge(conn)
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1  # back for the mapper
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (impact.PAIRS_KEY,)).fetchone()[0] == "[]"
+    conn.close()
+
+
+def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
+    conn, web = _mapped_copy(tmp_path)
+    _resolve_the_retired_widget(conn)
+    (web / "src/stores/CatalogStore.ts").unlink()
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    assert not _mapper_edge(conn)
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (impact.PAIRS_KEY,)).fetchone()[0] == "[]"
+    (web / "src/stores/CatalogStore.ts").write_text("export class CatalogStore {}\n")  # back: the pair stays gone
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    assert not _mapper_edge(conn)
+    conn.close()
+
+
+# ---------------------------------------------------------------- placing a bug (own_change)
+
+
+@pytest.fixture
+def placed(mapped: tw.Mapped, tmp_path: Path) -> sqlite3.Connection:
+    shutil.copy(mapped.store, tmp_path / "store.db")
+    return db.connect(tmp_path / "store.db")
+
+
+def _place(
+    conn: sqlite3.Connection, route: str, *, endpoint: str | None = None, top_frame: str | None = None
+) -> set[str] | None:
+    obs = BugObservation(
+        route_pattern=route, title="t", symptom="s", severity=Severity.HIGH, endpoint=endpoint, top_frame=top_frame
+    )
+    return impact.MapFacts(conn).place(_page(conn, route), obs)
+
+
+def test_a_graphql_endpoint_places_the_bug_on_its_operation_chain_and_its_caller(placed: sqlite3.Connection) -> None:
+    found = _place(placed, "/catalog/items/:itemId/settings", endpoint="POST /graphql UpdateLoanLimits")
+    assert found is not None
+    assert {
+        "web:src/catalog/ItemSettingsPage.tsx",  # the page code that sends it
+        "web:src/graphql/catalog.graphql",
+        "gateway:Resolvers/CatalogMutations.cs",
+        "gateway:Clients/LendingClient.cs",
+        "services:Controllers/ItemsController.cs",
+        "services:Handlers/UpdateLoanLimitsHandler.cs",
+    } <= found
+    assert not {"web:src/shared/Button.tsx", "web:src/App.tsx", "web:src/shell/Shell.tsx"} & found
+
+
+def test_a_rest_endpoint_places_the_bug_on_its_client_and_controller(placed: sqlite3.Connection) -> None:
+    found = _place(placed, "/members", endpoint="DELETE /api/members/:id")
+    assert found == {
+        "web:src/members/MembersPage.tsx",
+        "web:src/members/api.ts",
+        "services:Controllers/MembersController.cs",
+    }
+
+
+def test_a_top_frame_places_the_bug_on_its_file_among_the_pages(placed: sqlite3.Connection) -> None:
+    frame = "at Badge (https://app.example.com/assets/Badge-3f9a1c2b.js:5:3)"
+    assert _place(placed, "/dashboard", top_frame=frame) == {"web:src/shared/Badge.tsx"}
+    by_name = _place(placed, "/dashboard", top_frame="DashboardPage@https://app.example.com/assets/index.js:1:9")
+    assert by_name == {"web:src/dashboard/DashboardPage.tsx"}
+    both = _place(placed, "/dashboard", top_frame=frame, endpoint="POST /graphql DashboardStats")
+    assert both and {"web:src/shared/Badge.tsx", "web:src/graphql/catalog.graphql"} <= both
+
+
+def test_an_endpoint_or_frame_the_map_does_not_know_cannot_be_placed(placed: sqlite3.Connection) -> None:
+    assert _place(placed, "/dashboard", endpoint="GET /favicon.ico") is None
+    assert _place(placed, "/dashboard", top_frame="at vendorFn (https://cdn.example.com/lib.js:1:2)") is None
+    without = _place(placed, "/dashboard")  # neither: the components the page is built from
+    assert without and {"web:src/dashboard/DashboardPage.tsx", "web:src/shared/Badge.tsx"} <= without

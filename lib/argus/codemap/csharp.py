@@ -64,6 +64,7 @@ def _authorize(facts: FileFacts, node: NodeFact, attrs: list[tuple[str, str]], l
         if name == "Authorize":
             guard = facts.node("guard", f"Authorize:{arg}" if arg else "Authorize", line)
             node.refs.append(("guards", f"node:{key}#guard#{guard.name}", ""))
+            facts.tally("guard")
 
 
 def _sends(node: NodeFact, body: SgNode) -> None:
@@ -110,7 +111,7 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
         base_map = dict(bases)
         if "AbstractValidator" in base_map:
             v = facts.node("validator", cname, line, target=(base_map["AbstractValidator"] or [""])[0])
-            _rules(v, cls)
+            _rules(facts, v, cls)
             _guard_branches(v, cls)
         elif "IRequestHandler" in base_map:
             h = facts.node("handler", cname, line, command=(base_map["IRequestHandler"] or [""])[0])
@@ -120,9 +121,10 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
         elif any(a == "Route" for a, _ in attrs) or cname.endswith("Controller"):
             prefix = next((arg for a, arg in attrs if a == "Route"), "")
             prefix = prefix.replace("[controller]", cname.removesuffix("Controller").lower())
-            for m, mname, _ in _methods(cls):
+            for m, mname, public in _methods(cls):
                 mattrs = _attrs(m)
                 verbs = [(HTTP_ATTRS[a], arg) for a, arg in mattrs if a in HTTP_ATTRS]
+                facts.tally("cs-controller", bool(verbs), n=bool(verbs) or public)  # an action with no verb: missed
                 if not verbs:
                     continue
                 verb, template = verbs[0]
@@ -144,6 +146,7 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                 h = facts.node(
                     "handler", f"{cname}.{mname}", m.range().start.line + 1, graphql_field=graphql_field(mname)
                 )
+                facts.tally("cs-resolver")
                 for call in m.find_all(kind="invocation_expression"):
                     fn = call.field("function")
                     if fn is not None and fn.kind() == "member_access_expression":
@@ -169,6 +172,7 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                     arg_list = call.field("arguments")
                     first = next((a for a in arg_list.children() if a.kind() == "argument"), None) if arg_list else None
                     path = _string(first)
+                    facts.tally("cs-rest-client", path is not None, n=bool(match))
                     if match and path is not None:
                         rk = rest_key(match.group(1), path)
                         node = facts.node(
@@ -178,6 +182,10 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                             cs_method=f"{cname}.{mname.removesuffix('Async')}",
                         )
                         node.refs.append(("served_by", f"rest:{rk}", ""))
+    sent = sum(r[1].startswith("cmd:") for n in facts.nodes for r in n.refs)
+    facts.tally("cs-mediator", n=sent)
+    facts.tally("cs-mediator", False, n=max(0, len(re.findall(r"\bSend\(", text)) - sent))  # Send(command): no type
+    facts.tally("guard-branch", n=sum(c[1] == "guard_branch" for n in facts.nodes for c in n.constraints))
     return facts
 
 
@@ -196,14 +204,17 @@ _RULES: dict[str, list[tuple[str, int | None]]] = {
 _EXCLUSIVE = {"GreaterThan": ("min", ">"), "LessThan": ("max", "<"), "ExclusiveBetween": ("min", ">")}
 
 
-def _rules(v: NodeFact, cls: SgNode) -> None:
-    """RuleFor(x => x.Field).Rule(args)... chains, one constraint per rule."""
+def _rules(facts: FileFacts, v: NodeFact, cls: SgNode) -> None:
+    """RuleFor(x => x.Field).Rule(args)... chains, one constraint per rule. A rule the catalog does not know, or a
+    RuleFor whose lambda is not a plain member, is a miss."""
     for stmt in cls.find_all(kind="expression_statement"):
         text = re.sub(r"\s+", " ", stmt.text().strip().rstrip(";"))
         m = RULE_FOR.match(text)
         if not m:
+            facts.tally("cs-fluent", False, n=text.startswith("RuleFor("))
             continue
         for rule, raw in RULE_CALL.findall(text[m.end() :]):
+            facts.tally("cs-fluent", rule in _RULES or rule in _EXCLUSIVE)
             args = [a.strip().strip('"') for a in raw.split(",")] if raw.strip() else []
             if rule in _EXCLUSIVE:
                 kind, sign = _EXCLUSIVE[rule]

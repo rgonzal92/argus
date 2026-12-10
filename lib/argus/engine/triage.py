@@ -281,11 +281,11 @@ def fixed_in_jira(conn: sqlite3.Connection, done_keys: Sequence[str]) -> list[Bu
 
 
 def stage(conn: sqlite3.Connection, bug_id: str, *, project_key: str) -> str:
-    """Stage a create_bug Draft for a CONFIRMED bug and return its id; call inside a write. The text is cleaned,
-    masked and capped. Publishing it needs the human's approval token (jira.publish); nothing here calls acli."""
+    """Stage a create_bug Draft for a CONFIRMED or REGRESSED bug and return its id; call inside a write. The text
+    is cleaned, masked and capped. Publishing needs the human's approval token (jira.publish); nothing calls acli."""
     bug = _bug(conn, bug_id)
-    if bug.status is not BugStatus.CONFIRMED:
-        raise ValueError(f"only a CONFIRMED bug is staged for Jira; {bug_id} is {bug.status}")
+    if bug.status not in (BugStatus.CONFIRMED, BugStatus.REGRESSED):
+        raise ValueError(f"only a CONFIRMED or REGRESSED bug is staged for Jira; {bug_id} is {bug.status}")
     found = {f: getattr(bug, f) for f in _FIELDS}
     body = "\n".join([bug.symptom, "", *(f"{k}: {v}" for k, v in found.items() if v not in (None, ""))])
     payload: dict[str, JsonValue] = {

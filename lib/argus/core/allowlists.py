@@ -45,8 +45,8 @@ RULE_NAMES = (
 )
 DETECTED_PACKAGES = ("zustand", "redux", "zod", "openapi")  # 1 when a package.json in a source repo names it
 
-# The only keys `admin clean-diag` may emit; every value is an integer. Per rule: matches, and files where the
-# rule was expected and did not match. Then package detection, code-map totals and guard denials.
+# The only keys `admin clean-diag` may emit; every value is an integer. Per rule: matches, and misses (its trigger
+# seen but not readable; codemap.sync.rule_counts). Then package detection, code-map totals and guard denials.
 CLEAN_DIAG_KEYS = frozenset(
     [f"rule.{r}.{c}" for r in RULE_NAMES for c in ("matches", "missed")]
     + [f"package.{p}" for p in DETECTED_PACKAGES]

@@ -17,6 +17,7 @@ HTTP_VERBS = {"get", "post", "put", "patch", "delete"}
 OVERLAYS = {"Dialog", "Drawer", "Menu", "Popover", "Modal", "Window", "Popup"}
 OPEN_PROPS = {"open", "show", "visible", "isOpen"}
 STORE_INIT = {"makeAutoObservable", "makeObservable"}
+STORAGE = ("localStorage", "sessionStorage")
 RESOLVE_EXTS = (".tsx", ".ts", ".jsx", ".js", "/index.tsx", "/index.ts", ".json")
 JSX = ("jsx_element", "jsx_self_closing_element")
 
@@ -107,6 +108,9 @@ def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
             dyn = _str(args[0]) if args else None
             if dyn is None or ":p" in dyn:
                 facts.unresolved.append((args[0].text() if args else "import()", "dynamic_import"))
+                facts.tally("import", False)
+                lazy = (a.field("function") for a in call.ancestors() if a.kind() == "call_expression")
+                facts.tally("route-lazy", False, n=any(f is not None and f.text().endswith("lazy") for f in lazy))
                 continue
             facts.imports.append(dyn)
             decl = next((a for a in call.ancestors() if a.kind() == "variable_declarator"), None)
@@ -179,6 +183,8 @@ class _File:
                         defaults.add(c.text())
                     elif c.kind() == "call_expression" and is_default:
                         defaults |= {a.text() for a in _args(c) if a.kind() == "identifier"}
+                    elif is_default and c.kind() in ("arrow_function", "function_expression") and _jsx(c, self.tsx):
+                        self.facts.tally("component-def", False)  # anonymous: no name for the node
                     else:
                         tops.append((c, is_default))
             else:
@@ -196,11 +202,13 @@ class _File:
                 for c in node.find_all(kind="call_expression")
             ):
                 self.facts.node("store", node.field("name").text(), self.line(node))  # type: ignore[union-attr]
+                self.facts.tally("store-mobx")
             elif k in ("type_alias_declaration", "enum_declaration"):
                 self._type(node)
             for name, body in self._named(node):
                 if name in self.local_components:
                     comp = self.facts.node("component", name, self.line(body), default=name in defaults)
+                    self.facts.tally("component-def")
                     self._component_body(comp, body)
                 elif body.kind() == "call_expression" and (f := body.field("function")) and f.text() == "gql":
                     self._gql(body, name)
@@ -237,12 +245,12 @@ class _File:
             ]
         if values:
             self.facts.node("validator", name, self.line(node)).constraints.append(("", "enum", "|".join(values)))
+            self.facts.tally("ts-type")
 
     def _gql(self, call: SgNode, const: str) -> None:
         tpl = call.find(kind="template_string")
-        if tpl is None:
-            return
-        for op in graphql.parse(tpl.text().strip("`"), self.line(tpl)).operations:
+        self.facts.tally("gql-document", False, n=tpl is None)
+        for op in [] if tpl is None else graphql.parse(tpl.text().strip("`"), self.line(tpl)).operations:
             add_operation(self.facts, op, const=const)
 
     # ---------------------------------------------------------------- bodies
@@ -253,11 +261,13 @@ class _File:
                 self.facts.node("api_client", key, self.line(call), fn=fn).refs.append(
                     ("served_by", f"?rest:{key}", "")
                 )
+                self.facts.tally("rest-call")
 
     def _rest(self, call: SgNode) -> str | None:
         fn, args = call.field("function"), _args(call)
         path = _str(args[0]) if args else None
         if fn is None or not path or not path.startswith("/"):
+            self.facts.tally("rest-call", False, n=fn is not None and fn.text() == "fetch")
             return None
         if fn.text() == "fetch":
             method = "GET"
@@ -280,11 +290,14 @@ class _File:
                 v is not None and v.kind() == "jsx_expression" for k, v in attrs.items() if k in OPEN_PROPS
             ):
                 self.facts.node("overlay", f"{comp.name}.{tag}", self.line(el))
+                self.facts.tally("overlay")
             if tag in names.guard_components:
                 value = next((_str(v) for v in attrs.values() if _str(v)), "")
                 guard = self.facts.node("guard", f"{tag}:{value}", self.line(el))
                 comp.refs.append(("guards", f"node:{self.key}#guard#{guard.name}", ""))
+                self.facts.tally("guard", bool(value))
             target = self.comp_target(tag)
+            self.facts.tally("component-use", target is not None)
             if target:
                 variant = ",".join(sorted(k if (s := _str(v)) is None else f"{k}={s}" for k, v in attrs.items()))
                 comp.refs.append(("renders", target[0], variant))
@@ -296,16 +309,26 @@ class _File:
                 continue
             if obj.kind() == "identifier" and obj.text().endswith("Store") and obj.text() != "Store":
                 comp.refs.append(("reads_store", f"?store:{obj.text()[0].upper()}{obj.text()[1:]}", ""))
+                self.facts.tally("store-read")
             elif obj.text() in names.flag_accessors and (
                 (up := member.parent()) is None or up.kind() != "call_expression"
             ):
                 flag = self.facts.node("flag", prop.text(), self.line(member))
                 comp.refs.append(("guards", f"node:{self.key}#flag#{flag.name}", ""))
+                self.facts.tally("flag-read")
+        for sub in body.find_all(kind="subscript_expression"):  # a computed name: store[key], flags[key]
+            o = (sub.field("object") or sub).text()
+            self.facts.tally(
+                "store-read" if o.endswith("Store") else "flag-read",
+                False,
+                n=o in names.flag_accessors or o.endswith("Store"),
+            )
         for branch in body.find_all(kind="if_statement"):
             cons = branch.field("consequence")
             if cons is not None and (cons.kind() == "throw_statement" or cons.find(kind="throw_statement")):
                 cond = branch.field("condition")
                 comp.constraints.append(("", "guard_branch", (cond.text() if cond else "").strip("()")))
+                self.facts.tally("guard-branch")
 
     def _component_call(self, comp: NodeFact, call: SgNode) -> None:
         fn, args = call.field("function"), _args(call)
@@ -313,6 +336,8 @@ class _File:
             return
         text = fn.text()
         lit = _str(args[0]) if args else None
+        if text in GQL_HOOKS:
+            self.facts.tally("gql-hook", bool(args) and args[0].kind() == "identifier")
         if text in GQL_HOOKS and args and args[0].kind() == "identifier":
             const = args[0].text()
             src = self.imports.get(const, (self.key, const, False))
@@ -320,20 +345,27 @@ class _File:
             return
         if m := GENERATED_HOOK.match(text):
             comp.refs.append(("calls_operation", f"op:{m.group(1)}", ""))
+            self.facts.tally("gql-hook")
             return
+        if text in self.ctx.names.guard_hooks:
+            self.facts.tally("guard", bool(lit))
         if text in self.ctx.names.guard_hooks and lit:
             guard = self.facts.node("guard", f"{text}:{lit}", self.line(call))
             comp.refs.append(("guards", f"node:{self.key}#guard#{guard.name}", ""))
             return
-        if fn.kind() == "member_expression" and lit is not None:
+        if fn.kind() == "member_expression" and args:
             obj, prop = fn.field("object"), fn.field("property")
             o, p = (obj.text() if obj else ""), (prop.text() if prop else "")
-            if p == "get" and "param" in o.lower():
+            rule = "query-param" if p == "get" and "param" in o.lower() else ""
+            rule = rule or ("storage-key" if o in STORAGE and p in ("getItem", "setItem", "removeItem") else "")
+            self.facts.tally(rule, lit is not None, n=bool(rule))
+            if rule == "query-param" and lit is not None:
                 self.facts.node("query_param", lit, self.line(call))
-            elif o in ("localStorage", "sessionStorage") and p in ("getItem", "setItem", "removeItem"):
+            elif rule and lit is not None:
                 self.facts.node("storage_key", f"{o.removesuffix('Storage')}:{lit}", self.line(call))
         if key := self._rest(call):
             self.facts.node("api_client", key, self.line(call)).refs.append(("served_by", f"?rest:{key}", ""))
+            self.facts.tally("rest-call")
             comp.refs.append(("calls_operation", f"node:{self.key}#api_client#{key}", ""))
         elif fn.kind() == "identifier" and text in self.imports:
             tgt, exported, _ = self.imports[text]
@@ -344,29 +376,35 @@ class _File:
         for el in _jsx(self.root, self.tsx):
             if _tag(el) != "Route":
                 continue
-            prefix = [
-                _str(_jsx_attrs(a).get("path")) or ""
-                for a in el.ancestors()
-                if a.kind() == "jsx_element" and _tag(a) == "Route"
+            paths = [
+                _jsx_attrs(a).get("path") for a in el.ancestors() if a.kind() == "jsx_element" and _tag(a) == "Route"
             ]
+            prefix = [_str(p) or "" for p in paths]
             attrs = _jsx_attrs(el)
             path = route_join(*reversed(prefix), _str(attrs.get("path")) or "")
             target = attrs.get("element") or attrs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
-            route = self._route(path, el, _tag(inner) if inner else (target.text().strip("{}") if target else ""))
+            tag = _tag(inner) if inner else (target.text().strip("{}") if target else "")
+            route = self._route(path, el, tag, "route-jsx", _literal(attrs.get("path")))
+            self.facts.tally("route-nesting", False, n=not all(map(_literal, paths)))
             if prefix and route_join(*reversed(prefix)) != path:  # a nested page renders inside its parent's layout
                 route.refs.append(("renders", f"node:{self.key}#route#{route_join(*reversed(prefix))}", ""))
+                self.facts.tally("route-nesting")
         for obj in self.root.find_all(kind="object"):
             pairs = self._pairs(obj)
             if "path" not in pairs or not ({"element", "Component"} & pairs.keys()):
                 continue
-            prefix = [_str(self._pairs(a).get("path")) or "" for a in obj.ancestors() if a.kind() == "object"]
+            paths = [self._pairs(a).get("path") for a in obj.ancestors() if a.kind() == "object"]
+            prefix = [_str(p) or "" for p in paths]
             path = route_join(*reversed(prefix), _str(pairs["path"]) or "")
             target = pairs.get("element") or pairs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
-            route = self._route(path, obj, _tag(inner) if inner else (target.text() if target else ""))
+            tag = _tag(inner) if inner else (target.text() if target else "")
+            route = self._route(path, obj, tag, "route-object", _literal(pairs["path"]))
+            self.facts.tally("route-nesting", False, n=not all(map(_literal, paths)))
             if any(prefix) and route_join(*reversed(prefix)) != path:  # a child renders inside its parent
                 route.refs.append(("renders", f"node:{self.key}#route#{route_join(*reversed(prefix))}", ""))
+                self.facts.tally("route-nesting")
 
     def _pairs(self, obj: SgNode) -> dict[str, SgNode]:
         out: dict[str, SgNode] = {}
@@ -375,15 +413,24 @@ class _File:
                 out[p.field("key").text()] = p.field("value")  # type: ignore[union-attr,assignment]
         return out
 
-    def _route(self, path: str, at: SgNode, tag: str) -> NodeFact:
+    def _route(self, path: str, at: SgNode, tag: str, rule: str, literal: bool) -> NodeFact:
+        """A route node; the rule misses when the path is not a literal or the element names nothing in scope."""
         route = self.facts.node("route", path, self.line(at))
         target = self.comp_target(tag) if tag else None
+        self.facts.tally(rule, literal and (target is not None or not tag))
         if target:
             route.refs.append(("imports" if target[1] else "renders", target[0], ""))
+            self.facts.tally("route-lazy", n=target[1])
         return route
 
 
+def _literal(node: SgNode | None) -> bool:
+    """No value, or a static one."""
+    return node is None or _str(node) is not None
+
+
 def add_operation(facts: FileFacts, op: graphql.Operation, **attrs: Any) -> None:
+    facts.tally("gql-document", bool(op.name))  # an anonymous operation has no name to call it by
     if not op.name:
         return
     node = facts.node("operation", op.name, op.line, op_type=op.kind, root_fields=list(op.root_fields), **attrs)
@@ -399,4 +446,10 @@ def extract(text: str, rel_path: str, ctx: TsContext) -> FileFacts:
     f = _File(text, rel_path, lang, ctx)
     f.declarations()
     f.routes()
+    f.facts.tally("import", n=len(f.facts.imports))
+    for call in f.root.find_all(kind="call_expression"):  # a store set up outside a class declaration
+        init = (fn := call.field("function")) is not None and fn.text() in STORE_INIT
+        f.facts.tally(
+            "store-mobx", False, n=init and not any(a.kind() == "class_declaration" for a in call.ancestors())
+        )
     return f.facts

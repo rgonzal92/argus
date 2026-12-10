@@ -42,6 +42,9 @@ class FakeFacts:
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
         return self.hits
 
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[ImpactHit]:
+        return []
+
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return self.dark.get(page_id, {})
 

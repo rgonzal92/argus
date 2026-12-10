@@ -55,6 +55,9 @@ class Facts:
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[Hit]:
         return []
 
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[Hit]:
+        return []
+
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return {}
 
@@ -147,6 +150,10 @@ def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3
     assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.CLEAN, None]  # kept until a yes
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
     assert "from a to b" in asked.question
+    assert asked.question == (
+        f"[{run_id}] The Build changed from a to b since the Run was planned. Answer `yes` to re-check every page on b"
+        f" and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
+    )
     fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
     assert prepass.apply_env(conn, run_id, b)
     run = _get(conn, run_id)
@@ -354,3 +361,56 @@ async def test_run_checks_nothing_when_the_env_fails(conn: sqlite3.Connection) -
 
     run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=False), check, facts=FACTS)
     assert run.status is S.AWAITING_PLAN_APPROVAL
+
+
+# ---------------------------------------------------------------- an expired sign-in (spec 8.1)
+
+SIGNED_OUT = PageOutcome(
+    result=PrepassResult.ANOMALY, findings=(OBS,), error="redirected to sign-in", auth_expired=True
+)
+
+
+def test_an_expired_sign_in_ends_the_page_as_error_and_waits_at_the_plan_gate(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
+    assert _record(conn, run_id, ids["/dashboard"], SIGNED_OUT)
+    run = _get(conn, run_id)
+    assert run.status is S.AWAITING_PLAN_APPROVAL
+    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.ERROR, None]
+    assert bugs.run_sightings(conn, run_id) == []  # a sign-in screen's findings are not the page's
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    assert asked.question.startswith(f"[{run_id}] ") and "'admin'" in asked.question
+    assert "`argus auth login admin`" in asked.question and "answer yes" in asked.question
+    assert _log(conn, run_id) == [prepass.PREPASS_PAGE, "T7"]
+    (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
+    assert (page.payload["result"], page.payload["auth_expired"]) == ("error", True)
+    assert not _record(conn, run_id, ids["/items"])  # nothing more is recorded until the human signs in
+
+
+def test_after_signing_in_again_yes_passes_the_gate_and_the_error_pages_are_rechecked(
+    conn: sqlite3.Connection,
+) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 3.0, "/items": 2.0, "/members": 1.0}, build="a")
+    _record(conn, run_id, ids["/members"], PageOutcome(result=PrepassResult.ERROR, error="unreachable"))
+    _record(conn, run_id, ids["/dashboard"], SIGNED_OUT)
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    assert fsm.answer(conn, run_id, asked.decision_id, "yes, signed in").status is S.PREPASS_RUNNING
+    assert prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=True))
+    assert [t.route for t in prepass.pending(conn, run_id)] == ["/dashboard", "/items"]  # /members keeps its error
+    assert _record(conn, run_id, ids["/dashboard"], SIGNED_OUT)  # expired again: a new question, T7 again
+    assert len(decisions.open_blocking(conn, KEY, run_id)) == 1
+    assert _log(conn, run_id).count("T7") == 2
+
+
+@pytest.mark.asyncio
+async def test_run_stops_checking_pages_once_the_sign_in_expired(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 3.0, "/b": 2.0, "/c": 1.0}, build="a")
+    seen: list[str] = []
+
+    async def check(task: PageTask) -> PageOutcome:
+        seen.append(task.route)
+        return SIGNED_OUT
+
+    run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=FACTS)
+    assert seen == ["/a"]
+    assert run.status is S.AWAITING_PLAN_APPROVAL
+    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.ERROR, None, None]
