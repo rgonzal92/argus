@@ -12,6 +12,7 @@ Ledger contracts defined here:
 
 import sqlite3
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from argus.core import observability, sanitize
 from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationKind, ObligationStatus, ResolvedBy, Severity
@@ -86,8 +87,16 @@ def _near_v1(conn: sqlite3.Connection, obs: BugObservation, page_id: int) -> str
     return None
 
 
-def _own_change(run: RunRecord, page_id: int, obs: BugObservation, facts: CodeFacts) -> bool | None:
-    if run.ticket_key is None:  # an EXPLORE Run: it has no ticket, so no change of its own
+def own_change(
+    conn: sqlite3.Connection, run_id: str, page_id: int, obs: BugObservation, facts: CodeFacts
+) -> bool | None:
+    """Whether the bug is the ticket's own change: the files the code map places it at meet the files the ticket's
+    commits touched. None when the map cannot place it; False for an EXPLORE Run, which has no change of its own.
+    The code map runs git, so this is asked before the caller's write opens, and its answer passed to observe."""
+    if conn.in_transaction:
+        raise RuntimeError("own_change asks the code map: call it before the write opens")
+    run = _run(conn, run_id)
+    if run.ticket_key is None:
         return False
     placed = facts.place(page_id, obs)
     if placed is None:
@@ -100,7 +109,7 @@ def observe(
     run_id: str,
     obs: BugObservation,
     *,
-    facts: CodeFacts,
+    own_change: bool | None,
     page_id: int,
     trace_id: str | None = None,
     evidence_cas: str | None = None,
@@ -108,8 +117,9 @@ def observe(
 ) -> str:
     """Record one finding of the Run on `page_id`, inside the caller's write; returns its bug id. Tier 1: the exact
     fingerprint. Tier 2: a near match on an imported 'v1:' bug on the page, which takes the fingerprint. Else a new
-    SUSPECTED bug. A FIXED bug is REGRESSED. The sighting (strike = the bug's strikes) is the ticket's own when the
-    placed files meet the touched ones; an unplaceable bug asks a blocking run question that holds the close Gate."""
+    SUSPECTED bug. A FIXED bug is REGRESSED. The sighting (strike = the bug's strikes) is the ticket's own when
+    `own_change` (asked before the write) says so; None, an unplaceable bug, asks a blocking run question that
+    holds the close Gate."""
     _in_write(conn, "observe")
     run = _run(conn, run_id)
     fp = bug_fingerprint(obs.route_pattern, obs.http_status, obs.top_frame, obs.error_class)
@@ -122,12 +132,11 @@ def observe(
         tier, bug_id = 0, bugs.insert_bug(conn, obs, build=run.build, fingerprint=fp)
     else:
         bugs.mark_regressed(conn, bug_id, build=run.build)  # changes nothing unless the bug is FIXED
-    own = _own_change(run, page_id, obs, facts)
-    _sight(conn, run, bug_id, _bug(conn, bug_id).strikes, bool(own), trace_id, evidence_cas)
-    if own is None:
+    _sight(conn, run, bug_id, _bug(conn, bug_id).strikes, bool(own_change), trace_id, evidence_cas)
+    if own_change is None:
         decisions.ask(conn, unplaced_question(run_id, bug_id), page_id=page_id, blocking=True)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
-    payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own}
+    payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
     return bug_id
 
@@ -181,23 +190,38 @@ def sweep_plan(
     return observability.sweep(service_label, services, ids, start, now or now_ms())
 
 
-def _sweep_bugs(conn: sqlite3.Connection, run: RunRecord, lines: list[str], facts: CodeFacts) -> list[str]:
-    """One bug per trace id the lines name, on the page of the net.trace event carrying it; lines naming none go
-    to the Run's top page."""
-    pages = {p.page_id: p.route for p in run_pages.for_run(conn, run.run_id)}
+class Finding(NamedTuple):
+    """A bug the sweep found, with its own_change asked before the write that records it."""
+
+    page_id: int
+    obs: BugObservation
+    own_change: bool | None
+    trace_id: str | None
+
+
+def _lines(results: Sequence[Sequence[str]] | None) -> list[str] | None:
+    return None if results is None else [line for r in results for line in r if line.strip()]
+
+
+def sweep_findings(
+    conn: sqlite3.Connection, run_id: str, results: Sequence[Sequence[str]] | None, *, facts: CodeFacts
+) -> list[Finding]:
+    """The sweep's error lines as bugs, before the write opens: one per trace id the lines name, on the page of the
+    net.trace event carrying it; lines naming none go to the Run's top page. Asks the code map (own_change)."""
+    pages = {p.page_id: p.route for p in run_pages.for_run(conn, run_id)}
     traces: dict[str, int] = {}
-    for e in events.of_type(conn, NET_TRACE, run_id=run.run_id):
+    for e in events.of_type(conn, NET_TRACE, run_id=run_id):
         tid = e.trace_id or e.payload.get("trace_id")
         if isinstance(tid, str) and e.page_id in pages:
             traces.setdefault(tid, e.page_id)
     groups: dict[str | None, list[str]] = {}
-    for line in lines:
+    for line in _lines(results) or []:
         groups.setdefault(next((t for t in traces if t in line), None), []).append(line)
-    found: list[str] = []
+    found: list[Finding] = []
     for tid, group in groups.items():
         page_id = traces[tid] if tid else next(iter(pages), None)
         if page_id is None:
-            raise ValueError(f"run {run.run_id} has no page to file the backend errors on")
+            raise ValueError(f"run {run_id} has no page to file the backend errors on")
         route = pages[page_id]
         obs = BugObservation(
             route_pattern=route,
@@ -206,27 +230,31 @@ def _sweep_bugs(conn: sqlite3.Connection, run: RunRecord, lines: list[str], fact
             severity=Severity.HIGH,
             error_class=SWEEP_ERROR_CLASS,
         )
-        found.append(observe(conn, run.run_id, obs, facts=facts, page_id=page_id, trace_id=tid, actor="coordinator"))
-    return list(dict.fromkeys(found))
+        found.append(Finding(page_id, obs, own_change(conn, run_id, page_id, obs, facts), tid))
+    return found
 
 
 def record_sweep(
-    conn: sqlite3.Connection, run_id: str, results: Sequence[Sequence[str]] | None, *, facts: CodeFacts
+    conn: sqlite3.Connection, run_id: str, results: Sequence[Sequence[str]] | None, *, findings: Sequence[Finding]
 ) -> ObligationStatus:
     """Store the sweep's answer inside the caller's write. `results` holds the lines each sweep_plan query
-    returned (an empty list when there were no queries), or None when no Grafana source is configured.
-    No lines: backend_sweep VERIFIED. Any line: FAILED, with a bug observed per trace (see _sweep_bugs).
-    None: it stays OPEN for the close Gate. Returns the outcome."""
+    returned (an empty list when there were no queries), or None when no Grafana source is configured;
+    `findings` is sweep_findings of the same results. No lines: backend_sweep VERIFIED. Any line: FAILED, with
+    each finding observed. None: it stays OPEN for the close Gate. Returns the outcome."""
     _in_write(conn, "record_sweep")
-    run = _run(conn, run_id)
-    lines = None if results is None else [line for r in results for line in r if line.strip()]
+    lines = _lines(results)
+    if lines and not findings:
+        raise ValueError(f"{run_id}: error lines without their findings; ask sweep_findings before the write")
     found: list[str] = []
     if lines is None:
         outcome = ObligationStatus.OPEN
     elif not lines:
         outcome = ObligationStatus.VERIFIED
     else:
-        outcome, found = ObligationStatus.FAILED, _sweep_bugs(conn, run, lines, facts)
+        outcome = ObligationStatus.FAILED
+        for page_id, obs, own, tid in findings:
+            found.append(observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor="coordinator"))
+        found = list(dict.fromkeys(found))
     if outcome is not ObligationStatus.OPEN:
         bug_id = found[0] if found else None
         for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):

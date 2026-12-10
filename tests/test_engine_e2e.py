@@ -130,8 +130,8 @@ def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class MapFacts:
-    """CodeFacts over codemap.impact and git, the way the surface wires it. It opens no write: triage calls it
-    inside its own."""
+    """CodeFacts over codemap.impact and git, the way the surface wires it. It opens no write, and the engine asks
+    it before opening its own."""
 
     def __init__(self, conn: sqlite3.Connection, mapped: Mapped) -> None:
         self.conn, self.mapped = conn, mapped
@@ -195,9 +195,14 @@ async def _explore(conn: sqlite3.Connection, run_id: str, facts: MapFacts, look:
         actor = f"explorer:{claim.lease_id}"
         step = {"lease_id": claim.lease_id, "op": MacroOp.GOTO.value, "target": claim.route, "value": ""}
         broken = await look(claim.route)
+        own = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else None
         with db.write(conn):
             events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
-            bug = triage.observe(conn, run_id, NAN, facts=facts, page_id=claim.page_id, actor=actor) if broken else None
+            bug = (
+                triage.observe(conn, run_id, NAN, own_change=own, page_id=claim.page_id, actor=actor)
+                if broken
+                else None
+            )
         mine = [o for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == claim.page_id]
         verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
         leases.record_page(conn, claim.lease_id, outcome="done", resolutions={o.obligation_id: verdict for o in mine})
@@ -219,8 +224,9 @@ async def _close(
     services = sorted({s for p in run_pages.for_run(conn, run_id) for s in facts.services(p.page_id)})
     plans = triage.sweep_plan(conn, run_id, services, SERVICE_LABEL)
     results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in plans]
+    found = triage.sweep_findings(conn, run_id, results, facts=facts)
     with db.write(conn):
-        triage.record_sweep(conn, run_id, results, facts=facts)
+        triage.record_sweep(conn, run_id, results, findings=found)
         fsm.advance(conn, run_id)
 
 

@@ -269,9 +269,8 @@ class RunMachine(RuleBasedStateMachine):
             page = data.draw(st.sampled_from(held))
             actor = f"explorer:{page.lease_id}"
             obs = _bug_obs(page.route)
-            self._write(
-                r, lambda: triage.observe(self.conn, r, obs, facts=self.facts, page_id=page.page_id, actor=actor)
-            )
+            own = triage.own_change(self.conn, r, page.page_id, obs, self.facts)
+            self._write(r, lambda: triage.observe(self.conn, r, obs, own_change=own, page_id=page.page_id, actor=actor))
         elif choice == "record" and held:
             page = data.draw(st.sampled_from(held))
             assert page.lease_id
@@ -291,7 +290,8 @@ class RunMachine(RuleBasedStateMachine):
             self._write(r, lambda: triage.record_reverify(self.conn, r, unchecked[0], again))
         elif choice == "sweep":
             lines = data.draw(st.sampled_from([None, [], [["ERROR t1 failed"]]]))
-            self._write(r, lambda: triage.record_sweep(self.conn, r, lines, facts=self.facts))
+            found = triage.sweep_findings(self.conn, r, lines, facts=self.facts)
+            self._write(r, lambda: triage.record_sweep(self.conn, r, lines, findings=found))
 
     def _close_gate(self, run: RunRecord, data: st.DataObject) -> None:
         r = run.run_id

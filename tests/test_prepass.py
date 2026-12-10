@@ -237,6 +237,29 @@ def test_findings_become_suspected_bugs_and_hits_make_an_anomaly(conn: sqlite3.C
     assert page.payload["bugs"] == [sighting.bug_id]
 
 
+class OwnFacts(Facts):
+    """Places every bug on a touched file, and fails when the code map is asked inside a store write (git)."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def touched_files(self, ticket_key: str) -> set[str]:
+        assert not self.conn.in_transaction, "touched_files ran inside a write"
+        return super().touched_files(ticket_key)
+
+    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+        assert not self.conn.in_transaction, "place ran inside a write"
+        return self.touched_files("")
+
+
+def test_record_asks_the_code_map_before_its_write(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    outcome = PageOutcome(result=PrepassResult.ANOMALY, findings=(OBS,))
+    assert prepass.record(conn, run_id, ids["/dashboard"], outcome, facts=OwnFacts(conn))
+    (sighting,) = bugs.run_sightings(conn, run_id)
+    assert sighting.own_change is True
+
+
 def test_a_page_is_recorded_once_and_only_during_the_prepass(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
     assert _record(conn, run_id, ids["/dashboard"])

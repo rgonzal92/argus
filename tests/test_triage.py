@@ -93,7 +93,9 @@ def _observe(
 ) -> str:
     with db.write(conn):
         page_id = ensure_page(conn, obs.route_pattern)
-        return triage.observe(conn, run_id, obs, facts=facts, page_id=page_id, trace_id=trace_id, actor=actor)
+    own = triage.own_change(conn, run_id, page_id, obs, facts)
+    with db.write(conn):
+        return triage.observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=trace_id, actor=actor)
 
 
 def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
@@ -108,7 +110,7 @@ def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
 def test_observe_runs_inside_the_callers_write(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     with pytest.raises(RuntimeError, match="write"):
-        triage.observe(conn, run.run_id, OBS, facts=NOT_OWN, page_id=1, actor="prepass")
+        triage.observe(conn, run.run_id, OBS, own_change=False, page_id=1, actor="prepass")
 
 
 def test_first_sight_inserts_a_suspected_bug_with_a_strike_one_sighting(conn: sqlite3.Connection) -> None:
@@ -209,6 +211,34 @@ def test_an_unplaceable_bug_asks_a_blocking_run_question(conn: sqlite3.Connectio
     assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["own_change"] is None
 
 
+class WriteFreeFacts(Facts):
+    """Fails when the code map is asked inside a store write: place() and touched_files() run git."""
+
+    def __init__(self, conn: sqlite3.Connection, placed: set[str] | None, touched: set[str]) -> None:
+        super().__init__(placed, touched)
+        self.conn = conn
+
+    def touched_files(self, ticket_key: str) -> set[str]:
+        assert not self.conn.in_transaction, "touched_files ran inside a write"
+        return super().touched_files(ticket_key)
+
+    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+        assert not self.conn.in_transaction, "place ran inside a write"
+        return super().place(page_id, obs)
+
+
+def test_own_change_asks_the_code_map_before_the_write(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    facts = WriteFreeFacts(conn, {"web:a.tsx"}, {"web:a.tsx"})
+    page_id = ensure_page(conn, "/dashboard")
+    own = triage.own_change(conn, run.run_id, page_id, OBS, facts)
+    with db.write(conn):
+        triage.observe(conn, run.run_id, OBS, own_change=own, page_id=page_id, actor="explorer:lease_a")
+        with pytest.raises(RuntimeError, match="before"):
+            triage.own_change(conn, run.run_id, page_id, OBS, facts)
+    assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [True]
+
+
 def test_an_explore_run_never_owns_a_bug_and_asks_nothing(conn: sqlite3.Connection) -> None:
     run = _run(conn, RunMode.EXPLORE)
     facts = Facts(placed=None)
@@ -307,9 +337,12 @@ def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str)
         events.append(conn, run_id, "prepass", NET_TRACE, {"trace_id": trace_id}, page_id=page_id, trace_id=trace_id)
 
 
-def _record(conn: sqlite3.Connection, run_id: str, results: list[list[str]] | None) -> ObligationStatus:
+def _record(
+    conn: sqlite3.Connection, run_id: str, results: list[list[str]] | None, facts: Facts = NOT_OWN
+) -> ObligationStatus:
+    found = triage.sweep_findings(conn, run_id, results, facts=facts)
     with db.write(conn):
-        return triage.record_sweep(conn, run_id, results, facts=NOT_OWN)
+        return triage.record_sweep(conn, run_id, results, findings=found)
 
 
 def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
@@ -372,6 +405,25 @@ def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.
     assert s.trace_id == TRACE_A
     [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
     assert e.payload == {"outcome": "FAILED", "queries": 2, "lines": 1, "bug_ids": [bug.bug_id]}
+
+
+def test_the_sweep_asks_the_code_map_before_the_write(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    facts = WriteFreeFacts(conn, {"web:a.tsx"}, {"web:a.tsx"})
+    assert _record(conn, run.run_id, [[f"level=error trace={TRACE_A} boom"]], facts) is ObligationStatus.FAILED
+    [s] = bugs.run_sightings(conn, run.run_id)
+    assert (s.trace_id, s.own_change) == (TRACE_A, True)
+
+
+def test_error_lines_without_their_findings_are_refused(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    ob = _sweep_obligation(conn, run.run_id)
+    with db.write(conn), pytest.raises(ValueError, match="sweep_findings"):
+        triage.record_sweep(conn, run.run_id, [["level=error boom"]], findings=[])
+    assert coverage.for_run(conn, run.run_id)[0].obligation_id == ob
+    assert coverage.for_run(conn, run.run_id)[0].status is ObligationStatus.OPEN
 
 
 def test_without_a_grafana_source_the_sweep_stays_open(conn: sqlite3.Connection) -> None:

@@ -110,11 +110,13 @@ def record(
     """Store one page's outcome in one write; False (nothing written) unless the Run is PREPASS_RUNNING and the page
     has no result yet. A hit or a finding makes a clean page an anomaly. Clean: its impacted_page obligation is
     VERIFIED. Passed criteria are VERIFIED. Each finding is observed (a SUSPECTED bug), each trace id logged as
-    net.trace with the page's first service, then prepass.page with the evidence."""
+    net.trace with the page's first service, then prepass.page with the evidence. The code map is asked first."""
     now, result = now or now_ms(), outcome.result
     if result is PrepassResult.CLEAN and (outcome.hits or outcome.findings):
         result = PrepassResult.ANOMALY
     cas, traces = next(iter(outcome.evidence_cas), None), list(dict.fromkeys(outcome.trace_ids))
+    owns = [triage.own_change(conn, run_id, page_id, f, facts) for f in outcome.findings]
+    service = next(iter(facts.services(page_id)), None)
     with db.write(conn):
         if _run(conn, run_id).status is not S.PREPASS_RUNNING:
             return False
@@ -127,10 +129,11 @@ def record(
                 coverage.resolve(conn, o.obligation_id, OB.VERIFIED, ResolvedBy.PREPASS, evidence_cas=cas, ts_ms=now)
         trace = next(iter(traces), None)
         found = [
-            triage.observe(conn, run_id, f, facts=facts, page_id=page_id, trace_id=trace, evidence_cas=cas, actor=ACTOR)
-            for f in outcome.findings
+            triage.observe(
+                conn, run_id, f, own_change=own, page_id=page_id, trace_id=trace, evidence_cas=cas, actor=ACTOR
+            )
+            for f, own in zip(outcome.findings, owns, strict=True)
         ]
-        service = next(iter(facts.services(page_id)), None)
         for t in traces:
             body: dict[str, JsonValue] = {"trace_id": t, "page_id": page_id, "service": service}
             events.append(conn, run_id, ACTOR, NET_TRACE, body, page_id=page_id, trace_id=t, ts_ms=now)
