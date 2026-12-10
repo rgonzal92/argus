@@ -1,0 +1,86 @@
+"""Loki LogQL query plans. argus only builds them; the host agent sends them to the Grafana MCP server.
+
+Every plan stays inside the guard's Grafana fence: limit <= 50 and a range of at most one hour.
+"""
+
+import re
+from datetime import UTC, datetime
+
+import msgspec
+
+MAX_LIMIT = 50
+MAX_RANGE_MS = 3_600_000
+MAX_IDS_PER_QUERY = 50
+ERROR_PATTERN = "(?i)(error|exception|fatal|panic)"
+_LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class LogQuery(msgspec.Struct, frozen=True):
+    logql: str
+    start_ms: int
+    end_ms: int
+    limit: int
+    direction: str = "backward"
+
+    def __post_init__(self) -> None:
+        if not 0 < self.limit <= MAX_LIMIT:
+            raise ValueError(f"limit must be 1..{MAX_LIMIT}")
+        if not 0 < self.end_ms - self.start_ms <= MAX_RANGE_MS:
+            raise ValueError("range must be positive and at most one hour")
+
+    @property
+    def start_rfc3339(self) -> str:
+        return rfc3339(self.start_ms)
+
+    @property
+    def end_rfc3339(self) -> str:
+        return rfc3339(self.end_ms)
+
+
+def rfc3339(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _quote(value: str) -> str:
+    """A LogQL string literal."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _re2_alt(values: list[str]) -> str:
+    return "|".join(re.escape(v) for v in values)
+
+
+def stream_selector(service_label: str, services: list[str]) -> str:
+    if not _LABEL.fullmatch(service_label) or not services:
+        raise ValueError("a valid label and at least one service are required")
+    if len(services) == 1:
+        return "{" + f"{service_label}={_quote(services[0])}" + "}"
+    return "{" + f"{service_label}=~{_quote(_re2_alt(sorted(set(services))))}" + "}"
+
+
+def logs_for_trace(service_label: str, service: str, trace_id: str, at_ms: int, window_s: int = 15) -> LogQuery:
+    if not re.fullmatch(r"[0-9a-f]{32}", trace_id):
+        raise ValueError("trace_id must be 32 lowercase hex digits")
+    q = f"{stream_selector(service_label, [service])} |= {_quote(trace_id)}"
+    return LogQuery(q, at_ms - window_s * 1000, at_ms + window_s * 1000, 40)
+
+
+def logs_for_error(service_label: str, service: str, at_ms: int, window_s: int = 15) -> LogQuery:
+    q = f"{stream_selector(service_label, [service])} |~ {_quote(ERROR_PATTERN)}"
+    return LogQuery(q, at_ms - window_s * 1000, at_ms + window_s * 1000, 40)
+
+
+def sweep(service_label: str, services: list[str], ids: list[str], start_ms: int, end_ms: int) -> list[LogQuery]:
+    """The pre-close sweep: error lines mentioning any of the Run's trace or fixture ids, split into
+    one-hour windows and batches of at most 50 ids."""
+    if not ids or end_ms <= start_ms:
+        return []
+    selector = stream_selector(service_label, services)
+    uniq = sorted(set(ids))
+    batches = [uniq[i : i + MAX_IDS_PER_QUERY] for i in range(0, len(uniq), MAX_IDS_PER_QUERY)]
+    plans = []
+    for t in range(start_ms, end_ms, MAX_RANGE_MS):
+        for batch in batches:
+            q = f"{selector} |~ {_quote(ERROR_PATTERN)} |~ {_quote(_re2_alt(batch))}"
+            plans.append(LogQuery(q, t, min(t + MAX_RANGE_MS, end_ms), 40))
+    return plans

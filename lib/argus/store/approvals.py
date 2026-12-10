@@ -1,0 +1,95 @@
+"""Single-use approval tokens for Jira writes: .argus/approvals/<token_id>.json, mode 0600, five minutes.
+
+mint() runs after the human's permission click. check() is what the guard does before the publish command
+runs; it never removes the file. consume() verifies the payload hash and then unlinks: the unlink is the
+one atomic step, so of two racing publishers exactly one proceeds.
+"""
+
+import os
+import stat
+from pathlib import Path
+
+import msgspec
+
+from argus.core.enums import DraftAction
+from argus.core.ids import TOKEN_ID_RE, new_token_id
+from argus.core.models import ApprovalToken
+from argus.store.db import now_ms
+
+TTL_MS = 300_000
+_decode = msgspec.json.Decoder(ApprovalToken).decode
+
+
+class ApprovalError(Exception):
+    pass
+
+
+def _path(directory: Path, token_id: str) -> Path:
+    if not TOKEN_ID_RE.fullmatch(token_id):
+        raise ApprovalError("malformed token id")
+    return directory / f"{token_id}.json"
+
+
+def mint(directory: Path, draft_id: str, action: DraftAction, target_key: str, payload_sha256: str) -> ApprovalToken:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token = ApprovalToken(
+        token_id=new_token_id(), draft_id=draft_id, action=action, target_key=target_key,
+        payload_sha256=payload_sha256, expires_ms=now_ms() + TTL_MS,
+    )
+    fd = os.open(_path(directory, token.token_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(msgspec.json.encode(token))
+    return token
+
+
+def check(directory: Path, token_id: str, action: DraftAction, target_key: str) -> ApprovalToken:
+    """Raises ApprovalError unless the token exists, is private, unexpired and names this action and target."""
+    p = _path(directory, token_id)
+    try:
+        st = p.lstat()
+        data = p.read_bytes()
+    except FileNotFoundError:
+        raise ApprovalError("no such token: it was never minted, already used, or swept") from None
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
+        raise ApprovalError("token file is not a private regular file owned by this user")
+    token = _decode(data)
+    if token.token_id != token_id or token.expires_ms <= now_ms():
+        raise ApprovalError("token expired")
+    if token.action is not action or token.target_key != target_key:
+        raise ApprovalError("token was minted for a different action or target")
+    return token
+
+
+def consume(directory: Path, token_id: str, action: DraftAction, target_key: str, payload_sha256: str) -> ApprovalToken:
+    """Validate, compare the payload hash, then unlink. Only the caller whose unlink succeeds may write."""
+    token = check(directory, token_id, action, target_key)
+    if token.payload_sha256 != payload_sha256:
+        raise ApprovalError("the draft changed after it was approved")
+    try:
+        _path(directory, token_id).unlink()
+    except FileNotFoundError:
+        raise ApprovalError("token already used") from None
+    return token
+
+
+def sweep(directory: Path, token_id: str | None = None) -> int:
+    """Remove the named token if it is still there, and every expired one. Returns how many were removed."""
+    removed = 0
+    if token_id and TOKEN_ID_RE.fullmatch(token_id):
+        try:
+            _path(directory, token_id).unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+    if not directory.is_dir():
+        return removed
+    t = now_ms()
+    for p in directory.glob("*.json"):
+        try:
+            expired = _decode(p.read_bytes()).expires_ms <= t
+        except (msgspec.DecodeError, OSError):
+            expired = True  # unreadable or malformed: never valid
+        if expired:
+            p.unlink(missing_ok=True)
+            removed += 1
+    return removed

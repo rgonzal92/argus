@@ -1,0 +1,10 @@
+# runtime workspace: config, store, evidence, vault, approval tokens
+.argus/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.hypothesis/
+dist/
+build/

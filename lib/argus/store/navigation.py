@@ -1,0 +1,78 @@
+"""Locator cache and navigation macros."""
+
+import sqlite3
+
+import msgspec
+
+from argus.core.models import Locator, MacroStep, NavMacro
+from argus.store.db import now_ms
+
+_encode = msgspec.json.Encoder().encode
+_decode_steps = msgspec.json.Decoder(tuple[MacroStep, ...]).decode
+_ANCHORS = ("frame_chain", "test_id", "aria_role", "aria_name", "stable_selector", "component_ref")
+
+
+def save_locator(conn: sqlite3.Connection, loc: Locator, build: str | None, *, ts_ms: int | None = None) -> None:
+    """Insert, or replace the anchors of, a locator confirmed on this build."""
+    conn.execute(
+        f"INSERT INTO locator_cache(page_id, intent, {', '.join(_ANCHORS)}, confirmed_build, confirmed_ms)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(page_id, intent) DO UPDATE SET "
+        + ", ".join(f"{a} = excluded.{a}" for a in _ANCHORS)
+        + ", confirmed_build = excluded.confirmed_build, confirmed_ms = excluded.confirmed_ms",
+        (loc.page_id, loc.intent, *(getattr(loc, a) for a in _ANCHORS), build, ts_ms or now_ms()),
+    )
+
+
+def get_locator(conn: sqlite3.Connection, page_id: int, intent: str) -> Locator | None:
+    row = conn.execute(
+        f"SELECT {', '.join(_ANCHORS)} FROM locator_cache WHERE page_id = ? AND intent = ?", (page_id, intent)
+    ).fetchone()
+    return Locator(page_id=page_id, intent=intent, **dict(row)) if row else None
+
+
+def record_hit(conn: sqlite3.Connection, page_id: int, intent: str) -> None:
+    conn.execute("UPDATE locator_cache SET hit_count = hit_count + 1 WHERE page_id = ? AND intent = ?", (page_id, intent))
+
+
+def record_heal(conn: sqlite3.Connection, healed: Locator, build: str | None, *, a11y_regressed: bool) -> None:
+    """Store the anchors that matched after a miss; a lost role-and-name anchor marks an accessibility regression."""
+    save_locator(conn, healed, build)
+    conn.execute(
+        "UPDATE locator_cache SET heal_count = heal_count + 1, a11y_regressed = max(a11y_regressed, ?)"
+        " WHERE page_id = ? AND intent = ?",
+        (int(a11y_regressed), healed.page_id, healed.intent),
+    )
+
+
+def save_macro(conn: sqlite3.Connection, macro: NavMacro, *, source_run: str | None = None) -> int:
+    """A new macro starts unverified (no verified_build) until a pre-pass replays it cleanly."""
+    cur = conn.execute(
+        "INSERT INTO nav_macros(name, target_page_id, steps, writes, source_run, created_ms) VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(name) DO UPDATE SET target_page_id = excluded.target_page_id, steps = excluded.steps,"
+        " writes = excluded.writes, verified_build = NULL, source_run = excluded.source_run RETURNING macro_id",
+        (macro.name, macro.target_page_id, _encode(macro.steps).decode(), int(macro.writes), source_run, now_ms()),
+    )
+    return int(cur.fetchone()[0])
+
+
+def macro_for_page(conn: sqlite3.Connection, page_id: int, *, verified_only: bool = False) -> NavMacro | None:
+    """The page's most reliable macro: verified first, then fewest failures, then most successes."""
+    row = conn.execute(
+        "SELECT name, steps, writes FROM nav_macros WHERE target_page_id = ?"
+        " AND (? = 0 OR verified_build IS NOT NULL)"
+        " ORDER BY verified_build IS NULL, fail_count, ok_count DESC LIMIT 1",
+        (page_id, int(verified_only)),
+    ).fetchone()
+    if not row:
+        return None
+    return NavMacro(name=row[0], target_page_id=page_id, steps=_decode_steps(row[1]), writes=bool(row[2]))
+
+
+def record_replay(conn: sqlite3.Connection, name: str, ok: bool, build: str | None) -> None:
+    if ok:
+        conn.execute(
+            "UPDATE nav_macros SET ok_count = ok_count + 1, verified_build = coalesce(?, verified_build) WHERE name = ?",
+            (build, name),
+        )
+    else:
+        conn.execute("UPDATE nav_macros SET fail_count = fail_count + 1, verified_build = NULL WHERE name = ?", (name,))

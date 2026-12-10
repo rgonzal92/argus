@@ -1,0 +1,101 @@
+"""Closed vocabularies. Each one matches a CHECK list in store/schema.sql (pinned by a test)."""
+
+from enum import StrEnum
+
+
+class RunMode(StrEnum):
+    VERIFY = "VERIFY"
+    EXPLORE = "EXPLORE"
+
+
+class RunStatus(StrEnum):
+    CREATED = "CREATED"
+    HYDRATED = "HYDRATED"
+    PLANNED = "PLANNED"
+    AWAITING_PLAN_APPROVAL = "AWAITING_PLAN_APPROVAL"
+    PREPASS_RUNNING = "PREPASS_RUNNING"
+    DISPATCHED = "DISPATCHED"
+    EXPLORING = "EXPLORING"
+    AWAITING_CLOSE_DECISION = "AWAITING_CLOSE_DECISION"
+    CLOSED = "CLOSED"
+    REPORTED = "REPORTED"
+    ABORTED = "ABORTED"
+
+
+class BudgetMode(StrEnum):
+    LEAN = "lean"
+    STANDARD = "standard"
+    DEEP = "deep"
+
+
+class QAStatus(StrEnum):
+    PASSED = "PASSED"
+    FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+
+
+class PageQueueStatus(StrEnum):
+    QUEUED = "QUEUED"
+    CLEARED = "CLEARED"
+    CLAIMED = "CLAIMED"
+    DONE = "DONE"
+    BLOCKED = "BLOCKED"
+
+
+class ObligationKind(StrEnum):
+    ACCEPTANCE_CRITERION = "acceptance_criterion"
+    IMPACTED_PAGE = "impacted_page"
+    DARK_FEATURE = "dark_feature"
+    BACKEND_SWEEP = "backend_sweep"
+    ANOMALY = "anomaly"
+    DRIFT = "drift"
+
+
+class ObligationStatus(StrEnum):
+    OPEN = "OPEN"
+    VERIFIED = "VERIFIED"
+    FAILED = "FAILED"
+    WAIVED = "WAIVED"
+
+
+class BugStatus(StrEnum):
+    SUSPECTED = "SUSPECTED"
+    CONFIRMED = "CONFIRMED"
+    FILED = "FILED"
+    FIXED = "FIXED"
+    INVALID = "INVALID"
+    REGRESSED = "REGRESSED"
+
+
+class Severity(StrEnum):
+    CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+
+class MacroOp(StrEnum):
+    GOTO = "goto"
+    CLICK = "click"
+    FILL = "fill"
+    SELECT = "select"
+    PRESS = "press"
+    WAIT = "wait"
+
+
+class FixtureStatus(StrEnum):
+    LIVE = "LIVE"
+    TORN_DOWN = "TORN_DOWN"
+    ORPHANED = "ORPHANED"
+
+
+class DraftAction(StrEnum):
+    CREATE_BUG = "create_bug"
+    COMMENT = "comment"
+
+
+class TokenKind(StrEnum):
+    BRIEF = "brief"
+    BROWSER_OUTPUT = "browser_output"
+    CLI_OUTPUT = "cli_output"
+    PREPASS_SAVED = "prepass_saved"

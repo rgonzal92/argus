@@ -1,0 +1,122 @@
+"""The layer rules of the roadmap, enforced on the source: downward-only imports, no imports inside
+functions, no forbidden or undeclared dependencies, and a standard-library-only hooks/ directory."""
+
+import ast
+import sys
+import tomllib
+from pathlib import Path
+
+from conftest import ROOT
+
+LIB = ROOT / "lib" / "argus"
+HOOKS = ROOT / "hooks"
+LAYER = {"core": 0, "store": 1, "engine": 2, "codemap": 2, "integrations": 2, "views": 3, "surface": 3}
+FORBIDDEN = {
+    "pydantic", "marshmallow", "mcp", "fastembed", "sqlite_vec", "chromadb", "sqlalchemy", "onnxruntime",
+    "huggingface_hub", "transformers", "torch", "cv2", "scipy", "tree_sitter_language_pack",
+}
+THIRD_PARTY = {"msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore"}
+CORE_THIRD_PARTY = {"msgspec", "blake3"}  # core: no heavy imports
+DYNAMIC_IMPORT_ALLOWED = {LIB / "surface" / "cli.py"}
+
+
+def _py(root: Path) -> list[Path]:
+    return sorted(root.rglob("*.py")) if root.exists() else []
+
+
+def _imports(tree: ast.Module) -> list[tuple[str, ast.stmt]]:
+    out: list[tuple[str, ast.stmt]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out += [(a.name, node) for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            out.append((node.module, node))
+        elif isinstance(node, ast.ImportFrom):
+            out.append(("." * node.level + (node.module or ""), node))
+    return out
+
+
+def _top_level_import_nodes(tree: ast.Module) -> set[int]:
+    ok: set[int] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            ok.add(id(node))
+        elif isinstance(node, ast.If) and ast.unparse(node.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+            ok |= {id(n) for n in node.body if isinstance(n, (ast.Import, ast.ImportFrom))}
+    return ok
+
+
+def _layer_of(path: Path) -> str:
+    return path.relative_to(LIB).parts[0]
+
+
+def test_lib_imports_follow_the_dag() -> None:
+    problems = []
+    for path in _py(LIB):
+        if path.parent == LIB:
+            continue  # argus/__init__.py
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        top = _top_level_import_nodes(tree)
+        own = _layer_of(path)
+        for name, node in _imports(tree):
+            where = f"{path.relative_to(ROOT)}:{node.lineno}"
+            if id(node) not in top:
+                problems.append(f"{where}: import inside a function or block ({name})")
+            if name.startswith("."):
+                problems.append(f"{where}: relative import ({name}); use absolute argus.* imports")
+                continue
+            root = name.split(".")[0]
+            if root in FORBIDDEN:
+                problems.append(f"{where}: forbidden dependency {root}")
+            elif root == "argus":
+                target = name.split(".")[1] if "." in name else ""
+                if target not in LAYER:
+                    problems.append(f"{where}: import of unknown argus package {name}")
+                elif target != own and not (
+                    LAYER[target] < LAYER[own] or (own == "surface" and target == "views")
+                ):
+                    problems.append(f"{where}: {own} (L{LAYER[own]}) may not import {target} (L{LAYER[target]})")
+            elif root not in sys.stdlib_module_names:
+                allowed = CORE_THIRD_PARTY if own == "core" else THIRD_PARTY
+                if root not in allowed:
+                    problems.append(f"{where}: {root} is not an allowed dependency of {own}")
+    assert not problems, "\n".join(problems)
+
+
+def test_dynamic_imports_only_in_the_cli_fallback() -> None:
+    problems = []
+    for path in _py(LIB):
+        if path in DYNAMIC_IMPORT_ALLOWED:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call):
+                fn = ast.unparse(node.func)
+                if fn in {"importlib.import_module", "import_module", "__import__"}:
+                    problems.append(f"{path.relative_to(ROOT)}:{node.lineno}: {fn}")
+    assert not problems, "\n".join(problems)
+
+
+def test_hooks_are_standalone_stdlib() -> None:
+    problems = []
+    for path in _py(HOOKS):
+        for name, node in _imports(ast.parse(path.read_text(encoding="utf-8"))):
+            root = name.lstrip(".").split(".")[0]
+            if name.startswith(".") or root not in sys.stdlib_module_names:
+                problems.append(f"{path.relative_to(ROOT)}:{node.lineno}: {name} is not standard library")
+    assert not problems, "\n".join(problems)
+
+
+def test_declared_dependencies_are_allowed() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    names = [d.split(">")[0].split("=")[0].split("<")[0].strip().lower() for d in project["project"]["dependencies"]]
+    bad = [n for n in names if n.replace("-", "_") in FORBIDDEN or n in {"opencv-python", "huggingface-hub"}]
+    assert not bad, bad
+    assert "mcp" not in names
+
+
+def test_the_checker_catches_violations(tmp_path: Path) -> None:
+    """Guard against a DAG test that silently passes: the rules must fire on a bad module."""
+    tree = ast.parse("import os\ndef f():\n    import json\n")
+    top = _top_level_import_nodes(tree)
+    flagged = [name for name, node in _imports(tree) if id(node) not in top]
+    assert flagged == ["json"]

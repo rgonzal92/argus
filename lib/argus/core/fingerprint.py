@@ -1,0 +1,54 @@
+"""BLAKE3 hashing and the tier-1 bug fingerprint."""
+
+import re
+from urllib.parse import urlsplit
+
+import blake3
+
+_ID_SEGMENT = re.compile(
+    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[A-Za-z0-9_-]{24,})$",
+    re.I,
+)
+_LINE_COL = re.compile(r":\d+(?::\d+)?(?=\)?$)")
+_BUNDLE_HASH = re.compile(r"([\w-]+)[-.][0-9a-zA-Z_]{6,}(\.m?js)\b")
+_QUERY = re.compile(r"\?[^\s):]*")
+_ORIGIN = re.compile(r"\bhttps?://[^/\s)]+")
+
+
+def content_hash(data: bytes) -> str:
+    return blake3.blake3(data).hexdigest()
+
+
+def normalize_route(url_or_path: str) -> str:
+    """'/items/42?tab=1' and 'https://app.example.com/items/42/' both become '/items/:id'. A Section's '#' part is kept."""
+    parts = urlsplit(url_or_path)
+    path = parts.path or "/"
+    segs = [":id" if _ID_SEGMENT.match(s) else s for s in path.split("/") if s]
+    route = "/" + "/".join(segs)
+    return f"{route}#{parts.fragment}" if parts.fragment else route
+
+
+def normalize_frame(frame: str) -> str:
+    """A stack frame without origin, query string, bundle hash, line or column: stable across builds."""
+    f = _ORIGIN.sub("", frame.strip())
+    f = _QUERY.sub("", f)
+    f = _BUNDLE_HASH.sub(r"\1\2", f)
+    return _LINE_COL.sub("", f).strip()
+
+
+def normalize_error_class(text: str) -> str:
+    """'TypeError: x is undefined' -> 'TypeError'."""
+    head = text.strip().split(":", 1)[0].strip()
+    return head if re.fullmatch(r"[\w.$]+", head) else ""
+
+
+def bug_fingerprint(route_pattern: str, http_status: int | None, top_frame: str | None, error_class: str | None) -> str:
+    key = "|".join(
+        (
+            normalize_route(route_pattern),
+            str(http_status or ""),
+            normalize_frame(top_frame or ""),
+            normalize_error_class(error_class or ""),
+        )
+    )
+    return content_hash(key.encode())
