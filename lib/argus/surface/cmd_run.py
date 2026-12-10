@@ -39,6 +39,11 @@ def _engine(ctx: Ctx, run_id: str | None = None) -> Iterator[sqlite3.Connection]
         raise Refused(str(e), next_step=step) from e
 
 
+def _most(ctx: Ctx) -> int:
+    """browser.max_explorers: whether a claim can succeed, so whether next_step offers one."""
+    return ctx.config.browser.max_explorers
+
+
 def env_check(ctx: Ctx, args: Args) -> Reply:
     """GET the version and health paths on app.base_url, a guard_policy.json staging host: the Build and health."""
     args.finish(0, 0)
@@ -153,9 +158,9 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         note = "" if run_id in _drift_checked else _drift(ctx, view.run_of(conn, run_id))
         _drift_checked.add(run_id)
-        most, label = ctx.config.browser.max_explorers, ctx.config.grafana.service_label
+        most, label = _most(ctx), ctx.config.grafana.service_label
         got = leases.claim(conn, run_id, max_explorers=most, service_label=label)
-        return view.claimed(conn, run_id, got, note)
+        return view.claimed(conn, run_id, got, note, most)
 
 
 def run_record_page(ctx: Ctx, args: Args) -> Reply:
@@ -178,8 +183,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             raise Refused(f"lease {lease} is {'not held' if outcome == ['release'] else 'not live'}")
         meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": []}
         if outcome == ["release"]:
-            to = leases.release(conn, lease, reason="released")
-            return Reply(out=view.status(conn, page.run_id, head=f"lease {lease}: released, page {to}"), meta=meta)
+            head = f"lease {lease}: released, page {leases.release(conn, lease, reason='released')}"
+            return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
         finding = None
         if title and symptom:
             sev = Severity((severity or "MEDIUM").upper())
@@ -193,7 +198,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         meta["ac_macros"] = list(rec.ac_macros)
         own = finding.own_change if finding else None
         head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), own)
-        return Reply(out=view.status(conn, page.run_id, head=head), meta=meta)
+        return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
 
 
 def run_close(ctx: Ctx, args: Args) -> str:
@@ -220,14 +225,14 @@ def run_close(ctx: Ctx, args: Args) -> str:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:
             fsm.requeue(conn, run_id) if requeue else fsm.close(conn, run_id, fsm.HUMAN)
-        return view.status(conn, run_id, head=note.strip())
+        return view.status(conn, run_id, head=note.strip(), most=_most(ctx))
 
 
 def run_status(ctx: Ctx, args: Args) -> str:
     with_events, ids = args.flag("--events"), args.finish(0, 1)
     with _engine(ctx) as conn:
         newest = [r.run_id for r in runs.open_runs(conn)][-1:]
-        return view.status(conn, (ids or newest or ["(no open run)"])[0], with_events=with_events)
+        return view.status(conn, (ids or newest or ["(no open run)"])[0], with_events=with_events, most=_most(ctx))
 
 
 def run_report(ctx: Ctx, args: Args) -> str:

@@ -45,8 +45,11 @@ def gate(conn: sqlite3.Connection, run: RunRecord) -> list[str]:
     return fsm.close_gate(conn, run) if run.status is RunStatus.AWAITING_CLOSE_DECISION else []
 
 
-def status(conn: sqlite3.Connection, run_id: str, *, head: str = "", with_events: bool = False) -> str:
-    """`run status`, and the tail of every op that moves a Run: state, Gate, pages, obligations, next step."""
+def status(
+    conn: sqlite3.Connection, run_id: str, *, head: str = "", with_events: bool = False, most: int = fsm.MAX_EXPLORERS
+) -> str:
+    """`run status`, and the tail of every op that moves a Run: state, Gate, pages, obligations, next step (`most`
+    is browser.max_explorers)."""
     run, pages, owed = run_of(conn, run_id), run_pages.for_run(conn, run_id), coverage.for_run(conn, run_id)
     what = f"{run.mode} {run.ticket_key or 'explore'}, {run.budget}, persona {run.persona}, build {run.build or '-'}"
     lines = [*([head] if head else []), f"run {run_id} {run.status} ({what})"]
@@ -61,7 +64,7 @@ def status(conn: sqlite3.Connection, run_id: str, *, head: str = "", with_events
     if with_events:
         shown = events.for_run(conn, run_id)[-EVENTS:]
         lines += ["events:", *(f"- {e.seq} {e.event_type} {e.actor} {encode_json(e.payload).decode()}" for e in shown)]
-    return ended(mask(clean("\n".join(lines))), fsm.next_step(conn, run_id))
+    return ended(mask(clean("\n".join(lines))), fsm.next_step(conn, run_id, max_explorers=most))
 
 
 def env(report: EnvReport) -> str:
@@ -89,12 +92,12 @@ def recorded(lease: str, page: RunPage, bug: Bug | None, own: bool | None) -> st
     return f"lease {lease}: page {page.route} {page.status}{found}"
 
 
-def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: str) -> str:
+def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: str, most: int) -> str:
     head = [note] if note else []
     if claim is None:
-        return status(conn, run_id, head="\n".join([*head, "no page claimed"]))
+        return status(conn, run_id, head="\n".join([*head, "no page claimed"]), most=most)
     head.append(f"claimed lease {claim.lease_id}: page {claim.route} (page {claim.page_id})")
-    return ended("\n".join([*head, claim.brief]), fsm.next_step(conn, run_id))
+    return ended("\n".join([*head, claim.brief]), fsm.next_step(conn, run_id, max_explorers=most))
 
 
 def sweep(conn: sqlite3.Connection, run_id: str, binding: GrafanaConfig) -> str:

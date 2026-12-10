@@ -371,6 +371,18 @@ def test_claim_page_checks_drift_once_per_process(ctx: Ctx, acli: Path, monkeypa
     assert reads == [KEY]
 
 
+def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> None:
+    config = ctx.workspace / ".argus" / "config.toml"
+    config.write_text(config.read_text(encoding="utf-8") + "\n[browser]\nmax_explorers = 1\n", encoding="utf-8")
+    run_id = dispatched(ctx)
+    lease, _ = claim(ctx, run_id)
+    assert last(ok(ctx, cmd_run.run_status, run_id)) == f"next: argus run record-page {lease}"
+    out = ok(ctx, cmd_run.run_claim_page, run_id)
+    assert "no page claimed" in out and last(out) == f"next: argus run record-page {lease}"
+    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")
+    assert last(out) == f"next: argus run claim-page {run_id}"
+
+
 def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)

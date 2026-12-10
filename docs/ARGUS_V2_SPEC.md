@@ -662,7 +662,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 | T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails, or the persona's sign-in expires on a page | Records a blocking ambiguity naming the failure; for a sign-in, the persona and `argus auth login <persona>`. |
 | T8 | `DISPATCHED` | `EXPLORING` | first `run claim-page` that returns a lease | A page is `QUEUED`. |
 | T9 | `DISPATCHED` | `AWAITING_CLOSE_DECISION` | automatic | The dispatch policy left no page `QUEUED`. |
-| T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved. |
+| T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved, or the Run's last recorded sweep found no log source (no Loki datasource), which leaves it `OPEN` for the human to waive at the close Gate. |
 | T11 | `AWAITING_CLOSE_DECISION` | `CLOSED` | automatic, or `run close` | Automatic when the close Gate has nothing to decide (6.4). Otherwise a human waives or re-queues. No obligation may be `OPEN`. |
 | T12 | `AWAITING_CLOSE_DECISION` | `EXPLORING` | `run close --requeue` | The pages of the `OPEN` obligations return to `QUEUED`. |
 | T13 | `CLOSED` | `REPORTED` | `run report` | Views rendered. QA Status was fixed at T11. |
@@ -737,7 +737,7 @@ A bug is the ticket's own when the code map connects it to a file the ticket's c
 
 ### 6.7 Resuming in another session
 
-- `run status` prints the Run's state and the one command that moves it forward. All state is in `runs` and the ledger; nothing depends on a session.
+- `run status` prints the Run's state and the one command that moves it forward. All state is in `runs` and the ledger; nothing depends on a session. It offers `run claim-page` only when a claim can succeed: with `max_explorers` leases live across all Runs, or a `lean` Run already holding one, it names `run record-page` for a live lease instead (the Run's own first), since recording one is what frees a slot.
 - An interrupted pre-pass is run again; pages that already hold a result for the Run's Build are skipped.
 - **Drift** is checked at `run prepass`, at the first `run claim-page` after the daemon starts, and at `run close`: a fresh ticket read is hashed and compared with `ticket_hash`. On a mismatch the Run waits at its next Gate. The human either re-plans (`run plan --replan`: back to `PLANNED`, keeping verified obligations whose text is unchanged) or proceeds, which records a waived `drift` obligation and so caps QA Status at `BLOCKED`.
 - **Build change.** A Run belongs to one Build. If `env check` finds another, the Run waits at the plan Gate; continuing resets every `VERIFIED` obligation to `OPEN` and discards the pre-pass results.
@@ -935,7 +935,7 @@ Argus never speaks MCP. It synthesizes the exact arguments of each Grafana MCP c
 | One trace | The explorer needs the span tree | Fetch the trace by id from Tempo | One trace |
 | Pre-close sweep | Before the close Gate, every budget | LogQL: the stream selector of every service the Run touched, filtered by an error pattern and by the Run's trace ids and fixture ids | From `prepass_started_ms` to now, split into calls of at most 1 hour; at most 50 ids per call; limit 40 |
 
-The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
+The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does. With no Loki datasource stored, `run close --sweep --results -` takes `null`: the sweep is recorded as not run, the obligation stays `OPEN`, the Run leaves `EXPLORING` (T10), and the close Gate's next step is to waive it. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
 
 ### 10.3 Tool binding
 

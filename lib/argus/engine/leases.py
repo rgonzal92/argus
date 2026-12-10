@@ -16,7 +16,7 @@ from argus.store import coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 
 LEASE_TTL_MS = 180_000
-MAX_EXPLORERS = 3
+MAX_EXPLORERS = fsm.MAX_EXPLORERS
 MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
 CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", "page.recorded", fsm.RELEASED_EVENT
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)

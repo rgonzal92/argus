@@ -948,3 +948,56 @@ def test_next_step_offers_a_waiver_once_a_sweep_found_no_log_source(conn: sqlite
     with db.write(conn):
         triage.record_sweep(conn, run_id, None, findings=[])
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
+
+
+def test_a_sweep_with_no_log_source_ends_exploring_and_the_close_gate_offers_the_waiver(
+    conn: sqlite3.Connection,
+) -> None:
+    """No Grafana: the sweep is recorded as not run and stays OPEN for the close Gate, so T10 may pass."""
+    run_id = _run_at(conn, S.EXPLORING)
+    _page(conn, run_id, "/dashboard", Q.DONE)
+    oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
+    with db.write(conn):
+        triage.record_sweep(conn, run_id, None, findings=[])
+        assert _reasons(conn, "exploration_done", run_id) == []
+        assert fsm.advance(conn, run_id).status is S.AWAITING_CLOSE_DECISION
+    assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
+
+
+def test_a_sweep_reopened_after_it_was_verified_is_run_again(conn: sqlite3.Connection) -> None:
+    """A Build change reopens a VERIFIED sweep: the earlier answer no longer counts."""
+    run_id = _run_at(conn, S.EXPLORING)
+    _page(conn, run_id, "/dashboard", Q.DONE)
+    _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    with db.write(conn):
+        triage.record_sweep(conn, run_id, [], findings=[])
+        coverage.reopen_verified(conn, run_id, ts_ms=5)
+    assert _reasons(conn, "exploration_done", run_id) == ["the backend sweep obligation is OPEN"]
+    assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
+
+
+def _lease(conn: sqlite3.Connection, run_id: str, route: str) -> str:
+    _page(conn, run_id, route)
+    with db.write(conn):
+        claimed = run_pages.claim_next(conn, run_id, now=db.now_ms(), ttl_ms=180_000)
+    assert claimed and claimed.lease_id
+    return claimed.lease_id
+
+
+def test_next_step_waits_on_a_lease_when_a_lean_run_cannot_claim(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.EXPLORING)
+    conn.execute("UPDATE runs SET budget = ? WHERE run_id = ?", (BudgetMode.LEAN.value, run_id))
+    lease = _lease(conn, run_id, "/dashboard")
+    _page(conn, run_id, "/items")  # QUEUED, but a lean Run holds one lease at a time
+    assert fsm.next_step(conn, run_id) == f"argus run record-page {lease}"
+
+
+def test_next_step_waits_on_a_lease_when_max_explorers_are_live(conn: sqlite3.Connection) -> None:
+    other, run_id = _run_at(conn, S.EXPLORING), _run_at(conn, S.DISPATCHED)
+    theirs = _lease(conn, other, "/dashboard")
+    _page(conn, run_id, "/items")
+    assert fsm.next_step(conn, run_id) == f"argus run claim-page {run_id}"  # 1 live of the default 3
+    assert fsm.next_step(conn, run_id, max_explorers=1) == f"argus run record-page {theirs}"
+    mine = _lease(conn, run_id, "/members")
+    assert fsm.next_step(conn, run_id, max_explorers=2) == f"argus run record-page {mine}"  # its own lease first

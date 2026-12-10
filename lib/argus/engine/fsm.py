@@ -29,6 +29,7 @@ NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review
 TERMINAL = frozenset({S.REPORTED, S.ABORTED})
 BEFORE_CLOSED = tuple(s for s in S if s not in (S.CLOSED, *TERMINAL))  # in declaration order
 _YES = frozenset({"yes", "y", "own", "ok", "continue", "proceed"})
+MAX_EXPLORERS = 3  # live leases across all Runs, unless browser.max_explorers says otherwise
 
 
 def affirmative(text: str) -> bool:
@@ -170,10 +171,16 @@ def _busy(conn: Conn, run: RunRecord) -> list[str]:
     return _unless(not busy, f"{len(busy)} page(s) still QUEUED or CLAIMED")
 
 
+def _sweep_not_run(conn: Conn, run_id: str) -> bool:
+    """The Run's last recorded sweep found no log source: its OPEN obligation waits at the close Gate."""
+    swept = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)
+    return bool(swept) and swept[-1].payload.get("outcome") == O.OPEN.value
+
+
 def _explored(conn: Conn, run: RunRecord) -> list[str]:
     unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
-    sweep = _unless(not _open(conn, run.run_id, K.BACKEND_SWEEP), "the backend sweep obligation is OPEN")
-    return _busy(conn, run) + unchecked + sweep
+    swept = not _open(conn, run.run_id, K.BACKEND_SWEEP) or _sweep_not_run(conn, run.run_id)
+    return _busy(conn, run) + unchecked + _unless(swept, "the backend sweep obligation is OPEN")
 
 
 def _no_fixtures(conn: Conn, run: RunRecord) -> list[str]:
@@ -402,8 +409,10 @@ def report(conn: Conn, run_id: str, actor: str) -> tuple[RunRecord, Draft | None
         return transition(conn, run_id, S.REPORTED, actor=actor, payload=payload), draft
 
 
-def next_step(conn: Conn, run_id: str) -> str:
-    """The one command that moves the Run forward now (6.7)."""
+def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) -> str:
+    """The one command that moves the Run forward now (6.7). A claim that cannot succeed (max_explorers leases
+    live across all Runs, or a lean Run holding one) is not offered: recording a live lease, the Run's own
+    first, is what frees one."""
     run, r = _get(conn, run_id), run_id
     s, opened = run.status, _open(conn, run_id)
     if s in TERMINAL:
@@ -415,15 +424,17 @@ def next_step(conn: Conn, run_id: str) -> str:
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
     live = [p for p in claimed if (p.lease_expires_ms or 0) > now]  # a claim re-queues the expired ones
     if s in (S.DISPATCHED, S.EXPLORING) and (_pages(conn, r, Q.QUEUED) or len(live) < len(claimed)):
-        return f"argus run claim-page {r}"
+        busy = run_pages.live_leases(conn, now)  # every Run's: max_explorers is global
+        if len(busy) < max_explorers and not (run.budget is BudgetMode.LEAN and live):
+            return f"argus run claim-page {r}"
+        return f"argus run record-page {(live or busy)[0].lease_id}"
     if s is S.EXPLORING and live:
         return f"argus run record-page {live[0].lease_id}"
     if s is S.EXPLORING and (unchecked := _unchecked(conn, run)):
         return f"argus bug reverify {unchecked[0]}"
     if closing and any(o.page_id is not None for o in opened):
         return f"argus run close --requeue {r}"
-    swept = events.of_type(conn, triage.SWEEP_RECORDED, run_id=r)  # an OPEN outcome: no log source, so waive it
-    if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened) and not swept:
+    if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened) and not _sweep_not_run(conn, r):
         return f"argus run close --sweep {r}"
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
