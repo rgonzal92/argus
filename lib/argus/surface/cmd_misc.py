@@ -200,11 +200,13 @@ def admin_migrate_v1(ctx: Ctx, args: Args) -> str:
 
 
 def admin_clean_diag(ctx: Ctx, args: Args) -> str:
-    """Integer counts only (core.allowlists.CLEAN_DIAG_KEYS); per-rule match counts are not collected yet."""
+    """Integer counts only (core.allowlists.CLEAN_DIAG_KEYS): guard denials, and each code-map rule's matches and
+    misses as the last `map sync` counted them."""
     args.finish(0, 0)
-    log, repos = ctx.argus_dir / "guard" / "denials.log", ctx.config.source_repos
+    log, repos, conn = ctx.argus_dir / "guard" / "denials.log", ctx.config.source_repos, ctx.db()
     denials = len(log.read_text(encoding="utf-8").splitlines()) if log.is_file() else 0
-    found = feedback.clean_diag(ctx.db(), {"guard.denials": denials}, [ctx.workspace / r.root for r in repos])
+    counts = {"guard.denials": denials} | sync.rule_counts(conn)
+    found = feedback.clean_diag(conn, counts, [ctx.workspace / r.root for r in repos])
     return _view_file(ctx, "CLEAN_DIAG.json", clean_diag_text(found), f"{len(found)} counts")
 
 

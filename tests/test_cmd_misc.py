@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import twin_workspace as tw
+from argus.codemap import sync
 from argus.core.enums import BugStatus, DraftStatus, RunMode, Severity, SignalKind, TokenKind
 from argus.core.models import BugObservation, JsonValue, Locator
 from argus.engine import triage
@@ -360,6 +361,8 @@ def test_admin_clean_diag_writes_counts_only(ctx: Ctx) -> None:
     doc = json.loads(path.read_text())
     assert doc["guard.denials"] == 2 and doc["map.files"] > 0
     assert all(isinstance(v, int) for v in doc.values())
+    rules = {k: v for k, v in doc.items() if k.startswith("rule.")}
+    assert rules == sync.rule_counts(ctx.db()) and rules["rule.route-jsx.matches"] > 0  # per-rule counts of map sync
 
 
 def test_ping(ctx: Ctx) -> None:
