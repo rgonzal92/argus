@@ -925,7 +925,9 @@ Edges point from the dependent node to what it depends on; impact walks them bac
 
 The unresolved share is `unresolved_edges` over all edges, resolved and unresolved. At most 5% is healthy. Above 5% the rule catalog is likely wrong for this codebase, and the lasting fix is a rule, found through `clean-diag`, not an LLM. `map sync` and `map sync --status` print the count, the share against that healthy 5%, and a table of unresolved edges by repo and edge kind (the 10 largest pairs first, with how many pairs there are in all).
 
-`argus-mapper` is called when `unresolved_edges` is not empty, whatever the share (coordinator decision, 2026-12-10, after a first full sync left about a quarter unresolved). Each call gets one capped batch: `map sync --status` lists at most 100 rows, the highest-value kinds first, those that tie a page to the backend (`calls_operation`, `served_by`, `invokes`), then `renders`, then `imports`, then the rest, oldest first within a kind. Above 5% the human is also told that a rule is likely missing. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Each pair is also kept in `meta` (`resolved_pairs`, with the hash of the source node's file) and re-applied after every re-resolve; a pair whose source file changed or whose target node is gone is dropped, and its row goes back to the mapper. Never in `lean`.
+`argus-mapper` is called when `unresolved_edges` is not empty, whatever the share (coordinator decision, 2026-12-10, after a first full sync left about a quarter unresolved). Each call gets one capped batch: `map sync --status` lists at most 100 rows, the highest-value kinds first, those that tie a page to the backend (`calls_operation`, `served_by`, `invokes`), then `renders`, then `imports`, then the rest, oldest first within a kind. The batch prints whole: each row's target text is cut to 120 characters (ending in `…`), the batch has its own cap of 8,000 tokens (`MAPPER_TOKENS`, sized for 100 rows of at most 320 bytes), and the header counts the rows printed (`mapper batch: 100 of 947 rows`); a row the cap would cut is left out, and the header says how many. Above 5% the human is also told that a rule is likely missing. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Each pair is also kept in `meta` (`resolved_pairs`, with the hash of the source node's file) and re-applied after every re-resolve; a pair whose source file changed or whose target node is gone is dropped, and its row goes back to the mapper. Never in `lean`.
+
+`map sync --status [--kind <kind>] [--repo <repo>] [--after <id>]` (all optional, combinable, `--status` only) narrows the batch, so that kinds the mapper cannot answer do not hide the others behind the front of the queue. `--kind` matches `unresolved_edges.kind`, `--repo` the source node's `repo_id`, `--after` only rows with an id above it (a whole number of 0 or more, else a usage error). With none of them the order is the one above; with any of them rows are in id order, so `--after <last id printed>` pages without repeating or skipping a row. The header's total is the rows the filters match, `--after` included. With `--kind` or `--repo`, one line per (repo, kind) in the filter comes before the batch, with its reasons, most first, counted without `--after`: `web imports: 336 (missing_file 200, unknown_alias 130, dynamic_import 6)`. A kind or repo that matches nothing, or a page past the last row, is not an error: no batch, and `no unresolved rows match kind nope`. The map skill runs further batches by rotating through the kinds and paging each with `--after`, up to 5 mapper runs.
 
 ## 10. Backend observability
 
@@ -1106,10 +1108,10 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 |---|---|
 | `lib/argus/core/` | 1,615 |
 | `lib/argus/store/` | 2,735 |
-| `lib/argus/codemap/` | 2,665 |
+| `lib/argus/codemap/` | 2,655² |
 | `lib/argus/integrations/` | 4,270¹ |
 | `lib/argus/engine/` | 3,215 |
-| `lib/argus/views/` | 1,040¹ |
+| `lib/argus/views/` | 1,050¹ ² |
 | `lib/argus/surface/` | 2,460¹ |
 | **Total** | **18,000** |
 | `hooks/` (separate) | 590 |
@@ -1117,6 +1119,8 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface (core 1,210, store 2,050, codemap 2,000, integrations 3,300, engine 2,410, views 720, surface 1,810), each with the user's sign-off. The user then raised the total to 18,000; every layer's budget was scaled by the same factor, 4/3, and rounded to a multiple of 5.
 
 ¹ (user-approved rebalance rule) The work-PC fixes (sign-in check and suggestion, per-host cookies, refused-write triage, session env check) moved 130 lines from integrations (4,400 to 4,270) to views (960 to 1,040, +80) and surface (2,410 to 2,460, +50); the total is unchanged at 18,000.
+
+² (user-approved rebalance rule) The mapper batch printed whole (its own token cap, trimmed rows, filters and the reason breakdown) moved 10 lines from codemap (2,665 to 2,655) to views (1,040 to 1,050); the total is unchanged at 18,000.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 

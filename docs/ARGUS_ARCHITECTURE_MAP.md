@@ -91,7 +91,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.graphql`: A small GraphQL reader (ast-grep has no GraphQL grammar): operations from documents, and input and enum types from SDL.
   - public: `Operation`, `InputType`, `GraphQLFile`, `parse`
 - `argus.codemap.impact`: map impact: which pages a change can reach, ranked, plus what a page depends on.
-  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `Deps`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `MAPPER_BATCH`, `unresolved_rows`, `unresolved_by_repo_kind`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `pair_sources`, `rekey_pairs`, `reapply_pairs`
+  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `Deps`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `MAPPER_BATCH`, `MapperRow`, `MapperBatch`, `unresolved_rows`, `mapper_batch`, `unresolved_by_repo_kind`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `pair_sources`, `rekey_pairs`, `reapply_pairs`
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
   - public: `SPEC_SUFFIXES`, `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `Key`, `Ref`, `is_spec`, `extract`, `best_route`, `e2e_tests_for`
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
@@ -185,7 +185,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: guard_policy.json (spec section 11.3), the Claude Code permission rules, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
   - public: `MASK_PATTERNS`, `JIRA`, `BENCH_ROWS`, `FIELD_EXPORT`, `CHECKS`, `deny_entries`, `guard_policy`, `settings_rules`, `merge_settings`, `grafana_sources`, `grafana_stored`, `setup_report`, `doctor_report`, `jira_fields`, `bench_table`, `clean_diag_text`, `SIGNED_IN`, `CHECK_FAILED`, `IN_PROGRESS`, `login_next`, `SignIn`, `expiry_text`, `NONCE_S`, `cookie_hosts`, `session_text`, `refused_hosts`, `NO_SUGGESTION`, `signed_in`, `auth_status`
 - `argus.views.tables`: Short tables for the code-map, bug, CI, navigation and store commands.
-  - public: `BODY_TOKENS`, `HEALTHY_SHARE`, `TABLE_ROWS`, `counts`, `unresolved`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
+  - public: `BODY_TOKENS`, `MAPPER_TOKENS`, `MAPPER_TEXT`, `HEALTHY_SHARE`, `TABLE_ROWS`, `counts`, `unresolved`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
 
 ### hooks (standard library only)
 

@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 from collections.abc import Collection, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 import msgspec
 
@@ -309,14 +310,65 @@ _VALUE = "CASE u.kind WHEN 'calls_operation' THEN 0 WHEN 'served_by' THEN 0 WHEN
 _VALUE += " WHEN 'renders' THEN 1 WHEN 'imports' THEN 2 ELSE 3 END"
 
 
-def unresolved_rows(conn: sqlite3.Connection, *, limit: int = MAPPER_BATCH) -> list[tuple[int, str, str, str, str]]:
+MapperRow = tuple[int, str, str, str, str]  # id, source '<repo_id>:<rel_path>:<line>', kind, target text, reason
+_UNRESOLVED = " FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
+
+
+class MapperBatch(NamedTuple):
+    """What `map sync --status` shows the mapper: one batch of rows, how many rows match the filters in all, the
+    reasons of the matching (repo, kind) pairs when --kind or --repo narrowed them, and the filters in words."""
+
+    rows: list[MapperRow]
+    total: int
+    reasons: list[tuple[str, str, str, int]]  # repo, kind, reason, rows: by repo, kind, then the most rows
+    scope: str  # '' when no filter was given
+
+
+def _where(kind: str | None, repo: str | None, after: int | None) -> tuple[str, list[str | int]]:
+    tests = [("u.kind = ?", kind), ("n.repo_id = ?", repo), ("u.id > ?", after)]
+    given = [(sql, value) for sql, value in tests if value is not None]
+    return (" WHERE " + " AND ".join(sql for sql, _ in given) if given else ""), [value for _, value in given]
+
+
+def unresolved_rows(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = MAPPER_BATCH,
+    kind: str | None = None,
+    repo: str | None = None,
+    after: int | None = None,
+) -> list[MapperRow]:
     """The rows the mapper answers (spec section 9.4): id, source '<repo_id>:<rel_path>:<line>', kind, the
-    target's text and why it did not resolve; the highest-value kinds first, then oldest first."""
+    target's text and why it did not resolve. With no filter, the highest-value kinds first, then oldest first.
+    With any of kind, repo (their ids) or after (only ids above it), by id, so that `after` the last id seen
+    pages through the rows without repeating or skipping one."""
+    where, params = _where(kind, repo, after)
+    order = "u.id" if where else f"{_VALUE}, u.id"
     sql = (
         "SELECT u.id, n.repo_id || ':' || n.rel_path || ':' || coalesce(n.line, 0), u.kind, u.target_text, u.reason"
-        f" FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src ORDER BY {_VALUE}, u.id LIMIT ?"
+        f"{_UNRESOLVED}{where} ORDER BY {order} LIMIT ?"
     )
-    return [(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (limit,))]
+    return [(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (*params, limit))]
+
+
+def mapper_batch(
+    conn: sqlite3.Connection, *, kind: str | None = None, repo: str | None = None, after: int | None = None
+) -> MapperBatch:
+    """unresolved_rows with the count of every row the filters match and, for --kind or --repo, their reasons
+    (counted without `after`: the population being paged through, not what is left of it)."""
+    where, params = _where(kind, repo, after)
+    total = conn.execute(f"SELECT count(*){_UNRESOLVED}{where}", params).fetchone()[0]
+    reasons: list[tuple[str, str, str, int]] = []
+    if kind is not None or repo is not None:
+        where, params = _where(kind, repo, None)
+        sql = (
+            f"SELECT n.repo_id, u.kind, u.reason, count(*){_UNRESOLVED}{where}"
+            " GROUP BY n.repo_id, u.kind, u.reason ORDER BY n.repo_id, u.kind, count(*) DESC, u.reason"
+        )
+        reasons = [(r[0], r[1], r[2], r[3]) for r in conn.execute(sql, params)]
+    given = [("kind", kind), ("repo", repo), ("id after", after)]
+    scope = ", ".join(f"{name} {value}" for name, value in given if value is not None)
+    return MapperBatch(unresolved_rows(conn, kind=kind, repo=repo, after=after), total, reasons, scope)
 
 
 def unresolved_by_repo_kind(conn: sqlite3.Connection) -> list[tuple[str, str, int]]:

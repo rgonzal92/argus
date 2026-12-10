@@ -99,8 +99,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "admin migrate-v1": ("<v1 store>", "import a v1 store"),
     "admin clean-diag": ("", "counts-only diagnostics to share (CLEAN_DIAG.json)"),
     "map sync": (
-        "[--full] [--drop <repo>] | --status | --resolve -",
-        "build or refresh the code map; --status: totals and unresolved edges",
+        "[--full] [--drop <repo>] | --status [--kind <kind>] [--repo <repo>] [--after <id>] | --resolve -",
+        "build or refresh the code map; --status: totals and the next batch of unresolved edges",
     ),
     "bug attach-logs": ("<bug> - [--run <run>]", "attach masked logs from standard input to a bug"),
     "ci triage": ("- [--tests-root <dir>]", "triage a CI test log from standard input"),

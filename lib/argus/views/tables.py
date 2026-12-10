@@ -3,14 +3,15 @@ came from a page, a log or Jira is fenced (sanitize.for_model). Read-only: the s
 
 import sqlite3
 from collections.abc import Sequence
+from itertools import groupby
 from pathlib import Path
 
 import msgspec
 
-from argus.codemap.impact import ImpactHit
+from argus.codemap.impact import ImpactHit, MapperBatch, MapperRow
 from argus.codemap.sync import SyncReport
 from argus.core.models import Bug, BugHit, Draft, TokenTotals, encode_json
-from argus.core.sanitize import fence, for_model
+from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine.ci_triage import CiFailure
 from argus.store import events, navigation, pages
 from argus.store.approvals import TTL_MS
@@ -18,6 +19,8 @@ from argus.store.signals import Signal
 from argus.views.inbox import Ticket
 
 BODY_TOKENS = 1_500
+MAPPER_TOKENS = 8_000  # 100 rows of up to 320 bytes: id, source, kind, target text of MAPPER_TEXT, reason
+MAPPER_TEXT = 120  # characters of a row's target text the mapper is shown
 HEALTHY_SHARE = 0.05  # spec 9.4: at most this share of all edges unresolved; above it a rule is likely missing
 TABLE_ROWS = 10  # repo x kind rows shown, the most first
 
@@ -53,19 +56,44 @@ def sync_report(r: SyncReport, by: Sequence[tuple[str, str, int]] = ()) -> str:
     return "\n".join([head, *unresolved(r.edges, r.unresolved, by)])
 
 
-def map_status(
-    totals: dict[str, int], rows: Sequence[tuple[int, str, str, str, str]], by: Sequence[tuple[str, str, int]]
-) -> str:
-    """Totals, the unresolved share and table, and the mapper's batch: id, source, kind, text, reason. The mapper
-    may run on a batch whatever the share (spec 9.4)."""
-    missing = totals["unresolved_edges"]
-    lines = [f"map: {', '.join(f'{v} {k}' for k, v in totals.items())}", *unresolved(totals["edges"], missing, by)]
-    if not rows:
-        return "\n".join(lines)
-    batch = f"mapper batch: {len(rows)} of {missing} rows, highest-value kinds first (page to backend, then renders)"
-    found = [f"{i} {src} {kind} {text!r} {why}" for i, src, kind, text, why in rows]
+def _reason_lines(reasons: Sequence[tuple[str, str, str, int]]) -> list[str]:
+    """'web imports: 336 (missing_file 200, unknown_alias 130, dynamic_import 6)' for each repo and kind."""
+    lines = []
+    for (repo, kind), group in groupby(reasons, key=lambda r: r[:2]):
+        parts = [(why, n) for _, _, why, n in group]
+        lines.append(f"{repo} {kind}: {sum(n for _, n in parts)} ({', '.join(f'{why} {n}' for why, n in parts)})")
+    return lines
+
+
+def _mapper_rows(rows: Sequence[MapperRow]) -> list[str]:
+    """The rows whole, in order, up to the cap: a row is cleaned, masked and its target text trimmed, never cut."""
+    kept, room = [], MAPPER_TOKENS * 4
+    for i, src, kind, text, why in rows:
+        text = text if len(text) <= MAPPER_TEXT else text[: MAPPER_TEXT - 1] + "\N{HORIZONTAL ELLIPSIS}"
+        row = mask(clean(f"{i} {src} {kind} {text!r} {why}"))
+        room -= len(row.encode()) + 1
+        if room < 0:
+            break
+        kept.append(row)
+    return kept
+
+
+def map_status(totals: dict[str, int], by: Sequence[tuple[str, str, int]], batch: MapperBatch) -> str:
+    """Totals, the unresolved share and table, then the mapper's batch: id, source, kind, text, reason. The header
+    counts the rows printed. The mapper may run on a batch whatever the share (spec 9.4)."""
+    head = f"map: {', '.join(f'{v} {k}' for k, v in totals.items())}"
+    lines = [head, *unresolved(totals["edges"], totals["unresolved_edges"], by), *_reason_lines(batch.reasons)]
+    if not batch.rows:
+        return "\n".join([*lines, f"no unresolved rows match {batch.scope}"] if batch.scope else lines)
+    found = _mapper_rows(batch.rows)
+    order = (
+        f"in id order, {batch.scope}" if batch.scope else "highest-value kinds first (page to backend, then renders)"
+    )
+    cut = len(batch.rows) - len(found)
+    head = f"mapper batch: {len(found)} of {batch.total} rows, {order}"
+    head += f" (the token cap left out {cut} more of the batch)" if cut else ""
     tail = 'next: pipe [{"id": ROW, "file": "REPO:PATH", "name": ""}] to argus map sync --resolve -'
-    return "\n".join([*lines, _fenced(batch, found), tail])
+    return "\n".join([*lines, head, fence("\n".join(found)), tail])
 
 
 def resolved(added: int, refused: Sequence[int]) -> str:

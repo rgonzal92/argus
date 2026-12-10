@@ -157,6 +157,95 @@ def test_map_status_above_the_healthy_share_tables_and_batches_the_best_rows_fir
     assert lines[-1].startswith("next: pipe")
 
 
+def _seed_rows(ctx: Ctx, repo: str, kind: str, n: int, *, reason: str = "other", text: str = "") -> None:
+    """n rows of a kind, each with its own target text: the text (or the kind) and an index."""
+    conn = ctx.db()
+    src = conn.execute("SELECT node_id FROM code_nodes WHERE repo_id = ? LIMIT 1", (repo,)).fetchone()[0]
+    with db.write(conn):
+        conn.executemany(
+            "INSERT INTO unresolved_edges(src, kind, target_text, reason) VALUES (?,?,?,?)",
+            [(src, kind, f"{text or kind}-{i}", reason) for i in range(n)],
+        )
+
+
+def _batch_lines(out: str) -> list[str]:
+    """The rows between the batch's fence tags."""
+    lines = out.splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("<untrusted_evidence")) + 1
+    return lines[first : next(i for i, line in enumerate(lines) if line.startswith("</untrusted_evidence"))]
+
+
+def test_map_status_prints_the_whole_batch_of_a_real_sized_map(ctx: Ctx) -> None:
+    path = "../../shared/components/ordering/forms/fields/quantity/validation/OrderLineQuantityFieldWithValidation"
+    _seed_rows(ctx, "web", "imports", 400, reason="missing_file", text=path)
+    _seed_rows(ctx, "web", "renders", 547, reason="computed_name", text=path)
+    out = call(ctx, cmd_misc.map_sync, "--status").out
+    rows = _batch_lines(out)
+    assert f"mapper batch: 100 of {1 + 400 + 547} rows" in out
+    assert len(rows) == 100 and "more lines left out" not in out
+    assert all(len(row.encode()) >= 150 for row in rows[:90])  # rows of a real map, not toy ones
+    assert out.splitlines()[-1].startswith("next: pipe")
+
+
+def test_map_status_trims_a_long_target_text_so_no_row_is_dropped(ctx: Ctx) -> None:
+    _seed_rows(ctx, "web", "calls_operation", 100, text="x" * 400)
+    out = call(ctx, cmd_misc.map_sync, "--status").out
+    rows = _batch_lines(out)
+    assert len(rows) == 100 and "mapper batch: 100 of 101 rows" in out
+    assert rows[0].endswith("'" + "x" * 119 + "…' other") and "x" * 120 not in rows[0]
+
+
+def test_map_status_kind_filter_counts_by_reason_and_pages_by_id(ctx: Ctx) -> None:
+    _seed_rows(ctx, "web", "imports", 200, reason="missing_file")
+    _seed_rows(ctx, "web", "imports", 130, reason="dynamic_import")
+    _seed_rows(ctx, "gateway", "imports", 3, reason="other")
+    _seed_rows(ctx, "web", "renders", 5)
+    out = call(ctx, cmd_misc.map_sync, "--status", "--kind", "imports").out
+    assert "web imports: 331 (missing_file 200, dynamic_import 130, unknown_alias 1)" in out
+    assert "gateway imports: 3 (other 3)" in out and "renders-" not in out
+    first = [int(row.split()[0]) for row in _batch_lines(out)]
+    assert len(first) == 100 and first == sorted(first) and "mapper batch: 100 of 334 rows" in out
+    rest = call(ctx, cmd_misc.map_sync, "--status", "--kind", "imports", "--after", str(first[-1])).out
+    nxt = [int(row.split()[0]) for row in _batch_lines(rest)]
+    assert nxt == sorted(nxt) and nxt[0] > first[-1] and len(nxt) == 100 and "of 234 rows" in rest
+    last = call(ctx, cmd_misc.map_sync, "--status", "--kind", "imports", "--after", str(nxt[-1])).out
+    assert len(_batch_lines(last)) == 100 and "of 134 rows" in last
+
+
+def test_map_status_filters_combine_and_an_unknown_one_names_itself(ctx: Ctx) -> None:
+    _seed_rows(ctx, "web", "renders", 4)
+    _seed_rows(ctx, "gateway", "renders", 3)
+    both = call(ctx, cmd_misc.map_sync, "--status", "--repo", "gateway", "--kind", "renders").out
+    assert "gateway renders: 3 (other 3)" in both and len(_batch_lines(both)) == 3
+    assert "web renders" not in both and "mapper batch: 3 of 3 rows" in both
+    repo_only = call(ctx, cmd_misc.map_sync, "--status", "--repo", "web").out
+    assert {row.split()[2] for row in _batch_lines(repo_only)} == {"imports", "renders"}
+    ids = [int(row.split()[0]) for row in _batch_lines(repo_only)]
+    assert ids == sorted(ids)  # any filter pages by id, so --after is stable
+    for argv in (["--kind", "nope"], ["--repo", "nowhere"], ["--kind", "renders", "--after", "99999"]):
+        r = call(ctx, cmd_misc.map_sync, "--status", *argv)
+        assert r.exit == 0 and "mapper batch" not in r.out and "<untrusted_evidence" not in r.out
+        assert f"no unresolved rows match {argv[0].lstrip('-')} {argv[1]}" in r.out
+
+
+def test_map_status_without_a_filter_keeps_the_backend_first_order(ctx: Ctx) -> None:
+    _seed_rows(ctx, "web", "renders", 3)
+    _seed_rows(ctx, "web", "calls_operation", 2)
+    kinds = [row.split()[2] for row in _batch_lines(call(ctx, cmd_misc.map_sync, "--status").out)]
+    assert kinds == ["calls_operation"] * 2 + ["renders"] * 3 + ["imports"]
+
+
+@pytest.mark.parametrize("bad", ["-1", "x", "1.5", ""])
+def test_map_status_after_must_be_a_whole_number(ctx: Ctx, bad: str) -> None:
+    r = call(ctx, cmd_misc.map_sync, "--status", "--after", bad)
+    assert r.exit == 2 and "--after" in r.err
+
+
+def test_the_row_filters_belong_to_status(ctx: Ctx) -> None:
+    for argv in (["--kind", "imports"], ["--repo", "web"], ["--after", "0"]):
+        assert call(ctx, cmd_misc.map_sync, *argv).exit == 2
+
+
 def test_map_sync_resolve_reads_pairs_from_stdin(ctx: Ctx) -> None:
     row_id = ctx.db().execute("SELECT id FROM unresolved_edges").fetchone()[0]
     pairs = [{"id": row_id, "file": "web:src/shared/Badge.tsx"}, {"id": 999, "file": "web:nope.tsx"}]

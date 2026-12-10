@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import msgspec
 
 from argus.codemap import explain, sync
-from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs, unresolved_by_repo_kind, unresolved_rows
+from argus.codemap.impact import MapFacts, ResolvePair, mapper_batch, resolve_pairs, unresolved_by_repo_kind
 from argus.core.enums import BugStatus, DraftStatus, TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.sanitize import clean, est_tokens, mask_json
@@ -56,13 +56,24 @@ def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
     return f"wrote {write_file(ctx.views_dir / name, text)}: {summary}"
 
 
+def _row_id(args: Args, name: str) -> int | None:
+    value = args.opt(name)
+    if value is not None and not (value.isascii() and value.isdecimal()):
+        raise Usage(f"{name} takes a row id, a whole number of 0 or more, not {value!r}")
+    return None if value is None else int(value)
+
+
 def map_sync(ctx: Ctx, args: Args) -> str:
     status, full = args.flag("--status"), args.flag("--full")
     drop, resolve = args.opt("--drop"), args.opt("--resolve")
+    kind, repo, after = args.opt("--kind"), args.opt("--repo"), _row_id(args, "--after")
     args.finish(0, 0)
+    if not status and (kind, repo, after) != (None, None, None):
+        raise Usage("--kind, --repo and --after narrow the batch of --status")
     conn = ctx.db()
     if status:
-        return tables.map_status(pages.map_counts(conn), unresolved_rows(conn), unresolved_by_repo_kind(conn))
+        batch = mapper_batch(conn, kind=kind, repo=repo, after=after)
+        return tables.map_status(pages.map_counts(conn), unresolved_by_repo_kind(conn), batch)
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))
