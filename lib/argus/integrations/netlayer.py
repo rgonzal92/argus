@@ -5,8 +5,8 @@ operations, HTTP method and path globs), then staging-only writes, with the sign
 signing in. On first-party API origins (`app.api_origins`) the layer also adds a `traceparent` when a request has
 none (an existing one is never replaced), records the trace id with the response's correlation headers, classifies
 each call and upserts its shape into `api_calls`, keeps the last bearer header per origin in memory only, and can
-fail an armed call with a 500, a 429 or a timeout. Nothing else rewrites a request or a response. WebSocket
-traffic is not covered."""
+fail an armed call with a 500, a 429 or a timeout, marking it `faulted` so monitors do not take it for the app's
+error. Nothing else rewrites a request or a response. WebSocket traffic is not covered."""
 
 import asyncio
 import contextlib
@@ -14,6 +14,7 @@ import json
 import re
 import sqlite3
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -274,6 +275,7 @@ class CallRecord(msgspec.Struct, frozen=True, kw_only=True):
     is_write: bool = False
     sensitive: bool = False
     error: str = ""
+    faulted: bool = False  # argus failed it on purpose (arm_fault)
 
 
 @dataclass(eq=False)
@@ -300,6 +302,7 @@ class _Pending:
     injected: bool
     page_url: str
     sample: bytes | None
+    faulted: bool = False
 
 
 class Net:
@@ -313,6 +316,7 @@ class Net:
         self._faults: list[Fault] = []
         self._inflight: set[Request] = set()
         self._pending: dict[Request, _Pending] = {}
+        self._faulted: weakref.WeakSet[Request] = weakref.WeakSet()
         self._last_activity = time.monotonic()
         self.sink_error = ""  # the last error writing to the sink, if any
 
@@ -358,12 +362,15 @@ class Net:
             if shape.sensitive
             else None
         )
-        self._pending[request] = _Pending(
+        pending = _Pending(
             time.monotonic(), shape, tp.trace_id if tp else None, own is None, _page_url(request), sample
         )
+        self._pending[request] = pending
         fault = next((f for f in self._faults if f.hits < f.times and f.matches(shape, urlsplit(url).path)), None)
         if fault is not None:
             fault.hits += 1
+            pending.faulted = True
+            self._faulted.add(request)
             if fault.kind == "timeout":
                 await route.abort("timedout")
             else:
@@ -428,6 +435,7 @@ class Net:
                 is_write=s.is_write,
                 sensitive=s.sensitive,
                 error=error,
+                faulted=p.faulted,
             )
         )
         if self.sink is not None:
@@ -443,6 +451,10 @@ class Net:
     def trace_ids(self) -> list[str]:
         """Trace ids of the calls seen so far, oldest first, without repeats."""
         return list(dict.fromkeys(c.trace_id for c in self.calls if c.trace_id))
+
+    def faulted(self, request: Request) -> bool:
+        """Whether argus failed this request on purpose (an armed fault), so its error is not the app's."""
+        return request in self._faulted
 
     def has_bearer(self, origin: str) -> bool:
         return origin_of(origin) in self._bearer

@@ -197,3 +197,21 @@ async def test_slow_calls_use_the_threshold(admin: Lease, twin: Twin, twin_store
     await _settle(admin.network)
     await default.settle()
     assert not _of(default.drain(), SignalKind.SLOW_CALL)
+
+
+@BROWSER
+async def test_faults_argus_injected_are_not_the_apps_errors(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    admin.network.arm_fault("DashboardStats", 500)
+    admin.network.arm_fault("GET /api/members", "timeout")
+    await page.goto(app_url(twin, "/dashboard"))
+    await _settle(admin.network)
+    await page.goto(app_url(twin, "/members"))
+    await _settle(admin.network)
+    await mon.settle()
+    faulted = [c for c in admin.network.calls if c.faulted]
+    assert [(c.operation, c.status) for c in faulted] == [("DashboardStats", 500), ("", None)]
+    hits = mon.drain()
+    assert not _of(hits, SignalKind.HTTP_ERROR) and not _of(hits, SignalKind.GRAPHQL_ERROR), hits
+    assert _of(hits, SignalKind.JS_ERROR), "the page's own reaction to the fault is still the app's error"

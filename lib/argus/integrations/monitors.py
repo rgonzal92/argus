@@ -5,7 +5,8 @@ errors (a hydration warning becomes `hydration` instead), first-party HTTP respo
 
 A hit is new once per lease for its page, kind and `sig_key` (numbers, ids and query strings normalized away). A
 new hit flushes the lease's flight recorder into the CAS and upserts a `signals` row on its page. `drain` returns
-the hits since the previous drain. Requests the network layer aborted itself (the deny list) are not failures."""
+the hits since the previous drain. Requests the network layer aborted (the deny list) or failed on purpose (an
+armed fault) are not the app's failures; the page's own reaction to a fault still is."""
 
 import asyncio
 import contextlib
@@ -297,6 +298,8 @@ class Monitor:
         failure = request.failure or ""
         if not self._first_party(request.url) or any(a in failure for a in OWN_ABORTS):
             return
+        if self.lease.network.faulted(request):
+            return
         if mask(request.url) in {b.url for b in self.lease.network.blocks}:  # the network layer refused it
             return
         call = _call_key(request.method, request.url, _operation(request))
@@ -305,6 +308,8 @@ class Monitor:
     def _on_response(self, response: Response) -> None:
         request = response.request
         if request.resource_type not in HTTP_RESOURCE_TYPES or not self._first_party(request.url):
+            return
+        if self.lease.network.faulted(request):
             return
         operation = _operation(request)
         if operation and "json" in response.headers.get("content-type", ""):
