@@ -4,8 +4,10 @@ Only files whose BLAKE3 hash changed are parsed. With a recorded commit, the can
 `git diff` and the untracked list report, the paths that were dirty at the previous sync and indexed
 paths now gone; without one, every file git lists is checked (the whole tree outside git). Imports are
 resolved afterwards against the files indexed then, so when an import target appears, moves or goes
-away, or tsconfig paths change, no importer needs a re-parse. A full sync parses every file again, and so does
-a change of what the rules read a repo with: its role, `[codemap.names]` or RULES_VERSION (meta `rules:<repo>`).
+away, or tsconfig paths change, no importer needs a re-parse; each sync also retries the imports that found no
+file, so git-ignored codegen output that appears is linked without `--full`. A full sync parses every file again,
+and so does a change of what the rules read a repo with: its role, `[codemap.names]` or RULES_VERSION (meta
+`rules:<repo>`).
 
 Rule counts (spec 9.2, for `admin clean-diag`): each file's extraction counts, per rule, matches (each fact the
 rule records: a node, a ref, a constraint, an import spec) and misses (its syntactic trigger is there but a part it
@@ -60,7 +62,7 @@ LANGS = {
 }
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
-RULES_VERSION = 1  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 2  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -290,6 +292,7 @@ def sync(
         results = [_parse(t) for t in tasks]
     stale_meta = [(k, v) for k, v in new_meta.items() if meta.get(k) != v]
     changed |= bool(results or removed) or any(k.startswith("tsctx:") for k, _ in stale_meta)
+    changed = changed or _imports_found_now(conn, contexts)
     with write(conn):
         sources = pair_sources(conn) if results else {}  # a file parsed again gives its nodes new ids
         for repo_id, rel in removed + [(r[0], r[1]) for r in results]:
@@ -328,6 +331,16 @@ def sync(
         unresolved=counts[2],
         elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
     )
+
+
+def _imports_found_now(conn: Any, contexts: dict[str, typescript.TsContext]) -> bool:
+    """Whether an import that found no file at the last sync finds one now. A file the map indexes would have been
+    parsed, so this is one that it does not: git-ignored codegen output that appeared. One pass, against the disk."""
+    rows = conn.execute(
+        "SELECT DISTINCT n.repo_id, n.rel_path, u.target_text FROM unresolved_edges u JOIN code_nodes n"
+        " ON n.node_id = u.src WHERE u.kind = 'imports' AND u.reason IN ('missing_file', 'unknown_alias')"
+    )
+    return any(r in contexts and typescript.resolve_spec(spec, rel, contexts[r], set())[0] for r, rel, spec in rows)
 
 
 def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -> None:
@@ -387,7 +400,8 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             path = resolve(repo_id, rel, spec)[0]
             if path and (found := exported(tag, repo_id, path, orig, hops + 1)):
                 return found
-        return []
+        doc = sym.removesuffix("Document")  # graphql-codegen names the document of operation X `XDocument`
+        return by.get(("operation", doc), []) if tag == "opconst" and doc != sym else []
 
     nodes = []
     first: dict[tuple[str, str], int] = {}  # a file's import problems are recorded on its first node
@@ -433,6 +447,12 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                     dsts = exported(tag, repo_id, path, sym)
                 else:
                     continue  # an external package, or an import reported below from the file's specs
+            elif tag == "hook":  # hook:<file>#<use<Name>Query>: the document a wrapper passes, else operation <Name>
+                fk, _, sym = rest.rpartition("#")
+                path = resolve(repo_id, rel, fk[1:])[0] if fk.startswith("@") else rel
+                dsts = exported("opconst", repo_id, path, sym) if path else []
+                op = typescript.GENERATED_HOOK.match(sym)
+                dsts = dsts or (by.get(("operation", op.group(1)), []) if op else [])
             elif tag == "url":  # a path an e2e test visits: the route pattern it is on
                 dsts = by.get(("route", pwtest.best_route(rest, routes) or ""), [])
             elif tag in ("op", "store", "input"):

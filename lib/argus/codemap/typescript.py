@@ -18,7 +18,7 @@ OVERLAYS = {"Dialog", "Drawer", "Menu", "Popover", "Modal", "Window", "Popup"}
 OPEN_PROPS = {"open", "show", "visible", "isOpen"}
 STORE_INIT = {"makeAutoObservable", "makeObservable"}
 STORAGE = ("localStorage", "sessionStorage")
-RESOLVE_EXTS = (".tsx", ".ts", ".jsx", ".js", "/index.tsx", "/index.ts", ".json")
+RESOLVE_EXTS = (".tsx", ".ts", ".jsx", ".js", "/index.tsx", "/index.ts", "/index.jsx", "/index.js", ".json")
 JSX = ("jsx_element", "jsx_self_closing_element")
 
 
@@ -56,7 +56,9 @@ def _args(call: SgNode) -> list[SgNode]:
 def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> tuple[str | None, str | None]:
     """(repo-relative file, None) when found, (None, reason) when it should exist and does not,
     (None, None) for an external package. Indexed `files` are checked first; the disk only for files
-    the map does not index (JSON, styles, assets, a git-ignored generated client)."""
+    the map does not index (JSON, styles, assets, a git-ignored generated client). A bundler query
+    (`./icon.svg?raw`) names the file before it."""
+    spec = spec.split("?", 1)[0]
     candidates: list[str] = []
     if spec.startswith("."):
         candidates.append(os.path.normpath(os.path.join(os.path.dirname(rel_path), spec)))
@@ -91,7 +93,15 @@ def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
                     ids = [i.text() for i in s.children() if i.kind() == "identifier"]
                     out[ids[-1]] = ("@" + spec, ids[0], False)
     for exp in root.find_all(kind="export_statement"):
-        if (source := _str(exp.field("source"))) is None:
+        if (source := _str(exp.field("source"))) is None:  # import X from './X'; export { X }, or export default X
+            pairs = [
+                (s.field("name"), s.field("alias") or s.field("name")) for s in exp.find_all(kind="export_specifier")
+            ]
+            named = [(n.text(), a.text()) for n, a in pairs if n is not None and a is not None]
+            value = exp.field("value")
+            for local, as_name in named + ([(value.text(), "default")] if value is not None else []):
+                if local in out:
+                    facts.reexports[as_name] = [out[local][0][1:], out[local][1]]
             continue
         facts.imports.append(source)
         clause = next((c for c in exp.children() if c.kind() == "export_clause"), None)
@@ -124,6 +134,23 @@ def _jsx(node: SgNode | None, tsx: bool) -> list[SgNode]:
     if node is None or not tsx:
         return []
     return [e for k in JSX for e in ([node] if node.kind() == k else []) + node.find_all(kind=k)]
+
+
+def _wrapped(call: SgNode) -> list[SgNode]:
+    """The arguments of a higher-order call, those of the calls among them included."""
+    return [w for a in _args(call) for w in (_wrapped(a) if a.kind() == "call_expression" else [a])]
+
+
+def _styled(node: SgNode) -> SgNode | None:
+    """The call or member applied to `styled` in `styled('div')(…)`, `styled(Base)`…`` or `styled.div.attrs(…)`…``."""
+    while node.kind() in ("call_expression", "member_expression"):
+        inner = node.field("function") or node.field("object")
+        if inner is None:
+            return None
+        if inner.kind() == "identifier" and inner.text() == "styled":
+            return node
+        node = inner
+    return None
 
 
 def _calls_hook(node: SgNode) -> bool:
@@ -184,8 +211,11 @@ class _File:
                 for c in inner:
                     if c.kind() == "identifier" and is_default:
                         defaults.add(c.text())
-                    elif c.kind() == "call_expression" and is_default:
-                        defaults |= {a.text() for a in _args(c) if a.kind() == "identifier"}
+                    elif c.kind() == "call_expression" and is_default:  # observer(X), a(b(X)), connect(m)(X)
+                        defaults |= {a.text() for a in _wrapped(c) if a.kind() == "identifier"}
+                        tops += [(a, True) for a in _wrapped(c) if a.kind() == "function_expression"]
+                        if (f := c.field("function")) is not None and f.text() == "gql":
+                            self._gql(c, ["default"])
                     elif is_default and c.kind() in ("arrow_function", "function_expression") and _jsx(c, self.tsx):
                         self.facts.tally("component-def", False)  # anonymous: no name for the node
                     else:
@@ -194,7 +224,8 @@ class _File:
                 tops.append((child, False))
         for node, is_default in tops:
             for name, body in self._named(node):
-                if self.tsx and name[:1].isupper() and (_jsx(body, True) or _calls_hook(body)):
+                tsx = self.tsx and (_jsx(body, True) or _calls_hook(body))
+                if name[:1].isupper() and (tsx or _styled(body) is not None):
                     self.local_components.add(name)
                     if is_default:
                         defaults.add(name)
@@ -209,13 +240,17 @@ class _File:
                     comp = self.facts.node("component", name, self.line(body), default=name in defaults)
                     self.facts.tally("component-def")
                     self._component_body(comp, body)
+                    base = _args(styled) if (styled := _styled(body)) and styled.kind() == "call_expression" else []
+                    if base and (target := self.comp_target(base[0].text())):  # styled(Base): renders Base
+                        comp.refs.append(("renders", target[0], ""))
                 elif body.kind() == "call_expression" and (f := body.field("function")) and f.text() == "gql":
-                    self._gql(body, name)
+                    self._gql(body, [name, "default"] if name in defaults else [name])
                 elif not name[:1].isupper():
                     self._function_body(name, body)
+                    self._wrapper(name, body)
 
     def _named(self, node: SgNode) -> list[tuple[str, SgNode]]:
-        if node.kind() == "function_declaration" and node.field("name"):
+        if node.kind() in ("function_declaration", "function_expression") and node.field("name"):
             return [(node.field("name").text(), node)]  # type: ignore[union-attr]
         if node.kind() == "lexical_declaration":
             return [
@@ -224,6 +259,16 @@ class _File:
                 if d.parent() == node and d.field("value") is not None and d.field("name") is not None
             ]
         return []
+
+    def _wrapper(self, hook: str, body: SgNode) -> None:
+        """A hook that passes a document to a GraphQL hook re-exports it under its own name, for `?hook:` refs."""
+        for call in body.find_all(kind="call_expression") if GENERATED_HOOK.match(hook) else []:
+            fn, args = call.field("function"), _args(call)
+            if fn is not None and fn.text() in GQL_HOOKS and args and args[0].kind() == "identifier":
+                doc = args[0].text()
+                spec, name, _ = self.imports.get(doc, ("@./" + os.path.basename(self.rel), doc, False))
+                self.facts.reexports[hook] = [spec[1:], name]
+                return
 
     def _type(self, node: SgNode) -> None:
         name = (node.field("name") or node).text()
@@ -246,7 +291,7 @@ class _File:
             self.facts.node("validator", name, self.line(node)).constraints.append(("", "enum", "|".join(values)))
             self.facts.tally("ts-type")
 
-    def _gql(self, call: SgNode, const: str) -> None:
+    def _gql(self, call: SgNode, const: list[str]) -> None:
         tpl = call.find(kind="template_string")
         self.facts.tally("gql-document", False, n=tpl is None)
         text = "" if tpl is None else tpl.text().strip("`")
@@ -360,8 +405,9 @@ class _File:
                 src = self.imports.get(args[0].text(), (self.key, args[0].text(), False))
                 comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
             return
-        if m := GENERATED_HOOK.match(text):
-            comp.refs.append(("calls_operation", f"op:{m.group(1)}", ""))
+        if GENERATED_HOOK.match(text):  # sync.resolve_all: the document a wrapper passes, else a known operation <Name>
+            src = self.imports.get(text, (self.key, text, False))
+            comp.refs.append(("calls_operation", f"?hook:{src[0]}#{src[1]}", ""))
             self.facts.tally("gql-hook")
             return
         if text in self.ctx.names.guard_hooks:

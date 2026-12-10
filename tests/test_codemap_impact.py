@@ -269,6 +269,21 @@ def test_a_full_sync_or_a_change_of_rules_reads_every_file_again(
     conn.close()
 
 
+def test_specs_with_a_query_doubled_slashes_or_a_javascript_folder_index_resolve(tmp_path: Path) -> None:
+    (tmp_path / "src/icons").mkdir(parents=True)
+    (tmp_path / "src/icons/Icon=Name.svg").write_text("<svg />")  # an asset: on disk, not indexed
+    files = {"src/a/b/c/x.ts", "src/Dir/File.tsx", "src/old/index.js", "src/older/index.jsx"}
+    ctx = typescript.TsContext(repo_id="r", root=str(tmp_path), aliases=(("@a/*", ("src/*",)),))
+    for spec, want in [
+        ("../../../icons/Icon=Name.svg?raw", "src/icons/Icon=Name.svg"),  # Vite's ?raw, ?url and the like
+        ("../../..//Dir/File", "src/Dir/File.tsx"),
+        ("@a//Dir/File", "src/Dir/File.tsx"),
+        ("../../../old", "src/old/index.js"),
+        ("@a/older", "src/older/index.jsx"),
+    ]:
+        assert typescript.resolve_spec(spec, "src/a/b/c/x.ts", ctx, files) == (want, None), spec
+
+
 def test_tsconfig_with_comments_and_trailing_commas(tmp_path: Path) -> None:
     jsonc = '{ // c\n "compilerOptions": { "baseUrl": "src", /* x */ "paths": {"@a/*": ["lib/*"],}, }, }'
     (tmp_path / "tsconfig.json").write_text(jsonc)
@@ -426,6 +441,41 @@ def test_incremental_sync_matches_a_full_sync_after_every_kind_of_change(tmp_pat
     (repo / ".gitignore").write_text("ignored/\nScratch.tsx\n")  # still on disk, now ignored
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "scratch-ignored.db")
     assert "src/extra/Scratch.tsx" not in _indexed(conn)
+
+
+def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "web"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tsconfig.json").write_text('{"compilerOptions": {"paths": {"@gen/*": ["src/__generated__/*"]}}}')
+    (repo / ".gitignore").write_text("__generated__/\n")  # codegen output: never indexed
+    (repo / "src/Page.tsx").write_text(
+        "import { Thing } from '@gen/graphql';\nexport function Page() { return <p>{Thing}</p>; }\n"
+    )
+    _git(repo, "init", "-q")
+    _commit(repo, "init")
+    cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, cfg, tmp_path, NAMES)
+    assert _unresolved(conn) == {("@gen/graphql", "unknown_alias")}
+    calls: list[int] = []
+    real = sync.resolve_all
+
+    def counted(c: sqlite3.Connection, contexts: dict[str, typescript.TsContext]) -> tuple[int, int]:
+        calls.append(1)
+        return real(c, contexts)
+
+    monkeypatch.setattr(sync, "resolve_all", counted)
+    sync.sync(conn, cfg, tmp_path, NAMES)
+    assert not calls  # the spec was tried again, still fails: nothing to rebuild
+
+    (repo / "src/__generated__").mkdir()
+    (repo / "src/__generated__/graphql.ts").write_text("export const Thing = 1;\n")  # codegen ran
+    assert sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
+    assert calls == [1] and not _unresolved(conn)
+    sync.sync(conn, cfg, tmp_path, NAMES)
+    assert calls == [1]  # no failed spec left: no rebuild
 
 
 def _add_links(repo: Path, outside: Path) -> None:
@@ -590,6 +640,67 @@ def test_a_default_export_through_an_export_clause_is_rendered(tmp_path: Path) -
     assert not _unresolved(conn)
 
 
+def test_styled_components_are_components(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/styles.ts": "import styled from '@emotion/styled';\nimport { Base } from './Base';\n"
+            "export const Box = styled('div')({ padding: 4 });\n"
+            "export const Card = styled(Base)(({ theme }) => ({ margin: theme.spacing(1) }));\n"
+            "export const Title = styled.h1`font-size: 2em;`;\n"
+            "export const Row = styled.div.attrs({ role: 'row' })`display: flex;`;\n",
+            "src/Base.tsx": "export function Base() { return <div />; }\n",
+            "src/Page.tsx": "import { Box, Card, Title, Row } from './styles';\n"
+            "const Local = styled(Box)`color: red;`;\n"
+            "export function Page() { return <Box><Card /><Title /><Row /><Local /></Box>; }\n",
+        },
+    )
+    rendered = {r[0] for r in conn.execute("SELECT name FROM code_nodes WHERE kind = 'component'")}
+    assert rendered == {"Base", "Box", "Card", "Title", "Row", "Local", "Page"}
+    assert all(_edge(conn, "Page", c, "renders") for c in ("Box", "Card", "Title", "Row", "Local"))
+    assert _edge(conn, "Card", "Base", "renders") and _edge(conn, "Local", "Box", "renders")  # what it styles
+    assert not _unresolved(conn)
+
+
+def test_a_default_export_wrapped_in_higher_order_calls_is_its_component(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/A.tsx": "function APage() { return <p />; }\nexport default observer(withRouter(APage));\n",
+            "src/B.tsx": "function BPage() { return <p />; }\nexport default hoc(BPage, { title: 'b' });\n",
+            "src/C.tsx": "export default memo(function CPage() { return <p />; });\n",
+            "src/D.tsx": "function DPage() { return <p />; }\nexport default connect(mapState)(DPage);\n",
+            "src/App.tsx": "import { lazy } from 'react';\nimport { Route, Routes } from 'react-router-dom';\n"
+            "import B from './B';\nimport C from './C';\nimport D from './D';\n"
+            "const A = lazy(() => import('./A'));\n"
+            "export default function App() {\n  return (\n    <Routes>\n"
+            '      <Route path="/a" element={<A />} />\n      <Route path="/b" element={<B />} />\n'
+            '      <Route path="/c" element={<C />} />\n      <Route path="/d" element={<D />} />\n'
+            "    </Routes>\n  );\n}\n",
+        },
+    )
+    assert _edge(conn, "/a", "APage", "imports")  # through lazy()
+    assert all(_edge(conn, f"/{p.lower()}", f"{p}Page", "renders") for p in "BCD")
+    assert not _unresolved(conn)
+
+
+def test_a_barrel_that_imports_then_exports_is_followed(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/shared/X.tsx": "export default function X() { return <i />; }\n",
+            "src/shared/Y.tsx": "const Y = () => <b />;\nexport default Y;\n",
+            "src/shared/Z.tsx": "export default function Z() { return <u />; }\n",
+            "src/shared/index.ts": "import X from './X';\nimport Y from './Y';\n"
+            "export { X };\nexport { Y as Why };\nexport { default as Z } from './Z';\n",
+            "src/Page.tsx": "import { X, Why, Z } from './shared';\n"
+            "export function Page() { return <div><X /><Why /><Z /></div>; }\n",
+        },
+    )
+    assert all(_edge(conn, "Page", c, "renders") for c in "XYZ")
+    assert not _unresolved(conn)
+
+
 def test_hooks_with_a_document_they_cannot_read_invent_no_operation() -> None:
     src = (
         "import { ITEM } from './docs';\nexport function Page() {\n  useLazyQuery(Docs.ITEM);\n"
@@ -597,7 +708,7 @@ def test_hooks_with_a_document_they_cannot_read_invent_no_operation() -> None:
     )
     facts = typescript.extract(src, "src/Page.tsx", typescript.TsContext(repo_id="r", root="/nowhere"))
     (page,) = [n for n in facts.nodes if n.kind == "component"]
-    assert [r[1] for r in page.refs] == ["opconst:@./docs#ITEM", "op:Item"]
+    assert [r[1] for r in page.refs] == ["opconst:@./docs#ITEM", "?hook:r:src/Page.tsx#useItemQuery"]
     assert (facts.counts["rule.gql-hook.matches"], facts.counts["rule.gql-hook.missed"]) == (2, 1)
 
 
@@ -606,6 +717,65 @@ def test_a_fragment_interpolated_in_a_gql_template_is_not_an_anonymous_operation
     facts = typescript.extract(src, "src/docs.ts", typescript.TsContext(repo_id="r", root="/nowhere"))
     assert [(n.kind, n.name, n.line) for n in facts.nodes] == [("operation", "Items", 3)]
     assert facts.counts == {"rule.gql-document.matches": 1}
+
+
+def _calls(conn: sqlite3.Connection, src: str) -> set[str]:
+    rows = conn.execute(
+        "SELECT d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src JOIN code_nodes d ON d.node_id = e.dst"
+        " WHERE s.name = ? AND e.kind = 'calls_operation'",
+        (src,),
+    )
+    return {r[0] for r in rows}
+
+
+def test_a_hook_named_like_an_operation_links_only_to_a_known_operation(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ops.graphql": "query Items { items { id } }\n",
+            "src/Page.tsx": "import { useMediaQuery } from '@mui/material';\n"
+            "import { useItemsQuery } from './generated';\n"
+            "export function Page() { useMediaQuery('(min-width: 600px)'); useItemsQuery(); return <p />; }\n",
+        },
+    )
+    assert _calls(conn, "Page") == {"Items"}  # the generated client is not there; useMediaQuery is no GraphQL hook
+    assert _unresolved(conn) == {("./generated", "missing_file")}
+
+
+def test_a_wrapper_hook_links_its_callers_to_the_operation_of_the_document_it_wraps(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ops.graphql": "query Thing { thing { id } }\nquery Other { other { id } }\n",
+            "src/documents.ts": "export const ThingDocument = gql`subscription ThingChanged { changed { id } }`;\n",
+            "src/gen/graphql.ts": "export const OtherUpdatedDocument = {} as DocumentNode;\n",  # codegen output
+            "src/hooks.ts": "import { ThingDocument } from './documents';\n"
+            "import { OtherUpdatedDocument } from './gen/graphql';\n"
+            "export function useThingSubscription(v) { return useSubscription(ThingDocument, v); }\n"
+            "export const useOtherQuery = () => useQuery(OtherUpdatedDocument);\n",
+            "src/Page.tsx": "import { useThingSubscription, useOtherQuery } from './hooks';\n"
+            "const LOCAL = gql`query LocalItems { items { id } }`;\n"
+            "function useLocalQuery() { return useQuery(LOCAL); }\n"
+            "export function Page() { useThingSubscription(); useOtherQuery(); useLocalQuery(); return <p />; }\n",
+            "src/ops2.graphql": "subscription OtherUpdated { other { id } }\nquery Local { a }\n",
+        },
+    )
+    assert _calls(conn, "Page") == {"ThingChanged", "OtherUpdated", "LocalItems"}  # not Thing, Other or Local
+    assert not _unresolved(conn)
+
+
+def test_a_default_exported_document_links_to_its_operation(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ThingDoc.ts": "export default gql`query ThingDoc { thing { id } }`;\n",
+            "src/OtherDoc.ts": "const OTHER = gql`query OtherDoc { other { id } }`;\nexport default OTHER;\n",
+            "src/Page.tsx": "import ThingDoc from './ThingDoc';\nimport OtherDoc from './OtherDoc';\n"
+            "export function Page() { useQuery(ThingDoc); useQuery(OtherDoc); return <p />; }\n",
+        },
+    )
+    assert _calls(conn, "Page") == {"ThingDoc", "OtherDoc"}
+    assert not _unresolved(conn)
 
 
 def test_empty_and_action_route_templates() -> None:
