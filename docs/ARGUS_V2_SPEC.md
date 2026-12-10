@@ -196,6 +196,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux, Zod. Their ru
 | `qa-bug` | `/argus:bug`, `/argus:publish` | Drafting and publishing are separate skills, because only publishing crosses the Jira boundary. |
 | `qa-feedback` | `/argus:feedback` | |
 | (new) | `/argus:reverify`, `/argus:triage` | |
+| (new) | `/argus:explain` | Onboards an engineer onto a ticket, a page or Section, or a code symbol: one `argus map explain` gather (no model tokens), then one briefing turn. See `docs/EXPLAIN_SKILL_SPEC.md`. |
 | `qa-explorer` | `argus-explorer` | Tools: Bash for `argus` commands, Read, and the read-only Grafana MCP tools. No Jira tool. |
 | `qa-mapper` | `argus-mapper` | Exception-only (section 9.4). |
 | `PreToolUse` | `hooks/guard.py` | The five fences (section 11). |
@@ -1042,7 +1043,7 @@ All values below are fictional.
 | Environment | `env check`, `seed setup`, `seed teardown` |
 | Runs | `plan hydrate`, `run start`, `run plan`, `run prepass`, `run claim-page`, `run record-page`, `run close`, `run status`, `run report`, `run compile-spec`, `inbox` |
 | Browser (new) | `browser goto`, `browser snapshot`, `browser click`, `browser fill`, `browser select`, `browser press`, `browser wait`, `browser eval`, `browser screenshot`, `probe` |
-| Code map | `map sync`, `map impact`, `map dossier` |
+| Code map | `map sync`, `map impact`, `map dossier`, `map explain` |
 | Bugs and Jira | `bug search`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
 | CI and navigation | `ci triage`, `nav stats` |
 | Sign-in | `auth login`, `auth status` |
@@ -1054,6 +1055,8 @@ All values below are fictional.
 - `run plan --answer <decision_id> "<answer>"` stores the answer for any Decision, whether or not it belongs to a Run. A blank answer or a non-numeric id is a usage error; an unknown id is refused.
 
 An answered standalone Decision is recalled by `plan hydrate` like any other answered Decision: for its ticket, for a page the Run reaches, or when it shares three words with the ticket's text, filtered by the Run's tenant.
+
+`map explain <target> [--jira] [--tenant <t>]` is strictly read-only and runs the same through `argusd` and `--no-daemon`: it reads the code map and the store (a ticket's text with one `acli jira workitem view`, recent tickets with one `acli jira workitem search` under `--jira`), creates no `runs` row, opens no browser, and its one write is a `token_ledger` row of kind `cli_output` holding its output's estimated tokens. A failed Jira read becomes a `[WARN]` line over the local packet. Its target detection, packet and caps are in `docs/EXPLAIN_SKILL_SPEC.md`.
 
 ### 12.4 Latency budgets
 

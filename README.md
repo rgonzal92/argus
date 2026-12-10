@@ -55,8 +55,8 @@ From a local checkout instead: `/plugin marketplace add ~/argus`. From a shell:
 `claude plugin marketplace add rgonzal92/argus` then `claude plugin install argus@argus`.
 Update later with `/plugin marketplace update argus`.
 
-The plugin adds the `/argus:*` skills (`verify`, `explore`, `inbox`, `map`, `bug`, `publish`, `reverify`, `triage`,
-`feedback`), the `argus-explorer` and `argus-mapper` agents, and the hook guard (`hooks/`).
+The plugin adds ten `/argus:*` skills (`verify`, `explore`, `inbox`, `map`, `explain`, `bug`, `publish`, `reverify`,
+`triage`, `feedback`), the `argus-explorer` and `argus-mapper` agents, and the hook guard (`hooks/`).
 
 ## Everyday use
 
@@ -66,6 +66,7 @@ In Claude Code, from the workspace folder:
 /argus:inbox                 # your tickets, open Runs and staged drafts
 /argus:verify PROJ-123       # verify a ticket end to end
 /argus:explore /checkout     # explore pages without a ticket
+/argus:explain PROJ-123      # onboard onto a ticket, a route or a code symbol (add --jira for history)
 /argus:publish               # review a staged draft and, on your go, publish it
 ```
 
