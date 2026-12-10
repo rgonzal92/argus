@@ -285,3 +285,21 @@ def test_record_page_refuses_an_obligation_of_another_run_and_rolls_back(conn: s
         leases.record_page(conn, claim.lease_id, outcome="done", resolutions=resolutions, now=1_001)
     assert {o.status for o in coverage.for_run(conn, run_id)} == {ObligationStatus.OPEN}
     assert _status(conn, run_id) == {ids["/a"]: P.CLAIMED}
+
+
+def test_record_page_refuses_a_run_wide_obligation_and_the_run_does_not_close(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    drift = coverage.add(conn, run_id, ObligationKind.DRIFT, "ticket", "Changed since planned")
+    sweep = coverage.add(conn, run_id, ObligationKind.BACKEND_SWEEP, "backend", "No backend errors")
+    claim = _claim(conn, run_id, 1_000)
+    for run_wide in (drift, sweep):
+        verified = (ObligationStatus.VERIFIED, None, None)
+        with pytest.raises(ValueError, match="not an obligation of"):
+            leases.record_page(
+                conn, claim.lease_id, outcome="done", resolutions={ac: verified, run_wide: verified}, now=1_001
+            )
+    assert {o.status for o in coverage.for_run(conn, run_id)} == {ObligationStatus.OPEN}
+    assert _status(conn, run_id) == {ids["/a"]: P.CLAIMED}
+    run = runs.get(conn, run_id)
+    assert run and run.status is S.EXPLORING and run.qa_status is None

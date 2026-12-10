@@ -136,19 +136,20 @@ def record_page(
     result_cas: str | None = None,
     now: int | None = None,
 ) -> RunPage:
-    """An explorer's result, in one write: resolve the given obligations of the Run (by the explorer; one no
-    longer OPEN is left as it is), finish the page DONE or BLOCKED, log page.recorded, then let the FSM advance
-    (which may take T10). Raises StaleLease unless the lease is live, ValueError for an obligation of another Run."""
+    """An explorer's result, in one write: resolve the given obligations of the leased page (by the explorer; one
+    no longer OPEN is left as it is), finish the page DONE or BLOCKED, log page.recorded, then let the FSM advance
+    (which may take T10). Raises StaleLease unless the lease is live, ValueError for an obligation that is not
+    the page's (another Run's, another page's, or a Run-wide one such as drift or the backend sweep)."""
     now = now or now_ms()
     with db.write(conn):
         page = _live(conn, lease_id, now)
         if page is None:
             raise StaleLease(f"lease {lease_id} is not live")
-        mine = {o.obligation_id for o in coverage.for_run(conn, page.run_id)}
+        mine = {o.obligation_id for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
         resolved = []
         for oid, (status, bug_id, evidence_cas) in resolutions.items():
             if oid not in mine:
-                raise ValueError(f"{oid} is not an obligation of {page.run_id}")
+                raise ValueError(f"{oid} is not an obligation of {page.run_id} on page {page.route}")
             if coverage.resolve(
                 conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id, evidence_cas=evidence_cas, ts_ms=now
             ):
