@@ -911,3 +911,11 @@ def test_next_step_at_the_close_gate_requeues_or_waives(conn: sqlite3.Connection
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
     _ob(conn, run_id, ref=AC2, page_id=_page(conn, run_id, "/dashboard", Q.BLOCKED))
     assert fsm.next_step(conn, run_id) == f"argus run close --requeue {run_id}"
+
+
+def test_next_step_at_the_close_gate_sweeps_before_a_waiver(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)  # T9: every page was cleared, the sweep never ran
+    _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
+    _ob(conn, run_id)
+    assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"

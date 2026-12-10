@@ -409,11 +409,13 @@ def next_step(conn: Conn, run_id: str) -> str:
         return f"argus run record-page {live[0].lease_id}"
     if s is S.EXPLORING and (unchecked := _unchecked(conn, run)):
         return f"argus bug reverify {unchecked[0]}"
-    if s is S.EXPLORING and any(o.kind is K.BACKEND_SWEEP for o in opened):
+    closing = s is S.AWAITING_CLOSE_DECISION
+    if closing and any(o.page_id is not None for o in opened):
+        return f"argus run close --requeue {r}"
+    if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened):
         return f"argus run close --sweep {r}"
-    if s is S.AWAITING_CLOSE_DECISION and opened:
-        waive = f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
-        return f"argus run close --requeue {r}" if any(o.page_id is not None for o in opened) else waive
+    if closing and opened:
+        return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
     go = {S.CREATED: "plan hydrate", S.HYDRATED: "run plan", S.PREPASS_RUNNING: "run prepass", S.CLOSED: "run report"}
     go |= {S.PLANNED: "run plan --approve", S.AWAITING_PLAN_APPROVAL: "run plan --approve"}
     return f"argus {go.get(s, 'run close' if s is S.AWAITING_CLOSE_DECISION else 'run status')} {r}"
