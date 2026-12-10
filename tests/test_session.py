@@ -1,0 +1,208 @@
+"""The browser command handlers (spec section 8.3), transport-neutral, on a lease against the twin: goto,
+snapshot, click, fill, select, press, wait, eval and screenshot. Elements are named by ref or by intent; a ref that
+worked is offered back as an intent; every output is fenced, capped and booked, and lists the monitor hits and the
+network refusals since the previous command. goto replays a page's verified macro."""
+
+import re
+from collections.abc import Awaitable, Callable
+
+import pytest
+
+from argus.core.enums import MacroOp, SignalKind, TokenKind
+from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro
+from argus.core.sanitize import est_tokens
+from argus.integrations import session as session_module
+from argus.integrations.browser_pool import Lease
+from argus.integrations.session import Session, SessionError
+from argus.integrations.snapshot import MAX_TOKENS
+from argus.store import db
+from argus.store.events import token_totals
+from argus.store.navigation import get_locator, save_locator, save_macro
+from argus.store.pages import page_for_path
+from synthetic_twin.app.server import Twin
+from twin_browser import *  # noqa: F403
+from twin_browser import BROWSER, DENY_ROUTE, TwinStore, members_frame
+
+
+def _session(
+    lease: Lease, twin: Twin, store: TwinStore, drain: Callable[[], list[MonitorHit]] | None = None
+) -> Session:
+    return Session(lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=store.run_id, drain=drain)
+
+
+def _ref(text: str, pattern: str) -> str:
+    m = re.search(pattern + r"(?: \[[^\]]*\])* \[ref=((?:f\d+)?e\d+)\]", text)
+    assert m, text
+    return m.group(1)
+
+
+@BROWSER
+async def test_goto_and_snapshot_show_fenced_refs_and_book_tokens(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    before = {t.kind: t.entries for t in token_totals(twin_store.conn)}.get(TokenKind.BROWSER_OUTPUT, 0)
+    s = _session(admin, twin, twin_store)
+    out = await s.goto("/members")
+    assert out.startswith("<untrusted_evidence nonce=")
+    assert re.search(r'link "Member 1" \[ref=f\d+e\d+\]', out), out
+    scoped = await s.snapshot(_ref(out, "navigation"), depth=2)
+    assert 'link "Catalog"' in scoped and "Member 1" not in scoped
+    after = {t.kind: t.entries for t in token_totals(twin_store.conn)}[TokenKind.BROWSER_OUTPUT]
+    assert after == before + 2
+
+
+@BROWSER
+async def test_click_by_ref_reports_changes_and_offers_an_intent(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    s = _session(admin, twin, twin_store)
+    out = await s.goto("/members")
+    out = await s.click(_ref(out, r'link "Member 2"'))
+    assert 'intent "member 2 link"' in out
+    assert re.search(r'^\+ .*heading "Member 2"', out, re.M), out
+    pid = page_for_path(twin_store.conn, "/members")
+    assert pid is not None and get_locator(twin_store.conn, pid, "member 2 link") is not None
+    assert [(t.step.op, t.step.target) for t in s.steps] == [
+        (MacroOp.GOTO, "/members"),
+        (MacroOp.CLICK, "member 2 link"),
+    ]
+
+    with pytest.raises(SessionError, match="not in the latest snapshot"):
+        await s.click("e999")
+    with pytest.raises(SessionError, match="no locator"):
+        await s.click("an intent nobody saved")
+
+
+@BROWSER
+async def test_fill_select_press_wait_eval_and_screenshot(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    s = _session(admin, twin, twin_store)
+    out = await s.goto("/catalog/items/2/settings")
+    out = await s.fill(_ref(out, r'spinbutton "Max loans"'), "7")
+    assert 'intent "max loans spinbutton"' in out and "7" in out
+    out = await s.select(_ref(await s.snapshot(), r'combobox "Branch"'), "south")
+    assert 'intent "branch combobox"' in out
+    page = await admin.page()
+    assert await page.get_by_test_id("branch-switcher").input_value() == "south"
+    await s.click("max loans spinbutton")  # an intent now; confirms its locator
+    await s.press("Tab")
+    out = await s.click(_ref(await s.snapshot(), r'button "Save"'))
+    out = await s.wait("Saved")
+    assert "Saved" in out
+    assert "Saved" in await s.wait("idle")
+    assert '"Toolshed"' in await s.eval("document.title")
+    assert '{"a":[1,2]}' in await s.eval("({a: [1, 2]})")
+    long = await s.eval("'x'.repeat(10000)")
+    assert "x" * 100 in long and est_tokens(long) <= MAX_TOKENS + 40
+    shot = await s.screenshot()
+    digest = re.search(r"evidence ([0-9a-f]{16,})", shot)
+    assert digest and twin_store.cas.get(digest.group(1))[:8] == b"\x89PNG\r\n\x1a\n"
+    ops = [t.step.op for t in s.steps]
+    assert ops == [
+        MacroOp.GOTO,
+        MacroOp.FILL,
+        MacroOp.SELECT,
+        MacroOp.CLICK,
+        MacroOp.PRESS,
+        MacroOp.CLICK,
+        MacroOp.WAIT,
+        MacroOp.WAIT,
+    ]
+    macro = s.harvest("save limits on item 2")
+    assert macro is not None and macro.writes  # UpdateLoanLimits went out
+    with pytest.raises(SessionError, match="eval"):
+        await s.eval("throw new Error('boom')")
+
+
+@BROWSER
+async def test_a_password_fill_is_never_echoed_or_harvested(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    s = _session(admin, twin, twin_store)
+    await s.goto("/catalog")
+    page = await admin.page()
+    await page.set_content('<label>Password <input type="password" id="pw"></label><button id="go">Go</button>')
+    snap = await s.snapshot()  # set_content keeps the URL, so the page is still /catalog
+    out = await s.fill(_ref(snap, r'textbox "Password"'), "hunter2-secret")
+    assert "hunter2-secret" not in out
+    assert s.steps[-1].secret and s.steps[-1].step.target == "password textbox"
+    macro = s.harvest("sign in form")
+    assert macro is not None and [st.op for st in macro.steps] == [MacroOp.GOTO]
+    stored = twin_store.conn.execute("SELECT steps FROM nav_macros WHERE name = 'sign in form'").fetchone()[0]
+    assert "hunter2" not in stored and "password" not in stored
+
+
+@BROWSER
+async def test_outputs_list_monitor_hits_and_refusals_since_the_last_command(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    hits = [
+        MonitorHit(
+            kind=SignalKind.HYDRATION, sig_key="h1", message="Text content did not match", url="/dashboard", ts_ms=1
+        )
+    ]
+
+    def drain() -> list[MonitorHit]:
+        out = list(hits)
+        hits.clear()
+        return out
+
+    s = _session(admin, twin, twin_store, drain)
+    out = await s.goto("/dashboard")
+    assert "monitor hydration: Text content did not match" in out
+    out = await s.eval(f"fetch('{DENY_ROUTE.replace('*', 'reset')}').then(() => 'sent', () => 'refused')")
+    assert "monitor" not in out  # drained already
+    assert "blocked by deny.routes" in out and '"refused"' in out
+    assert "blocked" not in await s.eval("1")
+
+
+@BROWSER
+async def test_goto_replays_the_pages_verified_macro(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    pid = page_for_path(twin_store.conn, "/catalog/items/3/settings")
+    assert pid is not None
+    with db.write(twin_store.conn):
+        save_locator(
+            twin_store.conn,
+            Locator(
+                page_id=pid,
+                intent="visibility button",
+                frame_chain="#module",
+                aria_role="button",
+                aria_name="Visibility",
+            ),
+            "a",
+        )
+        save_macro(
+            twin_store.conn,
+            NavMacro(
+                name="item 3 visibility",
+                target_page_id=pid,
+                steps=(
+                    MacroStep(op=MacroOp.GOTO, target="/catalog/items/3/settings"),
+                    MacroStep(op=MacroOp.CLICK, target="visibility button"),
+                ),
+            ),
+        )
+    s = _session(admin, twin, twin_store)
+    out = await s.goto("/catalog/items/3/settings")
+    assert "replayed macro" not in out  # not verified yet
+    with db.write(twin_store.conn):
+        twin_store.conn.execute("UPDATE nav_macros SET verified_build = 'a' WHERE name = 'item 3 visibility'")
+    out = await s.goto("/catalog/items/3/settings")
+    assert "replayed macro item 3 visibility" in out
+    assert re.search(r'radio "Public"', out), out  # the visibility panel the macro opened
+    page = await admin.page()
+    assert await members_frame(page).get_by_role("radio", name="Public").is_visible()
+
+
+@BROWSER
+async def test_probes_come_from_the_registry(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _session(admin, twin, twin_store)
+    with pytest.raises(SessionError, match="unknown probe 'nav_resilience'"):
+        await s.probe("nav_resilience")
+
+    async def fake(session: Session, form: str | None) -> str:
+        return f"ran on {form}"
+
+    probe: Callable[[Session, str | None], Awaitable[str]] = fake
+    monkeypatch.setitem(session_module.PROBES, "fake", probe)
+    assert "ran on save form" in await s.probe("fake", "save form")
