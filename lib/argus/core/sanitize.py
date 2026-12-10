@@ -1,6 +1,7 @@
 """Make outside text safe to show a model: strip control and invisible characters, mask credentials,
 cap its size, and fence it as untrusted evidence so instructions inside it are read as data."""
 
+import json
 import re
 import secrets
 
@@ -28,6 +29,13 @@ _SECRETS = (
 )
 
 
+# A JSON key or form field whose value is a credential: these parts anywhere in its name, or these whole words.
+_KEY_PARTS = ("pass", "secret", "token", "session", "auth", "cookie", "credential")
+_KEY_WORDS = frozenset({"otp", "totp", "pin", "mfa"})
+_WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^A-Za-z0-9]+")
+_FORM_PAIR = re.compile(r"(?P<head>(?:^|[&;])(?P<key>[^=&;\s]+)=)[^&;]*")
+
+
 def _masked_value(m: re.Match[str]) -> str:
     q = m["q"] or ""
     return m["head"] + q + MASK + q
@@ -46,6 +54,30 @@ def mask(text: str, extra: tuple[re.Pattern[str], ...] = ()) -> str:
     for p in extra:
         text = p.sub(MASK, text)
     return text
+
+
+def sensitive_key(name: str) -> bool:
+    low = name.lower()
+    return any(p in low for p in _KEY_PARTS) or not _KEY_WORDS.isdisjoint(w.lower() for w in _WORD_BREAK.split(name))
+
+
+def _mask_doc(doc: object) -> object:
+    if isinstance(doc, dict):
+        return {k: MASK if sensitive_key(str(k)) else _mask_doc(v) for k, v in doc.items()}
+    if isinstance(doc, list):
+        return [_mask_doc(v) for v in doc]
+    return doc
+
+
+def mask_json(text: str) -> str:
+    """mask() for a request or response body. JSON is masked by structure first: the value of every sensitive key
+    (`sensitive_key`), at any depth. Other text has the values of sensitive form fields ('a=1&newPassword=x')
+    masked first."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return mask(_FORM_PAIR.sub(lambda m: m["head"] + MASK if sensitive_key(m["key"]) else m[0], text))
+    return mask(json.dumps(_mask_doc(doc), ensure_ascii=False))
 
 
 def est_tokens(text: str) -> int:

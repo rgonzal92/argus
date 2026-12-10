@@ -1,3 +1,4 @@
+import json
 import re
 
 import msgspec
@@ -185,6 +186,33 @@ def test_mask_keeps_the_text_around_a_quoted_value() -> None:
     assert sanitize.mask("GET /cb?token=t0k3n&page=2") == "GET /cb?token=[masked]&page=2"
 
 
+def test_mask_json_masks_every_sensitive_key_at_any_depth() -> None:
+    doc = {
+        "currentPassword": "cur-pw-1",
+        "newPassword": "new-pw-2",
+        "clientSecret": "cs-3",
+        "sessionToken": "st-4",
+        "otp": "123456",
+        "pin": "9876",
+        "nested": [{"X-Auth": "xa-5", "credentials": {"user": "u-6"}, "otpCode": "654321", "cookieJar": "cj-7"}],
+        "shippingAddress": "1 Main St",
+        "mapping": "keep",
+        "name": "Bearer abcdefgh12345678",
+    }
+    out = sanitize.mask_json(json.dumps(doc))
+    for secret in ("cur-pw-1", "new-pw-2", "cs-3", "st-4", "123456", "9876", "xa-5", "u-6", "654321", "cj-7"):
+        assert secret not in out, secret
+    assert "abcdefgh12345678" not in out  # mask() still runs over what is left
+    kept = json.loads(out)
+    assert (kept["shippingAddress"], kept["mapping"]) == ("1 Main St", "keep")  # 'pin' and 'otp' are whole words
+
+
+def test_mask_json_falls_back_to_mask_and_covers_form_bodies() -> None:
+    assert sanitize.mask_json("not json, password=hunter2") == "not json, password=[masked]"
+    out = sanitize.mask_json("user=ann&currentPassword=cur-pw-1&client_secret=cs-2&page=2")
+    assert "cur-pw-1" not in out and "cs-2" not in out and "user=ann" in out and "page=2" in out
+
+
 def test_clean_strips_tag_and_filler_characters() -> None:
     hidden = [0xE0000, 0xE0041, 0xE007F, 0x00AD, 0x034F, 0x115F, 0x1160, 0x180E, 0x3164]
     assert sanitize.clean("".join("x" + chr(c) for c in hidden)) == "x" * len(hidden)
@@ -344,6 +372,11 @@ def test_config_defaults_leave_auth_and_seed_empty() -> None:
         ('"app.staging.example.com",', '"app.staging.example.com:port",'),  # malformed host entry
         ('"app.staging.example.com",', '"ops@app.staging.example.com",'),
         ('check_path = "/api/me"', 'check_path = "api/me"'),
+        ('url = "/graphql"', 'url = "/a/../graphql"'),  # the browser would resolve a dot segment away
+        ('url = "/graphql"', 'url = "/a/%2E%2e/graphql"'),
+        ('url = "/graphql"', 'url = "http://x.example.org:9\\\\@127.0.0.1:8123/graphql"'),  # WHATWG: host x.example.org
+        ('url = "/graphql"', 'url = "/graph\\tql"'),  # a control character
+        ('base_url = "http://127.0.0.1:8123"', 'base_url = "http://other.example.org\\\\@127.0.0.1:8123"'),
     ],
 )
 def test_phase3_config_rejects(old: str, new: str) -> None:

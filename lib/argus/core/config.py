@@ -1,9 +1,10 @@
 """Workspace configuration, parsed from the text of `.argus/config.toml`, and the network sections of
 `guard_policy.json` (spec section 11.3). Reading either file is the caller's job."""
 
+import re
 import tomllib
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import msgspec
 
@@ -12,6 +13,7 @@ from argus.core.models import JsonValue, encode_json
 
 HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 ANON = "anon"  # the built-in persona with empty sign-in state
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class _Cfg(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
@@ -40,6 +42,15 @@ def host_allowed(entry: str, netloc: str) -> bool:
     return "@" not in entry and host == want_host and (want_port is None or port == want_port)
 
 
+def ambiguous_url(url: str) -> bool:
+    """Could the browser's WHATWG parser read this URL differently from urlsplit? True for a control character, a
+    backslash before the query (the browser reads it as '/'), or a '.' or '..' path segment, literal or
+    percent-encoded (the browser resolves it away). Such a URL is refused rather than interpreted."""
+    if _CONTROL.search(url) or "\\" in url.partition("#")[0].partition("?")[0]:
+        return True
+    return any(s in (".", "..") for s in re.split(r"[/\\]", unquote(urlsplit(url).path)))
+
+
 def _check_hosts(field: str, entries: tuple[str, ...]) -> None:
     for e in entries:
         try:
@@ -51,7 +62,9 @@ def _check_hosts(field: str, entries: tuple[str, ...]) -> None:
 
 
 def _check_url(field: str, url: str, staging_hosts: tuple[str, ...]) -> None:
-    """An absolute http(s) URL whose host a staging_hosts entry admits."""
+    """An absolute, unambiguous http(s) URL whose host a staging_hosts entry admits."""
+    if ambiguous_url(url):
+        raise ValueError(f"{field}: {url!r} is ambiguous (a backslash, control character or dot segment)")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError(f"{field}: {url!r} is not an http(s) URL")
@@ -109,8 +122,8 @@ class SeedCall(_Cfg, frozen=True):
     def __post_init__(self) -> None:
         if self.method not in HTTP_METHODS:
             raise ValueError(f"seed.recipes: method {self.method!r} is not an upper-case HTTP method")
-        if not self.url:
-            raise ValueError("seed.recipes: url is empty")
+        if not self.url or ambiguous_url(self.url):
+            raise ValueError(f"seed.recipes: url {self.url!r} is empty or ambiguous")
 
 
 class SeedRecipe(_Cfg, frozen=True):
