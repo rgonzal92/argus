@@ -1,0 +1,300 @@
+"""engine/leases.py: claim, heartbeat, release and record_page on the run-page queue (spec 6.6)."""
+
+import sqlite3
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from argus.core.enums import (
+    BudgetMode,
+    ObligationKind,
+    ObligationStatus,
+    PageQueueStatus,
+    PageReason,
+    PrepassResult,
+    ResolvedBy,
+    RunMode,
+    RunStatus,
+)
+from argus.engine import fsm, leases
+from argus.engine.leases import StaleLease
+from argus.store import coverage, db, events, run_pages, runs
+from argus.store.pages import ensure_page
+
+S, P = RunStatus, PageQueueStatus
+TTL = leases.LEASE_TTL_MS
+AC1 = f"AC-{1}"
+
+
+@pytest.fixture(autouse=True)
+def permissive_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T8's guard is filled by the FSM stream; Stage 2 removes this."""
+    monkeypatch.setitem(fsm.GUARDS, "page_queued", lambda *a: [])
+
+
+@pytest.fixture(autouse=True)
+def advance_calls(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """fsm.advance is written by the FSM stream; Stage 2 removes this stub."""
+    calls: list[str] = []
+    monkeypatch.setattr(fsm, "advance", lambda conn, run_id: calls.append(run_id), raising=False)
+    yield calls
+
+
+def _run(
+    conn: sqlite3.Connection,
+    routes: dict[str, float],
+    *,
+    budget: BudgetMode = BudgetMode.STANDARD,
+    status: RunStatus = S.DISPATCHED,
+) -> tuple[str, dict[str, int]]:
+    run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", budget=budget, ts_ms=1)
+    conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status.value, run.run_id))
+    ids = {}
+    for route, priority in routes.items():
+        ids[route] = ensure_page(conn, route)
+        run_pages.add(conn, run.run_id, ids[route], PageReason.TARGET, priority)
+        run_pages.set_prepass(conn, run.run_id, ids[route], PrepassResult.ANOMALY)
+    return run.run_id, ids
+
+
+def _status(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
+    return {p.page_id: p.status for p in run_pages.for_run(conn, run_id)}
+
+
+def _types(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    return [e.event_type for e in events.for_run(conn, run_id)]
+
+
+def _claim(conn: sqlite3.Connection, run_id: str, now: int, max_explorers: int = 3) -> leases.Claim:
+    claim = leases.claim(conn, run_id, now=now, max_explorers=max_explorers)
+    assert claim is not None
+    return claim
+
+
+# ---------------------------------------------------------------- claim
+
+
+def test_claims_come_in_priority_order_with_a_brief(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/low": 1.0, "/high": 3.0, "/mid": 2.0})
+    got = [_claim(conn, run_id, 1_000 + n) for n in range(3)]
+    assert [c.page_id for c in got] == [ids["/high"], ids["/mid"], ids["/low"]]
+    assert [c.route for c in got] == ["/high", "/mid", "/low"]
+    first = got[0]
+    assert first.expires_ms == 1_000 + TTL
+    assert first.lease_id in first.brief
+    assert first.brief.startswith("<untrusted_evidence")
+    assert leases.claim(conn, run_id, now=2_000, max_explorers=9) is None
+    (ev, *_) = events.of_type(conn, "lease.claimed", run_id=run_id)
+    assert (ev.page_id, ev.payload["lease_id"], ev.ts_ms) == (ids["/high"], first.lease_id, 1_000)
+    briefs = conn.execute("SELECT count(*) FROM token_ledger WHERE run_id = ? AND kind = 'brief'", (run_id,))
+    assert briefs.fetchone()[0] == 3
+
+
+def test_t8_fires_on_the_first_claim_only(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0, "/b": 2.0})
+    _claim(conn, run_id, 1_000)
+    _claim(conn, run_id, 1_001)
+    t8 = [e for e in events.of_type(conn, "run.transition", run_id=run_id) if e.payload["transition"] == "T8"]
+    assert len(t8) == 1
+    assert t8[0].ts_ms == 1_000
+    run = runs.get(conn, run_id)
+    assert run and run.status is S.EXPLORING
+    assert _types(conn, run_id)[:2] == ["run.transition", "lease.claimed"]
+
+
+def test_no_claim_before_dispatch_or_with_nothing_queued(conn: sqlite3.Connection) -> None:
+    early, _ = _run(conn, {"/a": 1.0}, status=S.PREPASS_RUNNING)
+    assert leases.claim(conn, early, now=1_000) is None
+    empty, ids = _run(conn, {"/b": 1.0})
+    run_pages.set_status_many(conn, empty, {ids["/b"]: P.CLEARED})
+    assert leases.claim(conn, empty, now=1_000) is None
+    for run_id in (early, empty):
+        assert _types(conn, run_id) == []
+    run = runs.get(conn, empty)
+    assert run and run.status is S.DISPATCHED  # T8 needs a QUEUED page
+    with pytest.raises(LookupError):
+        leases.claim(conn, "run_missing", now=1_000)
+
+
+def test_an_expired_lease_is_requeued_by_the_next_claim(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 2.0, "/b": 1.0})
+    first = _claim(conn, run_id, 1_000, max_explorers=1)
+    assert leases.claim(conn, run_id, now=1_000 + TTL - 1, max_explorers=1) is None  # still live
+    again = _claim(conn, run_id, 1_000 + TTL, max_explorers=1)
+    assert again.page_id == first.page_id == ids["/a"]
+    assert again.lease_id != first.lease_id
+    (expired,) = events.of_type(conn, "lease.expired", run_id=run_id)
+    assert (expired.page_id, expired.payload["lease_id"], expired.payload["to"]) == (
+        ids["/a"],
+        first.lease_id,
+        "QUEUED",
+    )
+    (page,) = [p for p in run_pages.for_run(conn, run_id) if p.page_id == ids["/a"]]
+    assert page.attempts == 2
+
+
+def test_a_page_claimed_twice_without_a_result_is_blocked(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    oid = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd page", page_id=ids["/a"])
+    _claim(conn, run_id, 1_000)
+    _claim(conn, run_id, 1_000 + TTL)
+    assert leases.claim(conn, run_id, now=1_000 + 2 * TTL) is None
+    assert _status(conn, run_id) == {ids["/a"]: P.BLOCKED}
+    expired = events.of_type(conn, "lease.expired", run_id=run_id)
+    assert [e.payload["to"] for e in expired] == ["QUEUED", "BLOCKED"]
+    (ob,) = coverage.for_run(conn, run_id)
+    assert (ob.obligation_id, ob.status) == (oid, ObligationStatus.OPEN)
+
+
+def test_max_explorers_is_global_across_runs(conn: sqlite3.Connection) -> None:
+    one, _ = _run(conn, {"/a": 1.0, "/b": 1.0})
+    two, _ = _run(conn, {"/c": 1.0})
+    _claim(conn, one, 1_000, max_explorers=2)
+    _claim(conn, two, 1_001, max_explorers=2)
+    assert leases.claim(conn, one, now=1_002, max_explorers=2) is None
+    assert _claim(conn, one, 1_003, max_explorers=3)
+
+
+def test_a_lean_run_holds_one_lease_at_a_time(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 2.0, "/b": 1.0}, budget=BudgetMode.LEAN)
+    first = _claim(conn, run_id, 1_000)
+    assert leases.claim(conn, run_id, now=1_001) is None
+    other, _ = _run(conn, {"/c": 1.0})
+    assert _claim(conn, other, 1_002)  # other Runs are not held back
+    leases.record_page(conn, first.lease_id, outcome="done", resolutions={}, now=1_003)
+    assert _claim(conn, run_id, 1_004)
+
+
+def test_concurrent_claims_never_hand_out_the_same_page(tmp_path: Path) -> None:
+    path = tmp_path / "shared.db"
+    setup = db.connect(path)
+    run_id, ids = _run(setup, {f"/p{n}": float(n % 5) for n in range(40)})
+    setup.close()
+    got: list[list[int]] = [[], []]
+    errors: list[BaseException] = []
+    start = threading.Barrier(2)
+
+    def worker(n: int) -> None:
+        conn = db.connect(path)
+        try:
+            start.wait()
+            while (c := leases.claim(conn, run_id, max_explorers=100, now=1_000)) is not None:
+                got[n].append(c.page_id)
+        except BaseException as e:
+            errors.append(e)
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    claimed = got[0] + got[1]
+    assert sorted(claimed) == sorted(ids.values())  # every page once, none twice
+    check = db.connect(path)
+    t8 = [e for e in events.of_type(check, "run.transition", run_id=run_id) if e.payload["transition"] == "T8"]
+    assert len(t8) == 1
+    check.close()
+
+
+# ---------------------------------------------------------------- heartbeat and release
+
+
+def test_heartbeat_extends_a_live_lease_only(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0, "/b": 1.0})
+    claim = _claim(conn, run_id, 1_000, max_explorers=1)
+    assert leases.heartbeat(conn, claim.lease_id, now=100_000)
+    (page,) = [p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id]
+    assert page.lease_expires_ms == 100_000 + TTL
+    assert leases.claim(conn, run_id, now=1_000 + TTL, max_explorers=1) is None  # not expired: pushed out
+    assert not leases.heartbeat(conn, claim.lease_id, now=100_000 + TTL)  # expired, even before a claim saw it
+    assert not leases.heartbeat(conn, "lease_unknown", now=1)
+    assert "lease.heartbeat" not in _types(conn, run_id)
+
+
+def test_release_requeues_then_blocks_on_the_second_attempt(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    first = _claim(conn, run_id, 1_000)
+    assert leases.release(conn, first.lease_id, reason="SubagentStop", now=1_001) is P.QUEUED
+    second = _claim(conn, run_id, 1_002)
+    assert leases.release(conn, second.lease_id, reason="SubagentStop", now=1_003) is P.BLOCKED
+    assert leases.release(conn, second.lease_id, reason="again", now=1_004) is None
+    assert _status(conn, run_id) == {ids["/a"]: P.BLOCKED}
+    released = events.of_type(conn, "lease.released", run_id=run_id)
+    assert [(e.payload["to"], e.payload["reason"]) for e in released] == [
+        ("QUEUED", "SubagentStop"),
+        ("BLOCKED", "SubagentStop"),
+    ]
+
+
+# ---------------------------------------------------------------- record_page
+
+
+def test_record_page_resolves_obligations_finishes_the_page_and_advances(
+    conn: sqlite3.Connection, advance_calls: list[str]
+) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
+    claim = _claim(conn, run_id, 1_000)
+    page = leases.record_page(
+        conn,
+        claim.lease_id,
+        outcome="done",
+        resolutions={ac: (ObligationStatus.VERIFIED, None, "cas1"), odd: (ObligationStatus.FAILED, "bug_1", None)},
+        result_cas="cas_result",
+        now=2_000,
+    )
+    assert (page.status, page.result_cas, page.lease_id) == (P.DONE, "cas_result", None)
+    got = {o.obligation_id: (o.status, o.resolved_by, o.bug_id, o.evidence_cas) for o in coverage.for_run(conn, run_id)}
+    assert got == {
+        ac: (ObligationStatus.VERIFIED, ResolvedBy.EXPLORER, None, "cas1"),
+        odd: (ObligationStatus.FAILED, ResolvedBy.EXPLORER, "bug_1", None),
+    }
+    assert advance_calls == [run_id]
+    (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
+    assert ev.payload["outcome"] == "done"
+
+
+def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0})
+    claim = _claim(conn, run_id, 1_000)
+    page = leases.record_page(conn, claim.lease_id, outcome="blocked", resolutions={}, now=1_001)
+    assert page.status is P.BLOCKED
+
+
+def test_a_stale_lease_cannot_record(conn: sqlite3.Connection, advance_calls: list[str]) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    old = _claim(conn, run_id, 1_000)
+    with pytest.raises(StaleLease):  # expired, though no claim has re-queued it yet
+        leases.record_page(conn, old.lease_id, outcome="done", resolutions={}, now=1_000 + TTL)
+    _claim(conn, run_id, 1_000 + TTL)  # re-queues and re-claims the page under a new lease
+    with pytest.raises(StaleLease):
+        leases.record_page(
+            conn, old.lease_id, outcome="done", resolutions={ac: (ObligationStatus.VERIFIED, None, None)}, now=1_001
+        )
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.OPEN
+    assert _status(conn, run_id) == {ids["/a"]: P.CLAIMED}
+    assert advance_calls == []
+
+
+def test_record_page_refuses_an_obligation_of_another_run_and_rolls_back(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    other, other_ids = _run(conn, {"/b": 1.0})
+    mine = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
+    theirs = coverage.add(conn, other, ObligationKind.ANOMALY, "odd", "Odd", page_id=other_ids["/b"])
+    claim = _claim(conn, run_id, 1_000)
+    resolutions = {
+        mine: (ObligationStatus.VERIFIED, None, None),
+        theirs: (ObligationStatus.VERIFIED, None, None),
+    }
+    with pytest.raises(ValueError, match="not an obligation of"):
+        leases.record_page(conn, claim.lease_id, outcome="done", resolutions=resolutions, now=1_001)
+    assert {o.status for o in coverage.for_run(conn, run_id)} == {ObligationStatus.OPEN}
+    assert _status(conn, run_id) == {ids["/a"]: P.CLAIMED}

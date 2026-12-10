@@ -1,0 +1,169 @@
+"""Explorer leases on the run-page queue (spec 6.6). Each command is one BEGIN IMMEDIATE: a claim first
+re-queues expired leases in every Run, then honours max_explorers (global) and lean's one explorer per Run,
+takes T8 on the Run's first claim, and claims the highest-priority QUEUED page. A page claimed twice without a
+result is BLOCKED; its obligations stay OPEN for the close Gate."""
+
+import sqlite3
+from collections.abc import Mapping
+from typing import Literal
+
+from argus.core.enums import BudgetMode, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
+from argus.core.models import JsonValue, RunPage, Struct
+from argus.engine import dispatcher, fsm
+from argus.store import coverage, db, events, run_pages, runs
+from argus.store.db import now_ms
+
+LEASE_TTL_MS = 180_000
+MAX_EXPLORERS = 3
+MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
+CLAIMED, EXPIRED, RELEASED, RECORDED = "lease.claimed", "lease.expired", "lease.released", "page.recorded"
+_CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
+
+Q, BLOCKED = PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED
+# obligation id -> (VERIFIED | FAILED, bug id, evidence CAS hash)
+Resolutions = Mapping[int, tuple[ObligationStatus, str | None, str | None]]
+
+
+class Claim(Struct, frozen=True):
+    lease_id: str
+    page_id: int
+    route: str
+    expires_ms: int
+    brief: str
+
+
+class StaleLease(Exception):
+    """The lease expired, was released or finished, or never existed: its holder may not record a result."""
+
+
+def _explorer(lease_id: str) -> str:
+    return f"explorer:{lease_id}"
+
+
+def _expire(conn: sqlite3.Connection, now: int) -> None:
+    """Re-queue every expired lease; a page out of attempts is BLOCKED instead. Logs lease.expired for each."""
+    for p in run_pages.expire(conn, now):
+        to = BLOCKED if p.attempts >= MAX_ATTEMPTS else Q
+        if to is BLOCKED:
+            run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED})
+        payload: dict[str, JsonValue] = {"lease_id": p.lease_id, "attempts": p.attempts, "to": to.value}
+        events.append(conn, p.run_id, "daemon", EXPIRED, payload, page_id=p.page_id, ts_ms=now)
+
+
+def claim(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    max_explorers: int = MAX_EXPLORERS,
+    now: int | None = None,
+    ttl_ms: int = LEASE_TTL_MS,
+    service_label: str | None = None,
+) -> Claim | None:
+    """Claim the Run's highest-priority QUEUED page and return the lease with its brief. None when the Run is
+    not dispatched, nothing is QUEUED, max_explorers leases are live across all Runs, or a lean Run already
+    holds one. Raises LookupError for an unknown Run."""
+    now = now or now_ms()
+    with db.write(conn):
+        _expire(conn, now)
+        run = runs.get(conn, run_id)
+        if run is None:
+            raise LookupError(f"no run {run_id}")
+        if run.status not in _CLAIMABLE:
+            return None
+        live = run_pages.live_leases(conn, now)
+        if len(live) >= max_explorers:
+            return None
+        if run.budget is BudgetMode.LEAN and any(p.run_id == run_id for p in live):
+            return None
+        if run.status is RunStatus.DISPATCHED:
+            if not run_pages.for_run(conn, run_id, status=Q):
+                return None
+            run = fsm.transition(conn, run_id, RunStatus.EXPLORING, actor="coordinator", ts_ms=now)
+        page = run_pages.claim_next(conn, run_id, now=now, ttl_ms=ttl_ms)
+        if page is None or page.lease_id is None or page.lease_expires_ms is None:
+            return None
+        payload: dict[str, JsonValue] = {
+            "lease_id": page.lease_id,
+            "attempts": page.attempts,
+            "expires_ms": page.lease_expires_ms,
+        }
+        events.append(conn, run_id, "coordinator", CLAIMED, payload, page_id=page.page_id, ts_ms=now)
+        text = dispatcher.brief(conn, run, page, cap=dispatcher.BRIEF_CAP[run.budget], service_label=service_label)
+        return Claim(
+            lease_id=page.lease_id, page_id=page.page_id, route=page.route, expires_ms=page.lease_expires_ms, brief=text
+        )
+
+
+def _live(conn: sqlite3.Connection, lease_id: str, now: int) -> RunPage | None:
+    return next((p for p in run_pages.live_leases(conn, now) if p.lease_id == lease_id), None)
+
+
+def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int | None = None, ttl_ms: int = LEASE_TTL_MS) -> bool:
+    """Push a live lease's expiry to now + ttl_ms (every browser command does). False when the lease is not live,
+    including one that expired before any claim re-queued it. Logs nothing."""
+    now = now or now_ms()
+    with db.write(conn):
+        return _live(conn, lease_id, now) is not None and run_pages.heartbeat(conn, lease_id, now=now, ttl_ms=ttl_ms)
+
+
+def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None) -> PageQueueStatus | None:
+    """Give a lease back without a result (the SubagentStop hook): the page returns to QUEUED, or is BLOCKED when
+    it has been claimed MAX_ATTEMPTS times. Returns the page's new status; None when the lease is not held."""
+    now = now or now_ms()
+    with db.write(conn):
+        page = run_pages.release(conn, lease_id)
+        if page is None:
+            return None
+        to = BLOCKED if page.attempts >= MAX_ATTEMPTS else Q
+        if to is BLOCKED:
+            run_pages.set_status_many(conn, page.run_id, {page.page_id: BLOCKED})
+        payload: dict[str, JsonValue] = {
+            "lease_id": lease_id,
+            "attempts": page.attempts,
+            "to": to.value,
+            "reason": reason,
+        }
+        events.append(conn, page.run_id, _explorer(lease_id), RELEASED, payload, page_id=page.page_id, ts_ms=now)
+        return to
+
+
+def record_page(
+    conn: sqlite3.Connection,
+    lease_id: str,
+    *,
+    outcome: Literal["done", "blocked"],
+    resolutions: Resolutions,
+    result_cas: str | None = None,
+    now: int | None = None,
+) -> RunPage:
+    """An explorer's result, in one write: resolve the given obligations of the Run (by the explorer; one no
+    longer OPEN is left as it is), finish the page DONE or BLOCKED, log page.recorded, then let the FSM advance
+    (which may take T10). Raises StaleLease unless the lease is live, ValueError for an obligation of another Run."""
+    now = now or now_ms()
+    with db.write(conn):
+        page = _live(conn, lease_id, now)
+        if page is None:
+            raise StaleLease(f"lease {lease_id} is not live")
+        mine = {o.obligation_id for o in coverage.for_run(conn, page.run_id)}
+        resolved = []
+        for oid, (status, bug_id, evidence_cas) in resolutions.items():
+            if oid not in mine:
+                raise ValueError(f"{oid} is not an obligation of {page.run_id}")
+            if coverage.resolve(
+                conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id, evidence_cas=evidence_cas, ts_ms=now
+            ):
+                resolved.append(oid)
+        done = run_pages.finish(
+            conn, lease_id, BLOCKED if outcome == "blocked" else PageQueueStatus.DONE, result_cas=result_cas
+        )
+        if done is None:
+            raise StaleLease(f"lease {lease_id} is not held")
+        payload: dict[str, JsonValue] = {
+            "lease_id": lease_id,
+            "outcome": outcome,
+            "resolved": resolved,
+            "result_cas": result_cas,
+        }
+        events.append(conn, page.run_id, _explorer(lease_id), RECORDED, payload, page_id=page.page_id, ts_ms=now)
+        fsm.advance(conn, page.run_id)  # type: ignore[attr-defined]  # the FSM stream adds advance; Stage 2 drops this
+        return done

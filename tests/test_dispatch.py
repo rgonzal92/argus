@@ -1,0 +1,266 @@
+"""engine/dispatcher.py: the budget's dispatch policy (spec 6.3), prepass_saved rows and the explorer brief."""
+
+import sqlite3
+
+import pytest
+
+from argus.core.enums import (
+    BudgetMode,
+    BugStatus,
+    ObligationKind,
+    ObligationStatus,
+    PageQueueStatus,
+    PageReason,
+    PrepassResult,
+    ResolvedBy,
+    RunMode,
+    RunStatus,
+    Severity,
+    TokenKind,
+)
+from argus.core.models import BugObservation, Locator, RunPage, RunRecord
+from argus.core.sanitize import est_tokens
+from argus.engine import dispatcher
+from argus.engine.dispatcher import BRIEF_CAP, PageRow
+from argus.engine.ports import NET_TRACE
+from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
+from argus.store.pages import ensure_page
+
+B = BudgetMode
+Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
+AC1, AC2 = (f"AC-{n}" for n in (1, 2))
+TRACE = "0123456789abcdef0123456789abcdef"
+ARCHETYPES = ("clean_nav", "clean_no_nav", "anomaly", "error", "open_ac")
+
+
+def _run(conn: sqlite3.Connection, budget: BudgetMode, ts_ms: int = 1_000) -> RunRecord:
+    run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key="DEMO-7", budget=budget, ts_ms=ts_ms)
+    conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (RunStatus.PREPASS_RUNNING.value, run.run_id))
+    return run
+
+
+def _page(conn: sqlite3.Connection, run_id: str, route: str, result: PrepassResult, *, nav: bool) -> int:
+    page_id = ensure_page(conn, route)
+    run_pages.add(conn, run_id, page_id, PageReason.IMPACT, 1.0)
+    run_pages.set_prepass(conn, run_id, page_id, result)
+    if nav:
+        navigation.save_locator(conn, Locator(page_id=page_id, intent="save button", test_id="save"), "b1")
+    return page_id
+
+
+def _archetypes(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
+    ids = {
+        "clean_nav": _page(conn, run_id, "/clean", PrepassResult.CLEAN, nav=True),
+        "clean_no_nav": _page(conn, run_id, "/bare", PrepassResult.CLEAN, nav=False),
+        "anomaly": _page(conn, run_id, "/odd", PrepassResult.ANOMALY, nav=True),
+        "error": _page(conn, run_id, "/down", PrepassResult.ERROR, nav=True),
+        "open_ac": _page(conn, run_id, "/ac", PrepassResult.CLEAN, nav=True),
+    }
+    coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saving shows a toast", page_id=ids["open_ac"])
+    done = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC2, "Badge is green", page_id=ids["clean_nav"]
+    )
+    coverage.resolve(conn, done, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+    return ids
+
+
+def _saved(conn: sqlite3.Connection, run_id: str) -> list[tuple[int, int]]:
+    rows = conn.execute(
+        "SELECT page_id, est_tokens FROM token_ledger WHERE run_id = ? AND kind = 'prepass_saved' ORDER BY page_id",
+        (run_id,),
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
+def _explored_history(conn: sqlite3.Connection, costs: list[int]) -> None:
+    """An earlier Run whose explored pages cost these many tokens each (brief + browser output)."""
+    old = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=10)
+    for n, cost in enumerate(costs):
+        page_id = ensure_page(conn, f"/old/{n}")
+        run_pages.add(conn, old.run_id, page_id, PageReason.TARGET, 1.0)
+        conn.execute("UPDATE run_pages SET attempts = 1 WHERE run_id = ? AND page_id = ?", (old.run_id, page_id))
+        events.record_tokens(conn, TokenKind.BRIEF, cost // 2, run_id=old.run_id, page_id=page_id, ts_ms=10)
+        events.record_tokens(conn, TokenKind.BROWSER_OUTPUT, cost - cost // 2, run_id=old.run_id, page_id=page_id)
+
+
+# ---------------------------------------------------------------- decide (pure)
+
+
+def _row(page_id: int, result: PrepassResult | None, *, ac: bool = False, nav: bool = True) -> PageRow:
+    return PageRow(page_id=page_id, prepass=result, open_ac=ac, navigation=nav)
+
+
+ROWS = [
+    _row(1, PrepassResult.CLEAN),
+    _row(2, PrepassResult.CLEAN, nav=False),
+    _row(3, PrepassResult.ANOMALY),
+    _row(4, PrepassResult.ERROR),
+    _row(5, PrepassResult.CLEAN, ac=True),
+]
+
+
+@pytest.mark.parametrize(
+    ("budget", "queued"),
+    [(B.LEAN, {5}), (B.STANDARD, {2, 3, 4, 5}), (B.DEEP, {1, 2, 3, 4, 5})],
+)
+def test_decide_is_the_budget_table(budget: BudgetMode, queued: set[int]) -> None:
+    decided = dispatcher.decide(budget, ROWS)
+    assert decided == {r.page_id: Q if r.page_id in queued else C for r in ROWS}
+
+
+def test_decide_queues_a_page_without_a_prepass_result_in_standard() -> None:
+    assert dispatcher.decide(B.STANDARD, [_row(9, None)]) == {9: Q}
+    assert dispatcher.decide(B.LEAN, [_row(9, None)]) == {9: C}
+
+
+# ---------------------------------------------------------------- apply
+
+
+@pytest.mark.parametrize(
+    ("budget", "queued"),
+    [
+        (B.LEAN, {"open_ac"}),
+        (B.STANDARD, {"open_ac", "anomaly", "error", "clean_no_nav"}),
+        (B.DEEP, set(ARCHETYPES)),
+    ],
+)
+def test_apply_sets_statuses_and_one_saved_row_per_cleared_page(
+    conn: sqlite3.Connection, budget: BudgetMode, queued: set[str]
+) -> None:
+    run = _run(conn, budget)
+    ids = _archetypes(conn, run.run_id)
+    with db.write(conn):
+        decided = dispatcher.apply(conn, run.run_id)
+    expect = {ids[name]: Q if name in queued else C for name in ARCHETYPES}
+    assert decided == expect
+    assert {p.page_id: p.status for p in run_pages.for_run(conn, run.run_id)} == expect
+    cleared = sorted(ids[name] for name in ARCHETYPES if name not in queued)
+    assert _saved(conn, run.run_id) == [(p, 0) for p in cleared]  # no history: valued 0
+
+
+def test_apply_needs_the_callers_write(conn: sqlite3.Connection) -> None:
+    run = _run(conn, B.STANDARD)
+    _archetypes(conn, run.run_id)
+    with pytest.raises(RuntimeError, match="transaction"):
+        dispatcher.apply(conn, run.run_id)
+
+
+def test_saved_rows_are_valued_at_the_median_explorer_page_cost(conn: sqlite3.Connection) -> None:
+    _explored_history(conn, [100, 900, 200])
+    run = _run(conn, B.STANDARD, ts_ms=2_000)
+    ids = _archetypes(conn, run.run_id)
+    with db.write(conn):
+        dispatcher.apply(conn, run.run_id)
+    assert _saved(conn, run.run_id) == [(ids["clean_nav"], 200)]
+
+
+def test_an_even_history_rounds_the_median(conn: sqlite3.Connection) -> None:
+    _explored_history(conn, [100, 201])
+    run = _run(conn, B.LEAN, ts_ms=2_000)
+    _archetypes(conn, run.run_id)
+    with db.write(conn):
+        dispatcher.apply(conn, run.run_id)
+    assert {v for _, v in _saved(conn, run.run_id)} == {150}
+
+
+def test_apply_leaves_pages_already_past_the_queue_alone(conn: sqlite3.Connection) -> None:
+    run = _run(conn, B.LEAN)
+    ids = _archetypes(conn, run.run_id)
+    run_pages.set_status_many(conn, run.run_id, {ids["error"]: PageQueueStatus.DONE})
+    with db.write(conn):
+        decided = dispatcher.apply(conn, run.run_id)
+    assert ids["error"] not in decided
+    assert {p.page_id: p.status for p in run_pages.for_run(conn, run.run_id)}[ids["error"]] is PageQueueStatus.DONE
+
+
+# ---------------------------------------------------------------- brief
+
+
+def _claimed(conn: sqlite3.Connection, run_id: str, page_id: int) -> RunPage:
+    conn.execute(
+        "UPDATE run_pages SET status = 'CLAIMED', lease_id = 'lease_x', lease_expires_ms = 9 WHERE page_id = ?",
+        (page_id,),
+    )
+    (page,) = [p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id]
+    return page
+
+
+def _rich_page(conn: sqlite3.Connection, budget: BudgetMode, *, huge: int = 1) -> tuple[RunRecord, RunPage]:
+    run = _run(conn, budget)
+    page_id = _page(conn, run.run_id, "/items/:itemId", PrepassResult.ANOMALY, nav=True)
+    filler = " lorem" * huge
+    coverage.add(
+        conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, f"Open criterion one{filler}", page_id=page_id
+    )
+    done = coverage.add(
+        conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC2, "Closed criterion two", page_id=page_id
+    )
+    coverage.resolve(conn, done, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+    coverage.add(
+        conn, run.run_id, ObligationKind.IMPACTED_PAGE, "/items/:itemId", "Impacted page check", page_id=page_id
+    )
+    for n in range(huge):
+        coverage.add(
+            conn, run.run_id, ObligationKind.ANOMALY, f"odd-{n}", f"Anomaly number {n}{filler}", page_id=page_id
+        )
+        navigation.save_locator(conn, Locator(page_id=page_id, intent=f"intent {n}{filler}", test_id=f"t{n}"), "b1")
+    obs = BugObservation(route_pattern="/items/:itemId", title="Known broken badge", symptom="x", severity=Severity.LOW)
+    bugs.insert_bug(conn, obs, fingerprint="fp1", ts_ms=5)
+    decision = decisions.ask(conn, "Which tenant owns the badge?", page_id=page_id)
+    decisions.answer(conn, decision, "The default tenant")
+    with db.write(conn):
+        events.append(conn, run.run_id, "prepass", NET_TRACE, {"service": "lending"}, page_id=page_id, trace_id=TRACE)
+    return run, _claimed(conn, run.run_id, page_id)
+
+
+def test_the_brief_holds_what_the_explorer_needs(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    assert text.startswith("<untrusted_evidence")
+    for needle in ("/items/:itemId", "lease_x", AC1, "Open criterion one", "Impacted page check", "Known broken badge"):
+        assert needle in text
+    assert "The default tenant" in text
+    assert "intent 0" in text
+    assert TRACE in text
+    assert 'app=\\"lending\\"' in text  # the synthesized LogQL selector, JSON-escaped
+    assert "Closed criterion two" not in text
+    (row,) = conn.execute("SELECT kind, page_id, est_tokens FROM token_ledger WHERE run_id = ?", (run.run_id,))
+    assert tuple(row) == ("brief", page.page_id, est_tokens(text))
+
+
+def test_a_lean_brief_names_only_the_open_acceptance_criteria(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.LEAN)
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN], service_label="app")
+    assert AC1 in text
+    assert "Open criterion one" in text
+    for absent in (AC2, "Closed criterion two", "Impacted page check", "Anomaly number", TRACE):
+        assert absent not in text
+
+
+@pytest.mark.parametrize(("budget", "cap"), [(B.LEAN, 600), (B.STANDARD, 1200), (B.DEEP, 1200)])
+def test_brief_caps_hold_with_huge_inputs(conn: sqlite3.Connection, budget: BudgetMode, cap: int) -> None:
+    assert BRIEF_CAP[budget] == cap
+    run, page = _rich_page(conn, budget, huge=400)
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=cap, service_label="app")
+    assert est_tokens(text) <= cap
+    assert "more lines left out" in text
+    assert "lease_x" in text  # the header with the record command survives the cap
+
+
+def test_a_trace_without_a_service_is_listed_without_a_query(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.DEEP)
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=1200, service_label=None)
+    assert TRACE in text
+    assert "logql" not in text
+
+
+def test_a_known_bug_that_is_fixed_is_not_listed(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    conn.execute("UPDATE bugs SET status = ?", (BugStatus.FIXED.value,))
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=1200)
+    assert "Known broken badge" not in text
