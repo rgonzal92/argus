@@ -75,7 +75,7 @@ def test_teardown_counts_a_graphql_error_as_not_removed(conn: sqlite3.Connection
                 (run_id, now_ms(), now_ms()),
             )
         enter(conn, recipe, "7", "http://app.example.com", run_id)
-        [(_, status)] = asyncio.run(teardown(conn, cast(Net, net), run_id))
+        [(_, status)] = asyncio.run(teardown(conn, lambda _: cast(Net, net), run_id))
         return status
 
     refused = _FakeNet(200, b'{"errors": [{"message": "forbidden"}]}')
@@ -140,7 +140,7 @@ async def test_seed_registers_the_resolved_teardown_and_teardown_is_lifo(
     assert [f.fixture_id for f in fixtures.live(twin_store.conn, run_id)] == [member.fixture_id, item.fixture_id]
 
     twin.members.pop(member.remote_id)  # already gone: a 404 still counts as torn down
-    done = await teardown(twin_store.conn, admin.network, run_id)
+    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert [(f.kind, s) for f, s in done] == [("member", FixtureStatus.TORN_DOWN), ("item", FixtureStatus.TORN_DOWN)]
     assert item.remote_id not in twin.items["north"] and not fixtures.live(twin_store.conn, run_id)
 
@@ -154,7 +154,7 @@ async def test_a_teardown_that_keeps_failing_is_orphaned_after_one_retry(
     blocked = msgspec.structs.replace(recipe, teardown=SeedCall(method="POST", url=denied + "/{id}"))
     fx = await seed(twin_store.conn, admin, blocked, base_url=twin.origin("app"), run_id=run_id)
     admin.network.drain_blocks()
-    done = await teardown(twin_store.conn, admin.network, run_id)
+    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert done == [(fx, FixtureStatus.ORPHANED)]
     assert len(admin.network.drain_blocks()) == 2  # the first try and one retry
     twin.reservations.pop(fx.remote_id)
@@ -171,7 +171,7 @@ async def test_watch_creates_ledgers_what_the_page_creates(admin: Lease, twin: T
         await frame.get_by_test_id("confirm-reserve").click()
         await frame.get_by_role("status").filter(has_text="Reserved").wait_for()
     assert [(f.kind, f.remote_id in twin.reservations) for f in w.created] == [("reservation", True)]
-    await teardown(twin_store.conn, admin.network, run_id)
+    await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert w.created[0].remote_id not in twin.reservations
 
 

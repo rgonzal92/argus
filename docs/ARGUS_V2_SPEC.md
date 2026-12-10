@@ -841,6 +841,8 @@ Rules for a probe that can write:
 1. It does not run until the deny list has been marked reviewed (D10).
 2. It runs only where argus can undo it: the form must belong to a seed recipe with a teardown. Elsewhere it is skipped and reported as not run.
 3. Every record it creates is entered in `fixtures_ledger` and removed in last-in-first-out order at the end of the Run. Teardown touches ledger rows only.
+4. Teardown removes each record as the persona of its kind's seed recipe (`anon` for a kind no recipe names), on one context per persona. A record it cannot remove after one retry is left `ORPHANED`; `seed teardown` and `run close --abort` list it with the call that would remove it, for the person to make.
+5. A create that may have landed without argus learning its id (no response, a 2xx without one, or a double click still in flight after 10 s) is logged as a `fixture.orphaned` event, and the probe reports not run.
 
 Seed recipes (the operation that creates a record, where its id is in the response, the operation that removes it) are app-specific and live in untracked configuration.
 

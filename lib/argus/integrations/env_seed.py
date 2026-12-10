@@ -9,7 +9,7 @@ reads its id at the recipe's `id_path` and enters it in `fixtures_ledger` with i
 import asyncio
 import contextlib
 import sqlite3
-from collections.abc import AsyncIterator, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -201,10 +201,14 @@ async def _undo(net: Net, fx: Fixture) -> bool:
     return accepted(status, raw) or status in GONE
 
 
-async def teardown(conn: sqlite3.Connection, net: Net, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
-    """Remove the Run's LIVE fixtures, last created first, through `net` (a lease of the recipes' persona)."""
+async def teardown(
+    conn: sqlite3.Connection, net_for: Callable[[Fixture], Net], run_id: str
+) -> list[tuple[Fixture, FixtureStatus]]:
+    """Remove the Run's LIVE fixtures, last created first, each through `net_for(fixture)`: a lease of the persona
+    of the recipe of its kind."""
     out = []
     for fx in fixtures.live(conn, run_id):
+        net = net_for(fx)
         status = FixtureStatus.TORN_DOWN if await _undo(net, fx) or await _undo(net, fx) else FixtureStatus.ORPHANED
         with db.write(conn):
             fixtures.mark(conn, fx.fixture_id, status)

@@ -378,11 +378,33 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     return view.status(conn, run_id, head=f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
 
 
-async def _teardown(ctx: Ctx, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
-    if not fixtures.live(ctx.db(), run_id):
+Torn = list[tuple[Fixture, FixtureStatus]]
+
+
+async def _teardown(ctx: Ctx, run_id: str) -> Torn:
+    """The Run's fixtures removed newest first, each as the persona of its kind's recipe (anon for a kind no recipe
+    names any more), on one lease per persona."""
+    if not (live := fixtures.live(ctx.db(), run_id)):
         return []
-    async with hub_for(ctx).fresh(next((r.persona for r in ctx.config.seed.recipes), ANON)) as lease:
-        return await env_seed.teardown(ctx.db(), lease.network, run_id)
+    persona_of = {r.kind: r.persona for r in ctx.config.seed.recipes}
+    hub, held = hub_for(ctx), dict[str, Lease]()
+    try:
+        for persona in dict.fromkeys(persona_of.get(fx.kind, ANON) for fx in live):
+            held[persona] = await hub.lease_for(persona)
+        return await env_seed.teardown(ctx.db(), lambda fx: held[persona_of.get(fx.kind, ANON)].network, run_id)
+    finally:
+        for lease in held.values():
+            await hub.release(lease)
+
+
+def _torn(done: Torn, *, orphans_only: bool = False) -> str:
+    """One line per fixture; one left ORPHANED names the call that would remove it, for the person to make."""
+    return "".join(
+        f"{fx.kind} {fx.remote_id}: {status}"
+        + (f" (remove it by hand: {fx.teardown_op})\n" if status is FixtureStatus.ORPHANED else "\n")
+        for fx, status in done
+        if status is FixtureStatus.ORPHANED or not orphans_only
+    )
 
 
 async def seed_setup(ctx: Ctx, args: Args) -> str:
@@ -400,19 +422,23 @@ async def seed_setup(ctx: Ctx, args: Args) -> str:
 
 async def seed_teardown(ctx: Ctx, args: Args) -> str:
     (run_id,) = args.finish(1, 1)
-    done = await _teardown(ctx, run_id)
-    return "".join(f"{fx.kind} {fx.remote_id}: {status}\n" for fx, status in done) or f"{run_id}: no live fixtures\n"
+    return _torn(await _teardown(ctx, run_id)) or f"{run_id}: no live fixtures\n"
 
 
 async def run_abort(ctx: Ctx, args: Args) -> str:
-    """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14."""
+    """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14; the fixtures left ORPHANED
+    come first in the output."""
     run_id, *why = args.finish(1)
-    conn = ctx.db()
+    conn, done = ctx.db(), Torn()
+
+    async def teardown() -> None:
+        done.extend(await _teardown(ctx, run_id))
+
     try:
-        run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, lambda: _teardown(ctx, run_id))
+        run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, teardown)
     except fsm.FsmError as e:
         raise Refused(str(e), next_step=f'argus run close --abort {run_id} "<why>"') from None
-    return view.status(conn, run_id, head=f"run {run_id}: {run.status}")
+    return _torn(done, orphans_only=True) + view.status(conn, run_id, head=f"run {run_id}: {run.status}")
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:

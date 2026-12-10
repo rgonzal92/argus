@@ -62,7 +62,7 @@ def _page_id(store: TwinStore, route: str) -> int:
 
 
 async def _torn_down(store: TwinStore, lease: Lease, run_id: str) -> None:
-    await teardown(store.conn, lease.network, run_id)
+    await teardown(store.conn, lambda _: lease.network, run_id)
     assert not fixtures.live(store.conn, run_id)
     assert not store.conn.execute(
         "SELECT 1 FROM fixtures_ledger WHERE run_id = ? AND status != 'TORN_DOWN'", (run_id,)

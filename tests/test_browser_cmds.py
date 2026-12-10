@@ -23,13 +23,13 @@ from playwright.async_api import Page, StorageState
 import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, EnvConfig, GuardPolicy, SeedConfig, WorkspaceConfig
+from argus.core.config import ANON, EnvConfig, GuardPolicy, SeedCall, SeedConfig, WorkspaceConfig
 from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus
 from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
-from argus.integrations import audits, probes
+from argus.integrations import audits, env_seed, probes
 from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
@@ -38,7 +38,7 @@ from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
-from twin_browser import BROWSER, click_sign_in, seed_recipes
+from twin_browser import BROWSER, DENY_HTTP, click_sign_in, seed_recipes
 
 mapped, acli = tw.mapped, tw.acli  # the code map over git copies of the twin, the fake acli
 
@@ -206,6 +206,39 @@ async def test_seed_teardown_and_run_abort_remove_seeded_fixtures(ctx: Ctx) -> N
     assert run is not None and run.status is RunStatus.ABORTED and not fixtures.live(conn, run_id)
     rows = conn.execute("SELECT status FROM fixtures_ledger WHERE run_id = ?", (run_id,)).fetchall()
     assert [r[0] for r in rows] == ["TORN_DOWN", "TORN_DOWN"]
+
+
+def _reconfigure(ctx: Ctx, **changes: object) -> None:
+    """Rewrite the workspace's config.toml; Ctx reads it again on its next use."""
+    (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(ctx.config, **changes)))
+
+
+@BROWSER
+async def test_teardown_removes_each_fixture_as_its_recipes_persona_newest_first(ctx: Ctx, twin: Twin) -> None:
+    recipes = seed_recipes(twin)
+    readonly_books = msgspec.structs.replace(recipes["reservation"], persona="readonly")
+    _reconfigure(ctx, seed=SeedConfig(recipes=(readonly_books, recipes["item"])))  # the first recipe is readonly's
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    await _ok(browser.seed_setup, ctx, run_id, "item")  # as admin: readonly may not delete an item
+    await _ok(browser.seed_setup, ctx, run_id, "reservation")  # as readonly
+    item, booking = (fixtures.live(conn, run_id)[i].remote_id for i in (1, 0))
+    out = await _ok(browser.seed_teardown, ctx, run_id)
+    assert out.splitlines() == [f"reservation {booking}: TORN_DOWN", f"item {item}: TORN_DOWN"]
+    assert item not in twin.items["north"] and booking not in twin.reservations
+
+
+@BROWSER
+async def test_abort_lists_the_fixtures_it_could_not_remove(ctx: Ctx, twin: Twin) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    stuck = SeedCall(method="POST", url=DENY_HTTP.path.replace("*", "undo") + "/{id}")  # the deny list refuses it
+    recipe = msgspec.structs.replace(seed_recipes(twin)["item"], teardown=stuck)
+    env_seed.enter(conn, recipe, "4242", ctx.config.app.base_url, run_id)
+    out = await _ok(browser.run_abort, ctx, run_id, "the test is over")
+    assert "item 4242: ORPHANED" in out and "remove it by hand" in out and "/api/commands/undo/4242" in out
+    run = runs.get(conn, run_id)
+    assert run is not None and run.status is RunStatus.ABORTED
 
 
 @BROWSER
