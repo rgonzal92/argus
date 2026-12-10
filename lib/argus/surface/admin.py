@@ -31,8 +31,10 @@ CHANNELS = {
 
 
 def admin_setup(ctx: Ctx, args: Args) -> str:
-    source, reviewed, write = args.opt("--grafana"), args.flag("--deny-reviewed"), args.flag("--write-settings")
-    cfg, _ = ctx.config, args.finish(0, 0)
+    source = args.opt("--grafana")
+    reviewed, write = args.flag("--deny-reviewed"), args.flag("--write-settings")
+    args.finish(0, 0)
+    cfg = ctx.config
     if source is not None:
         try:
             found = setup.grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label)
@@ -43,7 +45,8 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         with db.write(ctx.db()):
             grafana.put_sources(ctx.db(), found)
         return setup.grafana_stored(found)
-    path, settings = ctx.argus_dir / "guard_policy.json", ctx.workspace / LOCAL_SETTINGS
+    path = ctx.argus_dir / "guard_policy.json"
+    settings = ctx.workspace / LOCAL_SETTINGS
     try:
         previous = parse_policy(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -85,7 +88,9 @@ def _daemon(ws: Path) -> tuple[bool, str]:
     """A ping over the socket, as the client sends it. A daemon on another code version answers 75 and then drains
     and exits, as it would for the next command."""
     request = json.dumps({"v": cli.version(), "op": "ping", "argv": [], "cwd": str(ws), "stdin": None}).encode()
-    if os.path.lexists(folder := os.path.dirname(path := cli.socket_path(str(ws)))) and not cli.private(folder):
+    path = cli.socket_path(str(ws))
+    folder = os.path.dirname(path)
+    if os.path.lexists(folder) and not cli.private(folder):
         return False, "not pinged: the socket dir is not private"  # as the client: none is trusted in it
     if (reply := cli.ask(path, request)) is None:
         return False, "not running"
@@ -105,10 +110,13 @@ def _signed_out(ctx: Ctx, personas: list[str]) -> tuple[bool, str]:
 
 def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
     """Check name -> (passed, detail); views.setup.CHECKS says how bad a failure is and what to do."""
-    missing, sock = [w for w in WHEELS if find_spec(w) is None], Path(cli.socket_path(str(ctx.workspace))).parent
+    missing = [w for w in WHEELS if find_spec(w) is None]
+    sock = Path(cli.socket_path(str(ctx.workspace))).parent
     mounts = [m.split()[1:3] for m in Path("/proc/mounts").read_text(encoding="utf-8").splitlines()]
-    fs = max((m for m in mounts if f"{ctx.workspace}/".startswith(m[0].rstrip("/") + "/")), key=lambda m: len(m[0]))[1]
-    browsers, cache = ctx.data_dir / "browsers", Path.home() / ".cache" / "ms-playwright"
+    under = [m for m in mounts if f"{ctx.workspace}/".startswith(m[0].rstrip("/") + "/")]
+    fs = max(under, key=lambda m: len(m[0]))[1]  # the type of the deepest mount holding the workspace
+    browsers = ctx.data_dir / "browsers"
+    cache = Path.home() / ".cache" / "ms-playwright"
     claude = (ctx.workspace / ".claude" / "settings.json", ctx.workspace / LOCAL_SETTINGS)
     found = {
         "python": (sys.version_info >= (3, 12), sys.version.split()[0]),
@@ -164,6 +172,7 @@ def _bench(ctx: Ctx) -> dict[str, float | None]:
 
 
 def admin_doctor(ctx: Ctx, args: Args) -> Reply:
-    bench, _ = args.flag("--bench"), args.finish(0, 0)
+    bench = args.flag("--bench")
+    args.finish(0, 0)
     report, failed = setup.doctor_report(_facts(ctx))
     return Reply(out=report + ("\n\n" + setup.bench_table(_bench(ctx)) if bench else ""), exit=int(failed))

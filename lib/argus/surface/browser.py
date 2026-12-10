@@ -21,7 +21,7 @@ from playwright.async_api import Error, Page, StorageState, ViewportSize
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, GuardPolicy, SeedRecipe
 from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
-from argus.core.models import Fixture, JsonValue, MacroStep, ProbeResult
+from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, ProbeResult
 from argus.core.sanitize import MASK
 from argus.engine import fsm, hydrator, leases, prepass, triage
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PageCheck, PageOutcome, PageTask
@@ -44,17 +44,6 @@ BREAKER = 5  # browser commands failing in a row on one lease before its command
 STEP_OPS = frozenset(op.value for op in MacroOp)
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
-_ARGC = {  # verb -> its positionals after the lease
-    "goto": 1,
-    "snapshot": 0,
-    "click": 1,
-    "fill": 2,
-    "select": 2,
-    "press": 1,
-    "wait": 1,
-    "eval": 1,
-    "screenshot": 0,
-}
 States = Mapping[str, StorageState | None]  # persona -> sign-in state
 
 
@@ -77,7 +66,8 @@ def page_check(
 
     async def matrix(task: PageTask, lease: Lease) -> ProbeResult:
         w = probes.Writes(conn, cas, pool.net_cfg.policy, recipes, base, task.run_id)
-        extra = {p: await lease_as(p) for p in {ANON, *states} - {task.persona}} if w.policy.deny.reviewed_ms else {}
+        others = {ANON, *states} - {task.persona} if w.policy.deny.reviewed_ms else set()
+        extra = {p: await lease_as(p) for p in others}
         try:
             mine = {task.persona: lease, **extra}
             return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles={}, page_id=task.page_id)
@@ -86,9 +76,11 @@ def page_check(
                 await pool.release(other.lease_id)
 
     async def check(task: PageTask) -> PageOutcome:
-        lease, run_probe = await lease_as(task.persona), {"nav_resilience": nav, "auth_matrix": matrix}
+        lease = await lease_as(task.persona)
+        run_probe = {"nav_resilience": nav, "auth_matrix": matrix}
         try:
-            mon, page = monitors.attach(lease, conn, cas, run_id=task.run_id, build=task.build), await lease.page()
+            mon = monitors.attach(lease, conn, cas, run_id=task.run_id, build=task.build)
+            page = await lease.page()
             await page.set_viewport_size(ViewportSize(width=1440, height=900))
             macro = navigation.macro_by_name(conn, task.macro) if task.macro else None
             if macro is None:
@@ -108,15 +100,20 @@ def page_check(
                 if found and (await macros.replay(conn, lease, found, base_url=base, run_id=task.run_id)).ok:
                     passed.append(name.rsplit(":", 1)[-1])
             await mon.scan(page)
-            await mon.report(page, [*[drift] * look.drifted, *await audits.layout(page), *await audits.wcag(page)])
-            bad = tuple(f for r in [await run_probe[n](task, lease) for n in PREPASS_PROBES] for f in r.findings)
+            audited = [*await audits.layout(page), *await audits.wcag(page)]
+            await mon.report(page, [drift, *audited] if look.drifted else audited)
+            bad: list[BugObservation] = []
+            for name in PREPASS_PROBES:
+                bad += (await run_probe[name](task, lease)).findings
             await mon.settle()
             hits = tuple(mon.drain())
             traces = tuple(dict.fromkeys(c.trace_id for c in lease.network.calls if c.trace_id))
-            evidence = (*dict.fromkeys(c for h in hits for c in h.evidence_cas), *[look.image_cas] * look.drifted)
+            evidence = tuple(dict.fromkeys(c for h in hits for c in h.evidence_cas))
+            if look.drifted:
+                evidence += (look.image_cas,)
             result = PrepassResult.ANOMALY if hits else PrepassResult.CLEAN
             return PageOutcome(
-                result=result, hits=hits, findings=bad, ac_passed=tuple(passed), trace_ids=traces, evidence_cas=evidence
+                result, hits, tuple(bad), ac_passed=tuple(passed), trace_ids=traces, evidence_cas=evidence
             )
         finally:
             await pool.release(lease.lease_id)
@@ -126,7 +123,9 @@ def page_check(
 
 class BrowserHub:
     def __init__(self, ctx: Ctx) -> None:
-        self.ctx, self.sessions, self.fails = ctx, dict[str, Session](), dict[str, int]()
+        self.ctx = ctx
+        self.sessions: dict[str, Session] = {}
+        self.fails: dict[str, int] = {}  # browser commands failed in a row, by lease
         self._locks: dict[str, asyncio.Lock] = {}
         self._pool: Pool | None = None
         self._starting = asyncio.Lock()
@@ -144,7 +143,8 @@ class BrowserHub:
     async def pool(self) -> Pool:
         async with self._starting:
             if self._pool is None:
-                self._pool, cfg = await self.start_pool(), self.ctx.config
+                self._pool = await self.start_pool()
+                cfg = self.ctx.config
                 personas = (ANON, *(p.name for p in cfg.auth.personas))
                 env = probes.ProbeEnv(
                     cfg.seed.recipes, personas=personas, lease_for=self.lease_for, release=self.release
@@ -178,8 +178,8 @@ class BrowserHub:
         """engine.ports.PageCheck for `run prepass`, as every signed-in persona and anon."""
         cfg, saved = self.ctx.config, {ANON, *self.ctx.vault.names()}
         states = {p: self.state(p) for p in (ANON, *(p.name for p in cfg.auth.personas)) if p in saved}
-        pool, conn, cas = await self.pool(), self.ctx.db(), self.ctx.cas
-        return await page_check(pool, states, cfg.app.base_url, conn, cas, cfg.seed.recipes)(task)
+        check = page_check(await self.pool(), states, cfg.app.base_url, self.ctx.db(), self.ctx.cas, cfg.seed.recipes)
+        return await check(task)
 
     async def session(self, lease_id: str) -> Session:
         """The lease's session, opened on its first command as the Run's persona, monitors attached."""
@@ -215,8 +215,11 @@ class BrowserHub:
             self.fails[lease_id] = 0
             if op in STEP_OPS:
                 taken = s.steps[-1] if len(s.steps) > before and op != MacroOp.GOTO else None
-                target, value = (*argv, "")[:2] if op in ("goto", "click", "fill", "select") else ("", argv[0])
-                target = taken.step.target if taken else target
+                if op in ("goto", "click", "fill", "select"):  # a target, then the value of fill and select
+                    target, value = argv[0], argv[1] if len(argv) > 1 else ""
+                else:
+                    target, value = "", argv[0]
+                target = taken.step.target if taken else target  # the intent the session resolved
                 value = MASK if op == MacroOp.FILL and (taken is None or taken.secret) else value
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": op, "target": target, "value": value}
                 with db.write(conn):
@@ -306,35 +309,52 @@ async def shutdown() -> None:
         await hub.close()
 
 
-def _verb(op: str) -> AsyncHandler:
+def _verb(op: str, argc: int) -> AsyncHandler:
+    """`browser <op>`, which takes `argc` positionals after the lease."""
+
     async def verb(ctx: Ctx, args: Args) -> str:
         """`browser <op> <args> --lease L` (or the lease first); snapshot, screenshot: [--scope S]; snapshot: --depth"""
         scoped = op in ("snapshot", "screenshot")
-        lease, scope = args.opt("--lease"), args.opt("--scope") if scoped else None
-        kw = {"depth": d} if op == "snapshot" and (d := args.int_opt("--depth", 0)) else {}
-        rest = args.finish(n := _ARGC[op] + (lease is None), n + (scoped and scope is None))
-        lease_id, rest = lease or rest.pop(0), [*rest, *([scope] if scope else [])]
+        lease = args.opt("--lease")
+        scope = args.opt("--scope") if scoped else None
+        depth = args.int_opt("--depth", 0) if op == "snapshot" else 0
+        least = argc + (lease is None)  # the lease id first, when not given as --lease
+        rest = args.finish(least, least + (scoped and scope is None))  # the scope last, when not given as --scope
+        lease_id = lease or rest.pop(0)
+        rest += [scope] if scope else []
+        kw = {"depth": depth} if depth else {}
         return await hub_for(ctx).run(lease_id, op, rest, lambda s: cast(Awaitable[str], getattr(s, op)(*rest, **kw)))
 
     return verb
 
 
-browser_goto, browser_snapshot, browser_click, browser_fill, browser_select = map(_verb, list(_ARGC)[:5])
-browser_press, browser_wait, browser_eval, browser_screenshot = map(_verb, list(_ARGC)[5:])
+browser_goto = _verb("goto", 1)
+browser_snapshot = _verb("snapshot", 0)
+browser_click = _verb("click", 1)
+browser_fill = _verb("fill", 2)
+browser_select = _verb("select", 2)
+browser_press = _verb("press", 1)
+browser_wait = _verb("wait", 1)
+browser_eval = _verb("eval", 1)
+browser_screenshot = _verb("screenshot", 0)
 
 
 async def probe(ctx: Ctx, args: Args) -> str:
     """`probe <name> --lease L [--form F]`, or `probe <lease> <name> [form]`."""
-    lease, form = args.opt("--lease"), args.opt("--form")
-    rest = args.finish(n := 1 + (lease is None), n + (form is None))
-    lease_id, rest = lease or rest.pop(0), [*rest, *([form] if form else [])]
+    lease = args.opt("--lease")
+    form = args.opt("--form")
+    least = 1 + (lease is None)  # the lease id first, when not given as --lease
+    rest = args.finish(least, least + (form is None))  # the form last, when not given as --form
+    lease_id = lease or rest.pop(0)
+    rest += [form] if form else []
     return await hub_for(ctx).run(lease_id, "probe", rest, lambda s: s.probe(*rest))
 
 
 async def run_prepass(ctx: Ctx, args: Args) -> str:
     """`run prepass <run> [--max-s 100]`: env check, ticket drift, then page checks until done or out of time;
     rerun to resume with the pages still without a result."""
-    max_s, (run_id,) = args.int_opt("--max-s", 100), args.finish(1, 1)
+    max_s = args.int_opt("--max-s", 100)
+    (run_id,) = args.finish(1, 1)
     conn, cfg = ctx.db(), ctx.config
     if (run := runs.get(conn, run_id)) is None:
         raise Refused(f"no run {run_id}", next_step="argus run status")
@@ -344,8 +364,8 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
         hydrator.check_drift(conn, run_id, ticket)
     try:
         async with asyncio.timeout(max_s):
-            check, n = hub_for(ctx).page_check, cfg.browser.max_explorers
-            run = await prepass.run(conn, run_id, env, check, facts=MapFacts(conn), concurrency=n)
+            n = cfg.browser.max_explorers
+            run = await prepass.run(conn, run_id, env, hub_for(ctx).page_check, facts=MapFacts(conn), concurrency=n)
     except TimeoutError:
         return view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
     return view.status(conn, run_id, head=f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
@@ -379,7 +399,8 @@ async def seed_teardown(ctx: Ctx, args: Args) -> str:
 
 async def run_abort(ctx: Ctx, args: Args) -> str:
     """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14."""
-    (run_id, *why), conn = args.finish(1), ctx.db()
+    run_id, *why = args.finish(1)
+    conn = ctx.db()
     try:
         run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, lambda: _teardown(ctx, run_id))
     except fsm.FsmError as e:
@@ -419,9 +440,12 @@ def human_signs_in(policy: GuardPolicy) -> WaitForHuman:
 async def auth_login(ctx: Ctx, args: Args) -> str:
     """`auth login <persona>`: the person signs in, in a browser of its own; the state goes to the vault."""
     (persona,) = args.finish(1, 1)
+
+    def save(name: str, state: StorageState) -> None:
+        ctx.vault.put(name, json.dumps(state).encode())
+
     pool = await hub_for(ctx).start_pool(headless=LOGIN_HEADLESS)
     try:
-        save = lambda p, state: ctx.vault.put(p, json.dumps(state).encode())  # noqa: E731
         await sign_in(pool, persona, ctx.config.auth.origins, human_signs_in(ctx.policy), save)
     except (ValueError, Error) as e:
         raise Refused(f"auth login {persona}: {macros.first_line(e)}") from None
@@ -432,7 +456,8 @@ async def auth_login(ctx: Ctx, args: Args) -> str:
 
 async def auth_status(ctx: Ctx, args: Args) -> str:
     """`auth status [persona...]`: one cheap authenticated GET per origin and signed-in persona."""
-    hub, saved, found = hub_for(ctx), ctx.vault.names(), dict[str, list[tuple[str, bool, int]]]()
+    hub, saved = hub_for(ctx), ctx.vault.names()
+    found: dict[str, list[tuple[str, bool, int]]] = {}
     for p in args.finish() or [p.name for p in ctx.config.auth.personas]:
         checks = await check_auth(await hub.pool(), hub.state(p), ctx.config.auth) if p in saved else []
         found[p] = [(c.origin, c.signed_in, c.status) for c in checks]

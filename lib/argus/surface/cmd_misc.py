@@ -49,8 +49,10 @@ def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
 
 
 def map_sync(ctx: Ctx, args: Args) -> str:
-    status, drop, full, resolve = args.flag("--status"), args.opt("--drop"), args.flag("--full"), args.opt("--resolve")
-    conn, _ = ctx.db(), args.finish(0, 0)
+    status, full = args.flag("--status"), args.flag("--full")
+    drop, resolve = args.opt("--drop"), args.opt("--resolve")
+    args.finish(0, 0)
+    conn = ctx.db()
     if status:
         return tables.map_status(pages.map_counts(conn), unresolved_rows(conn))
     if resolve is not None:
@@ -62,7 +64,9 @@ def map_sync(ctx: Ctx, args: Args) -> str:
 
 
 def map_impact(ctx: Ctx, args: Args) -> str:
-    top, keys, facts = args.int_opt("--top", 0), args.finish(0, 1), MapFacts(ctx.db())
+    top = args.int_opt("--top", 0)
+    keys = args.finish(0, 1)
+    facts = MapFacts(ctx.db())
     if top > 0 or not keys:
         return tables.top_pages(pages.listing(facts.conn), top or 10)
     files = sorted(facts.touched_files(keys[0]))
@@ -70,7 +74,8 @@ def map_impact(ctx: Ctx, args: Args) -> str:
 
 
 def map_dossier(ctx: Ctx, args: Args) -> str:
-    route, _ = args.opt("--route"), args.finish(0, 0)
+    route = args.opt("--route")
+    args.finish(0, 0)
     if route:
         return dossier.page_dossier(ctx.db(), _page(ctx.db(), route))
     return _view_file(ctx, "APP_DOSSIER.md", *dossier.app_dossier(ctx.db()))
@@ -78,12 +83,15 @@ def map_dossier(ctx: Ctx, args: Args) -> str:
 
 def bug_search(ctx: Ctx, args: Args) -> str:
     """Bugs by words (three tiers), --status or active --signals; `--jira <words>`: a read-only Jira text search."""
-    status, sigs, route = args.opt("--status"), args.flag("--signals"), args.opt("--route")
-    in_jira, words, conn = args.flag("--jira"), " ".join(args.finish()), ctx.db()
+    status, route = args.opt("--status"), args.opt("--route")
+    sigs, in_jira = args.flag("--signals"), args.flag("--jira")
+    words = " ".join(args.finish())
+    conn = ctx.db()
     if in_jira and words:
         key, text = ctx.config.jira.project_key, words.replace("\\", "\\\\").replace('"', '\\"')
         with _refused():
-            found = jira.search(f'{f"project = {key} AND " * bool(key)}text ~ "{text}" ORDER BY updated DESC')
+            project = f"project = {key} AND " if key else ""
+            found = jira.search(f'{project}text ~ "{text}" ORDER BY updated DESC')
         return tables.jira_hits(words, tickets(found))
     if words and not (status or sigs or in_jira):
         return tables.bug_hits(words, bugs.search(conn, words))
@@ -97,24 +105,30 @@ def bug_search(ctx: Ctx, args: Args) -> str:
 
 def bug_attach_logs(ctx: Ctx, args: Args) -> str:
     """`bug attach-logs BUG [--run RUN] -`: masked logs from stdin, evidence of the Run (the last to see the bug)."""
-    run_id, (bug_id, dash), conn = args.opt("--run"), args.finish(2, 2), ctx.db()
+    run_id = args.opt("--run")
+    bug_id, dash = args.finish(2, 2)
+    conn = ctx.db()
     if dash != "-":
         raise Usage("usage: bug attach-logs BUG [--run RUN] - (the logs on standard input)")
     seen = [e.run_id for e in events.of_type(conn, triage.BUG_OBSERVED) if e.payload.get("bug_id") == bug_id]
     run_id = run_id or next(reversed(seen), None)
     if (bug := bugs.get(conn, bug_id)) is None or run_id is None or runs.get(conn, run_id) is None:
         raise Refused(f"no bug {bug_id}, or no Run for it", next_step=f"argus bug attach-logs {bug_id} --run <run> -")
-    h = ctx.cas.put(data := mask_json(clean(args.stdin().decode("utf-8", errors="replace"))).encode())
+    data = mask_json(clean(args.stdin().decode("utf-8", errors="replace"))).encode()
+    h = ctx.cas.put(data)
     with db.write(conn):
         events.append(conn, run_id, "coordinator", "bug.logs", {"bug_id": bug.bug_id, "cas": [h]}, page_id=bug.page_id)
     return f"attached {len(data):,} bytes of logs to {bug.bug_id} (evidence {h[:12]})"
 
 
 def bug_update(ctx: Ctx, args: Args) -> str:
-    status, ignore, stage, conn = args.opt("--status"), args.int_opt("--ignore", 0), args.flag("--stage"), ctx.db()
+    status, ignore, stage = args.opt("--status"), args.int_opt("--ignore", 0), args.flag("--stage")
     rest = args.finish(0, 0 if ignore else 1)
-    if (status is not None or stage) if ignore else (not rest or (status is not None) == stage):
+    alone = status is None and not stage  # --ignore goes alone
+    one = bool(rest) and (status is not None) != stage  # a bug id with exactly one of --status and --stage
+    if not (alone if ignore else one):
         raise Usage("give a bug id with --status STATUS or --stage, or --ignore SIGNAL")
+    conn = ctx.db()
     if stage and not (key := ctx.config.jira.project_key):
         raise Refused("jira.project_key is not set", next_step="set [jira] project_key in .argus/config.toml")
     with _refused(), db.write(conn):
@@ -130,8 +144,9 @@ def bug_update(ctx: Ctx, args: Args) -> str:
 
 def bug_publish(ctx: Ctx, args: Args) -> str:
     """Spec section 7: --preview, then --mint (the human's approval, a permission prompt), then the publish."""
-    preview, mint, token, conn = args.flag("--preview"), args.flag("--mint"), args.opt("--approve-token"), ctx.db()
+    preview, mint, token = args.flag("--preview"), args.flag("--mint"), args.opt("--approve-token")
     (draft_id,) = args.finish(1, 1)
+    conn = ctx.db()
     if preview + mint + (token is not None) != 1:
         raise Usage("give exactly one of --preview, --mint or --approve-token TOKEN")
     if token is not None:
@@ -146,22 +161,27 @@ def bug_publish(ctx: Ctx, args: Args) -> str:
 
 
 def ci_triage(ctx: Ctx, args: Args) -> str:
-    root, _, log = args.opt("--tests-root"), args.finish(1, 1), args.stdin().decode("utf-8", errors="replace")
+    root = args.opt("--tests-root")
+    args.finish(1, 1)
+    log = args.stdin().decode("utf-8", errors="replace")
     return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=Path(root) if root else None))
 
 
 def nav_stats(ctx: Ctx, args: Args) -> str:
-    conn, _ = ctx.db(), args.finish(0, 0)
+    args.finish(0, 0)
+    conn = ctx.db()
     return tables.nav_stats(conn, [p[0] for p in pages.listing(conn) if navigation.has_navigation(conn, p[0])])
 
 
 def feedback_analyze(ctx: Ctx, args: Args) -> str:
-    days, _ = args.int_opt("--days", 7), args.finish(0, 0)
+    days = args.int_opt("--days", 7)
+    args.finish(0, 0)
     return feedback.render(feedback.analyze(ctx.db(), db.now_ms() - days * DAY_MS))
 
 
 def admin_quota(ctx: Ctx, args: Args) -> str:
-    days, _ = args.int_opt("--days", 7), args.finish(0, 0)
+    days = args.int_opt("--days", 7)
+    args.finish(0, 0)
     disk = sum(p.stat().st_size for p in ctx.argus_dir.rglob("*") if p.is_file())
     return tables.quota(days, events.token_totals(ctx.db(), db.now_ms() - days * DAY_MS), disk)
 
@@ -172,7 +192,8 @@ def admin_gc(ctx: Ctx, args: Args) -> str:
 
 
 def admin_migrate_v1(ctx: Ctx, args: Args) -> str:
-    if not (v1 := Path(args.finish(1, 1)[0])).is_file():
+    (path,) = args.finish(1, 1)
+    if not (v1 := Path(path)).is_file():
         raise Refused(f"no v1 store at {v1}")
     with _refused():
         return tables.counts("migrated from v1", migrate_v1.migrate(ctx.db(), v1))
@@ -180,7 +201,8 @@ def admin_migrate_v1(ctx: Ctx, args: Args) -> str:
 
 def admin_clean_diag(ctx: Ctx, args: Args) -> str:
     """Integer counts only (core.allowlists.CLEAN_DIAG_KEYS); per-rule match counts are not collected yet."""
-    log, repos, _ = ctx.argus_dir / "guard" / "denials.log", ctx.config.source_repos, args.finish(0, 0)
+    args.finish(0, 0)
+    log, repos = ctx.argus_dir / "guard" / "denials.log", ctx.config.source_repos
     denials = len(log.read_text(encoding="utf-8").splitlines()) if log.is_file() else 0
     found = feedback.clean_diag(ctx.db(), {"guard.denials": denials}, [ctx.workspace / r.root for r in repos])
     return _view_file(ctx, "CLEAN_DIAG.json", clean_diag_text(found), f"{len(found)} counts")
