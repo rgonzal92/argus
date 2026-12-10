@@ -248,6 +248,13 @@ def test_bug_update_status_ignore_and_stage(ctx: Ctx) -> None:
     assert call(ctx, cmd_misc.bug_update, bug_id, "--stage").exit == 1  # INVALID is not CONFIRMED
 
 
+def test_bug_update_stages_a_regressed_bug_too(ctx: Ctx) -> None:
+    staged = call(ctx, cmd_misc.bug_update, _bug(ctx, BugStatus.REGRESSED), "--stage")
+    assert staged.exit == 0, staged.err
+    draft = drafts.get(ctx.db(), staged.out.split()[1])
+    assert draft is not None and draft.status is DraftStatus.STAGED
+
+
 def _staged_draft(ctx: Ctx) -> str:
     out = call(ctx, cmd_misc.bug_update, _bug(ctx, BugStatus.CONFIRMED), "--stage").out
     return out.split()[1]
