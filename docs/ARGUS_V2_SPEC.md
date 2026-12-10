@@ -25,7 +25,7 @@ Decisions 1–24 were made by the user on 2026-12-09. Defaults D1–D16 are mine
 | 7 | `argus mcp` stdio server | Cut. CLI only. The MCP framing spec item of Phase 0 is dropped with it. Handlers stay transport-neutral. | user |
 | 8 | 100% Pi parity in v2.0 | Claude Code first. Pi is Phase 6. No `pi/` in Phases 1–5. | user |
 | 9 | "Extract contracts" from v1 | v1 is reference-only. No v1 code is copied. | user |
-| 10 | ~9.5–13.5k lines | Per-layer line budgets summing to 13,500, counted by a test (section 13). | user |
+| 10 | ~9.5–13.5k lines | Per-layer line budgets summing to 13,500, counted by a test (section 13); later raised to 18,000 by the user. | user |
 | 11 | (all features equal) | Pre-approved first cuts: zstd dictionary training, the MinHash rerank tier, the pytest spec target. `ci triage` is protected. | user |
 | 12 | (no browser operations listed) | Argus owns the browser. New `browser` command family for explorers (section 8). | ADR 0003 |
 | 13 | `cdp_attach` leads; three backends | `system_channel` is first and default. `cdp_attach` is built only if Gap Cards 2 and 8 pass. The legacy adapter is cut. | user |
@@ -1077,19 +1077,17 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 
 | Layer | Budget |
 |---|---|
-| `lib/argus/core/` | 1,210† |
-| `lib/argus/store/` | 2,050* |
-| `lib/argus/codemap/` | 2,000† |
-| `lib/argus/integrations/` | 3,300 |
-| `lib/argus/engine/` | 2,410*† |
-| `lib/argus/views/` | 720*† |
-| `lib/argus/surface/` | 1,810*† |
-| **Total** | **13,500** |
+| `lib/argus/core/` | 1,615 |
+| `lib/argus/store/` | 2,735 |
+| `lib/argus/codemap/` | 2,665 |
+| `lib/argus/integrations/` | 4,400 |
+| `lib/argus/engine/` | 3,215 |
+| `lib/argus/views/` | 960 |
+| `lib/argus/surface/` | 2,410 |
+| **Total** | **18,000** |
 | `hooks/` (separate) | 500 |
 
-\* Shifted in Phase 5 with the user's sign-off: surface 1,750 = 1,200 + 350 from store (2,400 → 2,050) + 200 from engine (2,700 → 2,500); the total, 13,500, is unchanged.
-
-† Shifted for `/argus:explain` under the user's pre-approved rebalance rule: core lends 90 (1,300 → 1,210), engine 90 (2,500 → 2,410) and views 80 (800 → 720); codemap takes 200 (1,800 → 2,000) for the `pw-test` extractor and the explain packet, surface 60 (1,750 → 1,810). The total, 13,500, is unchanged.
+History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface (core 1,210, store 2,050, codemap 2,000, integrations 3,300, engine 2,410, views 720, surface 1,810), each with the user's sign-off. The user then raised the total to 18,000; every layer's budget was scaled by the same factor, 4/3, and rounded to a multiple of 5.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 

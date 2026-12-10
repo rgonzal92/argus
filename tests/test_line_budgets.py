@@ -2,14 +2,14 @@
 
 from conftest import ROOT
 
-BUDGETS = {
-    "core": 1210,  # lent 90 to codemap for /argus:explain (spec 13)
-    "store": 2050,  # lent 350 to surface with the user's sign-off (spec 13)
-    "codemap": 2000,  # 1,800 plus 200 lent by core, engine and views for /argus:explain (spec 13)
-    "integrations": 3300,
-    "engine": 2410,  # lent 200 to surface and 90 to codemap with the user's sign-off (spec 13)
-    "views": 720,  # lent 80 to surface and codemap for /argus:explain (spec 13)
-    "surface": 1810,  # 1,200 plus 610 lent by store, engine and views with the user's sign-off (spec 13)
+BUDGETS = {  # total 18,000, each layer scaled by 4/3 from the 13,500 split (spec 13)
+    "core": 1615,
+    "store": 2735,
+    "codemap": 2665,
+    "integrations": 4400,
+    "engine": 3215,
+    "views": 960,
+    "surface": 2410,
 }
 HOOKS_BUDGET = 500
 
@@ -20,7 +20,7 @@ def _lines(directory: str) -> int:
 
 
 def test_budgets_sum_to_the_agreed_total() -> None:
-    assert sum(BUDGETS.values()) == 13_500
+    assert sum(BUDGETS.values()) == 18_000
 
 
 def test_each_layer_fits_its_budget() -> None:
