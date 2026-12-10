@@ -109,6 +109,33 @@ def test_dynamic_imports_only_in_the_cli_fallback() -> None:
     assert not problems, "\n".join(problems)
 
 
+def engine_import_findings(path: Path, source: str) -> list[str]:
+    """The engine drives the browser only through injected ports, and only the pre-pass runs an event loop."""
+    found = []
+    for name, node in _imports(ast.parse(source)):
+        root = name.split(".")[0]
+        if root == "playwright":
+            found.append(f"{node.lineno}: playwright; the browser is injected through engine.ports")
+        elif root == "asyncio" and path.name != "prepass.py":
+            found.append(f"{node.lineno}: asyncio outside engine/prepass.py")
+    return found
+
+
+def test_engine_imports_no_browser_and_asyncio_only_in_prepass() -> None:
+    problems = [
+        f"{path.relative_to(ROOT)}:{finding}"
+        for path in _py(LIB / "engine")
+        for finding in engine_import_findings(path, path.read_text(encoding="utf-8"))
+    ]
+    assert not problems, "\n".join(problems)
+
+
+def test_the_engine_import_rules_fire() -> None:
+    bad = "import asyncio\nfrom playwright.async_api import Page\nimport asyncio.tasks\n"
+    assert [f.split(":")[0] for f in engine_import_findings(LIB / "engine" / "fsm.py", bad)] == ["1", "2", "3"]
+    assert engine_import_findings(LIB / "engine" / "prepass.py", "import asyncio\n") == []
+
+
 def test_hooks_are_standalone_stdlib() -> None:
     problems = []
     for path in _py(HOOKS):
