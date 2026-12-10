@@ -18,7 +18,7 @@ import twin_workspace as tw
 from argus.codemap import sync
 from argus.core.enums import BugStatus, DraftStatus, RunMode, Severity, SignalKind, TokenKind
 from argus.core.models import BugObservation, JsonValue, Locator
-from argus.engine import triage
+from argus.engine import ci_triage, triage
 from argus.integrations import jira
 from argus.store import bugs, db, drafts, events, navigation, pages, runs, signals
 from argus.surface import cmd_misc
@@ -311,6 +311,20 @@ def test_ci_triage_reads_a_log_from_stdin(ctx: Ctx) -> None:
     assert r.exit == 0, r.err
     assert r.out.startswith("1 failure") and "test_login" in r.out and "assertion" in r.out
     assert call(ctx, cmd_misc.ci_triage, "-", stdin=b"all green\n").out.startswith("0 failures")
+
+
+def test_ci_triage_reads_tests_root_from_the_callers_folder(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Path | None] = []
+
+    def triage(log: str, *, conn: sqlite3.Connection, tests_root: Path | None) -> list[object]:
+        seen.append(tests_root)
+        return []
+
+    monkeypatch.setattr(ci_triage, "triage", triage)
+    there = ctx.workspace / "web"
+    r = invoke(cmd_misc.ci_triage, ctx, ["--tests-root", "e2e", "-"], stdin=b"", cwd=there)
+    assert r.exit == 0, r.err
+    assert seen == [there / "e2e"]
 
 
 def test_nav_stats(ctx: Ctx) -> None:

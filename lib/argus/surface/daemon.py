@@ -157,10 +157,12 @@ class Daemon:
             return _refused(f"unknown command: {req.op}")
         except (ImportError, AttributeError, TypeError) as e:
             return _refused(f"cannot load {req.op}: {e}")
+        cwd = Path(req.cwd)  # the client's folder: relative path arguments are read from it
         if inspect.iscoroutinefunction(fn):
-            reply = await context.ainvoke(cast(context.AsyncHandler, fn), self.ctx, req.argv, stdin=stdin)
+            reply = await context.ainvoke(cast(context.AsyncHandler, fn), self.ctx, req.argv, stdin=stdin, cwd=cwd)
         else:
-            reply = await asyncio.to_thread(context.invoke, cast(context.Handler, fn), self.ctx, req.argv, stdin=stdin)
+            handler = cast(context.Handler, fn)
+            reply = await asyncio.to_thread(context.invoke, handler, self.ctx, req.argv, stdin=stdin, cwd=cwd)
         if reply.meta.get("stop"):
             self.stop()
         if isinstance(lease := reply.meta.get("lease"), str) and (browser := _browser()) is not None:

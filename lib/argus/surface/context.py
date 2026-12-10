@@ -56,11 +56,13 @@ class Reply(msgspec.Struct, frozen=True, kw_only=True):
 
 class Args:
     """A command's arguments, options anywhere. A handler asks for its options first, then calls finish() for the
-    positionals; an option it did not ask for is a usage error. `--` ends the options; `-` is a value."""
+    positionals; an option it did not ask for is a usage error. `--` ends the options; `-` is a value. `cwd` is the
+    caller's folder (the client's, on the daemon), which a relative path argument is read from: see path()."""
 
-    def __init__(self, argv: Sequence[str], *, stdin: bytes | None = None) -> None:
+    def __init__(self, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None) -> None:
         cut = argv.index("--") if "--" in argv else len(argv)
         self._argv, self._tail, self._stdin = list(argv[:cut]), list(argv[cut + 1 :]), stdin
+        self._cwd = cwd
         self._used: set[int] = set()
 
     def _find(self, name: str) -> list[int]:
@@ -113,6 +115,9 @@ class Args:
             want = f"at least {least}" if most is None else str(most) if most == least else f"{least} to {most}"
             raise Usage(f"expected {want} arguments, got {len(rest)}")
         return rest
+
+    def path(self, value: str) -> Path:
+        return (self._cwd or Path.cwd()) / value
 
     def stdin(self) -> bytes:
         if self._stdin is None:
@@ -215,15 +220,19 @@ def _failed(e: Exception) -> Reply:
     return reply_for(e if isinstance(e, Failure) else Failure(f"internal error: {type(e).__name__}: {e}"))
 
 
-def invoke(handler: Handler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None) -> Reply:
+def invoke(
+    handler: Handler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None
+) -> Reply:
     try:
-        return _done(handler(ctx, Args(argv, stdin=stdin)))
+        return _done(handler(ctx, Args(argv, stdin=stdin, cwd=cwd)))
     except Exception as e:
         return _failed(e)
 
 
-async def ainvoke(handler: AsyncHandler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None) -> Reply:
+async def ainvoke(
+    handler: AsyncHandler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None
+) -> Reply:
     try:
-        return _done(await handler(ctx, Args(argv, stdin=stdin)))
+        return _done(await handler(ctx, Args(argv, stdin=stdin, cwd=cwd)))
     except Exception as e:
         return _failed(e)

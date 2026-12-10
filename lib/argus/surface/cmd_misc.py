@@ -4,7 +4,6 @@ asyncio, no playwright. bug_publish is the one caller of approvals.mint and jira
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
 
 import msgspec
 
@@ -164,7 +163,7 @@ def ci_triage(ctx: Ctx, args: Args) -> str:
     root = args.opt("--tests-root")
     args.finish(1, 1)
     log = args.stdin().decode("utf-8", errors="replace")
-    return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=Path(root) if root else None))
+    return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=args.path(root) if root else None))
 
 
 def nav_stats(ctx: Ctx, args: Args) -> str:
@@ -193,7 +192,7 @@ def admin_gc(ctx: Ctx, args: Args) -> str:
 
 def admin_migrate_v1(ctx: Ctx, args: Args) -> str:
     (path,) = args.finish(1, 1)
-    if not (v1 := Path(path)).is_file():
+    if not (v1 := args.path(path)).is_file():
         raise Refused(f"no v1 store at {v1}")
     with _refused():
         return tables.counts("migrated from v1", migrate_v1.migrate(ctx.db(), v1))
