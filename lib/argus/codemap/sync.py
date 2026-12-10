@@ -20,7 +20,7 @@ makeObservable call outside a class declaration; store-read and flag-read, a com
 gql-document, an anonymous operation or a `gql` call without a template; gql-hook, a hook whose document is not
 an identifier; rest-call, `fetch()` without a literal path from '/'; query-param and storage-key, a non-literal
 key; guard, a configured guard without a literal permission; cs-controller, a public action without an HTTP verb
-attribute; cs-rest-client, an HTTP call with a non-literal path; cs-mediator, a `Send(` not followed (no
+attribute; cs-rest-client, an HTTP call with a non-literal path or verb; cs-mediator, a `Send(` not followed (no
 `new X(...)`, or outside a controller or resolver); cs-fluent, a rule outside the catalog or a RuleFor lambda that
 is not a plain member; pw-test, a test or suite title that is not a static string. overlay, ts-type,
 guard-branch, cs-resolver and gql-input never miss; the four inactive rules never run. Counts are kept per file in
