@@ -1,11 +1,10 @@
 """surface/cmd_run.py and the views it renders (views/run.py, views/inbox.py), on a temp workspace: the twin's
-config with its personas, a copy of the twin's code map store (test_engine_e2e's `mapped`), the fake acli, a vault
+config with its personas, a copy of the twin's code map store (twin_workspace's `mapped`), the fake acli, a vault
 holding the admin persona, and the twin's /version and /health for `env check`. The pre-pass (daemon only) is
 stood in for by prepass.run with a fake page check; everything else goes through the handlers, as `--no-daemon`."""
 
 import asyncio
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -16,7 +15,7 @@ from typing import Any
 
 import pytest
 
-import test_engine_e2e as e2e
+import twin_workspace as tw
 from argus.codemap.impact import MapFacts
 from argus.core.config import GrafanaConfig, GrafanaTools
 from argus.core.enums import (
@@ -46,8 +45,8 @@ from argus.views import tables
 from conftest import ROOT
 from synthetic_twin.app.server import Twin, running
 
-mapped = e2e.mapped  # the twin's code map over git copies with a commit naming KEY (module scope)
-KEY, TICKET = e2e.KEY, e2e.TICKET
+mapped, acli = tw.mapped, tw.acli  # the twin's code map over git copies with a commit naming KEY; the fake acli
+KEY, TICKET = tw.KEY, tw.TICKET
 FILED_KEY = "DEMO-100"
 UID = "loki-uid-1"
 AC1, AC9 = f"AC-{1}", f"AC-{9}"  # spelled so no ticket-key-shaped literal sits in the source
@@ -74,18 +73,7 @@ def _policy(*hosts: str) -> str:
 
 
 @pytest.fixture
-def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """The fake acli on PATH; returns its issues folder, serving the ticket."""
-    issues = tmp_path / "acli" / "issues"
-    issues.mkdir(parents=True)
-    (issues / f"{KEY}.json").write_text(json.dumps(TICKET), encoding="utf-8")
-    monkeypatch.setenv("ACLI_FAKE_DIR", str(issues.parent))
-    monkeypatch.setenv("PATH", f"{e2e.FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
-    return issues
-
-
-@pytest.fixture
-def ctx(mapped: e2e.Mapped, twin: Twin, acli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ctx]:
+def ctx(mapped: tw.Mapped, twin: Twin, acli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ctx]:
     root = tmp_path / "app"
     (root / ".argus").mkdir(parents=True)
     (root / ".argus" / "config.toml").write_text(_config(twin.origin("app")), encoding="utf-8")

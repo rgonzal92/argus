@@ -10,7 +10,6 @@ sources, and the twin's personas in the vault. Skips without Chrome or Edge, lik
 under ARGUS_REQUIRE_BROWSER=1."""
 
 import json
-import re
 import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -21,6 +20,7 @@ import pytest_asyncio
 from playwright.async_api import StorageState
 
 import test_engine_e2e as e2e
+import twin_workspace as tw
 from argus.codemap.impact import MapFacts
 from argus.core.config import EnvConfig, GuardPolicy, SeedConfig, WorkspaceConfig
 from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus
@@ -37,23 +37,14 @@ from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, click_sign_in, seed_recipes
 
-mapped, acli = e2e.mapped, e2e.acli  # the e2e module's fixtures: the code map over git copies, the fake acli
-
-
-def _toml(value: object) -> str:
-    """A value as TOML, tables inline; None fields are left out (TOML has no null)."""
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{json.dumps(k)} = {_toml(v)}" for k, v in value.items() if v is not None) + "}"
-    if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_toml(v) for v in value) + "]"
-    return json.dumps(value)
+mapped, acli = tw.mapped, tw.acli  # the code map over git copies of the twin, the fake acli
 
 
 @pytest_asyncio.fixture(loop_scope="module")
 async def ctx(
     tmp_path: Path,
-    mapped: e2e.Mapped,
-    acli: None,
+    mapped: tw.Mapped,
+    acli: Path,
     twin: Twin,
     twin_ws: WorkspaceConfig,
     twin_policy: GuardPolicy,
@@ -62,8 +53,7 @@ async def ctx(
     ws = msgspec.structs.replace(twin_ws, seed=SeedConfig(recipes=tuple(seed_recipes(twin).values())))
     argus_dir = tmp_path / "ws" / ".argus"
     argus_dir.mkdir(parents=True)
-    doc = msgspec.to_builtins(ws)
-    (argus_dir / "config.toml").write_text("\n".join(f"{k} = {_toml(v)}" for k, v in doc.items()), encoding="utf-8")
+    (argus_dir / "config.toml").write_text(tw.config_toml(ws), encoding="utf-8")
     (argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(twin_policy))
     shutil.copy(mapped.store, argus_dir / "argus.db")
     c = Ctx(tmp_path / "ws", data_dir=tmp_path / "data")
@@ -84,12 +74,6 @@ async def _ok(handler: AsyncHandler, ctx: Ctx, *argv: str) -> str:
     r = await _call(handler, ctx, *argv)
     assert r.exit == 0, r.err
     return r.out
-
-
-def _ref(text: str, pattern: str) -> str:
-    m = re.search(pattern + r"(?: \[[^\]]*\])* \[ref=((?:f\d+)?e\d+)\]", text)
-    assert m, text
-    return m.group(1)
 
 
 async def _dispatched(ctx: Ctx) -> tuple[str, dict[str, Claim]]:
@@ -124,13 +108,13 @@ async def test_verbs_drive_a_live_lease_and_log_their_steps_with_secrets_masked(
     run_id, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
     out = await _ok(browser.browser_goto, ctx, lease, "/catalog/items/2/settings")
-    await _ok(browser.browser_fill, ctx, lease, _ref(out, r'spinbutton "Max loans"'), "7")
+    await _ok(browser.browser_fill, ctx, lease, tw.ref(out, r'spinbutton "Max loans"'), "7")
     out = await _ok(browser.browser_snapshot, ctx, lease)
-    await _ok(browser.browser_click, ctx, lease, _ref(out, r'button "Fees"'))
+    await _ok(browser.browser_click, ctx, lease, tw.ref(out, r'button "Fees"'))
     form = "<label>Password <input type=password></label>"
     await _ok(browser.browser_eval, ctx, lease, f"document.body.insertAdjacentHTML('beforeend', '{form}')")
     out = await _ok(browser.browser_snapshot, ctx, lease)
-    out = await _ok(browser.browser_fill, ctx, lease, _ref(out, r'textbox "Password"'), "hunter2-secret")
+    out = await _ok(browser.browser_fill, ctx, lease, tw.ref(out, r'textbox "Password"'), "hunter2-secret")
     assert "hunter2" not in out
     await _ok(browser.browser_press, ctx, lease, "Tab")
     assert "probe nav_resilience: ran" in await _ok(browser.probe, ctx, lease, "nav_resilience")

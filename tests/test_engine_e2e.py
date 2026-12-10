@@ -11,21 +11,18 @@ under ARGUS_REQUIRE_BROWSER=1."""
 
 import asyncio
 import json
-import os
 import secrets
 import shutil
 import sqlite3
-import subprocess
 import urllib.request
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
 import pytest
 from playwright.async_api import StorageState
 
-from argus.codemap import sync
+import twin_workspace as tw
 from argus.codemap.impact import MapFacts
-from argus.core.config import RepoConfig, WorkspaceConfig, parse_config
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -46,24 +43,14 @@ from argus.integrations.browser_pool import Pool
 from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
 from argus.surface import browser
-from conftest import ROOT
 from synthetic_twin.app.server import Twin
 from synthetic_twin.grafana_stub import query_loki
 from twin_browser import *  # noqa: F403
-from twin_browser import BROWSER, TWIN_DIR, app_url, members_frame
+from twin_browser import BROWSER, app_url, members_frame
 
-KEY = "DEMO-7"
-FAKE_BIN = ROOT / "tests" / "synthetic_twin" / "bin"
-DASHBOARD = "src/dashboard/DashboardPage.tsx"
+KEY = tw.KEY
 SERVICE_LABEL = "service_name"
-TICKET = {
-    "key": KEY,
-    "fields": {
-        "summary": "Show the overdue count on the dashboard",
-        "description": "AC1: the overdue badge on /dashboard shows a number\n"
-        "AC2: the catalog on /catalog lists the items",
-    },
-}
+mapped, acli = tw.mapped, tw.acli  # the code map over git copies of the twin, the fake acli (twin_workspace)
 NAN = BugObservation(
     route_pattern="/dashboard",
     title="Overdue badge shows NaN",
@@ -73,60 +60,12 @@ NAN = BugObservation(
 Look = Callable[[str], Awaitable[bool]]  # an explorer's look at a route: True when the badge shows NaN
 
 
-# ---------------------------------------------------------------- the code map over git copies of the twin
-
-
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-
-def _commit(root: Path, message: str) -> None:
-    _git(root, "add", "-A")
-    _git(root, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", message)
-
-
-class Mapped:
-    def __init__(self, store: Path, base: Path, repos: Sequence[RepoConfig]) -> None:
-        self.store, self.base, self.repos = store, base, repos
-
-
-@pytest.fixture(scope="module")
-def mapped(tmp_path_factory: pytest.TempPathFactory) -> Mapped:
-    """The twin's sources copied into one git repo per source repo, with a commit naming the ticket that touches
-    the dashboard page, synced into a template store."""
-    cfg: WorkspaceConfig = parse_config((TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
-    base = tmp_path_factory.mktemp("twin-src")
-    shutil.copytree(TWIN_DIR / "src", base / "src")
-    for repo in cfg.source_repos:
-        _git(base / repo.root, "init", "-q")
-        _commit(base / repo.root, "init")
-    web = base / next(r.root for r in cfg.source_repos if r.id == "web")
-    with (web / DASHBOARD).open("a", encoding="utf-8") as f:
-        f.write("// the overdue count comes from the stats call\n")
-    _commit(web, f"{KEY} show the overdue count")
-    store = base / "template.db"
-    conn = db.connect(store)
-    sync.sync(conn, cfg.source_repos, base, cfg.codemap.names)
-    conn.close()
-    return Mapped(store, base, cfg.source_repos)
-
-
 @pytest.fixture
-def store(mapped: Mapped, tmp_path: Path) -> Iterator[tuple[sqlite3.Connection, CAS]]:
+def store(mapped: tw.Mapped, tmp_path: Path) -> Iterator[tuple[sqlite3.Connection, CAS]]:
     shutil.copy(mapped.store, tmp_path / "store.db")
     conn = db.connect(tmp_path / "store.db")
     yield conn, CAS(tmp_path / "cas")
     conn.close()
-
-
-@pytest.fixture
-def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The fake acli on PATH, serving the ticket."""
-    issues = tmp_path / "acli" / "issues"
-    issues.mkdir(parents=True)
-    (issues / f"{KEY}.json").write_text(json.dumps(TICKET), encoding="utf-8")
-    monkeypatch.setenv("ACLI_FAKE_DIR", str(issues.parent))
-    monkeypatch.setenv("PATH", f"{FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
 
 
 # ---------------------------------------------------------------- the Run, as a surface and an explorer drive it
@@ -222,7 +161,7 @@ def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, br
 
 
 def test_a_verify_run_end_to_end_with_a_fake_page_check(
-    store: tuple[sqlite3.Connection, CAS], mapped: Mapped, acli: None
+    store: tuple[sqlite3.Connection, CAS], mapped: tw.Mapped, acli: None
 ) -> None:
     conn, cas = store
     facts = MapFacts(conn)
@@ -284,7 +223,7 @@ def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Lo
 @BROWSER
 async def test_a_verify_run_end_to_end_in_the_browser(
     store: tuple[sqlite3.Connection, CAS],
-    mapped: Mapped,
+    mapped: tw.Mapped,
     acli: None,
     pool: Pool,
     personas: dict[str, StorageState],
@@ -307,7 +246,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
 @BROWSER
 async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     store: tuple[sqlite3.Connection, CAS],
-    mapped: Mapped,
+    mapped: tw.Mapped,
     acli: None,
     pool: Pool,
     personas: dict[str, StorageState],
