@@ -1,0 +1,1224 @@
+# Argus v2 specification (Phase 0)
+
+Status: approved 2026-12-09. Gap Card 1 answered A (all eight wheels install on the laptop); cards 2–8 are open.
+
+Read with `docs/argus-roadmap.md`, `GLOSSARY.md` and `docs/adr/`. Where this document and the roadmap differ, this document wins; every difference is listed in section 1. Terms are used as `GLOSSARY.md` defines them.
+
+Claims are marked by how they were established:
+
+- **inspected**: read in v1's source, measured on the build PC, or read in vendor documentation on 2026-12-09.
+- **user-stated**: told to me by the user in the grilling session.
+- **assumed**: not verified; each one appears again in section 16 with the phase that must prove it.
+
+## 1. Amendments to the roadmap
+
+Decisions 1–24 were made by the user on 2026-12-09. Defaults D1–D16 are mine: each follows from a decision, a measurement or a documentation check, and any of them can be vetoed at this gate.
+
+| # | Roadmap says | Argus does | Basis |
+|---|---|---|---|
+| 1 | (v1 vocabulary undefined) | Roadmap vocabulary is the domain language. v1 terms appear only in section 4. | `GLOSSARY.md` |
+| 2 | Jira writes are human-approved | Unchanged, and it is the only human gate. Probes and seeding change staging on their own. | ADR 0001 |
+| 3 | (no hard bans) | A static deny list that no Run and no approval overrides (section 11). | ADR 0001 |
+| 4 | Spec holds a "Synthesized Target-Stack Profile from brain.db" | Tracked files use public vocabulary only. Section 3 names generic patterns; the profile itself stays in the Brain. | ADR 0004 |
+| 5 | 6 phases, bottom-up | Unchanged. | user |
+| 6 | Wheels assumed installable | Gap Card 1 runs before Phase 1. A failing wheel gets a standard-library fallback first. | ADR 0002 |
+| 7 | `argus mcp` stdio server | Cut. CLI only. The MCP framing spec item of Phase 0 is dropped with it. Handlers stay transport-neutral. | user |
+| 8 | 100% Pi parity in v2.0 | Claude Code first. Pi is Phase 6. No `pi/` in Phases 1–5. | user |
+| 9 | "Extract contracts" from v1 | v1 is reference-only. No v1 code is copied. | user |
+| 10 | ~9.5–13.5k lines | Per-layer line budgets summing to 13,500, counted by a test (section 13). | user |
+| 11 | (all features equal) | Pre-approved first cuts: zstd dictionary training, the MinHash rerank tier, the pytest spec target. `ci triage` is protected. | user |
+| 12 | (no browser operations listed) | Argus owns the browser. New `browser` command family for explorers (section 8). | ADR 0003 |
+| 13 | `cdp_attach` leads; three backends | `system_channel` is first and default. `cdp_attach` is built only if Gap Cards 2 and 8 pass. The legacy adapter is cut. | user |
+| 14 | Zscaler-TLS Jira HTTP client | Jira goes through the `acli` binary by subprocess. No REST client, no Jira credential in the vault. | user |
+| 15 | `bug publish` | Two writes, each behind an approval token: create a bug ticket, post a comment. Attachments and transitions stay manual. | user |
+| 16 | Grafana MCP | Unchanged. Installed and working in Claude Code at work (user-stated). | user |
+| 17 | Inject `traceparent` on every first-party call | Capture the app's own header first. Inject only on allowlisted requests that carry none. Never overwrite. | user |
+| 18 | Lossless v1 importer | Imports bugs (with sightings and Jira keys), confirmed locators and answered questions. Nothing else. | user |
+| 19 | Everything keyed by `route_pattern` | Tenant, Section and Build are modeled. A Section gets a synthetic route. | user |
+| 20 | (no result rules) | QA Status, Signal, Decision and Drift are modeled (section 6). | user |
+| 21 | "Token-budget governor" | `--budget` is a dispatch policy only. It never stops a running explorer. `token_ledger` reports and enforces nothing. | user |
+| 22 | Two waiting states | A Gate passes on its own unless an ambiguity needs an answer or an obligation needs a waiver. `--review` forces both stops. | user |
+| 23 | `<15ms` CLI, `<10ms` hooks | Those numbers are in-process. Wall-clock ceilings are set from measurement (section 12). A shell pre-gate is the one exception to "hooks are 100% Python". | user |
+| 24 | Full-stack twin with mock MCP servers | Hand-written pages plus a parse-only source tree, pinned by a test (section 14). | user |
+| D1 | "Query brain.db directly" | The Brain is read and written through its own CLI only. It screens writes and withholds restricted topics. | default |
+| D2 | Flight recorder, HAR, auth replay | Bodies of sign-in, session and token calls are never stored and never replayed. | default |
+| D3 | 5-fence guard | The guard is deny-only. `admin setup` writes static permission allow rules for `argus` commands; there is no allow-grammar in the guard. | default |
+| D4 | `.argus/` | Lives in the folder the host session starts in, found by walking up from the working directory. One workspace is one app. | default |
+| D5 | Python 3.12+ | Floor is 3.12, the laptop's system interpreter. No interpreter download at work. | default |
+| D6 | `msgspec.msgpack` IPC | The thin client frames standard-library JSON; the daemon decodes it with `msgspec.json`. Measured: 15.7 ms against 21.7 ms per call (section 12). | measured |
+| D7 | Forward migrations | Versioned by `PRAGMA user_version`. No migrations table. | default |
+| D8 | FSM state list | Adds a terminal `ABORTED` state. | default |
+| D9 | Coordinator mints the token after approval "in chat" | The mint command always raises a permission prompt, so approval is a click the harness records, not something the model infers from chat (section 7). | default |
+| D10 | (deny list) | Probes that can write do not run until the deny list is marked reviewed once. | default |
+| D11 | `ast-grep` for all extraction | ast-grep has no GraphQL grammar (inspected). GraphQL documents and SDL are read by a small standard-library tokenizer. | inspected |
+| D12 | Enforce `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` | The variable is not documented for the Python package (inspected). It is still set, harmlessly. The rule that matters: `playwright install` is never run, and `admin doctor` fails if a downloaded-browser cache exists. | inspected |
+| D13 | 3–5 concurrent explorers | Default 3, configurable. Known risk: server-side edit locks between parallel explorers. | default |
+| D14 | Chaos probes listed under `lean` | Deterministic probes cost no tokens, so they run in every budget. | default |
+| D15 | A token may cover a direct Jira MCP write | Raw `acli` write verbs and Jira MCP write tools are denied outright. `bug publish` is the only write path (section 7). | default |
+| D16 | Probes run on cached forms | A probe that can write runs only where a seed recipe gives argus a teardown for what it creates (section 8.6). | default |
+
+## 2. How v1 does it (inspected)
+
+| Area | v1 | Consequence for argus |
+|---|---|---|
+| Runtime | Standard library only, on purpose (its ADR 0011). | ADR 0002 reverses it, gated on Gap Card 1. |
+| Process | A fresh Python process per command. No daemon, FSM, lease queue or event ledger. State is files in a run folder plus a per-app SQLite database in the user's data directory. | All of section 6 is new design, not a port. |
+| Browser | The `playwright-cli` binary, driven by the explorer one shell call per action. A local system Chrome or Edge with a persistent profile: one headless session for work, one headed session for sign-in, cookies copied between them. CDP attach is forbidden by its guard. No WSL2-specific code. | `system_channel` matches what already works at work. `cdp_attach` is unproven there. |
+| Concurrency | One explorer at a time, because all runs share one signed-in profile. | Parallel explorers need isolated contexts loaded from stored sign-in state (section 8). |
+| Jira | The `acli` binary for every read. One write (`workitem create`), behind a hash the human confirms. v1 stores no Jira credential. | Section 7 keeps `acli` and replaces the hash with the approval token. |
+| Grafana | Nothing. No log, trace or metric backend is read. | Section 10 is entirely new and has never run at work. |
+| Hooks | Five events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, `SubagentStop`. Python, with a shell pre-gate so unrelated projects start no interpreter. The guard is 1,738 lines, most of it a grammar that approves safe calls. | Section 11 keeps the five events and the pre-gate and drops the grammar. |
+| Code map | A regex file scan, an LLM mapper that writes the rows, and a regex import walker. No parser. | Section 9 replaces all three with parsed rules; the mapper becomes exception-only. |
+| Search | One FTS5 table per entity (`porter unicode61`), word-overlap bug matching, a 12-character SHA-1 bug hash. No vectors. | The roadmap's tiers 1 and 2 are a modest step up, not a rewrite of intent. |
+| Budgets | Run budgets were removed on purpose (its ADR 0004: limits kept cutting runs short). | Decision 21. |
+| Cost | A typical explorer run costs $0.25–$0.39; about 60% of it comes from requests whose prompt has grown past 100K tokens. | The brief and every browser command output are size-capped (sections 6 and 8). |
+| Size | 63 modules, 50,260 lines, 68 commands, 11 skills, 2 subagents. | Section 4 disposes of each command and skill. |
+
+## 3. Target-stack profile (public vocabulary only)
+
+The full profile lives in the Brain. What follows is the set of generic patterns the code-map rules, the browser layer and the synthetic twin must handle. No names, counts or identifiers from the work app appear here or anywhere else in git (ADR 0004).
+
+| Layer | Pattern |
+|---|---|
+| Repos | Many sibling git repos in one workspace folder: a frontend monorepo (Nx), a second frontend package, backend services, a separate end-to-end test repo. |
+| Frontend | React with TypeScript, built by Vite. React Router v6, with routes declared both as JSX `<Route>` elements and as `useRoutes` object arrays, lazily loaded. TypeScript path aliases from `tsconfig`. |
+| State | MobX stores. |
+| API from the browser | Apollo Client over GraphQL, with operations in `.graphql` documents and a generated client that is not checked in. GraphQL subscriptions over WebSocket. A small amount of REST. |
+| UI kits | Material UI, KendoReact and AG Grid. No Shadow DOM. |
+| App shell | A shell page hosts feature modules in persistent iframes, some cross-origin, and passes context to them with `postMessage`. Some multi-screen areas keep one URL: these are Sections. |
+| Tenancy and access | Runtime multi-tenancy with a tenant switcher. Features gated by capability booleans from the backend and by role. |
+| Sign-in | An OIDC identity provider. Cookie sessions for the main app; bearer tokens in the second frontend. Each module origin keeps its own session. |
+| Backend | .NET services. A GraphQL gateway of resolver classes in front of REST controllers. Commands sent through a mediator. Validation in FluentValidation classes. |
+| Telemetry | The frontend exports OpenTelemetry traces. |
+| Existing tests | A TypeScript Playwright suite with page objects and `data-testid` locators. |
+| Workstation | Ubuntu 24.04 on WSL2, native ext4, Python 3.12, a system browser, `acli` signed in, a Grafana MCP server in Claude Code. |
+
+Not in the stack, although the roadmap names them: Zustand, Redux, Zod. Their rules are specified in section 9 as inactive and are not built unless `admin clean-diag` detects the package.
+
+## 4. Disposition of v1 commands and skills
+
+### 4.1 The 68 `qa-mem` commands
+
+"Retired" means argus has no equivalent, for the reason given.
+
+| v1 command | Argus | Note |
+|---|---|---|
+| **Setup and diagnostics** | | |
+| `doctor` | `admin doctor` | |
+| `browsers` | `admin doctor` | Merged: browser channels are one section of the report. |
+| `where` | `admin doctor` | Merged: paths are one section of the report. |
+| `agents` | Retired | It printed per-host agent wiring. One host until Phase 6. |
+| `setup-permissions` | `admin setup` | Writes the permission allow rules (D3). |
+| `plugin-log` | `feedback analyze`, `admin clean-diag` | The free-text `note` is retired: free text cannot cross the clean-room, and `clean-diag` carries counts only. |
+| **Browser and session** | | |
+| `browser-open` | `auth login` | The daemon opens the browser on demand; only sign-in needs a command. |
+| `session-check` | `auth status`, `env check` | |
+| `login-finish` | `auth login` | Sign-in state goes to the vault instead of being copied between sessions. |
+| `session-close` | `admin daemon-stop` | |
+| `session-reset` | `auth login --reset` | |
+| `page-start` | `browser goto` | Monitors attach automatically. |
+| `api-probe` | Retired | Monitors record every response; the pre-pass validates them against schema constraints. |
+| `probe` | `probe` | The probe set changes: narrow-width and broken-resource checks become monitors; dark-mode, keyboard and canary probes are retired; the five roadmap probes are new. |
+| `body-check` | Retired | Error bodies and schema drift are caught by monitors. |
+| `evidence` | `browser screenshot` | Evidence is the screenshot, the page structure and the flight-recorder buffer. Annotated images are retired. |
+| `console-card` | Retired | Console errors are stored as text evidence. |
+| `run-cases` | `nav` macros | Scripted steps are macros, replayed by the pre-pass. |
+| **Memory reads** | | |
+| `card` | `map dossier --route` | One page's locators, bugs, signals and decisions. |
+| `patterns` | Retired | Bug kinds across pages are not modeled. |
+| `signals` | `bug search --signals`, `bug update --ignore` | |
+| `history` | `run status --events` | The event ledger is the history. |
+| `hotspots` | `map impact --top` | Ranked by the risk score. |
+| `bug-match` | `bug search` | |
+| `questions` | `plan hydrate --decisions` | |
+| `search` | `bug search`, `map impact --query` | Two typed searches replace one generic search. |
+| `bugs` | `bug search --status` | |
+| `hash` | Retired | The fingerprint is internal. |
+| `gaps` | `map impact --top` | Pages most worth exploring, by risk. |
+| `blindspots` | Retired | Coverage obligations replace them. |
+| `locators` | `nav stats` | |
+| **Memory writes and sync** | | |
+| `answer` | `run plan --answer` | Turns an ambiguity into a Decision. |
+| `remember` | Retired | Free-form facts are not modeled; Decisions hold rulings and the code map holds rules. |
+| `forget` | `bug update --status INVALID`, `admin gc` | No generic delete. |
+| `bug-status` | `bug update` | |
+| `bug-sync` | `inbox` | Jira statuses are synced when the inbox is read. |
+| `stale` | Retired | `env check` records the current Build; staleness follows from it. |
+| `ingest` | Retired | There are no run files; explorers write to the store through `run record-page`. |
+| **Code map and traces** | | |
+| `codemap-scan` | `map sync` | |
+| `init-status` | `map sync --status` | |
+| `codemap-forget` | `map sync --drop` | |
+| `code` | `map dossier` | |
+| `consumers` | `map impact` | |
+| `trace-context` | `plan hydrate` | |
+| `trace-out` | Retired | Saved traces are replaced by a code map that is always in step with the source. |
+| `trace-save` | Retired | As above. |
+| `traces` | Retired | As above. |
+| **Run lifecycle** | | |
+| `rundir` | `run start` | A Run is a row in the store, not a folder. |
+| `marker` | Retired | Leases replace the one-live-run marker. |
+| `dispatch` | `run claim-page` | Returns the brief. |
+| `teardown` | `run record-page`, `seed teardown` | |
+| `report` | `run report` | |
+| `case` | `run record-page` | Results are recorded against coverage obligations. |
+| `record` | `run record-page` | |
+| `finish` | `run record-page --done` | |
+| `plan-find` | `run status` | |
+| `plan-lint` | `run plan` | Validation is part of planning; the close gate is the enforcement. |
+| `prep` | `plan hydrate` | |
+| `audit-bugs` | `bug reverify` | Two-strike confirmation. |
+| **Precheck** | | |
+| `precheck-record` | Retired | Decision 2: no approval model. The pre-pass replaces the precheck. |
+| `precheck-block` | Retired | As above. |
+| `precheck-plans` | Retired | Resolution plans existed to feed approvals. |
+| `precheck-apply` | Retired | As above. |
+| **Jira and bug filing** | | |
+| `dup-check` | `bug search`, `bug search --jira` | Local tiers first, then a read-only Jira search through `acli`. |
+| `bug-context` | `bug publish --preview` | |
+| `bug-stage` | `bug update --stage` | Creates a Draft. |
+| `bug-submit` | `bug publish --approve-token` | |
+| `inbox` | `inbox` | |
+
+### 4.2 The 11 skills, 2 subagents and 5 hook events
+
+| v1 | Argus | Note |
+|---|---|---|
+| `qa-setup` | No skill | `scripts/wsl2_setup.sh` and `argus admin setup`. A human runs them once. |
+| `qa-login` | No skill | `argus auth login`. A human signs in. |
+| `qa-inbox` | `/argus:inbox` | |
+| `qa-verify` | `/argus:verify` | |
+| `qa-plan` | `/argus:verify --review` | The Run stops at plan approval. |
+| `qa-run` | `/argus:verify` on an existing Run | The FSM resumes; no separate skill. |
+| `qa-explore` | `/argus:explore` | |
+| `qa-init` | `/argus:map` | |
+| `qa-memory` | No skill | The CLI commands are called directly. |
+| `qa-bug` | `/argus:bug`, `/argus:publish` | Drafting and publishing are separate skills, because only publishing crosses the Jira boundary. |
+| `qa-feedback` | `/argus:feedback` | |
+| (new) | `/argus:reverify`, `/argus:triage` | |
+| `qa-explorer` | `argus-explorer` | Tools: Bash for `argus` commands, Read, and the read-only Grafana MCP tools. No Jira tool. |
+| `qa-mapper` | `argus-mapper` | Exception-only (section 9.4). |
+| `PreToolUse` | `hooks/guard.py` | The five fences (section 11). |
+| `PostToolUse` | `hooks/guard.py` | Unlinks a used approval token and sweeps expired ones. |
+| `PostToolUseFailure` | `hooks/guard.py` | Counts toward the lease's circuit breaker. |
+| `PermissionDenied` | `hooks/guard.py` | Records the denial for `clean-diag`. |
+| `SubagentStop` | `hooks/guard.py` | Calls `argus run record-page --release` so a stopped explorer's lease returns to the queue. |
+
+## 5. Store
+
+### 5.1 Connection rules
+
+- `sqlite3.connect(path, autocommit=True, timeout=5.0)` (Python 3.12).
+- Per connection: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `temp_store=MEMORY`, `mmap_size=268435456`, `busy_timeout=5000`.
+- Every write runs inside one context manager: `BEGIN IMMEDIATE`, the mutations, the `run_events` row that describes them, then `COMMIT` (or `ROLLBACK`). A state change and its event are never in different transactions.
+- Schema version is `PRAGMA user_version`. `schema.sql` is version 1; later versions are numbered SQL strings applied in order inside one `BEGIN IMMEDIATE` each. Migrations only move forward.
+- All tables are `STRICT`. Times are Unix milliseconds in `*_ms` columns. Needs SQLite 3.38 or newer for `STRICT`, the `trigram` tokenizer and the built-in JSON functions; Ubuntu 24.04 ships a newer one (assumed, checked by `admin doctor`).
+
+### 5.2 DDL (`lib/argus/store/schema.sql`, version 1)
+
+```sql
+-- ---------------------------------------------------------------- workspace
+CREATE TABLE meta(
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;                    -- current_build, inbox_seen, dict_version, deny_list_reviewed_ms
+
+CREATE TABLE repos(
+  repo_id        TEXT PRIMARY KEY,          -- short name from config: source_repos[].id
+  root           TEXT NOT NULL,             -- absolute path on this machine
+  role           TEXT NOT NULL CHECK(role IN ('frontend','backend','tests','other')),
+  service_name   TEXT,                      -- backend repos: the service label logs and traces carry
+  head_sha       TEXT,
+  last_synced_ms INTEGER
+) STRICT, WITHOUT ROWID;
+
+-- ---------------------------------------------------------------- pages
+CREATE TABLE pages(
+  page_id          INTEGER PRIMARY KEY,
+  route_pattern    TEXT NOT NULL UNIQUE,    -- '/items/:id'; a Section is '<host route>#<section path>'
+  host_route       TEXT,                    -- Section only
+  section_path     TEXT,                    -- Section only: the click path, '/'-joined
+  title            TEXT,
+  frame_chain      TEXT NOT NULL DEFAULT '',-- iframe anchors from the shell document to this page's document
+  bug_ewma         REAL NOT NULL DEFAULT 0, -- historical bug density
+  heal_ewma        REAL NOT NULL DEFAULT 0, -- locator heal rate
+  churn_30d        INTEGER NOT NULL DEFAULT 0,
+  risk             REAL NOT NULL DEFAULT 0, -- combined score; recomputed at map sync and at run close
+  last_explored_ms INTEGER,
+  last_build       TEXT,
+  CHECK((host_route IS NULL) = (section_path IS NULL))
+) STRICT;
+CREATE INDEX pages_risk ON pages(risk DESC);
+
+-- ---------------------------------------------------------------- code map
+CREATE TABLE indexed_files(
+  repo_id        TEXT NOT NULL REFERENCES repos(repo_id) ON DELETE CASCADE,
+  rel_path       TEXT NOT NULL,
+  blake3_hash    TEXT NOT NULL,
+  lang           TEXT NOT NULL CHECK(lang IN ('ts','tsx','js','jsx','csharp','graphql','json')),
+  last_synced_ms INTEGER NOT NULL,
+  PRIMARY KEY(repo_id, rel_path)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE code_nodes(
+  node_id  INTEGER PRIMARY KEY,
+  repo_id  TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  kind     TEXT NOT NULL CHECK(kind IN (
+             'route','component','store','operation','api_client','handler','service','validator',
+             'flag','query_param','guard','storage_key','overlay')),
+  name     TEXT NOT NULL,
+  terms    TEXT NOT NULL,                   -- the name split into words, for stemmed search
+  line     INTEGER,
+  attrs    TEXT CHECK(attrs IS NULL OR json_valid(attrs)),
+  UNIQUE(repo_id, rel_path, kind, name),
+  FOREIGN KEY(repo_id, rel_path) REFERENCES indexed_files(repo_id, rel_path) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX code_nodes_kind ON code_nodes(kind, name);
+
+CREATE TABLE code_edges(
+  src      INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
+  dst      INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
+  kind     TEXT NOT NULL CHECK(kind IN (
+             'renders','imports','reads_store','calls_operation','served_by','invokes','validates','guards')),
+  variant  TEXT NOT NULL DEFAULT '',        -- prop-variant signature of a 'renders' edge
+  PRIMARY KEY(src, dst, kind, variant)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX code_edges_dst ON code_edges(dst, kind);
+
+CREATE TABLE unresolved_edges(
+  id          INTEGER PRIMARY KEY,
+  src         INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,
+  target_text TEXT NOT NULL,                -- what the source wrote
+  reason      TEXT NOT NULL CHECK(reason IN ('dynamic_import','computed_name','missing_file','unknown_alias','other'))
+) STRICT;
+
+CREATE TABLE schema_constraints(
+  id      INTEGER PRIMARY KEY,
+  node_id INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,  -- a validator, operation or handler
+  field   TEXT NOT NULL,
+  rule    TEXT NOT NULL CHECK(rule IN (
+            'min','max','min_length','max_length','regex','enum','required','nullable','type','guard_branch')),
+  value   TEXT NOT NULL DEFAULT '',
+  UNIQUE(node_id, field, rule, value)
+) STRICT;
+
+CREATE TABLE page_nodes(                    -- which route node(s) a page is
+  page_id INTEGER NOT NULL REFERENCES pages(page_id) ON DELETE CASCADE,
+  node_id INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
+  PRIMARY KEY(page_id, node_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE VIRTUAL TABLE code_fts_stem USING fts5(terms, content='code_nodes', content_rowid='node_id',
+  tokenize='porter unicode61');
+CREATE VIRTUAL TABLE code_fts_tri USING fts5(name, content='code_nodes', content_rowid='node_id',
+  tokenize='trigram');
+CREATE TRIGGER code_nodes_ai AFTER INSERT ON code_nodes BEGIN
+  INSERT INTO code_fts_stem(rowid, terms) VALUES (new.node_id, new.terms);
+  INSERT INTO code_fts_tri(rowid, name) VALUES (new.node_id, new.name);
+END;
+CREATE TRIGGER code_nodes_ad AFTER DELETE ON code_nodes BEGIN
+  INSERT INTO code_fts_stem(code_fts_stem, rowid, terms) VALUES ('delete', old.node_id, old.terms);
+  INSERT INTO code_fts_tri(code_fts_tri, rowid, name) VALUES ('delete', old.node_id, old.name);
+END;
+-- code_nodes rows are never updated in place: a changed file's nodes are deleted and re-inserted.
+
+-- ---------------------------------------------------------------- runs
+CREATE TABLE runs(
+  id                 INTEGER PRIMARY KEY,
+  run_id             TEXT NOT NULL UNIQUE,
+  mode               TEXT NOT NULL CHECK(mode IN ('VERIFY','EXPLORE')),
+  status             TEXT NOT NULL DEFAULT 'CREATED' CHECK(status IN (
+                       'CREATED','HYDRATED','PLANNED','AWAITING_PLAN_APPROVAL','PREPASS_RUNNING','DISPATCHED',
+                       'EXPLORING','AWAITING_CLOSE_DECISION','CLOSED','REPORTED','ABORTED')),
+  budget             TEXT NOT NULL DEFAULT 'standard' CHECK(budget IN ('lean','standard','deep')),
+  review             INTEGER NOT NULL DEFAULT 0 CHECK(review IN (0,1)),
+  ticket_key         TEXT,
+  ticket_hash        TEXT,                  -- hash of the ticket text when hydrated; Drift is a mismatch
+  persona            TEXT NOT NULL,
+  tenant             TEXT,
+  build              TEXT,
+  qa_status          TEXT CHECK(qa_status IN ('PASSED','FAILED','BLOCKED')),
+  dossier_cas        TEXT,
+  abort_reason       TEXT,
+  created_ms         INTEGER NOT NULL,
+  updated_ms         INTEGER NOT NULL,
+  prepass_started_ms INTEGER,               -- start of the window the backend sweep covers
+  closed_ms          INTEGER,
+  CHECK((mode = 'VERIFY') = (ticket_key IS NOT NULL)),
+  CHECK(qa_status IS NULL OR mode = 'VERIFY')
+) STRICT;
+CREATE INDEX runs_ticket ON runs(ticket_key, created_ms DESC);
+CREATE INDEX runs_open ON runs(status) WHERE status NOT IN ('REPORTED','ABORTED');
+
+CREATE TABLE run_pages(                     -- the claim-lease queue
+  run_id           TEXT NOT NULL REFERENCES runs(run_id),
+  page_id          INTEGER NOT NULL REFERENCES pages(page_id),
+  reason           TEXT NOT NULL CHECK(reason IN ('ticket','impact','dark_feature','target','anomaly')),
+  priority         REAL NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLEARED','CLAIMED','DONE','BLOCKED')),
+  prepass          TEXT CHECK(prepass IN ('clean','anomaly','error')),
+  lease_id         TEXT,
+  lease_expires_ms INTEGER,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  result_cas       TEXT,
+  PRIMARY KEY(run_id, page_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX run_pages_claim ON run_pages(run_id, status, priority DESC);
+CREATE UNIQUE INDEX run_pages_lease ON run_pages(lease_id) WHERE lease_id IS NOT NULL;
+
+CREATE TABLE coverage_obligations(
+  obligation_id INTEGER PRIMARY KEY,
+  run_id        TEXT NOT NULL REFERENCES runs(run_id),
+  kind          TEXT NOT NULL CHECK(kind IN (
+                  'acceptance_criterion','impacted_page','dark_feature','backend_sweep','anomaly','drift')),
+  ref           TEXT NOT NULL,              -- AC id, route pattern, node name, ...
+  text          TEXT NOT NULL,
+  page_id       INTEGER REFERENCES pages(page_id),
+  status        TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','VERIFIED','FAILED','WAIVED')),
+  resolved_by   TEXT CHECK(resolved_by IN ('prepass','explorer','coordinator','human')),
+  bug_id        TEXT,                       -- set when FAILED
+  evidence_cas  TEXT,
+  waiver_reason TEXT,
+  updated_ms    INTEGER NOT NULL,
+  UNIQUE(run_id, kind, ref),
+  CHECK(status <> 'WAIVED' OR (resolved_by = 'human' AND waiver_reason IS NOT NULL))
+) STRICT;
+CREATE INDEX coverage_open ON coverage_obligations(run_id, status);
+
+CREATE TABLE run_events(                    -- append-only ledger
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id     TEXT NOT NULL,
+  page_id    INTEGER,
+  actor      TEXT NOT NULL,                 -- 'coordinator' | 'explorer:<lease_id>' | 'prepass' | 'daemon' | 'human'
+  event_type TEXT NOT NULL,                 -- 'run.transition', 'lease.claimed', 'macro.replayed', 'locator.healed', ...
+  payload    TEXT NOT NULL CHECK(json_valid(payload)),   -- evidence blobs are listed in payload.cas[]
+  trace_id   TEXT,
+  ts_ms      INTEGER NOT NULL
+) STRICT;
+CREATE INDEX run_events_run ON run_events(run_id, seq);
+CREATE INDEX run_events_trace ON run_events(run_id, trace_id) WHERE trace_id IS NOT NULL;
+CREATE TRIGGER run_events_no_update BEFORE UPDATE ON run_events BEGIN
+  SELECT RAISE(ABORT, 'run_events is append-only'); END;
+CREATE TRIGGER run_events_no_delete BEFORE DELETE ON run_events BEGIN
+  SELECT RAISE(ABORT, 'run_events is append-only'); END;
+
+CREATE TABLE token_ledger(
+  id         INTEGER PRIMARY KEY,
+  run_id     TEXT,
+  page_id    INTEGER,
+  kind       TEXT NOT NULL CHECK(kind IN ('brief','browser_output','cli_output','prepass_saved')),
+  est_tokens INTEGER NOT NULL,              -- an estimate: bytes / 4
+  ts_ms      INTEGER NOT NULL
+) STRICT;
+CREATE INDEX token_ledger_ts ON token_ledger(ts_ms);
+
+CREATE TABLE decisions(                     -- answer IS NULL: an open ambiguity
+  decision_id INTEGER PRIMARY KEY,
+  page_id     INTEGER REFERENCES pages(page_id),
+  ticket_key  TEXT,
+  tenant      TEXT,
+  question    TEXT NOT NULL,
+  assumption  TEXT,
+  answer      TEXT,
+  blocking    INTEGER NOT NULL DEFAULT 0 CHECK(blocking IN (0,1)),
+  asked_ms    INTEGER NOT NULL,
+  answered_ms INTEGER
+) STRICT;
+CREATE UNIQUE INDEX decisions_key ON decisions(coalesce(page_id, 0), question, coalesce(tenant, ''));
+
+-- ---------------------------------------------------------------- findings
+CREATE TABLE bugs(
+  id              INTEGER PRIMARY KEY,      -- stable rowid for the FTS tables
+  bug_id          TEXT NOT NULL UNIQUE,
+  fingerprint     TEXT NOT NULL UNIQUE,     -- tier 1; 'v1:<hash>' on an imported bug until first re-sighted
+  page_id         INTEGER NOT NULL REFERENCES pages(page_id),
+  title           TEXT NOT NULL,
+  symptom         TEXT NOT NULL,
+  severity        TEXT NOT NULL CHECK(severity IN ('CRITICAL','HIGH','MEDIUM','LOW')),
+  status          TEXT NOT NULL CHECK(status IN ('SUSPECTED','CONFIRMED','FILED','FIXED','INVALID','REGRESSED')),
+  strikes         INTEGER NOT NULL DEFAULT 1,
+  http_status     INTEGER,
+  error_class     TEXT,
+  top_frame       TEXT,
+  endpoint        TEXT,
+  jira_key        TEXT,
+  first_build     TEXT,
+  last_build      TEXT,
+  fixed_build     TEXT,
+  regressed_count INTEGER NOT NULL DEFAULT 0,
+  minhash         BLOB,                     -- 128 bytes; unused if the rerank tier is cut
+  first_seen_ms   INTEGER NOT NULL,
+  last_seen_ms    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX bugs_page ON bugs(page_id, status);
+CREATE INDEX bugs_jira ON bugs(jira_key) WHERE jira_key IS NOT NULL;
+
+CREATE VIRTUAL TABLE bugs_fts_stem USING fts5(title, symptom, error_class, jira_key,
+  content='bugs', content_rowid='id', tokenize='porter unicode61');
+CREATE VIRTUAL TABLE bugs_fts_tri USING fts5(symptom, top_frame, endpoint,
+  content='bugs', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER bugs_ai AFTER INSERT ON bugs BEGIN
+  INSERT INTO bugs_fts_stem(rowid, title, symptom, error_class, jira_key)
+    VALUES (new.id, new.title, new.symptom, new.error_class, new.jira_key);
+  INSERT INTO bugs_fts_tri(rowid, symptom, top_frame, endpoint)
+    VALUES (new.id, new.symptom, new.top_frame, new.endpoint);
+END;
+CREATE TRIGGER bugs_ad AFTER DELETE ON bugs BEGIN
+  INSERT INTO bugs_fts_stem(bugs_fts_stem, rowid, title, symptom, error_class, jira_key)
+    VALUES ('delete', old.id, old.title, old.symptom, old.error_class, old.jira_key);
+  INSERT INTO bugs_fts_tri(bugs_fts_tri, rowid, symptom, top_frame, endpoint)
+    VALUES ('delete', old.id, old.symptom, old.top_frame, old.endpoint);
+END;
+CREATE TRIGGER bugs_au AFTER UPDATE OF title, symptom, error_class, jira_key, top_frame, endpoint ON bugs BEGIN
+  INSERT INTO bugs_fts_stem(bugs_fts_stem, rowid, title, symptom, error_class, jira_key)
+    VALUES ('delete', old.id, old.title, old.symptom, old.error_class, old.jira_key);
+  INSERT INTO bugs_fts_tri(bugs_fts_tri, rowid, symptom, top_frame, endpoint)
+    VALUES ('delete', old.id, old.symptom, old.top_frame, old.endpoint);
+  INSERT INTO bugs_fts_stem(rowid, title, symptom, error_class, jira_key)
+    VALUES (new.id, new.title, new.symptom, new.error_class, new.jira_key);
+  INSERT INTO bugs_fts_tri(rowid, symptom, top_frame, endpoint)
+    VALUES (new.id, new.symptom, new.top_frame, new.endpoint);
+END;
+
+CREATE TABLE bug_sightings(
+  bug_id       TEXT NOT NULL REFERENCES bugs(bug_id),
+  run_id       TEXT NOT NULL,               -- no foreign key: imported sightings carry v1 run ids
+  strike       INTEGER NOT NULL DEFAULT 1,  -- 1 = first sight, 2 = reproduced in a fresh context
+  own_change   INTEGER NOT NULL DEFAULT 0 CHECK(own_change IN (0,1)),  -- caused by the Run's own ticket
+  build        TEXT,
+  tenant       TEXT,
+  trace_id     TEXT,
+  evidence_cas TEXT,
+  ts_ms        INTEGER NOT NULL,
+  PRIMARY KEY(bug_id, run_id, strike)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE signals(
+  signal_id     INTEGER PRIMARY KEY,
+  page_id       INTEGER NOT NULL REFERENCES pages(page_id),
+  kind          TEXT NOT NULL CHECK(kind IN (
+                  'js_error','console_error','http_error','graphql_error','slow_call','broken_image','bad_text',
+                  'hydration','wcag','overflow','schema_drift','visual_drift')),
+  sig_key       TEXT NOT NULL,              -- normalized: what makes two hits the same signal
+  sample        TEXT,
+  status        TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','IGNORED','PROMOTED')),
+  bug_id        TEXT REFERENCES bugs(bug_id),   -- set when PROMOTED
+  first_build   TEXT,
+  last_build    TEXT,
+  seen_runs     INTEGER NOT NULL DEFAULT 1,
+  first_seen_ms INTEGER NOT NULL,
+  last_seen_ms  INTEGER NOT NULL,
+  UNIQUE(page_id, kind, sig_key)
+) STRICT;
+
+-- ---------------------------------------------------------------- navigation memory
+CREATE TABLE locator_cache(
+  page_id         INTEGER NOT NULL REFERENCES pages(page_id) ON DELETE CASCADE,
+  intent          TEXT NOT NULL,            -- 'save button', 'tenant switcher'
+  frame_chain     TEXT NOT NULL DEFAULT '',
+  test_id         TEXT,
+  aria_role       TEXT,
+  aria_name       TEXT,
+  stable_selector TEXT,
+  component_ref   TEXT,                     -- code_nodes name of the source component
+  heal_count      INTEGER NOT NULL DEFAULT 0,
+  hit_count       INTEGER NOT NULL DEFAULT 0,
+  a11y_regressed  INTEGER NOT NULL DEFAULT 0 CHECK(a11y_regressed IN (0,1)),
+  confirmed_build TEXT,
+  confirmed_ms    INTEGER,
+  PRIMARY KEY(page_id, intent)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE nav_macros(
+  macro_id       INTEGER PRIMARY KEY,
+  name           TEXT NOT NULL UNIQUE,
+  target_page_id INTEGER NOT NULL REFERENCES pages(page_id) ON DELETE CASCADE,
+  steps          TEXT NOT NULL CHECK(json_valid(steps)),
+  writes         INTEGER NOT NULL DEFAULT 0 CHECK(writes IN (0,1)),   -- 1 when a step submits data
+  verified_build TEXT,
+  ok_count       INTEGER NOT NULL DEFAULT 0,
+  fail_count     INTEGER NOT NULL DEFAULT 0,
+  source_run     TEXT,
+  created_ms     INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE api_calls(                     -- request shapes the flight recorder saw; scrubbed of credentials
+  call_id      INTEGER PRIMARY KEY,
+  page_id      INTEGER NOT NULL REFERENCES pages(page_id) ON DELETE CASCADE,
+  method       TEXT NOT NULL,
+  path_pattern TEXT NOT NULL,
+  operation    TEXT NOT NULL DEFAULT '',    -- GraphQL operation name
+  is_write     INTEGER NOT NULL CHECK(is_write IN (0,1)),
+  sensitive    INTEGER NOT NULL DEFAULT 0 CHECK(sensitive IN (0,1)),  -- replayed by probe_auth_matrix
+  request_cas  TEXT,
+  last_status  INTEGER,
+  last_build   TEXT,
+  last_seen_ms INTEGER NOT NULL,
+  UNIQUE(page_id, method, path_pattern, operation)
+) STRICT;
+
+CREATE TABLE visual_baselines(
+  page_id   INTEGER NOT NULL REFERENCES pages(page_id) ON DELETE CASCADE,
+  viewport  TEXT NOT NULL CHECK(viewport IN ('1440x900','390x844')),
+  tenant    TEXT NOT NULL DEFAULT '',
+  image_cas TEXT NOT NULL,
+  build     TEXT,
+  ts_ms     INTEGER NOT NULL,
+  PRIMARY KEY(page_id, viewport, tenant)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE fixtures_ledger(
+  fixture_id     INTEGER PRIMARY KEY,
+  run_id         TEXT NOT NULL REFERENCES runs(run_id),
+  kind           TEXT NOT NULL,
+  remote_id      TEXT NOT NULL,
+  tenant         TEXT,
+  teardown_op    TEXT NOT NULL,
+  teardown_args  TEXT NOT NULL CHECK(json_valid(teardown_args)),
+  status         TEXT NOT NULL DEFAULT 'LIVE' CHECK(status IN ('LIVE','TORN_DOWN','ORPHANED')),
+  created_ms     INTEGER NOT NULL,
+  torn_down_ms   INTEGER
+) STRICT;
+CREATE INDEX fixtures_live ON fixtures_ledger(run_id, fixture_id DESC) WHERE status = 'LIVE';
+
+-- ---------------------------------------------------------------- outside systems
+CREATE TABLE jira_drafts(
+  draft_id       TEXT PRIMARY KEY,
+  action         TEXT NOT NULL CHECK(action IN ('create_bug','comment')),
+  target_key     TEXT NOT NULL,             -- project key for create_bug, ticket key for comment
+  run_id         TEXT,
+  bug_id         TEXT,
+  payload        TEXT NOT NULL CHECK(json_valid(payload)),
+  payload_sha256 TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'STAGED' CHECK(status IN ('STAGED','PUBLISHED','DISCARDED','FAILED')),
+  result_key     TEXT,
+  created_ms     INTEGER NOT NULL,
+  published_ms   INTEGER
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE grafana_sources(
+  kind           TEXT PRIMARY KEY CHECK(kind IN ('loki','tempo')),
+  datasource_uid TEXT NOT NULL,
+  label_keys     TEXT NOT NULL CHECK(json_valid(label_keys)),
+  service_label  TEXT NOT NULL,             -- the label that carries the service name
+  cached_ms      INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+PRAGMA user_version = 1;
+```
+
+Notes on the DDL:
+
+- **No blob table.** Evidence lives at `.argus/cas/<hash[:2]>/<hash>.zst`. The garbage collector walks that directory and keeps every blob referenced from a `*_cas` column or a `run_events.payload.cas[]` array of: any bug's sighting, any Run not yet `REPORTED`, or any Run closed inside the retention window. Everything else is removed.
+- **Dark features** are `code_nodes` of kind `flag`, `query_param`, `guard`, `storage_key` and `overlay`. The App dossier is rendered from them.
+- **Trace ids** live in `run_events.trace_id`. The pre-close sweep reads the distinct ids of the Run from there.
+- **Decisions** have no FTS table: there are tens of rows, and the hydrator matches them by page and by word overlap in Python.
+
+### 5.3 Search and de-duplication
+
+| Tier | Mechanism | Budget (in-process) |
+|---|---|---|
+| 1 | Exact `fingerprint`: `blake3(route_pattern | http_status | normalized top stack frame | error class)`. | 0.5 ms |
+| 2 | `bugs_fts_stem` and `bugs_fts_tri`, each ranked by BM25, merged by reciprocal rank fusion (k = 60). | 1 ms |
+| 3 | MinHash rerank of the top 50 from tier 2 (64 signatures of 16 bits). First on the cut list (decision 11). | 0.5 ms |
+
+### 5.4 `admin migrate-v1` field mapping
+
+The importer opens the v1 database read-only, is idempotent, and prints row counts only. It is tested against a database built in the test from the four table shapes below.
+
+| v1 | Argus | Rule |
+|---|---|---|
+| `bugs.hash` | `bugs.fingerprint` | Stored as `v1:<hash>`. The two algorithms differ, so tier 1 cannot match an imported bug; tier 2 does, and the first accepted re-sighting replaces the fingerprint. |
+| `bugs.page` | `bugs.page_id` | Looked up in `pages.route_pattern`; the page row is created if missing. |
+| `bugs.title`, `symptom`, `severity`, `endpoint`, `jira_key` | same names | Copied. |
+| `bugs.status` | `bugs.status`, `strikes` | `FILED`, `FIXED`, `INVALID`, `REGRESSED` copy. `OPEN` becomes `CONFIRMED` (2 strikes) or `SUSPECTED` (1 strike) according to `bugs.classification`, which v1 writes as `CONFIRMED` or `SUSPECTED` (inspected). |
+| `bugs.first_seen`, `last_seen` | `first_seen_ms`, `last_seen_ms` | ISO text to milliseconds. |
+| `bugs.first_build`, `last_build`, `fixed_build`, `regressed_count` | same names | Copied. |
+| `sightings(run_id, hash, build)` | `bug_sightings` | One row per sighting, `strike = 1`, `own_change = 0`, time from the bug's `first_seen`. |
+| `locators` where `stale = 0` | `locator_cache` | `page` to `page_id`, `name` to `intent`, `build` to `confirmed_build`. The locator expression is parsed into anchors: a test-id call fills `test_id`, a role call fills `aria_role` and `aria_name`, a CSS call fills `stable_selector`, a frame prefix fills `frame_chain`. An expression that does not parse is skipped and counted. |
+| `questions` where `status = 'resolved'` | `decisions` | `text` to `question`, `answer` to `answer`, `scope` to `tenant`, `first_seen` and `last_seen` to the two times. |
+| Every other table and column | Not imported | The code map is rebuilt by `map sync`. Facts, coverage, page states, transitions, signals, blind spots, observed endpoints and trace knowledge have no home in argus. |
+
+## 6. Run FSM
+
+One FSM serves both Run modes. A VERIFY Run has a ticket; an EXPLORE Run has target pages and no ticket. v1's five stage names (Analyze, Plan and cases, Execute, Discovery review, Report and handoff) map onto these states in order; v1 has no term "amber gate", so the Gates below are argus's own.
+
+### 6.1 States and transitions
+
+Every transition appends a `run.transition` event in the same transaction that changes `runs.status`.
+
+| # | From | To | Trigger | Guard |
+|---|---|---|---|---|
+| T1 | (none) | `CREATED` | `run start` | A persona is configured and signed in. |
+| T2 | `CREATED` | `HYDRATED` | `plan hydrate` | VERIFY: the ticket was read through `acli`, or its text was pasted. EXPLORE: every target resolves to a page. The Ticket dossier is stored. |
+| T3 | `HYDRATED` | `PLANNED` | `run plan` | At least one row in `run_pages`; every acceptance criterion has a coverage obligation. |
+| T4 | `PLANNED` | `AWAITING_PLAN_APPROVAL` | automatic | None. |
+| T5 | `AWAITING_PLAN_APPROVAL` | `PREPASS_RUNNING` | automatic, or `run plan --approve` | Automatic when the plan Gate has nothing to decide (6.4). Otherwise a human approves. |
+| T6 | `PREPASS_RUNNING` | `DISPATCHED` | `run prepass` completes | Every run page holds a pre-pass result for the Run's Build. |
+| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails | Records a blocking ambiguity naming the failure. |
+| T8 | `DISPATCHED` | `EXPLORING` | first `run claim-page` that returns a lease | A page is `QUEUED`. |
+| T9 | `DISPATCHED` | `AWAITING_CLOSE_DECISION` | automatic | The dispatch policy left no page `QUEUED`. |
+| T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved. |
+| T11 | `AWAITING_CLOSE_DECISION` | `CLOSED` | automatic, or `run close` | Automatic when the close Gate has nothing to decide (6.4). Otherwise a human waives or re-queues. No obligation may be `OPEN`. |
+| T12 | `AWAITING_CLOSE_DECISION` | `EXPLORING` | `run close --requeue` | The pages of the `OPEN` obligations return to `QUEUED`. |
+| T13 | `CLOSED` | `REPORTED` | `run report` | Views rendered. QA Status was fixed at T11. |
+| T14 | any state before `CLOSED` | `ABORTED` | `run close --abort` | A human gives a reason. Live fixtures are torn down first. |
+
+`REPORTED` and `ABORTED` are terminal. A Run is never deleted.
+
+### 6.2 The pre-pass
+
+Zero LLM tokens. It runs in every budget.
+
+1. `env check`: the deployed Build identifier and service health. Sets `runs.build`.
+2. For each run page, in priority order, on the browser pool:
+   1. Reach the page: replay its macro, or go to its route.
+   2. Resolve its cached locators and check each one is present; heal once on a miss.
+   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion.
+   4. Run the built-in accessibility checks: controls without an accessible name, `aria-labelledby` pointing nowhere, dialogs without a role, duplicate ids, inputs without a label.
+   5. Compare each JSON response with the schema constraints of its operation.
+   6. Run the probes the page is eligible for (8.6).
+   7. Monitors watch throughout; any error records its trace id.
+3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached or the sign-in had expired).
+4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer.
+
+`plan hydrate` and `map impact`, which the roadmap lists as pre-pass steps, run earlier, at T2 and T3. They are also zero-token.
+
+### 6.3 What each budget dispatches
+
+The budget decides which pages get an explorer. It does not stop an explorer that is running, and it limits nothing else (decision 21).
+
+| | `lean` | `standard` (default) | `deep` |
+|---|---|---|---|
+| Pre-pass and probes | Full | Full | Full |
+| Pages that get an explorer | None, except as in the next row | A page with an `OPEN` acceptance-criterion obligation, a pre-pass `anomaly`, or no cached locators and macros at all | Every run page, and every dark feature reachable from one |
+| Open acceptance criteria after the pre-pass | One explorer, one page at a time, with a brief of at most 600 tokens naming only the open criteria | Covered by the row above | Covered by the row above |
+| Pages cleared without an explorer | All the rest | Pre-pass `clean` and none of the conditions above | None |
+| Brief size cap | 600 tokens | 1,200 tokens | 1,200 tokens |
+| Mapper | Never | Only when unresolved edges exist and are under 5% of all edges | Same as `standard` |
+| Backend logs | Queries are synthesized for each error and printed; the coordinator runs the pre-close sweep | The explorer pulls logs for an anomaly in one MCP call; the coordinator runs the sweep | Same as `standard` |
+
+A page the policy clears has status `CLEARED`. Each cleared page adds a `prepass_saved` row to `token_ledger`, valued at the median estimated cost of the explorer pages in the last 20 Runs.
+
+### 6.4 Gates
+
+A Gate waits for a human only when one of its conditions holds. Otherwise it passes on its own and records `gate.auto_pass`.
+
+| Gate | Waits when |
+|---|---|
+| Plan approval | A blocking ambiguity is open. Drift is detected. `env check` failed. The Build changed since the Run was planned. The Run was started with `--review`. |
+| Close decision | An obligation is `OPEN`. Drift is detected. A bug's cause cannot be placed (6.5). The Run was started with `--review`. |
+
+At the plan Gate the human answers ambiguities (`run plan --answer`, which stores a Decision) and approves. At the close Gate the human waives an obligation with a reason, re-queues its page, or aborts.
+
+### 6.5 QA Status
+
+Decided once, at T11, for a VERIFY Run. An EXPLORE Run has none; its report lists bugs and signals.
+
+1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` bug whose sighting in this Run has `own_change = 1`.
+2. Otherwise `BLOCKED` when any obligation is not `VERIFIED`: it was waived, or it failed for a bug that is only `SUSPECTED` or is not the ticket's own.
+3. Otherwise `PASSED`.
+
+A bug is the ticket's own when the code map connects it (its page, endpoint or top stack frame) to a file the ticket's change touched. When the code map cannot place it, the close Gate waits and the human decides. A bug that is not the ticket's own is listed in the report and never makes the Run `FAILED`. A Signal never changes QA Status.
+
+### 6.6 Leases, strikes and recovery
+
+- **Claim.** `run claim-page` takes the highest-priority `QUEUED` page inside one `BEGIN IMMEDIATE`, sets it `CLAIMED` with a new lease id and an expiry 180 seconds ahead, and returns the brief.
+- **Heartbeat.** Every `browser` command carries the lease id and pushes the expiry out again. There is no separate heartbeat command.
+- **Expiry.** A claim finds an expired lease and re-queues its page first. A page that has been claimed twice without a result becomes `BLOCKED`; its obligations stay `OPEN` and surface at the close Gate.
+- **Stop.** The `SubagentStop` hook releases the stopped explorer's lease at once.
+- **Circuit breaker.** After 5 consecutive failed tool calls under one lease the guard denies further calls under it; the explorer's only remaining move is `run record-page --blocked`.
+- **Two strikes.** A bug is `SUSPECTED` at first sight. `bug reverify` replays the browser commands that led to it, taken from the ledger, in a fresh context. If it fails the same way the bug is `CONFIRMED`. A bug whose steps cannot be replayed stays `SUSPECTED` and is reported as "to check".
+- **Concurrency.** At most `max_explorers` leases at once (default 3).
+
+### 6.7 Resuming in another session
+
+- `run status` prints the Run's state and the one command that moves it forward. All state is in `runs` and the ledger; nothing depends on a session.
+- An interrupted pre-pass is run again; pages that already hold a result for the Run's Build are skipped.
+- **Drift** is checked at `run prepass`, at the first `run claim-page` after the daemon starts, and at `run close`: a fresh ticket read is hashed and compared with `ticket_hash`. On a mismatch the Run waits at its next Gate. The human either re-plans (`run plan --replan`: back to `PLANNED`, keeping verified obligations whose text is unchanged) or proceeds, which records a waived `drift` obligation and so caps QA Status at `BLOCKED`.
+- **Build change.** A Run belongs to one Build. If `env check` finds another, the Run waits at the plan Gate; continuing resets every `VERIFIED` obligation to `OPEN` and discards the pre-pass results.
+
+## 7. The Jira boundary
+
+Reads are automatic and go through `acli` (`workitem view`, `workitem search`). Argus tolerates `acli` returning an error body with exit code 0. Argus stores no Jira credential.
+
+Writes follow one path. There are two kinds: `create_bug` and `comment`.
+
+| Step | Who | What happens |
+|---|---|---|
+| 1. Stage | coordinator | `bug update --stage` (a bug ticket) or `run report` (the verification comment) writes a Draft to `jira_drafts` with its `payload_sha256`. |
+| 2. Preview | coordinator | `bug publish --preview <draft-id>` prints the exact payload and its hash. The coordinator stops and shows it. |
+| 3. Mint | human, through the coordinator | `bug publish --mint <draft-id>`. The guard answers this command with a permission prompt every time (D9), so the approval is a recorded click. The daemon then writes `.argus/approvals/<token_id>.json`, mode `0600`, valid 300 seconds: `{token_id, draft_id, action, target_key, payload_sha256, expires_ms}`. |
+| 4. Pre-check | `PreToolUse` | For `bug publish --approve-token <token_id>` the guard checks that the token file exists, is `0600`, is unexpired, and names this action and target. It does not remove it. |
+| 5. Publish | `integrations/jira.py` | Recomputes the Draft's hash and compares it with the token. Unlinks the token file; if the unlink fails, another caller consumed it and the publish stops. Only then runs `acli`. Records the resulting key and marks the Draft `PUBLISHED`, or `FAILED`. |
+| 6. Backstop | `PostToolUse` | Unlinks the token if it still exists and removes every expired token. |
+
+Rules:
+
+- A token is used at most once and for exactly the payload the human saw. A failed publish consumes it; publishing again needs a new approval.
+- **D15 (default).** A raw `acli` write verb and any write tool of a Jira MCP server are denied outright, for every agent, with or without a token. `bug publish` is the only write path. The roadmap allows a token to cover a direct MCP write; argus does not, because the guard cannot hash a payload it did not build.
+- Explorers and mappers are denied the mint and publish commands.
+- Attachments and status transitions are not automated; `run report` prints what to do by hand.
+
+## 8. Browser
+
+### 8.1 `system_channel` (default backend)
+
+- One browser per daemon: `chromium.launch(channel="chrome" | "msedge", headless=True)`. The channel values are documented by Playwright (inspected). Gap Card 4 says which one the laptop has.
+- One isolated `BrowserContext` per lease and per pre-pass worker: `browser.new_context(storage_state=<the persona's state>)`. `launch_persistent_context` is not used, because it returns the only context of its browser (inspected) and argus needs several.
+- **Sign-in.** `auth login --persona <name>` launches the same channel headed. The human signs in. Argus then visits every origin listed in `auth.origins`, so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault. `anon` is a built-in persona with empty state.
+- **Vault.** `.argus/vault/`, encrypted with ChaCha20-Poly1305; the key is derived with Scrypt and kept in a `0600` keyfile under the user's data directory. The OS keyring is not used when the session bus is absent or WSL2 is detected, and is otherwise probed with a 100 ms timeout.
+- **Expiry.** `auth status` makes one cheap authenticated request per origin. A sign-in that expires mid-Run ends the page as `error` and the Run waits at a Gate until the human signs in again.
+- **Tenant.** Switching tenant is a macro, recorded once on the laptop.
+
+### 8.2 `cdp_attach` (specified, not built unless Gap Cards 2 and 8 pass)
+
+- Launch the Windows browser from WSL2 with a debugging port and a dedicated profile folder under the Windows temp directory, its path converted with `wslpath -w`. A debugging port is refused on the default profile from Chrome and Edge 136 (roadmap-stated, assumed).
+- Endpoint: `http://127.0.0.1:<port>` under mirrored networking. NAT networking is not supported: a Windows listener bound to loopback is not reachable from WSL2 without a port proxy that needs administrator rights (assumed).
+- `connect_over_cdp` exposes the existing default context as `browser.contexts[0]` (inspected). Contexts are documented as isolated from one another; whether one created over CDP shares anything with the default context is not stated (inspected). Argus therefore loads sign-in state into each context exactly as in 8.1.
+- What it would add over 8.1: the Windows trust store and device certificates. What it would not add: the human's existing sign-in, because the dedicated profile starts signed out (assumed).
+- Build rule: only if the two cards pass **and** `system_channel` shows a certificate or sign-in failure at work that this would fix.
+
+### 8.3 The `browser` command family
+
+New in argus (decision 12). Every command takes `--lease <id>`, which selects the context and renews the lease.
+
+| Command | Does | Returns |
+|---|---|---|
+| `browser goto <route or url>` | Navigates; replays the page's macro when a route is given and one exists. | Scoped snapshot. |
+| `browser snapshot [--scope <ref or intent>] [--depth N]` | `aria_snapshot(mode="ai")`. | The snapshot with element references. |
+| `browser click <ref or intent>` | Clicks. | What changed in the page structure. |
+| `browser fill <ref or intent> <text>` | Types into a field. | What changed. |
+| `browser select <ref or intent> <option>` | Chooses an option. | What changed. |
+| `browser press <key>` | Presses a key. | What changed. |
+| `browser wait <text or 'idle'>` | Waits for text or for the network to settle. | Scoped snapshot. |
+| `browser eval <expression>` | Evaluates a JavaScript expression in the page. | Its JSON value, capped. |
+| `browser screenshot [--scope <ref or intent>]` | Stores a screenshot as evidence. | The evidence hash. |
+| `probe <name> [--form <intent>]` | Runs one probe (8.6). | The probe's findings. |
+
+- An element is named by a reference from the latest snapshot (resolved with `page.get_by_ref`, Playwright 1.64) or by an intent from `locator_cache`. A successful command on an intent confirms its locator; a reference that worked is offered back as a new intent.
+- **Output caps.** A snapshot or change report is 250–600 tokens: scoped to the acted-on region, and truncated with a count of what was left out. Each output also lists the monitor hits since the previous command, one line each. Every output adds a `browser_output` row to `token_ledger`.
+- All page text reaching the model is wrapped in `<untrusted_evidence nonce="...">` after control characters are stripped.
+
+### 8.4 The network layer
+
+Applied to every context by route interception, for the pre-pass and for explorers alike.
+
+| Rule | Behaviour |
+|---|---|
+| Deny list | A request matching the deny list is aborted. The caller is told which rule matched. An event is recorded. |
+| Staging only | A request that is not `GET`, `HEAD` or `OPTIONS` to a host outside `staging_hosts` is aborted. The sign-in hosts are allowed during `auth login` only. |
+| Trace capture | On allowlisted first-party API origins: read the request's `traceparent`; if there is none, add one. Never replace one. Record the trace id with the response's correlation headers. |
+| Flight recorder | A 15-second ring buffer of requests, responses and console lines per context, flushed with a screenshot when a monitor fires. Credentials are scrubbed. The body of a sign-in, session or token call is never kept (D2). |
+| Fault injection | `probe_network_fault` may replace a response on an allowlisted first-party API origin with a 500, a 429 or a timeout. Nothing else rewrites responses. |
+
+### 8.5 Locators and macros
+
+- **Resolution order:** `test_id`, then role and accessible name, then `stable_selector`, then the source component's reference. Budget: 5 ms in-process for a cache hit.
+- **Heal:** on a miss, search the page's scoped structure once for the next anchor that matches, store it, and add one to `heal_count`. If the role and name anchor was the one that stopped matching, set `a11y_regressed` and raise a `wcag` signal.
+- **Macro steps:** a JSON list of `{op, intent or route, value}` with `op` in `goto`, `click`, `fill`, `select`, `press`, `wait`. Values never hold secrets. `writes` is 1 when any step submits data.
+- **Harvest:** when an explorer verifies an obligation, the browser commands from the page start to that point are stored as an unverified macro. A macro is trusted after one clean replay by a pre-pass.
+
+### 8.6 Monitors and probes
+
+Monitors (passive, always on): uncaught script and promise errors; hydration mismatches; console errors; visible `NaN`, `undefined`, `[object Object]` or raw translation keys; broken images; HTTP status 400 or above; GraphQL `errors[]`; calls slower than 3,000 ms. A hit becomes a Signal, or evidence for a Bug when an obligation fails with it.
+
+| Probe | Can write | What it does |
+|---|---|---|
+| `probe_nav_resilience` | No | Back, forward and reload in the middle of a flow. |
+| `probe_network_fault` | No | Fails a first-party API call and checks the page handles it. |
+| `probe_auth_matrix` | Only when replaying a write | Replays each `sensitive` request as every other persona and as `anon`; a success where a 401 or 403 was due is a bug. |
+| `probe_boundary_inputs` | Yes | Submits a cached form with values just outside each schema constraint. |
+| `probe_double_submit` | Yes | Submits a cached form twice in quick succession. |
+
+Rules for a probe that can write:
+
+1. It does not run until the deny list has been marked reviewed (D10).
+2. It runs only where argus can undo it: the form must belong to a seed recipe with a teardown. Elsewhere it is skipped and reported as not run.
+3. Every record it creates is entered in `fixtures_ledger` and removed in last-in-first-out order at the end of the Run. Teardown touches ledger rows only.
+
+Seed recipes (the operation that creates a record, where its id is in the response, the operation that removes it) are app-specific and live in untracked configuration.
+
+## 9. Code map
+
+### 9.1 Sync (`map sync`)
+
+- Per repo in `source_repos`: list the files changed since the stored `head_sha` (`git diff --name-only`) plus uncommitted ones (`git status --porcelain`), hash each with BLAKE3, and re-parse only those whose hash differs from `indexed_files`. A deleted file's nodes and edges go by cascade.
+- Parsing runs in a process pool. Edges that cross files are resolved after all changed files are parsed, in one transaction.
+- Zero LLM tokens. Budget: 50 ms in-process when nothing changed.
+- 30-day churn per page comes from `git log --since` in the same pass.
+
+### 9.2 Rule catalog
+
+Rules in git match public framework shapes only. Where a rule needs an identifier that is specific to the app (the accessor a capability flag is read through, the name of a permission wrapper), the rule takes it as a parameter from `[codemap.names]` in untracked configuration (ADR 0004).
+
+Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, inspected). GraphQL has no ast-grep grammar (inspected), so `.graphql` documents and SDL are read by a standard-library tokenizer (D11).
+
+| Rule | Language | Matches | Produces |
+|---|---|---|---|
+| **Dimension 1: routes, components, prop variants** | | | |
+| `route-jsx` | TSX | `<Route path=… element={<C …/>}>`, nested | `route` node; `renders` edge to the component |
+| `route-object` | TS, TSX | Objects with `path` and `element` inside the array given to `useRoutes` or a router factory | Same |
+| `route-lazy` | TS, TSX | `lazy(() => import('…'))` bound to a name used as a route element | `imports` edge through the lazy boundary |
+| `component-def` | TSX | An exported function or constant that returns JSX, including one wrapped by `observer(…)`, `memo(…)` or `forwardRef(…)` | `component` node |
+| `component-use` | TSX | A JSX element whose tag resolves to a component | `renders` edge; `variant` is the sorted prop names plus any literal values |
+| `import` | TS, TSX | Static imports, re-exports and literal dynamic imports, resolved through `tsconfig` `paths` and `baseUrl` | `imports` edge; an unresolvable target becomes an `unresolved_edges` row |
+| **Dimension 2: state, API and backend coupling** | | | |
+| `store-mobx` | TS | A class whose constructor calls `makeAutoObservable` or `makeObservable` | `store` node |
+| `store-read` | TSX | A member read on a store instance obtained from a hook or context | `reads_store` edge |
+| `gql-document` | GraphQL | `query`, `mutation` and `subscription` definitions in `.graphql` files and in `gql` template literals | `operation` node |
+| `gql-hook` | TS, TSX | `useQuery`, `useMutation`, `useLazyQuery`, `useSubscription` with a document argument; generated hooks named `use<Operation>Query`, `…Mutation`, `…Subscription` | `calls_operation` edge. The generated client itself is not read, because it is not checked in. |
+| `rest-call` | TS, TSX | `fetch(…)` and HTTP-client method calls with a literal or template path | `api_client` node; `calls_operation` edge |
+| `cs-resolver` | C# | Public methods of GraphQL resolver classes, both attribute-marked and code-first | `handler` node; `served_by` edge from the operation of the same name |
+| `cs-controller` | C# | Methods carrying `[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpDelete]`, `[HttpPatch]`, with the class `[Route]` prefix applied | `handler` node; `served_by` edge from a matching REST path |
+| `cs-rest-client` | C# | Typed client methods that send an HTTP request with a literal or interpolated path | `invokes` edge from the caller to the matching controller handler, across repos |
+| `cs-mediator` | C# | `Send(new XCommand(…))` and `Send(new XQuery(…))` | `invokes` edge to the handler class for `X` |
+| **Dimension 3: dark features** | | | |
+| `query-param` | TS, TSX | `useSearchParams` reads, `URLSearchParams.get('…')` | `query_param` node |
+| `flag-read` | TS, TSX | A boolean member read through a configured accessor | `flag` node; `guards` edge to the enclosing component |
+| `guard` | TS, TSX, C# | A configured permission wrapper component or hook; C# `[Authorize]` attributes | `guard` node; `guards` edge |
+| `storage-key` | TS, TSX | `localStorage` and `sessionStorage` `getItem` and `setItem` with a literal key | `storage_key` node |
+| `overlay` | TSX | Dialog, drawer, menu, popover and window components of Material UI and KendoReact whose `open` prop is an expression | `overlay` node on the enclosing component |
+| **Dimension 4: validation and guard branches** | | | |
+| `cs-fluent` | C# | `RuleFor(x => x.Field)` chains: `NotEmpty`, `NotNull`, `Length`, `MinimumLength`, `MaximumLength`, `InclusiveBetween`, `GreaterThan`, `LessThan`, `Matches`, `IsInEnum` | `validator` node; `schema_constraints` rows; `validates` edge to the command it is generic over |
+| `gql-input` | GraphQL | Input types in SDL: non-null fields and enum values | `schema_constraints` rows on the operation |
+| `ts-type` | TS | Literal-union and enum types of operation variables; optional members | `schema_constraints` rows |
+| `guard-branch` | TS, C# | `if (…) throw …` inside a handler, validator or submit function | `schema_constraints` row of rule `guard_branch` with the condition text |
+| **Inactive unless detected** | | | |
+| `store-zustand`, `store-redux`, `schema-zod`, `schema-openapi` | TS, JSON | Specified in the roadmap; not in the target stack | Built only if `admin clean-diag` reports the package |
+
+`admin clean-diag` reports, per rule, the integer number of matches and of files where a rule was expected and did not match. Those counts are how rules are tuned from the build PC without reading work source.
+
+### 9.3 Impact (`map impact`)
+
+1. **Seeds.** The files changed by the commits whose message names the ticket key as a whole word, across all repos; with `--dirty`, uncommitted files too. For EXPLORE, the target page's own nodes.
+2. **Reach.** One `WITH RECURSIVE` query walks edges backwards from the seed nodes to `route` nodes, recording depth. Budget: 5 ms in-process.
+3. **Inverse route frequency.** `irf(n) = ln(1 + R / r(n))`, with `R` the number of routes and `r(n)` the number that reach node `n`. A primitive used everywhere scores near zero.
+4. **Score.** For each reached route: the maximum over seeds of `irf(seed) × 0.7^depth`, multiplied by `1 + risk` of its page.
+5. **Covering set.** When a seed reaches more than 8 routes, its routes are grouped by the prop-variant signature of the last `renders` edge on the path, and the highest-risk route of each group is kept, at most 3. A change to a shared button yields 2 or 3 pages, not all of them.
+6. **Backend.** A seed in a backend repo walks `validates`, `invokes` and `served_by` backwards to operations, then to the frontend. The handler's repo gives the service name used for log queries.
+
+`risk = 0.5 × bug_ewma + 0.3 × churn + 0.2 × heal_ewma`, each term scaled to 0–1 across pages. The two moving averages use a weight of 0.3 for the newest Run.
+
+### 9.4 The mapper
+
+`argus-mapper` is called only when `unresolved_edges` is not empty and holds fewer than 5% of all edges. Above 5% the rule catalog is wrong for this codebase, and the fix is a rule, found through `clean-diag`, not an LLM. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Never in `lean`.
+
+## 10. Backend observability
+
+Argus never speaks MCP. It synthesizes the exact arguments of each Grafana MCP call; the coordinator or the explorer makes the call; argus stores the result.
+
+### 10.1 Setup
+
+`admin setup` prints the one call that lists datasources. The coordinator runs it and passes the reply to `admin setup --grafana`, which stores the Loki and Tempo datasource ids, their label keys and the label that carries the service name in `grafana_sources`.
+
+### 10.2 Query plans (`core/observability.py`, pure functions)
+
+| Plan | When | Query | Bounds |
+|---|---|---|---|
+| Logs for one error | A monitor recorded an error with a trace id | LogQL: the service's stream selector, filtered by the trace id | Error time ± 15 s; limit 40 |
+| Logs without a trace id | The response carried no trace id | LogQL: the service's stream selector (service from the code map), filtered by an error pattern | Error time ± 15 s; limit 40 |
+| One trace | The explorer needs the span tree | Fetch the trace by id from Tempo | One trace |
+| Pre-close sweep | Before the close Gate, every budget | LogQL: the stream selector of every service the Run touched, filtered by an error pattern and by the Run's trace ids and fixture ids | From `prepass_started_ms` to now, split into calls of at most 1 hour; at most 50 ids per call; limit 40 |
+
+The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
+
+### 10.3 Tool binding
+
+The tool names and argument keys come from `[grafana.tools]` in configuration. The defaults are those of the official Grafana MCP server as I recall them (assumed; Gap Card 5 settles which server is installed, and its tool list is then read from the host's own MCP listing):
+
+| Use | Tool | Arguments argus fills |
+|---|---|---|
+| List datasources | `list_datasources` | (none) |
+| Loki query | `query_loki_logs` | `datasourceUid`, `logql`, `startRfc3339`, `endRfc3339`, `limit`, `direction` |
+| Tempo trace | (taken from the installed server) | trace id, datasource id |
+
+## 11. The guard
+
+### 11.1 Wiring
+
+| Event | Handler | Purpose |
+|---|---|---|
+| (all) | `hooks/gate.sh` | Exits at once, without starting Python, when no `.argus/` directory exists at or above the working directory. Measured: 0.9 ms. |
+| `PreToolUse` | `hooks/guard.py` | The five fences. |
+| `PostToolUse` | `hooks/guard.py` | Token unlink and sweep (fence 1); resets the lease's failure count (fence 5). |
+| `PostToolUseFailure` | `hooks/guard.py` | Adds one to the lease's failure count. |
+| `PermissionDenied` | `hooks/guard.py` | Appends one line to a local denial log that `clean-diag` counts. |
+| `SubagentStop` | `hooks/guard.py` | Runs `argus run record-page --release` for the stopped explorer's lease. |
+
+`hooks/` uses the Python standard library only and imports nothing from `lib/argus/`. It reads one file, `.argus/guard_policy.json`, which `admin setup` generates from configuration. The network layer of the browser (8.4) reads the same file for the deny list and the host lists.
+
+### 11.2 Fences
+
+| # | Fence | `PreToolUse` behaviour |
+|---|---|---|
+| 1 | Jira writes | `bug publish --approve-token`: allow only with a valid token (section 7). `bug publish --mint`: always ask the human. Raw `acli` write verbs and Jira MCP write tools: deny. Explorers and mappers: deny all three. |
+| 2 | Staging only | A shell command that sends a mutating HTTP request to a host outside `staging_hosts`: deny. |
+| 3 | Grafana | A Grafana MCP tool outside `read_tools`: deny. A query with no limit, a limit above 50, or a range above 1 hour: deny, and say which bound was broken. |
+| 4 | Secrets | Any tool call that reads the vault, the approvals directory or the keyfile: deny. Everything the guard itself logs is masked with `mask_patterns`. |
+| 5 | Circuit breaker | A call under a lease whose failure count has reached the limit: deny, and tell the explorer to record the page as blocked. Counters are files on tmpfs, created with exclusive open and replaced by rename. |
+
+A guard error on a fenced call denies it. A guard error on any other call steps aside.
+
+The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts.
+
+Output scrubbing happens where output is produced, in `core/sanitize.py`, because a hook cannot rewrite the result of a tool call (assumed; section 16).
+
+### 11.3 `guard_policy.json`
+
+All values below are fictional.
+
+```json
+{
+  "version": 1,
+  "staging_hosts": ["app.staging.example.com", "api.staging.example.com"],
+  "auth_hosts": ["login.example.com"],
+  "deny": {
+    "reviewed_ms": 0,
+    "routes": ["/settings/danger/*"],
+    "graphql_operations": ["PurgeAllRecords"],
+    "http": [{"method": "POST", "path": "/api/commands/*"}]
+  },
+  "jira": {
+    "acli_write_verbs": ["create", "edit", "delete", "transition", "assign", "comment", "link", "attachment", "clone"],
+    "mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
+    "mcp_read_tools": []
+  },
+  "grafana": {
+    "mcp_tool_patterns": ["mcp__*grafana*"],
+    "read_tools": ["list_datasources", "query_loki_logs"],
+    "limit_key": "limit",
+    "max_limit": 50,
+    "range_keys": ["startRfc3339", "endRfc3339"],
+    "max_range_s": 3600
+  },
+  "secrets": {
+    "deny_paths": [".argus/vault/", ".argus/approvals/", "~/.local/share/argus/"],
+    "mask_patterns": ["(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+"]
+  },
+  "approvals": {"dir": ".argus/approvals", "ttl_s": 300},
+  "breaker": {"max_consecutive_failures": 5}
+}
+```
+
+- `deny.reviewed_ms` is 0 until the human runs `admin setup --deny-reviewed`. While it is 0, probes that can write do not run (D10).
+- `routes` match route patterns with `*`. `graphql_operations` match operation names exactly. `http` entries match a method and a path with `*`.
+- The file is untracked. The deny entries are app-specific and never reach git.
+
+## 12. Surface
+
+### 12.1 `argusd`
+
+- An `asyncio` Unix-socket server at `$XDG_RUNTIME_DIR/argus/argusd-<workspace hash>.sock`, or `/tmp/argus-<uid>/` when that variable is unset. The directory is `0700`. Never on a Windows-mounted filesystem.
+- Each connection's peer uid is checked with `SO_PEERCRED` and must equal the daemon's.
+- Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd}`. Reply: `{ok, out, err, exit}`.
+- `v` is the code version: a hash of the argus checkout's current commit id and of `schema.sql`. The client computes it by reading two files under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
+- The daemon holds the browser. It exits after 15 minutes idle.
+
+### 12.2 `argus`
+
+- `surface/cli.py` is the thin client: it imports `socket`, `struct`, `json`, `os` and `sys` and nothing from the rest of argus.
+- `--no-daemon`, or a daemon that cannot start: the client looks the operation up in a table of `"module:function"` strings and loads the handler with `importlib.import_module`. This is the only place that call is allowed; `tests/test_architecture_dag.py` treats it as an import everywhere else. Browser commands are refused on this path.
+- All output is plain text sized for a model to read, scrubbed and wrapped as in 8.3.
+
+### 12.3 Operations
+
+| Family | Commands |
+|---|---|
+| Environment | `env check`, `seed setup`, `seed teardown` |
+| Runs | `plan hydrate`, `run start`, `run plan`, `run prepass`, `run claim-page`, `run record-page`, `run close`, `run status`, `run report`, `run compile-spec`, `inbox` |
+| Browser (new) | `browser goto`, `browser snapshot`, `browser click`, `browser fill`, `browser select`, `browser press`, `browser wait`, `browser eval`, `browser screenshot`, `probe` |
+| Code map | `map sync`, `map impact`, `map dossier` |
+| Bugs and Jira | `bug search`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
+| CI and navigation | `ci triage`, `nav stats`, `nav heal` |
+| Sign-in | `auth login`, `auth status` |
+| Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
+
+### 12.4 Latency budgets
+
+Measured on the build PC on 2026-12-09, mean of 40 runs (Python 3.14 system interpreter; the msgspec row used a 3.15 virtual environment).
+
+| Path | Roadmap budget, measured in-process | Measured wall-clock here | Wall-clock ceiling the test asserts |
+|---|---|---|---|
+| Hook, project without argus (shell pre-gate) | n/a | 0.9 ms | 5 ms |
+| Hook, argus project | 10 ms | 13.1 ms for a stub that reads its JSON input; 7.7 ms of that is the interpreter starting | 30 ms |
+| Thin CLI round trip | 15 ms | 15.7 ms with standard-library JSON; 21.7 ms with msgspec | 40 ms |
+| `--no-daemon` store command | 40 ms | Not measurable before Phase 5 | 120 ms |
+| Daemon: decode and dispatch one request | 2 ms | In-process only | n/a |
+| Impact query | 5 ms | In-process only | n/a |
+| Locator cache hit | 5 ms | In-process only | n/a |
+| Bug search, three tiers | 1.5 ms | In-process only | n/a |
+
+Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `json` 5.2 ms, `sqlite3` 2.9 ms, `socket` 2.4 ms, `asyncio` 31 ms.
+
+1. The thin client does not import `msgspec` (D6).
+2. The `--no-daemon` path never imports `asyncio` or `playwright`.
+3. `hooks/guard.py` imports `json`, `os`, `sys` and `time` only.
+
+`tests/test_latency_budgets.py` asserts both columns on the build PC. On the laptop, `admin doctor --bench` prints the same table and asserts nothing: WSL2 timings are unknown until then.
+
+## 13. Line budgets and phases
+
+Counted as physical lines of every `.py` file under the directory, by a test that fails when a layer exceeds its budget. Tests and the synthetic twin are not counted.
+
+| Layer | Budget |
+|---|---|
+| `lib/argus/core/` | 1,300 |
+| `lib/argus/store/` | 2,400 |
+| `lib/argus/codemap/` | 1,800 |
+| `lib/argus/integrations/` | 3,300 |
+| `lib/argus/engine/` | 2,700 |
+| `lib/argus/views/` | 800 |
+| `lib/argus/surface/` | 1,200 |
+| **Total** | **13,500** |
+| `hooks/` (separate) | 500 |
+
+A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
+
+Changes to the roadmap's module blueprint: `surface/mcp_server.py` and `pi/` are removed; `integrations/jira.py` wraps `acli`; `integrations/browser_pool.py` holds `system_channel` only until the `cdp_attach` build rule is met; `hooks/gate.sh` is added.
+
+Phases after this gate, as the roadmap orders them:
+
+| Phase | Builds | Changed from the roadmap |
+|---|---|---|
+| 1 | Scaffold, DAG and hygiene tests, `core`, `store` | Line-budget test added. Importer reduced to section 5.4. Gap Card 1 must be answered first. |
+| 2 | Synthetic twin, `codemap` | Twin as in section 14. |
+| 3 | `integrations` | `system_channel` only. `jira.py` over `acli`. No legacy adapter. |
+| 4 | `engine` | Section 6 as amended: Gates, QA Status, Drift, budget as dispatch policy. |
+| 5 | `views`, `surface`, `hooks`, skills, agents, setup script | No MCP server, no `pi/`. Browser command family added. |
+| 6 | Pi extension | New phase, after v2.0 has run on the laptop. |
+
+## 14. Synthetic twin
+
+A fictional tool-lending library, "Toolshed". The domain is unrelated to the work app on purpose (ADR 0004); only the generic patterns of section 3 are reproduced.
+
+**Served app** (`tests/synthetic_twin/app/`): hand-written HTML and JavaScript, served by a standard-library `asyncio` HTTP server. No build step and no toolchain.
+
+| Pattern | In the twin |
+|---|---|
+| App shell with iframes | A shell page with a top menu and two modules in persistent iframes. The second module is served from a second port, so it is cross-origin. Context is passed with `postMessage`. |
+| Sections | An item's settings page shows several screens from a tree without changing the URL. |
+| Tenants | A branch switcher in the shell header; each branch has its own data. |
+| Sign-in | A login page on a third port that sets a session cookie per origin. Personas: `admin`, `readonly`, and `anon`. |
+| API | A GraphQL endpoint with queries and mutations for the main module; a small REST API with a bearer token for the second. |
+| Builds | The server takes `--build a` or `--build b` and reports it at a version endpoint. |
+| Telemetry | The pages send a `traceparent` on some API calls and none on others, so both capture paths are exercised. |
+
+**Planted defects** (each is found by one named capability):
+
+| Defect | Found by |
+|---|---|
+| A hydration mismatch on one page | Monitor |
+| A badge that shows `NaN` | Monitor |
+| A mutation the `readonly` persona can call successfully | `probe_auth_matrix` |
+| A form that creates two records when submitted twice quickly | `probe_double_submit` |
+| A mutation that returns 202 and fails later in a background job, leaving only a log line with the trace id | Pre-close sweep |
+| A test id renamed between build `a` and build `b` | Locator heal |
+| A field that accepts a value the validator forbids | `probe_boundary_inputs` |
+| A layout that overflows at 390 px | Pre-pass layout check |
+
+**Parse-only source** (`tests/synthetic_twin/src/`): a fictional source tree that is parsed and never built. `web/` holds TSX with both route styles, MobX stores, `.graphql` documents and their hooks, flag reads, a permission wrapper, query parameters, storage keys and overlays. `gateway/` holds C# resolver classes and typed REST clients. `services/` holds C# controllers, mediator commands and FluentValidation validators. `repos.toml` presents them as three repos, so cross-repo edges are tested.
+
+A test pins the two halves together: every route in the parsed source exists in the served app and the reverse, and every operation the pages call exists in the source.
+
+**Stand-ins for outside systems:**
+
+- **Jira:** a fake `acli` executable placed first on `PATH` in tests. It answers `workitem view`, `search`, `create` and `comment` from JSON files and records the writes it receives.
+- **Grafana:** canned Loki and Tempo results keyed by trace id, and a function that answers a synthesized query from them. No MCP server is built, because argus never speaks MCP (section 10); the guard's Grafana fence is tested with recorded hook inputs.
+
+## 15. Gap Cards
+
+Each is answered on the work laptop with no LLM. Reply with the card number and a letter. Answers are stored in the Brain through its own CLI, not in this repo. Each card was checked against the Brain's restricted topics: none asks for a name, key, host or identifier.
+
+**Card 1 — Can the laptop install the wheels?**
+Check: `uv venv /tmp/t && cd /tmp/t && uv pip install --native-tls msgspec blake3 zstandard ast-grep-py playwright pillow cryptography truststore`
+- A. All eight installed.
+- B. Some failed (reply with the public package names).
+- C. The package index is unreachable or blocked.
+- D. `uv` is missing or will not run.
+
+Decides: whether ADR 0002 stands, and which fallbacks Phase 1 needs. **Blocks Phase 1.**
+
+**Card 2 — Does corporate policy allow browser remote debugging?**
+Check: open `edge://policy` (or `chrome://policy`) in the Windows browser and look for `RemoteDebuggingAllowed`.
+- A. Not listed.
+- B. Listed, true.
+- C. Listed, false.
+- D. The policy page itself is blocked.
+
+Decides: whether `cdp_attach` can ever be built (A or B, together with card 8).
+
+**Card 3 — Do the app's own API requests carry a trace header?**
+Check: browser DevTools, Network tab, pick one API request, read its request headers and response headers.
+- A. The request has `traceparent`.
+- B. No `traceparent` on the request, but the response has a correlation header such as a request id.
+- C. Neither.
+- D. Some API requests have it and others do not.
+
+Decides: how often capture succeeds and how often argus adds its own header.
+
+**Card 4 — Which browser is installed inside WSL2?**
+Check: `command -v google-chrome google-chrome-stable microsoft-edge microsoft-edge-stable`
+- A. Chrome only.
+- B. Edge only.
+- C. Both.
+- D. Neither.
+
+Decides: the `channel` value. D means `system_channel` has no browser and the backend choice is reopened.
+
+**Card 5 — Which Grafana MCP server is installed?**
+Check: `claude mcp list | rg -i grafana`
+- A. The official Grafana MCP server, run as a local command.
+- B. A remote MCP endpoint (a URL, not a command).
+- C. A different or in-house server.
+- D. Nothing is listed after all.
+
+Decides: the tool names and argument keys in section 10.3.
+
+**Card 6 — What does the Create Bug screen require?**
+Check: open the Create dialog for a Bug in Jira and count the fields marked required.
+- A. Only summary, project and type.
+- B. Those plus standard fields (for example priority, component or version).
+- C. Those plus one or more custom fields.
+- D. Not sure.
+
+Decides: whether `create_bug` Drafts need extra fields. Field names stay in untracked configuration; do not send them.
+
+**Card 7 — Can `acli` post a comment, and how does it render?**
+Check: `acli jira workitem comment --help`; then, on a ticket of your own, post one comment that contains a Markdown heading and a list, and look at it in Jira.
+- A. The command exists and Markdown renders as rich text.
+- B. The command exists and Markdown appears as literal characters.
+- C. The installed `acli` has no comment command.
+- D. Not sure.
+
+Decides: the comment Draft's format, or (C) that comments stay manual after all.
+
+**Card 8 — Which WSL2 networking mode is in use?**
+Check: `wslinfo --networking-mode`
+- A. `mirrored`
+- B. `nat`
+- C. The command is not available.
+- D. Something else.
+
+Decides: with card 2, whether `cdp_attach` is possible (A only).
+
+## 16. Assumptions to prove
+
+Nothing here blocks approving this spec. Each is proved, or the design changed, in the phase named.
+
+| Assumption | Where it matters | Proved in |
+|---|---|---|
+| The eight wheels install on the laptop. | ADR 0002 | Proved: Gap Card 1 answered A |
+| SQLite on the laptop is 3.38 or newer. | Section 5.1 | Phase 1, by `admin doctor` |
+| v1's `bugs.classification` distinguishes confirmed from suspected bugs. | Section 5.4 | Proved in Phase 1: v1 writes `CONFIRMED` or `SUSPECTED` |
+| An `ai`-mode snapshot includes the content of iframes, cross-origin ones too, with usable references. | Sections 8.3 and 14 | Phase 3, against the twin's cross-origin module |
+| A new context is created in under 25 ms. | Section 8.1 | Phase 3, measured |
+| A headed browser window can be shown from WSL2 for sign-in, as v1's sign-in does today. | Section 8.1 | Phase 5, on the laptop |
+| Installing the Playwright wheel downloads no browser unless `playwright install` is run. | D12 | Phase 3, by inspecting a fresh environment |
+| The Chrome 136 profile rule, the loopback limit under NAT, and a dedicated profile starting signed out. | Section 8.2 | Only if `cdp_attach` is built |
+| Tool names and argument keys of the Grafana MCP server. | Section 10.3 | Gap Card 5, then the host's MCP listing |
+| A hook can answer "ask" for one command even when the session auto-approves others; a hook cannot rewrite a tool's output; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
+| `acli` has a comment command. | Section 7 | Gap Card 7 |
+| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop |
