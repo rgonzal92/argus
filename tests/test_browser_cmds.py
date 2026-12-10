@@ -309,7 +309,7 @@ def _person(act: Act) -> Callable[[GuardPolicy], WaitForHuman]:
 
     def waiter(policy: GuardPolicy) -> WaitForHuman:
         async def wait(page: Page) -> None:
-            acting = asyncio.create_task(act(page))
+            acting: asyncio.Future[object] = asyncio.ensure_future(act(page))
             try:
                 await REAL_HUMAN_SIGNS_IN(policy)(page)
             finally:
