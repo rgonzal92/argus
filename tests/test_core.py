@@ -22,6 +22,8 @@ from argus.core.ids import new_id
         ("/items/:id", "/items/:id"),
         ("/settings#loans/limits", "/settings#loans/limits"),
         ("", "/"),
+        ("/settings/notification-preferences", "/settings/notification-preferences"),
+        ("/files/Xk3_9aQ2-bbbbcccc_ddddeeee", "/files/:id"),
     ],
 )
 def test_normalize_route(raw: str, route: str) -> None:
@@ -32,6 +34,13 @@ def test_frames_from_two_builds_normalize_the_same() -> None:
     a = "at saveLimits (https://app.example.com/assets/index-a1B2c3D4.js?v=9:120:33)"
     b = "at saveLimits (https://app.example.com/assets/index-Zz99yy88.js:131:7)"
     assert normalize_frame(a) == normalize_frame(b) == "at saveLimits (/assets/index.js)"
+
+
+def test_frames_keep_plain_word_suffixes() -> None:
+    a = normalize_frame("at save (https://app.example.com/assets/item-settings.js:1:2)")
+    b = normalize_frame("at save (https://app.example.com/assets/item-details.js:1:2)")
+    assert (a, b) == ("at save (/assets/item-settings.js)", "at save (/assets/item-details.js)")
+    assert normalize_frame("at f (/assets/item-BxQkLmNp.js:3:4)") == "at f (/assets/item.js)"
 
 
 def test_fingerprint_is_stable_and_discriminating() -> None:
@@ -144,6 +153,41 @@ def test_mask_credentials() -> None:
     assert "state=1" in out
 
 
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ('{"Authorization": "Basic dXNlcjpodW50ZXIy"}', "dXNlcjpodW50ZXIy"),
+        ("{'cookie': 'session=Qm9vZ2llMTIz'}", "Qm9vZ2llMTIz"),
+        ('{"refreshToken":"8xJ2kQ9vLmN3pR7t"}', "8xJ2kQ9vLmN3pR7t"),
+        ('{"accessToken":"opaque-a1b2c3d4"}', "opaque-a1b2c3d4"),
+        ('{"idToken": "zz9yy8xx7"}', "zz9yy8xx7"),
+        ("GET /cb?token=t0k3nvalue&page=2", "t0k3nvalue"),
+        ("GET /cb?auth_token=aut4value&page=2", "aut4value"),
+        ("X-CSRF-Token: csrf5value", "csrf5value"),
+        ("set session_id=s3ss10nvalue now", "s3ss10nvalue"),
+        ('{"sessionId": "s3ss10nvalue"}', "s3ss10nvalue"),
+        ("csrf_token=csrf6value", "csrf6value"),
+        ('{"password": "correct horse battery"}', "horse battery"),
+        ("{'secret': 'two words'}", "words"),
+    ],
+)
+def test_mask_catches_json_and_query_shapes(text: str, secret: str) -> None:
+    out = sanitize.mask(text)
+    assert secret not in out and sanitize.MASK in out
+
+
+def test_mask_keeps_the_text_around_a_quoted_value() -> None:
+    out = sanitize.mask('{"Authorization": "Basic dXNlcjpodW50ZXIy", "status": 200}')
+    assert out == '{"Authorization": "[masked]", "status": 200}'
+    assert sanitize.mask('{"password": "a b", "user": "ann"}') == '{"password": "[masked]", "user": "ann"}'
+    assert sanitize.mask("GET /cb?token=t0k3n&page=2") == "GET /cb?token=[masked]&page=2"
+
+
+def test_clean_strips_tag_and_filler_characters() -> None:
+    hidden = [0xE0000, 0xE0041, 0xE007F, 0x00AD, 0x034F, 0x115F, 0x1160, 0x180E, 0x3164]
+    assert sanitize.clean("".join("x" + chr(c) for c in hidden)) == "x" * len(hidden)
+
+
 def test_clean_strips_control_and_invisible_characters() -> None:
     assert sanitize.clean("a\x00b‮c​d\ne\tf") == "abcd\ne\tf"
 
@@ -158,6 +202,12 @@ def test_cap_keeps_whole_lines_and_counts_the_rest() -> None:
     out = sanitize.cap(text, 100)
     assert sanitize.est_tokens(out) <= 100 and out.endswith("more lines left out]")
     assert sanitize.cap("short", 100) == "short"
+
+
+def test_cap_cuts_a_first_line_that_is_over_the_budget() -> None:
+    out = sanitize.cap("x" * 10_000 + "\nsecond", 100)
+    assert out.startswith("x" * 300) and out.endswith("[... 1 more lines left out]")
+    assert sanitize.est_tokens(out) <= 100
 
 
 def test_for_model_composes_all_steps() -> None:

@@ -6,11 +6,12 @@ from urllib.parse import urlsplit
 import blake3
 
 _ID_SEGMENT = re.compile(
-    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[A-Za-z0-9_-]{24,})$",
+    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|(?=[^/]*\d)[A-Za-z0-9_-]{24,})$",
     re.I,
 )
 _LINE_COL = re.compile(r":\d+(?::\d+)?(?=\)?$)")
-_BUNDLE_HASH = re.compile(r"([\w-]+)[-.][0-9a-zA-Z_]{6,}(\.m?js)\b")
+# A plain lowercase word such as 'settings' is part of the name; only hex or mixed-case/digit runs are hashes.
+_BUNDLE_HASH = re.compile(r"([\w-]+)[-.](?![a-z]*[g-z][a-z]*\.m?js\b)[0-9a-zA-Z_]{6,}(\.m?js)\b")
 _QUERY = re.compile(r"\?[^\s):]*")
 _ORIGIN = re.compile(r"\bhttps?://[^/\s)]+")
 

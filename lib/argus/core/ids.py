@@ -4,9 +4,6 @@ import re
 import secrets
 from typing import NewType
 
-RunId = NewType("RunId", str)
-BugId = NewType("BugId", str)
-LeaseId = NewType("LeaseId", str)
 TokenId = NewType("TokenId", str)
 
 _B36 = "0123456789abcdefghijklmnopqrstuvwxyz"

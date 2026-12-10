@@ -8,6 +8,8 @@ from argus.core.enums import BugStatus, DraftAction, FixtureStatus, MacroOp, Sev
 
 # msgspec cannot decode recursive aliases, so nesting below the first level is Any.
 JsonValue = str | int | float | bool | None | list[Any] | dict[str, Any]
+encode_json = msgspec.json.Encoder().encode
+decode_json_object = msgspec.json.Decoder(dict[str, JsonValue]).decode
 
 
 class Struct(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):

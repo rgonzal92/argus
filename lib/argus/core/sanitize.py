@@ -5,21 +5,32 @@ import re
 import secrets
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-# Bidirectional overrides and zero-width characters can hide text from a human reviewer.
-_INVISIBLE = re.compile("[​-‏‪-‮⁠-⁤⁦-⁩﻿]")
+# Bidirectional overrides, zero-width, filler and Unicode tag characters can hide text from a human reviewer.
+_INVISIBLE = re.compile(
+    r"[\u00ad\u034f\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff"
+    r"\U000e0000-\U000e007f]"
+)
 _FENCE_TAG = re.compile(r"<(/?)untrusted_evidence", re.I)
 MASK = "[masked]"
+_QUOTED = r"""(?P<q>["'])(?:\\.|(?!(?P=q))[^\\\r\n])*(?P=q)?"""  # a quoted value, up to its closing quote
 _SECRETS = (
     re.compile(
-        r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)[^\r\n]+"
+        r"(?i)(?P<head>\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token)"
+        rf"[\"']?\s*[:=]\s*)(?:{_QUOTED}|[^\r\n]+)"
     ),
     re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),  # JWT
     re.compile(
-        r"(?i)([?&;\s\"']|^)(access_token|id_token|refresh_token|api_key|apikey|password|passwd|secret|client_secret)(\"?\s*[:=]\s*\"?)[^&\s\"',;}]+"
+        r"(?i)(?P<head>(?:[?&;\s\"']|^)(?:(?:access|refresh|id|auth)_?token|token|api_?key|passw(?:or)?d"
+        rf"|(?:client_)?secret|session_?id|csrf(?:_?token)?)[\"']?\s*[:=]\s*)(?:{_QUOTED}|[^&\s\"',;}}]+)"
     ),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)[^/\s:@]+:[^/\s@]+@"),  # user:password@host
 )
+
+
+def _masked_value(m: re.Match[str]) -> str:
+    q = m["q"] or ""
+    return m["head"] + q + MASK + q
 
 
 def clean(text: str) -> str:
@@ -27,10 +38,10 @@ def clean(text: str) -> str:
 
 
 def mask(text: str, extra: tuple[re.Pattern[str], ...] = ()) -> str:
-    text = _SECRETS[0].sub(lambda m: m.group(1) + m.group(2) + MASK, text)
+    text = _SECRETS[0].sub(_masked_value, text)
     text = _SECRETS[1].sub("Bearer " + MASK, text)
     text = _SECRETS[2].sub(MASK, text)
-    text = _SECRETS[3].sub(lambda m: m.group(1) + m.group(2) + m.group(3) + MASK, text)
+    text = _SECRETS[3].sub(_masked_value, text)
     text = _SECRETS[4].sub(lambda m: m.group(1) + MASK + "@", text)
     for p in extra:
         text = p.sub(MASK, text)
@@ -42,7 +53,7 @@ def est_tokens(text: str) -> int:
 
 
 def cap(text: str, max_tokens: int) -> str:
-    """Keep whole lines up to the cap and say how many were left out."""
+    """Keep whole lines up to the cap and say how many were left out. A first line over the cap is cut short."""
     if est_tokens(text) <= max_tokens:
         return text
     budget = max_tokens * 4 - 40  # room for the note
@@ -51,6 +62,8 @@ def cap(text: str, max_tokens: int) -> str:
     for line in lines:
         size = len(line.encode()) + 1
         if size > budget:
+            if not kept and budget > 1:
+                kept.append(line.encode()[: budget - 1].decode(errors="ignore"))
             break
         kept.append(line)
         budget -= size
