@@ -1,0 +1,8 @@
+{
+  "name": "argus",
+  "version": "2.0.0-dev.0",
+  "description": "Token-lean QA for web apps on a staging environment: verify Jira tickets, explore pages, triage and publish bugs through one human-approved Jira path.",
+  "author": {
+    "name": "local"
+  }
+}

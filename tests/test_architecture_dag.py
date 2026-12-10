@@ -200,6 +200,20 @@ def test_browser_rules_hold_in_lib() -> None:
     assert not problems, "\n".join(problems)
 
 
+def test_browser_text_rules_hold_in_scripts_skills_and_agents() -> None:
+    """What a human or a model is told to run must not download a browser either."""
+    files = [p for d in ("scripts", "skills", "agents") for p in sorted((ROOT / d).rglob("*")) if p.is_file()]
+    assert files, "no scripts, skills or agents to scan"
+    problems = [
+        f"{path.relative_to(ROOT)}:{n}: {why}"
+        for path in files
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        for pattern, why in BROWSER_TEXT_RULES
+        if pattern.search(line)
+    ]
+    assert not problems, "\n".join(problems)
+
+
 def test_the_browser_rules_fire() -> None:
     bad = (
         "from playwright.sync_api import sync_playwright\n"
