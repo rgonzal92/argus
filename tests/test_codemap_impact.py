@@ -651,3 +651,61 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
     with db.write(conn):  # no name: every node the file declares
         assert impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=target)]) == (n, [])
     conn.close()
+
+
+def _mapped_copy(tmp_path: Path) -> tuple[sqlite3.Connection, Path]:
+    shutil.copytree(TWIN_SRC, tmp_path / "src")  # outside git: every sync hashes the whole tree
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    return conn, tmp_path / "src" / "web"
+
+
+def _resolve_the_retired_widget(conn: sqlite3.Connection) -> int:
+    """The twin's one unresolved row (ItemPage.tsx imports a retired alias), paired with CatalogStore."""
+    (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
+    with db.write(conn):
+        added, refused = impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=_file_of(conn, "CatalogStore"))])
+    assert (added, refused) == (1, [])
+    return int(added)
+
+
+def _mapper_edge(conn: sqlite3.Connection) -> bool:
+    return _edge(conn, "ItemPage", "CatalogStore", "imports")
+
+
+def test_a_mapper_pair_survives_a_resync_that_leaves_its_source_alone(tmp_path: Path) -> None:
+    conn, web = _mapped_copy(tmp_path)
+    _resolve_the_retired_widget(conn)
+    with (web / "src/shared/Badge.tsx").open("a") as f:
+        f.write("// unrelated\n")
+    assert sync.sync(conn, REPOS, tmp_path, NAMES).parsed == 1  # a re-resolve rebuilt every edge
+    assert _mapper_edge(conn)
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
+    sync.sync(conn, REPOS, tmp_path, NAMES, full=True)
+    assert _mapper_edge(conn)
+    conn.close()
+
+
+def test_a_mapper_pair_is_dropped_when_its_source_file_changes(tmp_path: Path) -> None:
+    conn, web = _mapped_copy(tmp_path)
+    _resolve_the_retired_widget(conn)
+    with (web / "src/catalog/ItemPage.tsx").open("a") as f:
+        f.write("// the import may have changed\n")
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    assert not _mapper_edge(conn)
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1  # back for the mapper
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (impact.PAIRS_KEY,)).fetchone()[0] == "[]"
+    conn.close()
+
+
+def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
+    conn, web = _mapped_copy(tmp_path)
+    _resolve_the_retired_widget(conn)
+    (web / "src/stores/CatalogStore.ts").unlink()
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    assert not _mapper_edge(conn)
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (impact.PAIRS_KEY,)).fetchone()[0] == "[]"
+    (web / "src/stores/CatalogStore.ts").write_text("export class CatalogStore {}\n")  # back: the pair stays gone
+    sync.sync(conn, REPOS, tmp_path, NAMES)
+    assert not _mapper_edge(conn)
+    conn.close()

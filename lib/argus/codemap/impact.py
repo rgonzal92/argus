@@ -270,32 +270,69 @@ class ResolvePair(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_on
     name: str = ""  # the target node's name in that file; empty: every node the file declares
 
 
+PAIRS_KEY = "resolved_pairs"  # meta: [src node, its file's hash, kind, target text, target file, target name]
+Pair = tuple[int, str, str, str, str, str]
+
+
+def _targets(conn: sqlite3.Connection, src: int, file: str, name: str) -> list[int]:
+    repo, colon, rel = file.partition(":")
+    sql = "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND ? IN ('', name) AND node_id != ?"
+    return [r[0] for r in conn.execute(sql, (repo, rel, name, src))] if colon else []
+
+
+def _link(conn: sqlite3.Connection, src: int, dsts: list[int], kind: str) -> int:
+    sql = "INSERT OR IGNORE INTO code_edges(src, dst, kind) VALUES (?,?,?)"
+    return conn.executemany(sql, [(src, d, kind) for d in dsts]).rowcount
+
+
+def _pairs(conn: sqlite3.Connection, keep: list[Pair] | None = None) -> list[Pair]:
+    """The stored pairs; with `keep`, store those instead."""
+    if keep is not None:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (PAIRS_KEY, msgspec.json.encode(keep).decode()),
+        )
+        return keep
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (PAIRS_KEY,)).fetchone()
+    return msgspec.json.decode(row[0], type=list[Pair]) if row else []
+
+
 def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tuple[int, list[int]]:
     """Store the mapper's pairs inside the caller's write: each one adds edges, of the row's kind, from the row's
     source node to the target nodes, and deletes the row. Returns (edges added, ids of the pairs refused because
-    the row or the target is unknown). The next `map sync` that re-resolves rebuilds edges without them."""
-    added, refused = 0, []
+    the row or the target is unknown). Each pair is kept in meta and re-applied after every re-resolve."""
+    added, refused, kept = 0, [], _pairs(conn)
     for p in pairs:
-        row = conn.execute("SELECT src, kind FROM unresolved_edges WHERE id = ?", (p.id,)).fetchone()
-        repo, colon, rel = p.file.partition(":")
-        dsts = (
-            [
-                r[0]
-                for r in conn.execute(
-                    "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND ? IN ('', name)"
-                    " AND node_id != ?",
-                    (repo, rel, p.name, row[0]),
-                )
-            ]
-            if row and colon
-            else []
-        )
-        if not dsts:
+        row = conn.execute(
+            "SELECT u.src, u.kind, u.target_text, f.blake3_hash FROM unresolved_edges u JOIN code_nodes n"
+            " ON n.node_id = u.src JOIN indexed_files f USING (repo_id, rel_path) WHERE u.id = ?",
+            (p.id,),
+        ).fetchone()
+        if not (dsts := _targets(conn, row[0], p.file, p.name) if row else []):
             refused.append(p.id)
             continue
-        cur = conn.executemany(
-            "INSERT OR IGNORE INTO code_edges(src, dst, kind) VALUES (?,?,?)", [(row[0], d, row[1]) for d in dsts]
-        )
+        added += _link(conn, row[0], dsts, row[1])
         conn.execute("DELETE FROM unresolved_edges WHERE id = ?", (p.id,))
-        added += cur.rowcount
+        kept.append((row[0], row[3], row[1], row[2], p.file, p.name))
+    _pairs(conn, kept)
     return added, refused
+
+
+def reapply_pairs(conn: sqlite3.Connection) -> int:
+    """After a re-resolve, inside the caller's write: the stored pairs add their edges again and delete the rows the
+    re-resolve brought back. A pair whose source file changed (its hash) or whose target is gone is dropped, so its
+    row goes back to the mapper. Returns the number of pairs kept."""
+    kept = []
+    for src, digest, kind, text, file, name in _pairs(conn):
+        same = conn.execute(
+            "SELECT 1 FROM code_nodes n JOIN indexed_files f USING (repo_id, rel_path)"
+            " WHERE n.node_id = ? AND f.blake3_hash = ?",
+            (src, digest),
+        ).fetchone()
+        if same and (dsts := _targets(conn, src, file, name)):
+            _link(conn, src, dsts, kind)
+            conn.execute(
+                "DELETE FROM unresolved_edges WHERE src = ? AND kind = ? AND target_text = ?", (src, kind, text)
+            )
+            kept.append((src, digest, kind, text, file, name))
+    return len(_pairs(conn, kept))

@@ -913,7 +913,7 @@ Edges point from the dependent node to what it depends on; impact walks them bac
 
 ### 9.4 The mapper
 
-`argus-mapper` is called only when `unresolved_edges` is not empty and holds fewer than 5% of all edges. Above 5% the rule catalog is wrong for this codebase, and the fix is a rule, found through `clean-diag`, not an LLM. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Never in `lean`.
+`argus-mapper` is called only when `unresolved_edges` is not empty and holds fewer than 5% of all edges. Above 5% the rule catalog is wrong for this codebase, and the fix is a rule, found through `clean-diag`, not an LLM. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Each pair is also kept in `meta` (`resolved_pairs`, with the hash of the source node's file) and re-applied after every re-resolve; a pair whose source file changed or whose target node is gone is dropped, and its row goes back to the mapper. Never in `lean`.
 
 ## 10. Backend observability
 

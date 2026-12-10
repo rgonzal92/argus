@@ -23,7 +23,7 @@ import msgspec
 
 from argus.codemap import csharp, graphql, typescript
 from argus.codemap.facts import FileFacts, file_key
-from argus.codemap.impact import recompute_risk
+from argus.codemap.impact import reapply_pairs, recompute_risk
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
 from argus.store.db import now_ms, write
@@ -267,6 +267,7 @@ def sync(
             _insert(conn, (repo_id, rel, digest, lang, ts), facts)
         if changed:
             resolve_all(conn, contexts)
+            reapply_pairs(conn)  # the mapper's pairs outlive a re-resolve
             sync_pages(conn)
         for repo in repos:
             conn.execute(
