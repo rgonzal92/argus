@@ -48,6 +48,12 @@ def route(conn: sqlite3.Connection, page_id: int) -> str | None:
     return str(row[0]) if row else None
 
 
+def is_section(conn: sqlite3.Connection, page_id: int) -> bool:
+    """A Section: part of a host page, with no URL of its own (its host_route is set)."""
+    row = conn.execute("SELECT host_route IS NOT NULL FROM pages WHERE page_id = ?", (page_id,)).fetchone()
+    return bool(row and row[0])
+
+
 def listing(conn: sqlite3.Connection) -> list[tuple[int, str, str, float]]:
     """Every page as (page_id, route pattern, title or '', risk), by page id."""
     rows = conn.execute("SELECT page_id, route_pattern, coalesce(title, ''), risk FROM pages ORDER BY page_id")

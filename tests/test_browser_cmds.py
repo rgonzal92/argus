@@ -22,13 +22,14 @@ from playwright.async_api import StorageState
 import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
-from argus.core.config import EnvConfig, GuardPolicy, SeedConfig, WorkspaceConfig
+from argus.core.config import ANON, EnvConfig, GuardPolicy, SeedConfig, WorkspaceConfig
 from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus
 from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
-from argus.store import bugs, events, fixtures, navigation, runs
+from argus.integrations import audits, probes
+from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.surface import browser
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
@@ -244,3 +245,54 @@ async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
     assert "readonly" in ctx.vault.names()
     out = await _ok(browser.auth_status, ctx, "readonly")
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
+
+
+@BROWSER
+async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_checks(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    with db.write(conn):
+        section = pages.ensure_page(conn, "/catalog#members")  # a URL-less Section of the catalog page
+    catalog = pages.page_for_path(conn, "/catalog")
+    assert catalog is not None
+    ran: list[str] = []
+
+    def spy(module: object, name: str) -> None:
+        real = getattr(module, name)
+
+        def call(*a: object, **kw: object) -> object:
+            ran.append(name)
+            return real(*a, **kw)
+
+        monkeypatch.setattr(module, name, call)
+
+    for name in ("perceptual_diff", "wcag"):
+        spy(audits, name)
+    for name in browser.PREPASS_PROBES:
+        spy(probes, name)
+    for page_id, route in ((section, "/catalog#members"), (catalog, "/catalog")):
+        task = PageTask(run_id=run_id, page_id=page_id, route=route, build="a", persona="admin")
+        outcome = await browser.hub_for(ctx).page_check(task)
+        assert outcome.result is not PrepassResult.ERROR and not outcome.auth_expired, outcome
+    assert ran == [
+        *("perceptual_diff", "wcag", "auth_matrix"),  # the Section: no URL of its own to reload
+        *("perceptual_diff", "wcag", "nav_resilience", "auth_matrix"),
+    ]
+
+
+@BROWSER
+async def test_a_page_check_that_lands_on_sign_in_reports_an_expired_sign_in(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    pool, base = await browser.hub_for(ctx).pool(), ctx.config.app.base_url
+    check = browser.page_check(pool, {"admin": None}, base, conn, ctx.cas)  # admin, but with no sign-in state
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
+    outcome = await check(task)
+    assert (outcome.result, outcome.auth_expired) == (PrepassResult.ERROR, True), outcome
+    assert "sign-in" in outcome.error and len(outcome.evidence_cas) == 1 and not outcome.findings
+    anon = await check(msgspec.structs.replace(task, persona=ANON))  # anon on a sign-in screen is no expiry
+    assert not anon.auth_expired and anon.result is not PrepassResult.ERROR

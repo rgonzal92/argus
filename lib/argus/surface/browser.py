@@ -31,10 +31,9 @@ from argus.integrations.browser_pool import auth_status as check_auth
 from argus.integrations.netlayer import StoreSink, is_auth_call, net_config
 from argus.integrations.session import Session, SessionError
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, events, fixtures, navigation, run_pages, runs
+from argus.store import bugs, db, events, fixtures, navigation, pages, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
-from argus.store.pages import mutation_names
 from argus.surface.context import Args, AsyncHandler, Ctx, Refused, Unavailable
 from argus.surface.envcheck import env_report
 from argus.views import run as view
@@ -56,7 +55,9 @@ def page_check(
 ) -> PageCheck:
     """The pre-pass check of one page: reach it (its macro, or its route), compare it with its visual baseline (the
     first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES, with
-    the monitors attached; report the hits, the findings and the trace ids the page sent."""
+    the monitors attached; report the hits, the findings and the trace ids the page sent. A Section skips
+    nav_resilience: it has no URL of its own. A signed-in persona whose page ends on a sign-in URL (is_auth_call, the
+    rule `auth status` reads redirects with; no extra request) has an expired sign-in: auth_expired, nothing else."""
 
     async def lease_as(persona: str) -> Lease:
         return await pool.lease(f"prepass-{secrets.token_hex(4)}", states.get(persona), persona=persona)
@@ -89,6 +90,9 @@ def page_check(
                 await macros.replay(conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id)
             await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
             shot = await page.screenshot()
+            if task.persona != ANON and is_auth_call(pool.net_cfg.policy, page.url):
+                why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
+                return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
             look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=task.tenant or "")
             moved = f"{look.ratio:.1%} differs from the baseline"
             drift = audits.Finding(
@@ -103,8 +107,10 @@ def page_check(
             audited = [*await audits.layout(page), *await audits.wcag(page)]
             await mon.report(page, [drift, *audited] if look.drifted else audited)
             bad: list[BugObservation] = []
+            url_less = pages.is_section(conn, task.page_id)  # a Section in an iframe shell
             for name in PREPASS_PROBES:
-                bad += (await run_probe[name](task, lease)).findings
+                if name != "nav_resilience" or not url_less:
+                    bad += (await run_probe[name](task, lease)).findings
             await mon.settle()
             hits = tuple(mon.drain())
             traces = tuple(dict.fromkeys(c.trace_id for c in lease.network.calls if c.trace_id))
@@ -135,7 +141,7 @@ class BrowserHub:
         cfg, conn = self.ctx.config, self.ctx.db()
         if (channel := find_channel(cfg.browser.channel)) is None:
             raise Unavailable("no system Chrome or Edge is installed", next_step="argus admin doctor")
-        mutations = frozenset(mutation_names(conn))
+        mutations = frozenset(pages.mutation_names(conn))
         pool = Pool(net_config(cfg, self.ctx.policy, mutations), StoreSink(conn, cas=self.ctx.cas))
         await pool.start(channel, self.ctx.data_dir / "browsers", headless=headless)
         return pool
