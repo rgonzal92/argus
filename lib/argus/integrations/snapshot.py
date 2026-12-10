@@ -36,18 +36,18 @@ def strip_refs(text: str) -> str:
 
 
 def diff(before: str, after: str) -> str:
-    """The lines that changed, compared without refs. An added line keeps its new ref, so the model can act on
-    it; a removed line is shown without one, since its element is gone."""
+    """The lines that changed, compared without refs: every added line first, keeping its new ref so the model
+    can act on it, then the removed lines without one, since their elements are gone. A cap trims removals."""
     old, new_raw = before.splitlines(), after.splitlines()
     new = [strip_refs(line) for line in new_raw]
-    out: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
     matcher = difflib.SequenceMatcher(None, [strip_refs(line) for line in old], new, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag in ("delete", "replace"):
-            out += [f"- {strip_refs(line)}" for line in old[i1:i2]]
-        if tag in ("insert", "replace"):
-            out += [f"+ {line}" for line in new_raw[j1:j2]]
-    return "\n".join(out) or NO_CHANGE
+        if tag != "equal":  # a delete has no new lines, an insert no old ones
+            removed += [f"- {strip_refs(line)}" for line in old[i1:i2]]
+            added += [f"+ {line}" for line in new_raw[j1:j2]]
+    return "\n".join(added + removed) or NO_CHANGE
 
 
 def render(

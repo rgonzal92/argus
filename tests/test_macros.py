@@ -1,6 +1,7 @@
 """Macros (spec section 8.5): replay waits on the network layer's own idle signal and books the outcome; a warm
 three-step replay takes under 400 ms (median of 5); harvest keeps the steps since the last goto as an unverified
-macro, never a password or a value the masker would hide, and marks it as writing when a write call happened."""
+macro, never a password or a value the masker would hide, and marks it as writing when the session says a write
+call went out (test_session.py tracks that)."""
 
 import sqlite3
 import statistics
@@ -10,7 +11,6 @@ from argus.core.enums import MacroOp
 from argus.core.models import Locator, MacroStep, NavMacro
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import Taken, harvest, replay
-from argus.integrations.netlayer import CallRecord
 from argus.store import db, events
 from argus.store.navigation import macro_for_page, save_locator, save_macro
 from argus.store.pages import ensure_page, page_for_path
@@ -19,21 +19,6 @@ from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore
 
 GOTO, CLICK, FILL, PRESS = MacroOp.GOTO, MacroOp.CLICK, MacroOp.FILL, MacroOp.PRESS
-
-
-def _call(ts_ms: int, *, write: bool) -> CallRecord:
-    return CallRecord(
-        ts_ms=ts_ms,
-        method="POST",
-        url="http://127.0.0.1/graphql",
-        status=200,
-        duration_ms=3,
-        trace_id=None,
-        injected=True,
-        correlation={},
-        operation="ReserveItem" if write else "CatalogItem",
-        is_write=write,
-    )
 
 
 def _macro_row(conn: sqlite3.Connection, name: str) -> dict[str, object]:
@@ -56,8 +41,7 @@ def test_harvest_keeps_the_steps_since_the_last_goto_without_secrets(conn: sqlit
         Taken(MacroStep(op=CLICK, target="reserve button"), 240),
         Taken(MacroStep(op=PRESS, value="Enter"), 250),
     ]
-    reads_only = [_call(150, write=True), _call(260, write=False)]  # the write came before the last goto
-    macro = harvest(conn, taken, reads_only, name="reserve item", target_page_id=pid, source_run="r1")
+    macro = harvest(conn, taken, writes=False, name="reserve item", target_page_id=pid, source_run="r1")
     assert macro is not None
     assert [(s.op, s.target, s.value) for s in macro.steps] == [
         (GOTO, "/catalog/items/1", ""),
@@ -70,10 +54,10 @@ def test_harvest_keeps_the_steps_since_the_last_goto_without_secrets(conn: sqlit
     assert row["verified_build"] is None and row["source_run"] == "r1" and row["writes"] == 0
     assert "hunter2" not in str(row["steps"]) and "abcdef" not in str(row["steps"])
 
-    writing = harvest(conn, taken, [_call(245, write=True)], name="reserve item", target_page_id=pid)
+    writing = harvest(conn, taken, writes=True, name="reserve item", target_page_id=pid)
     assert writing is not None and writing.writes is True
     assert _macro_row(conn, "reserve item")["writes"] == 1
-    assert harvest(conn, [], [], name="empty", target_page_id=pid) is None
+    assert harvest(conn, [], writes=False, name="empty", target_page_id=pid) is None
 
 
 # ---------------------------------------------------------------- replay

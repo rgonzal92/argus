@@ -1,19 +1,51 @@
 """Probe plumbing: the values just outside each constraint, the renderer, and the `probe` command running the
 registered probes in a session. The defects the probes find are in test_defects.py."""
 
+import secrets
 from collections.abc import Iterator
 
+import msgspec
 import pytest
+from playwright.async_api import StorageState
 
 from argus.codemap.impact import Constraint
 from argus.core.enums import Severity
-from argus.core.models import BugObservation, ProbeResult
+from argus.core.models import ApiCall, BugObservation, JsonValue, ProbeResult
 from argus.integrations import probes
-from argus.integrations.browser_pool import Lease
+from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.session import PROBES, Session
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore, seed_recipes
+
+
+def _cap(url: str, body: JsonValue, operation: str = "") -> probes._Captured:
+    call = ApiCall(page_id=1, method="DELETE" if body is None else "POST", path_pattern="/x", is_write=True)
+    return probes._Captured(msgspec.structs.replace(call, operation=operation), url, body)
+
+
+def test_aim_binds_the_route_parameter_the_id_keys_and_the_recipes_scope(twin: Twin) -> None:
+    recipes, gql, members = seed_recipes(twin), twin.origin("app") + "/graphql", twin.origin("members")
+    item = recipes["item"]
+    update = _cap(gql, {"operationName": "UpdateItem", "variables": {"branch": "south", "id": "42"}}, "UpdateItem")
+    assert probes._aim(update, item, "UpdateItem", "105") == (
+        gql,
+        {"operationName": "UpdateItem", "variables": {"branch": "north", "id": "105"}},
+    )
+    limits = _cap(gql, {"variables": {"branch": "south", "input": {"itemId": "1", "maxLoans": 5}}})
+    aimed = probes._aim(limits, item, "UpdateLoanLimits", "105")
+    assert aimed is not None and aimed[1] == {
+        "variables": {"branch": "north", "input": {"itemId": "105", "maxLoans": 5}}
+    }
+    member = _cap(f"{members}/api/members/7", None)
+    assert probes._aim(member, recipes["member"], "DELETE /api/members/:memberId", "105") == (
+        f"{members}/api/members/105",
+        None,
+    )
+    elsewhere = _cap(gql, {"variables": {"id": "42", "target": "42"}})  # the captured id stays where argus cannot bind
+    assert probes._aim(elsewhere, item, "UpdateItem", "105") is None
+    unbound = _cap(gql, {"variables": {"target": "42"}})  # no id argus knows how to bind
+    assert probes._aim(unbound, item, "UpdateItem", "105") is None
 
 
 @pytest.fixture
@@ -54,3 +86,29 @@ async def test_the_probe_command_runs_registered_probes(
     assert "unhandled" in await s.probe("network_fault", "CatalogItems")
     refused = await s.probe("boundary_inputs", "UpdateLoanLimits")  # the pool's policy is not reviewed
     assert "probe boundary_inputs: not run (the deny list has not been reviewed" in refused
+
+
+@BROWSER
+async def test_the_auth_matrix_command_releases_the_leases_it_borrows(
+    admin: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
+) -> None:
+    borrowed: list[str] = []
+
+    async def lease_for(persona: str) -> Lease:
+        lease = await pool.lease(f"matrix-{persona}-{secrets.token_hex(4)}", personas.get(persona), persona=persona)
+        borrowed.append(lease.lease_id)
+        return lease
+
+    async def release(lease: Lease) -> None:
+        await pool.release(lease.lease_id)
+
+    saved = dict(PROBES)
+    probes.register(probes.ProbeEnv(personas=("readonly", "anon"), lease_for=lease_for, release=release))
+    try:
+        s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id)
+        await s.goto("/catalog")
+        assert "probe auth_matrix: not run" in await s.probe("auth_matrix")
+    finally:
+        PROBES.clear()
+        PROBES.update(saved)
+    assert len(borrowed) == 2 and not set(borrowed) & set(pool.leases())

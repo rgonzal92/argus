@@ -3,8 +3,8 @@
 `seed` creates one record from a seed recipe through the network layer (opening the recipe's warm route first),
 reads its id at the recipe's `id_path` and enters it in `fixtures_ledger` with its teardown call resolved.
 `watch_creates` does the same for records the page itself creates while it runs, for any call a recipe lists in
-`created_by`. `teardown` removes a Run's LIVE fixtures newest first: a 2xx, 404 or 410 marks a fixture TORN_DOWN,
-anything else ORPHANED after one retry. Teardown only ever touches what the ledger holds."""
+`created_by`. `teardown` removes a Run's LIVE fixtures newest first: a 2xx without a GraphQL errors[], a 404 or a
+410 marks a fixture TORN_DOWN, anything else ORPHANED after one retry. Teardown only touches what the ledger holds."""
 
 import asyncio
 import contextlib
@@ -22,7 +22,7 @@ from argus.core.fingerprint import normalize_route
 from argus.core.models import Fixture, JsonValue, encode_json
 from argus.integrations.browser_pool import Lease
 from argus.integrations.netlayer import Blocked, Net, classify
-from argus.store import db, fixtures
+from argus.store import db, events, fixtures
 
 GONE = frozenset({404, 410})  # the record is already gone: nothing left to remove
 JSON_HEADERS = {"content-type": "application/json"}
@@ -86,6 +86,11 @@ def parse_json(raw: bytes) -> JsonValue:
     except msgspec.DecodeError:
         return None
     return doc
+
+
+def accepted(status: int, raw: bytes) -> bool:
+    """A 2xx without a GraphQL errors[]."""
+    return 200 <= status < 300 and not (isinstance(doc := parse_json(raw), dict) and doc.get("errors"))
 
 
 async def send(net: Net, method: str, url: str, body: JsonValue = None) -> tuple[int, bytes]:
@@ -160,8 +165,8 @@ class CreateWatch:
 async def watch_creates(
     conn: sqlite3.Connection, lease: Lease, recipes: Sequence[SeedRecipe], *, base_url: str, run_id: str
 ) -> AsyncIterator[CreateWatch]:
-    """Enter in the ledger every record the lease's pages create, by a call some recipe lists in `created_by`,
-    until the block ends (when the responses still being read are waited for)."""
+    """Ledger every record the lease's pages create, by a call a recipe lists in `created_by`, until the block ends
+    and its responses are read. A create whose response holds no id goes to `missed` and a fixture.orphaned event."""
     watch = CreateWatch(conn, lease.network, recipes, base_url=base_url, run_id=run_id)
     lease.context.on("response", watch._on_response)
     try:
@@ -169,15 +174,18 @@ async def watch_creates(
     finally:
         lease.context.remove_listener("response", watch._on_response)
         await watch.settle()
+        if watch.missed:
+            with db.write(conn):
+                events.append(conn, run_id, "daemon", "fixture.orphaned", {"missed": list(watch.missed)})
 
 
 async def _undo(net: Net, fx: Fixture) -> bool:
     args = fx.teardown_args
     try:
-        status, _ = await send(net, str(args["method"]), str(args["url"]), args.get("body"))
+        status, raw = await send(net, str(args["method"]), str(args["url"]), args.get("body"))
     except (Blocked, Error):
         return False
-    return 200 <= status < 300 or status in GONE
+    return accepted(status, raw) or status in GONE
 
 
 async def teardown(conn: sqlite3.Connection, net: Net, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:

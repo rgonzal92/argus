@@ -40,6 +40,15 @@ def test_diff_ignores_ref_changes_and_keeps_new_refs() -> None:
     assert not [line for line in out if "Reserve" in line]  # only its ref changed
 
 
+def test_a_long_replaced_block_keeps_its_added_lines_under_the_cap(conn: sqlite3.Connection) -> None:
+    """Added lines carry the refs the model acts on, so they come first and the cap trims removed lines."""
+    before = "\n".join(f"- listitem [ref=e{i}]: old row {i} with a long description" for i in range(200))
+    after = "\n".join(f"- listitem [ref=e{i + 200}]: new row {i} with a long description" for i in range(200))
+    out = diff(before, after).splitlines()
+    assert out[0] == "+ - listitem [ref=e200]: new row 0 with a long description" and out[-1].startswith("- ")
+    assert "new row 0" in render(conn, diff(before, after), max_tokens=400)
+
+
 def test_diff_of_identical_structure_says_so() -> None:
     assert diff(BEFORE, BEFORE.replace("e3", "e9")) == "(no change in the page structure)"
 

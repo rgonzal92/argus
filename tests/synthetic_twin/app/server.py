@@ -122,6 +122,7 @@ class Twin:
         }
         self.reservations: dict[str, dict[str, str]] = {}
         self.members = {str(i): {"id": str(i), "name": f"Member {i}"} for i in range(1, 4)}
+        self.last_id = 100  # created items and members take the next id: never reused, unique across branches
         self._servers: list[asyncio.Server] = []
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -163,6 +164,10 @@ class Twin:
         with contextlib.suppress(ConnectionError):
             await writer.drain()
         writer.close()
+
+    def _new_id(self) -> str:
+        self.last_id += 1
+        return str(self.last_id)
 
     def log(self, service: str, line: str, trace_id: str | None = None) -> None:
         text = f"{line} trace_id={trace_id}" if trace_id else line
@@ -273,7 +278,7 @@ class Twin:
         elif op in ("CreateItem", "DeleteItem") and persona != "admin":
             return Response.json({"errors": [{"message": "forbidden", "extensions": {"code": "FORBIDDEN"}}]}, 403)
         elif op == "CreateItem":
-            new_id = str(max((int(k) for k in items), default=0) + 1)
+            new_id = self._new_id()
             name = str(inp.get("name") or "New tool")
             items[new_id] = {"id": new_id, "name": name, "available": 1, "maxLoans": 5, "loanDays": 14}
             data = {"createItem": items[new_id]}
@@ -345,7 +350,7 @@ class Twin:
             if persona != "admin":
                 return Response.json({"error": "forbidden"}, 403)
             name = str(json.loads(req.body or b"{}").get("name") or "New member")
-            new_id = str(max(int(k) for k in self.members) + 1 if self.members else 1)
+            new_id = self._new_id()
             self.members[new_id] = {"id": new_id, "name": name}
             return Response.json(self.members[new_id])
         if req.method == "DELETE" and mid:  # defect: no role check, readonly may delete

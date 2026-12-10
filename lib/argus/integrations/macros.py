@@ -3,14 +3,14 @@ steps a session took since its last goto into a new, unverified macro.
 
 Replay waits after each step on the network layer's own idle signal (`Net.idle`), never Playwright's
 `networkidle`, finds each intent through `locators.resolve` (healing as needed), and books the outcome with
-`record_replay`: a clean replay verifies the macro for the build, a failed one unverifies it. Harvest never keeps
-a password field's value or any step the masker would change, and sets `writes` when a write call went out."""
+`record_replay`: a clean replay verifies the macro for the build, a failed one unverifies it; a macro that writes
+is replayed only by a write probe. Harvest never keeps a password field's value or any step the masker would change."""
 
 import asyncio
 import contextlib
 import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
@@ -22,7 +22,6 @@ from argus.core.models import JsonValue, MacroStep, NavMacro
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import LocatorMiss, resolve
-from argus.integrations.netlayer import CallRecord
 from argus.store import db, events
 from argus.store.navigation import record_replay, save_macro
 from argus.store.pages import page_for_path
@@ -46,6 +45,10 @@ class Replay:
     ok: bool
     steps_done: int
     error: str = ""
+
+
+def first_line(e: BaseException) -> str:
+    return (str(e).strip().splitlines() or [type(e).__name__])[0]
 
 
 async def act(target: Target, op: MacroOp, value: str, timeout_ms: float = STEP_TIMEOUT_MS) -> None:
@@ -117,8 +120,12 @@ async def replay(
     actor: str = "daemon",
     quiet_ms: int = REPLAY_QUIET_MS,
     timeout_ms: float = STEP_TIMEOUT_MS,
+    allow_writes: bool = False,
 ) -> Replay:
-    """Run the macro's steps in the lease's page, stopping at the first that fails, and book the outcome."""
+    """Run the macro's steps in the lease's page, stopping at the first that fails, and book the outcome. A macro
+    that writes is refused, unbooked, unless `allow_writes`: only a write probe, inside `watch_creates`, sets it."""
+    if macro.writes and not allow_writes:
+        return Replay(False, 0, f"macro {macro.name!r} writes; only a write probe replays it")
     done, error = 0, ""
     try:
         for step in macro.steps:
@@ -136,7 +143,7 @@ async def replay(
             await lease.network.idle(quiet_ms=quiet_ms, timeout_ms=int(timeout_ms))
             done += 1
     except (LocatorMiss, Error, TimeoutError) as e:
-        error = mask(str(e).splitlines()[0] if str(e) else type(e).__name__)
+        error = mask(first_line(e))
     ok = done == len(macro.steps)
     with db.write(conn):
         record_replay(conn, macro.name, ok, build)
@@ -149,15 +156,14 @@ async def replay(
 def harvest(
     conn: sqlite3.Connection,
     taken: Sequence[Taken],
-    calls: Iterable[CallRecord],
     *,
+    writes: bool,
     name: str,
     target_page_id: int,
     source_run: str | None = None,
 ) -> NavMacro | None:
     """Store the steps since the last goto as an unverified macro; None when there are none. A password fill or
-    a step the masker would change is left out. `writes` is set when a write call finished after the first kept
-    step began."""
+    a step the masker would change is left out. `writes`: a write call went out since that goto."""
     start = max((i for i, t in enumerate(taken) if t.step.op is MacroOp.GOTO), default=0)
     since = taken[start:]
     if not since:
@@ -167,7 +173,6 @@ def harvest(
         for t in since
         if not t.secret and mask(t.step.value) == t.step.value and mask(t.step.target) == t.step.target
     )
-    writes = any(c.is_write for c in calls if c.ts_ms >= since[0].ts_ms)
     macro = NavMacro(name=name, target_page_id=target_page_id, steps=steps, writes=writes)
     with db.write(conn):
         save_macro(conn, macro, source_run=source_run)

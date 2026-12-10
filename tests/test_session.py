@@ -13,6 +13,7 @@ from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro
 from argus.core.sanitize import est_tokens
 from argus.integrations import session as session_module
 from argus.integrations.browser_pool import Lease
+from argus.integrations.macros import replay
 from argus.integrations.session import Session, SessionError
 from argus.integrations.snapshot import MAX_TOKENS
 from argus.store import db
@@ -206,3 +207,88 @@ async def test_probes_come_from_the_registry(
     probe: Callable[[Session, str | None], Awaitable[str]] = fake
     monkeypatch.setitem(session_module.PROBES, "fake", probe)
     assert "ran on save form" in await s.probe("fake", "save form")
+
+
+@BROWSER
+async def test_goto_and_replay_never_replay_a_macro_that_writes(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    pid = page_for_path(twin_store.conn, "/catalog/items/1")
+    assert pid is not None
+    with db.write(twin_store.conn):
+        for intent, test_id in (("reserve button", "reserve-btn"), ("confirm button", "confirm-reserve")):
+            save_locator(
+                twin_store.conn, Locator(page_id=pid, intent=intent, frame_chain="#module", test_id=test_id), "a"
+            )
+        steps = tuple(
+            MacroStep(op=op, target=t)
+            for op, t in (
+                (MacroOp.GOTO, "/catalog/items/1"),
+                (MacroOp.CLICK, "reserve button"),
+                (MacroOp.CLICK, "confirm button"),
+            )
+        )
+        save_macro(twin_store.conn, NavMacro(name="reserve item 1", target_page_id=pid, steps=steps, writes=True))
+        twin_store.conn.execute("UPDATE nav_macros SET verified_build = 'a' WHERE name = 'reserve item 1'")
+    before = set(twin.reservations)
+    out = await _session(admin, twin, twin_store).goto("/catalog/items/1")
+    assert "replayed macro" not in out and set(twin.reservations) == before
+    macro = NavMacro(name="reserve item 1", target_page_id=pid, steps=steps, writes=True)
+    r = await replay(twin_store.conn, admin, macro, base_url=twin.origin("app"), build="a")
+    assert (r.ok, r.steps_done) == (False, 0) and "writes" in r.error and set(twin.reservations) == before
+    verified = twin_store.conn.execute("SELECT verified_build FROM nav_macros WHERE name = 'reserve item 1'").fetchone()
+    assert verified[0] == "a"  # a refusal is not a failed replay
+
+
+@BROWSER
+async def test_harvest_marks_a_write_that_polling_pushed_out_of_the_call_log(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    s = _session(admin, twin, twin_store)
+    await s.click(_ref(await s.goto("/catalog/items/2/settings"), r'button "Save"'))
+    await s.wait("Saved")
+    admin.network.calls.clear()  # as if 500 polling calls had come after the save
+    macro = s.harvest("save limits, then polling")
+    assert macro is not None and macro.writes
+    await s.goto("/catalog/items/2/settings")
+    reads = s.harvest("open item 2 settings")
+    assert reads is not None and not reads.writes
+
+
+@BROWSER
+async def test_a_ref_never_takes_the_intent_of_another_element(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    s = _session(admin, twin, twin_store)
+    await s.goto("/catalog")
+    page = await admin.page()
+    await page.set_content('<button>Save</button><iframe id="inner" srcdoc="<button>Save</button>"></iframe>')
+    await page.frame_locator("#inner").get_by_role("button", name="Save").wait_for()
+
+    async def save_ref(in_frame: bool) -> str:
+        m = re.search(
+            r'button "Save" \[ref=(f\d+e\d+)\]' if in_frame else r'button "Save" \[ref=(e\d+)\]', await s.snapshot()
+        )
+        assert m
+        return m.group(1)
+
+    assert 'intent "save button" saved' in await s.click(await save_ref(False))
+    assert 'intent "save button 2" saved' in await s.click(await save_ref(True))
+    assert 'intent "save button" saved' in await s.click(await save_ref(False))  # the same element keeps its intent
+    pid = page_for_path(twin_store.conn, "/catalog")
+    assert pid is not None
+    shell, inner = get_locator(twin_store.conn, pid, "save button"), get_locator(twin_store.conn, pid, "save button 2")
+    assert shell is not None and inner is not None and (shell.frame_chain, inner.frame_chain) == ("", "#inner")
+
+
+@BROWSER
+async def test_a_scoped_snapshot_by_ref_does_not_build_an_intent(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _session(admin, twin, twin_store)
+    out = await s.goto("/members")
+
+    async def never(*_: object) -> None:
+        raise AssertionError("a scoped snapshot built anchors for its ref")
+
+    monkeypatch.setattr(session_module, "anchors_from_ref", never)
+    assert 'link "Catalog"' in await s.snapshot(_ref(out, "navigation"), depth=2)
+    assert "evidence" in await s.screenshot(_ref(out, "navigation"))

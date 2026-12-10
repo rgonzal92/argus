@@ -6,7 +6,8 @@ A command that works on an intent confirms its locator; a ref that works is turn
 a new intent, so the step can be replayed. Actions answer with what changed in the page structure since the model
 last saw it; goto, snapshot and wait answer with a snapshot. Every output lists, first, the monitor hits since the
 previous command (from the `drain` callable the session was given) and the network layer's refusals, and goes
-through `snapshot.render`. The steps since the last goto are kept for `harvest`.
+through `snapshot.render`. The steps since the last goto, and whether a write call went out since, are kept for
+`harvest`; goto never replays a macro that writes.
 
 Probes are looked up in `PROBES`, which the probes module fills; with none registered, `probe` says so."""
 
@@ -14,16 +15,16 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Error, Page
+from playwright.async_api import Error, Page, Request
 from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, encode_json
 from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
-from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, resolve
-from argus.integrations.macros import Taken, act, harvest, page_id_of, replay, wait_for_text
-from argus.integrations.netlayer import origin_of
+from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
+from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
+from argus.integrations.netlayer import classify, origin_of
 from argus.integrations.snapshot import MAX_TOKENS, diff, render, snapshot
 from argus.store import db
 from argus.store.cas import CAS
@@ -34,6 +35,7 @@ from argus.store.pages import page_for_path
 Drain = Callable[[], list[MonitorHit]]  # the monitor hits since the last call
 Probe = Callable[["Session", str | None], Awaitable[str]]  # (session, form intent) -> the findings, as text
 PROBES: dict[str, Probe] = {}  # probe name -> handler, registered by the probes module
+Found = tuple[Target, Resolved | None, Locator | None]  # an element, its resolved intent, or the anchors of its ref
 SETTLE_QUIET_MS = 100  # an action counts as settled after this long without a request in flight
 ACTION_TIMEOUT_MS = 5_000
 CHANGE_TOKENS = 400
@@ -43,11 +45,6 @@ _MASKED_INPUT_JS = "el => el.type === 'password' || (el.autocomplete || '').incl
 
 class SessionError(Exception):
     """A command that could not run: an unknown ref or intent, a failed action, an unknown probe."""
-
-
-def _first_line(e: BaseException) -> str:
-    text = str(e).strip()
-    return text.splitlines()[0] if text else type(e).__name__
 
 
 class Session:
@@ -70,13 +67,18 @@ class Session:
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
         self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
+        self._wrote = False  # a write call went out since the last goto; the call log may have dropped it since
+        lease.context.on("request", self._on_request)
+
+    def _on_request(self, req: Request) -> None:
+        self._wrote |= classify(self.lease.network.cfg, req.method, req.url, req.post_data_buffer).is_write
 
     # ---------------------------------------------------------------- commands
     async def goto(self, target: str) -> str:
-        """Open a route (replaying the page's verified macro when one leads there) or a URL."""
+        """Open a route (replaying the page's verified macro when one leads there and never writes) or a URL."""
         page = await self.lease.page()
         url = urljoin(self.base_url, target)
-        started, notes = now_ms(), []
+        started, notes, self._wrote = now_ms(), [], False
         macro = self._macro_for(target) if target.startswith("/") else None
         steps = [MacroStep(op=MacroOp.GOTO, target=self._relative(url))]
         try:
@@ -93,7 +95,7 @@ class Session:
             else:
                 await page.goto(url, timeout=self.timeout_ms)
         except Error as e:
-            notes.append(f"goto failed: {_first_line(e)}")
+            notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
         return self._output(page, await self._full(page), notes)
@@ -104,11 +106,11 @@ class Session:
         page = await self.lease.page()
         if scope is None and depth is None:
             return self._output(page, await self._full(page), [])
-        target = (await self._target(page, scope))[0] if scope is not None else None
+        target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
             self._scoped = await snapshot(page, target, depth)
         except Error as e:
-            raise SessionError(f"snapshot: {_first_line(e)}") from None
+            raise SessionError(f"snapshot: {first_line(e)}") from None
         return self._output(page, self._scoped, [])
 
     async def click(self, element: str) -> str:
@@ -126,7 +128,7 @@ class Session:
         try:
             await page.keyboard.press(key)
         except Error as e:
-            raise SessionError(f"press {key}: {_first_line(e)}") from None
+            raise SessionError(f"press {key}: {first_line(e)}") from None
         self.steps.append(Taken(MacroStep(op=MacroOp.PRESS, value=key), started))
         return await self._changes(page, before, [])
 
@@ -151,7 +153,7 @@ class Session:
         try:
             value = await page.evaluate(expression)
         except Error as e:
-            raise SessionError(f"eval: {_first_line(e)}") from None
+            raise SessionError(f"eval: {first_line(e)}") from None
         try:
             body = encode_json(value).decode()
         except TypeError:
@@ -161,11 +163,11 @@ class Session:
     async def screenshot(self, scope: str | None = None) -> str:
         """Store a screenshot of the page, or of one element, in the CAS; the output names its hash."""
         page = await self.lease.page()
-        target = (await self._target(page, scope))[0] if scope is not None else None
+        target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
             data = await (target.screenshot(timeout=self.timeout_ms) if target else page.screenshot())
         except Error as e:
-            raise SessionError(f"screenshot: {_first_line(e)}") from None
+            raise SessionError(f"screenshot: {first_line(e)}") from None
         return self._output(page, f"evidence {self.cas.put(data)}", [])
 
     async def probe(self, name: str, form: str | None = None) -> str:
@@ -179,21 +181,16 @@ class Session:
         """Store the steps since the last goto as an unverified macro for the current page."""
         if self.page_id is None:
             return None
-        return harvest(
-            self.conn,
-            self.steps,
-            self.lease.network.calls,
-            name=name,
-            target_page_id=self.page_id,
-            source_run=source_run,
-        )
+        pid, wrote = self.page_id, self._wrote
+        return harvest(self.conn, self.steps, writes=wrote, name=name, target_page_id=pid, source_run=source_run)
 
     # ---------------------------------------------------------------- plumbing
     def _macro_for(self, route: str) -> NavMacro | None:
-        """The page's verified macro, when it opens this very route (or the route is the page's pattern)."""
+        """The page's verified macro that never writes, when it opens this very route (or the route is the page's
+        pattern)."""
         page_id = page_for_path(self.conn, route)
         macro = macro_for_page(self.conn, page_id, verified_only=True) if page_id is not None else None
-        if macro is None or not macro.steps:
+        if macro is None or macro.writes or not macro.steps:
             return None
         first = macro.steps[0]
         return macro if ":" in route or (first.op is MacroOp.GOTO and first.target == route) else None
@@ -212,8 +209,8 @@ class Session:
             self._shown = await snapshot(page)
         return self._shown
 
-    async def _target(self, page: Page, element: str) -> tuple[Target, Resolved | None, Locator | None]:
-        """The element, and either the resolved intent or the anchors offered for a ref."""
+    async def _target(self, page: Page, element: str, offer: bool = True) -> Found:
+        """The element, and either the resolved intent or (when `offer`) the anchors offered for a ref."""
         page_id = page_id_of(self.conn, page)
         if REF.fullmatch(element):
             target = page.get_by_ref(element)
@@ -224,7 +221,7 @@ class Session:
             if not found:
                 raise SessionError(f"ref {element} is not in the latest snapshot; take a new snapshot")
             text = f"{self._shown}\n{self._scoped}"
-            offered = await anchors_from_ref(page, page_id, element, text) if page_id is not None else None
+            offered = await anchors_from_ref(page, page_id, element, text) if offer and page_id is not None else None
             return target, None, offered
         if page_id is None:
             raise SessionError(f"intent {element!r}: this page is not a stored page; name the element by ref")
@@ -250,7 +247,7 @@ class Session:
         try:
             await act(target, op, value, self.timeout_ms)
         except Error as e:
-            raise SessionError(f"{op} {element}: {_first_line(e)}") from None
+            raise SessionError(f"{op} {element}: {first_line(e)}") from None
         notes: list[str] = []
         intent: str | None = element
         with db.write(self.conn):
@@ -260,6 +257,7 @@ class Session:
                     regressed = "; its role and name no longer match (a11y regression)" if found.a11y_regressed else ""
                     notes.append(f'healed intent "{element}": matched by {found.anchor}{regressed}')
             elif offered is not None:
+                offered = claim(self.conn, offered)
                 save_locator(self.conn, offered, self.build)
                 notes.append(f'intent "{offered.intent}" saved from ref {element}')
                 intent = offered.intent

@@ -15,15 +15,16 @@ import pytest
 from argus.codemap import impact
 from argus.core import observability
 from argus.core.config import GuardPolicy, SeedRecipe
-from argus.core.enums import SignalKind
-from argus.core.models import NavMacro
+from argus.core.enums import MacroOp, SignalKind
+from argus.core.models import Locator, MacroStep, NavMacro
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import seed, teardown, watch_creates
 from argus.integrations.monitors import attach
 from argus.integrations.session import Session
-from argus.store import fixtures
+from argus.store import db, events, fixtures
 from argus.store.db import now_ms
+from argus.store.navigation import save_locator, save_macro
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import SERVICES, Twin
 from synthetic_twin.grafana_stub import query_loki
@@ -108,7 +109,7 @@ async def test_readonly_deleting_a_member_is_found_by_the_auth_matrix(
     assert result.ran, result.reason
     assert [(f.title, f.http_status) for f in result.findings] == [("readonly can DELETE /api/members/:id", 204)]
     assert "anon 401" in result.reason and "readonly 204" in result.reason
-    assert len(result.created_ids) == 2  # one seeded member per replay
+    assert len(set(result.created_ids)) == 2  # one seeded member per replay, never a reused id
     await _torn_down(twin_store, admin, run_id)
     assert not {doomed.remote_id, *result.created_ids} & set(twin.members)
 
@@ -128,7 +129,7 @@ async def test_double_booking_is_found_by_double_submit_on_a_harvested_macro(
 
     result = await probes.double_submit(_writes(twin_store, reviewed, recipes, base, run_id), admin, macro)
     assert result.ran, result.reason
-    assert len(result.created_ids) == 2 and set(result.created_ids) <= set(twin.reservations)
+    assert len(result.created_ids) == 3 and set(result.created_ids) <= set(twin.reservations)  # one check, then two
     assert [f.title for f in result.findings] == ["submitting twice creates 2 reservation records"]
     await _torn_down(twin_store, admin, run_id)
     assert not set(result.created_ids) & set(twin.reservations)
@@ -178,6 +179,120 @@ async def test_the_validator_bypass_is_found_by_boundary_inputs(
     assert len(result.created_ids) == 1 and twin.items["north"]["1"]["maxLoans"] == 5
     await _torn_down(twin_store, admin, run_id)
     assert result.created_ids[0] not in twin.items["north"]
+
+
+@BROWSER
+async def test_boundary_inputs_replays_in_the_seeded_records_branch(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    """The settings form is saved on branch south; the seed recipe creates its item on north. The replay must
+    reach the seeded north item, never a south item that happens to carry the same id."""
+    run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog/items/1/settings"))
+    await page.get_by_test_id("branch-switcher").select_option("south")
+    await members_frame(page).get_by_test_id("save-limits").click()
+    await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
+    await admin.network.idle()
+    decoy = str(twin.last_id + 1)  # the id the seed is about to get, planted on south
+    twin.items["south"][decoy] = {"id": decoy, "name": "decoy", "available": 1, "maxLoans": 5, "loanDays": 14}
+    try:
+        result = await probes.boundary_inputs(
+            _writes(twin_store, reviewed, recipes, base, run_id),
+            admin,
+            target="UpdateLoanLimits",
+            constraints=impact.constraints(twin_store.conn, _page_id(twin_store, "/catalog/items/:itemId/settings")),
+        )
+        assert result.ran and result.created_ids == (decoy,), result.reason
+        assert any(f.symptom.startswith("MaxLoans = 11 ") for f in result.findings), result.reason
+        assert twin.items["south"][decoy]["maxLoans"] == 5 and twin.items["south"]["1"]["maxLoans"] == 5
+    finally:
+        twin.items["south"].pop(decoy)
+    await _torn_down(twin_store, admin, run_id)
+
+
+@BROWSER
+async def test_boundary_inputs_never_aims_at_a_call_that_creates(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
+    before = set(twin.reservations)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog/items/1"))
+    await members_frame(page).get_by_test_id("reserve-btn").click()
+    await members_frame(page).get_by_test_id("confirm-reserve").click()
+    await members_frame(page).get_by_role("status").filter(has_text="Reserved").wait_for()
+    await admin.network.idle()
+    made = set(twin.reservations) - before
+    days = impact.Constraint(node="ReserveItemInput", field="days", rule="max", value="30")
+    result = await probes.boundary_inputs(
+        _writes(twin_store, reviewed, recipes, base, run_id), admin, target="ReserveItem", constraints=[days]
+    )
+    assert not result.ran and "stands in for" in result.reason
+    assert set(twin.reservations) - before == made and not fixtures.live(twin_store.conn, run_id)
+    for rid in made:
+        twin.reservations.pop(rid)
+
+
+def _reserve_macro(store: TwinStore, name: str) -> NavMacro:
+    """Reserve item 1 through its confirm dialog: a macro that writes, its locators saved."""
+    pid = _page_id(store, "/catalog/items/1")
+    with db.write(store.conn):
+        for intent, test_id in (("reserve button", "reserve-btn"), ("confirm button", "confirm-reserve")):
+            save_locator(store.conn, Locator(page_id=pid, intent=intent, frame_chain="#module", test_id=test_id), "a")
+    steps = (
+        MacroStep(op=MacroOp.GOTO, target="/catalog/items/1"),
+        MacroStep(op=MacroOp.CLICK, target="reserve button"),
+        MacroStep(op=MacroOp.CLICK, target="confirm button"),
+    )
+    macro = NavMacro(name=name, target_page_id=pid, steps=steps, writes=True)
+    with db.write(store.conn):
+        save_macro(store.conn, macro)
+    return macro
+
+
+@BROWSER
+async def test_double_submit_doubles_only_a_click_seen_to_create_what_a_recipe_undoes(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
+    w = _writes(twin_store, reviewed, list(recipes.values()), base, run_id)
+    before = set(twin.reservations)
+    reserve = _reserve_macro(twin_store, "reserve item 1 for double submit")
+
+    reads = await probes.double_submit(w, admin, msgspec.structs.replace(reserve, writes=False))
+    assert not reads.ran and "does not write" in reads.reason and set(twin.reservations) == before
+
+    settings = _page_id(twin_store, "/catalog/items/:itemId/settings")
+    with db.write(twin_store.conn):
+        save_locator(
+            twin_store.conn,
+            Locator(
+                page_id=settings, intent="limits button", frame_chain="#module", aria_role="button", aria_name="Limits"
+            ),
+            "a",
+        )
+    tab = NavMacro(
+        name="open the limits tab",
+        target_page_id=settings,
+        steps=(
+            MacroStep(op=MacroOp.GOTO, target="/catalog/items/1/settings"),
+            MacroStep(op=MacroOp.CLICK, target="limits button"),
+        ),
+        writes=True,
+    )
+    no_create = await probes.double_submit(w, admin, tab)
+    assert not no_create.ran and "created no record" in no_create.reason and set(twin.reservations) == before
+
+    blind = msgspec.structs.replace(recipes["reservation"], id_path="data.reserveItem.nope")  # the id cannot be read
+    lost = await probes.double_submit(_writes(twin_store, reviewed, [blind], base, run_id), admin, reserve)
+    assert not lost.ran and "no id" in lost.reason
+    made = set(twin.reservations) - before
+    assert len(made) == 1  # the one check click: never doubled
+    orphaned = [e for e in events.for_run(twin_store.conn, run_id) if e.event_type == "fixture.orphaned"]
+    assert orphaned and "reservation" in str(orphaned[0].payload)
+    for rid in made:
+        twin.reservations.pop(rid)
 
 
 # ---------------------------------------------------------------- the read-only probes

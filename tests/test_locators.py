@@ -149,6 +149,30 @@ async def test_a_lost_role_and_name_heals_once_and_marks_an_a11y_regression(
 
 
 @BROWSER
+async def test_a_miss_waits_for_the_higher_anchors_before_settling_for_a_lower_one(
+    admin: Lease, twin_store: TwinStore
+) -> None:
+    """The form's container renders first and its button 300 ms later: the container's component anchor must not
+    win, or the locator would heal onto a DIV, drop its anchors and raise a false accessibility signal."""
+    page = await admin.page()
+    pid = _page_id(twin_store, "/locator-late")
+    late = Locator(
+        page_id=pid, intent="late save", test_id="save-late", aria_role="button", aria_name="Save", component_ref="Form"
+    )
+    with db.write(twin_store.conn):
+        save_locator(twin_store.conn, late, "a")
+    await page.set_content(
+        '<main data-component="Form"></main><script>setTimeout(() => document.querySelector("main").innerHTML ='
+        " '<button data-testid=\"save-late\">Save</button>', 300)</script>"
+    )
+    r = await resolve(twin_store.conn, page, pid, "late save", run_id=twin_store.run_id)
+    assert (r.anchor, r.healed) == ("test_id", False)
+    row = _row(twin_store, pid, "late save")
+    assert (row["heal_count"], row["test_id"], row["aria_role"]) == (0, "save-late", "button")
+    assert not twin_store.conn.execute("SELECT 1 FROM signals WHERE page_id = ?", (pid,)).fetchall()
+
+
+@BROWSER
 async def test_a_renamed_test_id_heals_through_role_and_name_across_builds(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:

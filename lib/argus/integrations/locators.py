@@ -1,15 +1,16 @@
 """Locators (spec section 8.5): an intent ('reserve button') is found through its anchors in the order test id,
 role and accessible name, stable selector, source component, inside the frame its frame chain names.
 
-A cache hit is one store read and one element count. On a miss, argus waits briefly for any anchor to appear,
-takes the first that matches exactly one element, and heals once: the anchors read from that element are stored
-and `heal_count` grows by one. When the role-and-name anchor is one that stopped matching, the locator is marked
-`a11y_regressed` and a `wcag` signal is raised. A ref that worked becomes an intent through `anchors_from_ref`.
+A cache hit is one store read and one element count. On a miss, argus waits briefly for any anchor to appear (as
+long again for higher ones matching nothing when a lower one came first), takes the first that matches one element,
+and heals once: its anchors are stored and `heal_count` grows by one. A lost role-and-name anchor marks the locator
+`a11y_regressed` and raises a `wcag` signal. A ref that worked becomes an intent through `anchors_from_ref`.
 
 Nothing here takes an aria snapshot: any snapshot of a frame resets the refs the model holds for it (see
 snapshot.py). Elements are found with selector queries, and their facts are read by DOM evaluation."""
 
 import contextlib
+import functools
 import json
 import re
 import sqlite3
@@ -79,11 +80,17 @@ def _anchors(root: Root, loc: Locator) -> list[tuple[str, Target]]:
     return out
 
 
-async def _unique(target: Target) -> bool:
+async def _count(target: Target) -> int:
+    """How many elements match; -1 for a selector the page cannot parse, or a frame that went away."""
     try:
-        return await target.count() == 1
-    except Error:  # a selector the page cannot parse, or a frame that went away
-        return False
+        return await target.count()
+    except Error:
+        return -1
+
+
+async def _attached(targets: list[Target], timeout_ms: int) -> None:
+    with contextlib.suppress(Error):  # none rendered in time
+        await functools.reduce(Target.or_, targets).first.wait_for(state="attached", timeout=timeout_ms)
 
 
 async def resolve(
@@ -104,23 +111,23 @@ async def resolve(
     anchors = _anchors(frame_root(page, loc.frame_chain), loc)
     if not anchors:
         raise LocatorMiss(f"intent {intent!r} has no anchors")
-    if await _unique(anchors[0][1]):
+    if await _count(anchors[0][1]) == 1:
         record_hit(conn, page_id, intent)
         return Resolved(anchors[0][1], anchors[0][0], loc)
-    combined = anchors[0][1]
-    for _, other in anchors[1:]:
-        combined = combined.or_(other)
-    with contextlib.suppress(Error):  # nothing rendered in time: every anchor misses below
-        await combined.first.wait_for(state="attached", timeout=settle_ms)
-    missed: list[str] = []
-    for name, target in anchors:
-        if await _unique(target):
-            if not missed:  # the first anchor rendered while we waited
-                record_hit(conn, page_id, intent)
-                return Resolved(target, name, loc)
-            return await _heal(conn, page, loc, target, name, missed, build=build, run_id=run_id, actor=actor)
-        missed.append(name)
-    raise LocatorMiss(f"intent {intent!r}: no anchor matches one element (tried {', '.join(missed)})")
+    await _attached([t for _, t in anchors], settle_ms)
+    counts = [await _count(t) for _, t in anchors]
+    if 1 in counts and 0 in counts[: counts.index(1)]:  # a lower anchor (a container, say) came before the higher
+        await _attached([anchors[i][1] for i in range(counts.index(1)) if counts[i] == 0], settle_ms)
+        counts = [await _count(t) for _, t in anchors]
+    if 1 not in counts:
+        raise LocatorMiss(f"intent {intent!r}: none of {', '.join(n for n, _ in anchors)} matches one element")
+    pick = counts.index(1)
+    name, target = anchors[pick]
+    if pick == 0:  # the first anchor rendered while we waited
+        record_hit(conn, page_id, intent)
+        return Resolved(target, name, loc)
+    missed = [n for n, _ in anchors[:pick]]
+    return await _heal(conn, page, loc, target, name, missed, build=build, run_id=run_id, actor=actor)
 
 
 async def _heal(
@@ -172,11 +179,20 @@ async def _dom_anchors(root: Root, target: Target) -> tuple[str | None, str | No
     """The element's test id and stable id selector, each kept only when it matches that element alone."""
     facts = await target.evaluate(_FACTS)
     test_id, selector = facts.get("testId"), facts.get("selector")
-    if test_id and not await _unique(root.get_by_test_id(test_id)):
+    if test_id and await _count(root.get_by_test_id(test_id)) != 1:
         test_id = None
-    if selector and not await _unique(root.locator(selector)):
+    if selector and await _count(root.locator(selector)) != 1:
         selector = None
     return test_id or None, selector or None
+
+
+def claim(conn: sqlite3.Connection, loc: Locator) -> Locator:
+    """A locator offered from a ref, renamed 'save button 2', 'save button 3' ... while its intent names a stored
+    locator of another element (another frame chain, role or name), so it never overwrites that one."""
+    place, intent, n = (loc.frame_chain, loc.aria_role, loc.aria_name), loc.intent, 1
+    while (old := get_locator(conn, loc.page_id, intent)) and (old.frame_chain, old.aria_role, old.aria_name) != place:
+        intent, n = f"{loc.intent[: INTENT_CAP - 4]} {n + 1}", n + 1
+    return msgspec.structs.replace(loc, intent=intent)
 
 
 def ref_role_name(snapshot_text: str, ref: str) -> tuple[str, str] | None:
@@ -197,7 +213,7 @@ async def anchors_from_ref(page: Page, page_id: int, ref: str, snapshot_text: st
     selector, and the role and name the snapshot printed for it, each kept when it matches that element alone.
     None when the ref no longer resolves or no anchor is unique."""
     target = page.get_by_ref(ref)
-    if not await _unique(target):
+    if await _count(target) != 1:
         return None
     handle = await target.element_handle()
     try:
@@ -216,7 +232,7 @@ async def anchors_from_ref(page: Page, page_id: int, ref: str, snapshot_text: st
     role, name = ref_role_name(snapshot_text, ref) or (None, None)
     if role and name:
         role_arg: Any = role
-        if not await _unique(root.get_by_role(role_arg, name=name, exact=True)):
+        if await _count(root.get_by_role(role_arg, name=name, exact=True)) != 1:
             role = name = None
     label = f"{name} {role}" if role and name else test_id or selector
     if not label:

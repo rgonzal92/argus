@@ -3,14 +3,20 @@ enters it in the fixtures ledger with its teardown resolved; records the page it
 teardown removes LIVE fixtures newest first, counts an already-gone record as torn down and orphans one it cannot
 remove after one retry."""
 
+import asyncio
+import sqlite3
+from typing import cast
+
 import msgspec
 import pytest
 
-from argus.core.config import SeedCall
+from argus.core.config import SeedCall, SeedRecipe
 from argus.core.enums import FixtureStatus
 from argus.integrations.browser_pool import Lease
-from argus.integrations.env_seed import SeedError, call_matches, seed, teardown, value_at, watch_creates
-from argus.store import fixtures
+from argus.integrations.env_seed import SeedError, call_matches, enter, seed, teardown, value_at, watch_creates
+from argus.integrations.netlayer import Net
+from argus.store import db, fixtures
+from argus.store.db import now_ms
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_HTTP, TwinStore, app_url, members_frame, new_run, seed_recipes
@@ -30,6 +36,49 @@ def test_call_matches_operations_and_routes() -> None:
     assert call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members/12", "")
     assert not call_matches("DELETE /api/members/:memberId", "GET", "http://app.example.com/api/members/12", "")
     assert not call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members", "")
+
+
+class _Reply:
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status, self._body = status, body
+
+    async def body(self) -> bytes:
+        return self._body
+
+    async def dispose(self) -> None:
+        pass
+
+
+class _FakeNet:
+    """Answers every call with one status and body, and counts the calls."""
+
+    def __init__(self, status: int, body: bytes = b"") -> None:
+        self.status, self.reply, self.sent = status, body, 0
+
+    async def request(self, method: str, url: str, **_: object) -> _Reply:
+        self.sent += 1
+        return _Reply(self.status, self.reply)
+
+
+def test_teardown_counts_a_graphql_error_as_not_removed(conn: sqlite3.Connection) -> None:
+    gql = SeedCall(method="POST", url="/graphql", body={"operationName": "DeleteItem", "variables": {"id": "{id}"}})
+    recipe = SeedRecipe(kind="item", create=gql, id_path="data.id", teardown=gql, persona="admin")
+
+    def run_with(net: _FakeNet) -> FixtureStatus:
+        run_id = f"run_{net.status}_{len(net.reply)}"
+        with db.write(conn):
+            conn.execute(
+                "INSERT INTO runs(run_id, mode, persona, created_ms, updated_ms) VALUES (?, 'EXPLORE', 'admin', ?, ?)",
+                (run_id, now_ms(), now_ms()),
+            )
+        enter(conn, recipe, "7", "http://app.example.com", run_id)
+        [(_, status)] = asyncio.run(teardown(conn, cast(Net, net), run_id))
+        return status
+
+    refused = _FakeNet(200, b'{"errors": [{"message": "forbidden"}]}')
+    assert run_with(refused) is FixtureStatus.ORPHANED and refused.sent == 2  # the first try and one retry
+    assert run_with(_FakeNet(200, b'{"data": {"deleteItem": true}}')) is FixtureStatus.TORN_DOWN
+    assert run_with(_FakeNet(404)) is FixtureStatus.TORN_DOWN  # already gone
 
 
 # ---------------------------------------------------------------- in the browser
