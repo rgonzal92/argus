@@ -29,7 +29,9 @@ class TsContext(msgspec.Struct, frozen=True):
     names: CodemapNames = CodemapNames()
 
 
-Imported = tuple[str | None, str, bool]  # (file key, or None when external), exported name, through lazy()
+# ('@<spec>', exported name, through lazy()). The spec is resolved at resolve time, relative to the file
+# that imports it, so a target that appears, moves or goes away needs no re-parse of its importers.
+Imported = tuple[str, str, bool]
 
 
 def _str(node: SgNode | None) -> str | None:
@@ -50,9 +52,10 @@ def _args(call: SgNode) -> list[SgNode]:
     return [c for c in a.children() if c.is_named()] if a else []
 
 
-def _resolve_spec(spec: str, rel_path: str, ctx: TsContext) -> tuple[str | None, str | None]:
+def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> tuple[str | None, str | None]:
     """(repo-relative file, None) when found, (None, reason) when it should exist and does not,
-    (None, None) for an external package."""
+    (None, None) for an external package. Indexed `files` are checked first; the disk only for files
+    the map does not index (JSON, styles, assets, a git-ignored generated client)."""
     candidates: list[str] = []
     if spec.startswith("."):
         candidates.append(os.path.normpath(os.path.join(os.path.dirname(rel_path), spec)))
@@ -64,33 +67,40 @@ def _resolve_spec(spec: str, rel_path: str, ctx: TsContext) -> tuple[str | None,
                 candidates += [os.path.normpath(os.path.join(ctx.base_url, t.replace("*", rest))) for t in targets]
         if not candidates:
             return None, None
-    for c in candidates:
-        for ext in ("", *RESOLVE_EXTS):
-            if os.path.isfile(os.path.join(ctx.root, c + ext)) and (ext or os.path.splitext(c)[1]):
-                return c + ext, None
+    paths = [c + ext for c in candidates for ext in ("", *RESOLVE_EXTS) if ext or os.path.splitext(c)[1]]
+    found = next((p for p in paths if p in files), None)
+    found = found or next((p for p in paths if os.path.isfile(os.path.join(ctx.root, p))), None)
+    if found:
+        return found, None
     return None, "missing_file" if spec.startswith(".") else "unknown_alias"
 
 
-def _imports(root: SgNode, rel: str, ctx: TsContext, facts: FileFacts) -> dict[str, Imported]:
+def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
+    """Imported names, plus the file's import specs and re-exports recorded on `facts`."""
     out: dict[str, Imported] = {}
-
-    def target(spec: str) -> str | None:
-        path, reason = _resolve_spec(spec, rel, ctx)
-        if reason:
-            facts.unresolved.append((spec, reason))
-        return file_key(ctx.repo_id, path) if path else None
-
     for imp in root.find_all(kind="import_statement"):
         spec = _str(imp.field("source")) or ""
-        tgt = target(spec)
+        facts.imports.append(spec)
         clause = next((c for c in imp.children() if c.kind() == "import_clause"), None)
         for c in clause.children() if clause else []:
             if c.kind() == "identifier":
-                out[c.text()] = (tgt, "default", False)
+                out[c.text()] = ("@" + spec, "default", False)
             elif c.kind() == "named_imports":
                 for s in c.find_all(kind="import_specifier"):
                     ids = [i.text() for i in s.children() if i.kind() == "identifier"]
-                    out[ids[-1]] = (tgt, ids[0], False)
+                    out[ids[-1]] = ("@" + spec, ids[0], False)
+    for exp in root.find_all(kind="export_statement"):
+        if (source := _str(exp.field("source"))) is None:
+            continue
+        facts.imports.append(source)
+        clause = next((c for c in exp.children() if c.kind() == "export_clause"), None)
+        if clause is not None:  # export { X, Y as Z, default as W } from '…'
+            for s in clause.find_all(kind="export_specifier"):
+                name, alias = s.field("name"), s.field("alias")
+                if name is not None:
+                    facts.reexports[(alias or name).text()] = [source, name.text()]
+        elif not any(c.kind() == "namespace_export" for c in exp.children()):  # export * from '…'
+            facts.reexports.setdefault("*", []).append(source)
     for call in root.find_all(kind="call_expression"):
         if call.field("function") and call.field("function").kind() == "import":  # type: ignore[union-attr]
             args = _args(call)
@@ -98,10 +108,10 @@ def _imports(root: SgNode, rel: str, ctx: TsContext, facts: FileFacts) -> dict[s
             if dyn is None or ":p" in dyn:
                 facts.unresolved.append((args[0].text() if args else "import()", "dynamic_import"))
                 continue
-            tgt = target(dyn)
+            facts.imports.append(dyn)
             decl = next((a for a in call.ancestors() if a.kind() == "variable_declarator"), None)
             if decl and decl.field("name"):
-                out[decl.field("name").text()] = (tgt, "default", True)  # type: ignore[union-attr]
+                out[decl.field("name").text()] = ("@" + dyn, "default", True)  # type: ignore[union-attr]
     return out
 
 
@@ -139,15 +149,16 @@ class _File:
         self.key = file_key(ctx.repo_id, rel)
         self.tsx = lang == "tsx"
         self.root = SgRoot(text, lang).root()
-        self.imports = _imports(self.root, rel, ctx, self.facts)
+        self.imports = _imports(self.root, self.facts)
         self.local_components: set[str] = set()
 
     def comp_target(self, name: str) -> tuple[str, bool] | None:
-        """('comp:<file>#<export>', through_lazy) for a JSX tag; None for external or unknown tags."""
+        """('comp:<file>#<export>', through_lazy) for a JSX tag; None for unknown tags. An imported tag's
+        file is '@<spec>'; one from an external package is dropped when it is resolved."""
         base = name.split(".")[0]
         if base in self.imports:
             tgt, exported, lazy = self.imports[base]
-            return (f"comp:{tgt}#{exported}", lazy) if tgt else None
+            return f"comp:{tgt}#{exported}", lazy
         if base in self.local_components:
             return f"comp:{self.key}#{base}", False
         return None
@@ -305,8 +316,7 @@ class _File:
         if text in GQL_HOOKS and args and args[0].kind() == "identifier":
             const = args[0].text()
             src = self.imports.get(const, (self.key, const, False))
-            if src[0]:
-                comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
+            comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
             return
         if m := GENERATED_HOOK.match(text):
             comp.refs.append(("calls_operation", f"op:{m.group(1)}", ""))
@@ -325,7 +335,7 @@ class _File:
         if key := self._rest(call):
             self.facts.node("api_client", key, self.line(call)).refs.append(("served_by", f"?rest:{key}", ""))
             comp.refs.append(("calls_operation", f"node:{self.key}#api_client#{key}", ""))
-        elif fn.kind() == "identifier" and text in self.imports and self.imports[text][0]:
+        elif fn.kind() == "identifier" and text in self.imports:
             tgt, exported, _ = self.imports[text]
             comp.refs.append(("calls_operation", f"?fn:{tgt}#{exported}", ""))
 
@@ -354,7 +364,9 @@ class _File:
             path = route_join(*reversed(prefix), _str(pairs["path"]) or "")
             target = pairs.get("element") or pairs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
-            self._route(path, obj, _tag(inner) if inner else (target.text() if target else ""))
+            route = self._route(path, obj, _tag(inner) if inner else (target.text() if target else ""))
+            if any(prefix) and route_join(*reversed(prefix)) != path:  # a child renders inside its parent
+                route.refs.append(("renders", f"node:{self.key}#route#{route_join(*reversed(prefix))}", ""))
 
     def _pairs(self, obj: SgNode) -> dict[str, SgNode]:
         out: dict[str, SgNode] = {}

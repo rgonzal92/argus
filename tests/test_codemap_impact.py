@@ -1,6 +1,7 @@
 """The code map against the synthetic twin's parse-only source: every rule family, cross-repo
 resolution, impact ranking and its in-process budget, dark features and constraints."""
 
+import json
 import shutil
 import sqlite3
 import subprocess
@@ -128,6 +129,12 @@ def test_impact_budget(twin: sqlite3.Connection) -> None:
     assert min(runs) < 0.005
 
 
+def test_a_sync_with_nothing_changed_stays_in_budget(twin: sqlite3.Connection) -> None:
+    """Spec budget 50 ms in-process; best of 5 for the same reason."""
+    reports = [sync.sync(twin, REPOS, TWIN, NAMES) for _ in range(5)]
+    assert all(r.parsed == r.removed == 0 for r in reports) and min(r.elapsed_ms for r in reports) < 50
+
+
 def test_dark_features_of_the_settings_page(twin: sqlite3.Connection) -> None:
     dark = impact.dark_features(twin, _page(twin, "/catalog/items/:itemId/settings"))
     assert dark["flag"] == ["canEditLimits"]
@@ -205,6 +212,307 @@ def test_tsconfig_with_comments_and_trailing_commas(tmp_path: Path) -> None:
     (tmp_path / "tsconfig.json").write_text(jsonc)
     ctx = sync.ts_context(tmp_path, "r", NAMES)
     assert ctx.base_url == "src" and ctx.aliases == (("@a/*", ("lib/*",)),)
+
+
+def test_tsconfig_extends_merges_options_with_the_child_winning(tmp_path: Path) -> None:
+    (tmp_path / "configs").mkdir()
+    base = {"compilerOptions": {"baseUrl": "../src", "paths": {"@a/*": ["lib/*"]}}}
+    (tmp_path / "configs" / "tsconfig.base.json").write_text(json.dumps(base))
+    (tmp_path / "tsconfig.mid.json").write_text('{"extends": "./configs/tsconfig.base", "compilerOptions": {}}')
+    (tmp_path / "tsconfig.json").write_text('{"extends": "./tsconfig.mid.json"}')
+    ctx = sync.ts_context(tmp_path, "r", NAMES)
+    assert ctx.base_url == "src" and ctx.aliases == (("@a/*", ("lib/*",)),)  # baseUrl is relative to its file
+    (tmp_path / "tsconfig.json").write_text(
+        '{"extends": "./tsconfig.mid.json", "compilerOptions": {"paths": {"@b/*": ["b/*"]}}}'
+    )
+    assert sync.ts_context(tmp_path, "r", NAMES).aliases == (("@b/*", ("b/*",)),)
+
+
+# ---------------------------------------------------------------- full and incremental agree
+
+
+def _commit(repo: Path, message: str = "change") -> None:
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", message)
+
+
+Key = tuple[str, str, str, str]
+
+
+def _snapshot(
+    conn: sqlite3.Connection,
+) -> tuple[set[tuple[str, ...]], set[tuple[Key, Key, str, str]], list[tuple[Key, str, str, str]]]:
+    """Files, nodes, edges and unresolved rows by stable keys, so two stores can be compared."""
+    key = {
+        r[0]: (r[1], r[2], r[3], r[4])
+        for r in conn.execute("SELECT node_id, repo_id, rel_path, kind, name FROM code_nodes")
+    }
+    rows = {tuple(r) for r in conn.execute("SELECT repo_id, rel_path, kind, name, line, attrs FROM code_nodes")}
+    rows |= {tuple(r) for r in conn.execute("SELECT repo_id, rel_path, blake3_hash, module FROM indexed_files")}
+    edges = {(key[s], key[d], k, v) for s, d, k, v in conn.execute("SELECT src, dst, kind, variant FROM code_edges")}
+    unresolved = sorted(
+        (key[s], k, t, r) for s, k, t, r in conn.execute("SELECT src, kind, target_text, reason FROM unresolved_edges")
+    )
+    return rows, edges, unresolved
+
+
+def _matches_a_full_sync(conn: sqlite3.Connection, cfg: list[RepoConfig], base: Path, store: Path) -> None:
+    """Sync incrementally, then check the result equals a full sync into a fresh store."""
+    sync.sync(conn, cfg, base, NAMES)
+    fresh = db.connect(store)
+    sync.sync(fresh, cfg, base, NAMES, full=True)
+    assert _snapshot(conn) == _snapshot(fresh), store.stem
+    fresh.close()
+
+
+def _unresolved(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    return {(r[0], r[1]) for r in conn.execute("SELECT target_text, reason FROM unresolved_edges")}
+
+
+def _indexed(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT rel_path FROM indexed_files")}
+
+
+def test_incremental_sync_matches_a_full_sync_after_every_kind_of_change(tmp_path: Path) -> None:
+    repo = tmp_path / "web"
+    shutil.copytree(TWIN_SRC / "web", repo)
+    _git(repo, "init", "-q")
+    _commit(repo, "init")
+    cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
+    conn = db.connect(tmp_path / "s.db")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "initial.db")
+    src = repo / "src"
+
+    _git(repo, "mv", "src/shared/Badge.tsx", "src/shared/Pill.tsx")
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "rename.db")  # git would report only the new path
+    assert "src/shared/Badge.tsx" not in _indexed(conn)
+    _git(repo, "mv", "src/shared/Pill.tsx", "src/shared/Badge.tsx")
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "rename-back.db")
+
+    page = src / "dashboard/DashboardPage.tsx"
+    page.write_text(page.read_text().replace("'reports:view'", "'reports:read'"))
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "edit.db")
+    _git(repo, "checkout", "--", "src/dashboard/DashboardPage.tsx")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "revert.db")  # head_sha did not move
+    assert _ids(conn, "usePermission:reports:view") and not _ids(conn, "usePermission:reports:read")
+
+    (src / "extra").mkdir()
+    (src / "extra/Draft.tsx").write_text("export function Draft() { return <p />; }\n")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "untracked.db")
+    (src / "extra/Draft.tsx").unlink()
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "untracked-deleted.db")
+    assert not _ids(conn, "Draft")
+
+    text = page.read_text().replace("<Badge count", "<Later />\n      <Badge count")
+    page.write_text("import { Later } from '@toolshed/shared/Later';\n" + text)
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-waits.db")
+    assert ("@toolshed/shared/Later", "unknown_alias") in _unresolved(conn)
+    (src / "shared/Later.tsx").write_text("export function Later() { return <i />; }\n")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-target-added.db")  # the importer itself did not change
+    assert _edge(conn, "DashboardPage", "Later", "renders")
+    assert _unresolved(conn) == {("@toolshed/legacy/RetiredWidget", "unknown_alias")}
+
+    (src / "shared/Badge").mkdir()
+    _git(repo, "mv", "src/shared/Badge.tsx", "src/shared/Badge/index.tsx")
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "moved-to-index.db")
+    assert _edge(conn, "DashboardPage", "Badge", "renders")
+
+    (src / "members/http.ts").unlink()
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-target-deleted.db")
+    assert ("./http", "missing_file") in _unresolved(conn)
+    _git(repo, "checkout", "--", "src/members/http.ts")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-target-restored.db")
+
+    (src / "extra/UsesUi.tsx").write_text(
+        "import { Button } from '@ui/Button';\nexport function UsesUi() { return <Button variant=\"ghost\" />; }\n"
+    )
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "alias-unknown.db")
+    tsconfig = repo / "tsconfig.json"
+    tsconfig.write_text(tsconfig.read_text().replace('"@toolshed/*"', '"@ui/*": ["src/shared/*"], "@toolshed/*"'))
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "tsconfig-paths.db")  # no source file changed
+    assert _edge(conn, "UsesUi", "Button", "renders")
+
+    (src / "shared/index.ts").write_text(
+        "export { Badge } from './Badge';\nexport { Badge as Tag } from './Badge';\nexport * from './Button';\n"
+    )
+    (src / "extra/Barrel.tsx").write_text(
+        "import { Badge, Button, Tag } from '../shared';\n"
+        "export function Barrel() { return <div><Badge /><Tag /><Button /></div>; }\n"
+    )
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "barrel.db")
+    assert _edge(conn, "Barrel", "Badge", "renders") and _edge(conn, "Barrel", "Button", "renders")
+
+    (src / "build").mkdir()
+    (src / "build/BuildPage.tsx").write_text("export function BuildPage() { return <p />; }\n")
+    (src / "Café.tsx").write_text("export function Cafe() { return <p />; }\n")
+    (repo / ".gitignore").write_text("ignored/\n")
+    (src / "ignored").mkdir()
+    (src / "ignored/Hidden.tsx").write_text("export function Hidden() { return <p />; }\n")
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "skipped-dirs.db")
+    files = _indexed(conn)
+    assert "src/Café.tsx" in files and "src/build/BuildPage.tsx" not in files
+    assert "src/ignored/Hidden.tsx" not in files
+
+    (src / "extra/Scratch.tsx").write_text("export function Scratch() { return <p />; }\n")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "scratch.db")
+    (repo / ".gitignore").write_text("ignored/\nScratch.tsx\n")  # still on disk, now ignored
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "scratch-ignored.db")
+    assert "src/extra/Scratch.tsx" not in _indexed(conn)
+
+
+def _add_links(repo: Path, outside: Path) -> None:
+    (repo / "src/broken.ts").symlink_to("/nonexistent/argus-test")
+    (repo / "src/Outside.tsx").symlink_to(outside)
+    (repo / "src/Inside.tsx").symlink_to(repo / "src/Real.tsx")
+
+
+def test_links_that_dangle_or_leave_the_repo_are_skipped(tmp_path: Path) -> None:
+    outside = tmp_path / "Outside.tsx"
+    outside.write_text("export function Outside() { return <p />; }\n")
+    for name in ("plain", "web"):
+        (tmp_path / name / "src").mkdir(parents=True)
+        (tmp_path / name / "src/Real.tsx").write_text("export function Real() { return <p />; }\n")
+    _add_links(tmp_path / "plain", outside)
+    plain = db.connect(tmp_path / "plain.db")  # not a git repo: the tree is walked
+    sync.sync(plain, [RepoConfig(id="web", root="plain", role="frontend")], tmp_path, NAMES)
+    assert _indexed(plain) == {"src/Real.tsx", "src/Inside.tsx"}
+
+    repo = tmp_path / "web"
+    _git(repo, "init", "-q")
+    _commit(repo, "init")
+    cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
+    conn = db.connect(tmp_path / "s.db")
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "initial.db")
+    _add_links(repo, outside)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "untracked-links.db")
+    _commit(repo)
+    _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "committed-links.db")
+    assert _indexed(conn) == {"src/Real.tsx", "src/Inside.tsx"}
+
+
+def test_repos_dropped_from_the_config_lose_their_rows(tmp_path: Path) -> None:
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, REPOS, TWIN, NAMES)
+    web = [r for r in REPOS if r.id == "web"]
+    _matches_a_full_sync(conn, web, TWIN, tmp_path / "full.db")
+    assert {r[0] for r in conn.execute("SELECT repo_id FROM repos")} == {"web"}
+    assert {r[0] for r in conn.execute("SELECT DISTINCT repo_id FROM code_nodes")} == {"web"}
+
+
+def test_the_process_pool_gives_the_serial_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "repo" / "src"
+    src.mkdir(parents=True)
+    count = sync.POOL_THRESHOLD + 6
+    (src / "C0.tsx").write_text("export function C0() { return <p />; }\n")
+    for i in range(1, count):
+        (src / f"C{i}.tsx").write_text(
+            f"import {{ C{i - 1} }} from './C{i - 1}';\nexport function C{i}() {{ return <C{i - 1} n={{{i}}} />; }}\n"
+        )
+    cfg = [RepoConfig(id="r", root="repo", role="frontend")]
+    pooled = db.connect(tmp_path / "pooled.db")
+    assert sync.sync(pooled, cfg, tmp_path, NAMES).parsed == count
+    monkeypatch.setattr(sync, "POOL_THRESHOLD", 10**6)
+    serial = db.connect(tmp_path / "serial.db")
+    assert sync.sync(serial, cfg, tmp_path, NAMES).parsed == count
+    assert _snapshot(pooled) == _snapshot(serial) and len(_snapshot(serial)[1]) == count - 1
+
+
+# ---------------------------------------------------------------- rules on small sources
+
+
+def _sync_files(tmp_path: Path, files: dict[str, str]) -> sqlite3.Connection:
+    for rel, text in files.items():
+        (tmp_path / "repo" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "repo" / rel).write_text(text)
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, [RepoConfig(id="r", root="repo", role="frontend")], tmp_path, NAMES)
+    return conn
+
+
+def _routes(conn: sqlite3.Connection, name: str) -> set[str]:
+    return {h.route for h in impact.impact(conn, _ids(conn, name))}
+
+
+def test_a_child_object_route_renders_inside_its_parent(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/router.tsx": "import { createBrowserRouter } from 'react-router-dom';\n"
+            "import { Layout } from './Layout';\nimport { A } from './A';\n"
+            "export const router = createBrowserRouter([\n"
+            "  { path: '/', element: <Layout />, children: [{ path: 'a', element: <A /> }] },\n]);\n",
+            "src/Layout.tsx": "export function Layout() { return <div />; }\n",
+            "src/A.tsx": "export function A() { return <p />; }\n",
+        },
+    )
+    assert _routes(conn, "Layout") == {"/", "/a"}
+
+
+def test_re_exports_are_followed(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/shared/Badge.tsx": "export const Badge = () => <span />;\n",
+            "src/shared/Button.tsx": "export default function Button() { return <button />; }\n",
+            "src/shared/inner.ts": "export { default as Button } from './Button';\n",
+            "src/shared/index.ts": "export { Badge } from './Badge';\nexport { Badge as Tag } from './Badge';\n"
+            "export * from './inner';\n",
+            "src/Page.tsx": "import { Badge, Tag, Button } from './shared';\n"
+            "export function Page() { return <div><Badge /><Tag /><Button /></div>; }\n",
+            "src/App.tsx": "import { Route, Routes } from 'react-router-dom';\nimport { Page } from './Page';\n"
+            'export default function App() { return <Routes><Route path="/p" element={<Page />} /></Routes>; }\n',
+        },
+    )
+    assert _routes(conn, "Badge") == {"/p"} and _routes(conn, "Button") == {"/p"}
+    assert not _unresolved(conn)
+
+
+def test_functions_sharing_a_rest_path_all_resolve(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/api.ts": "export function getMember(id: string) { return http.get(`/api/members/${id}`); }\n"
+            "export function reloadMember(id: string) { return http.get(`/api/members/${id}`); }\n",
+            "src/Page.tsx": "import { getMember } from './api';\n"
+            "export function Page() { getMember('1'); return <div />; }\n",
+            "Clients/LendingClient.cs": "public class LendingClient {\n"
+            '  public Task<Item> GetItemAsync(string id) => _http.GetFromJsonAsync<Item>($"/api/items/{id}");\n'
+            '  public Task<Item> FetchItemAsync(string id) => _http.GetFromJsonAsync<Item>($"/api/items/{id}");\n}\n',
+            "Resolvers/ItemQueries.cs": '[ExtendObjectType("Query")]\npublic class ItemQueries {\n'
+            "  private readonly LendingClient _lending;\n"
+            "  public Task<Item> GetItemAsync(string id) => _lending.GetItemAsync(id);\n}\n",
+            "Controllers/ItemsController.cs": '[Route("api/items")]\npublic class ItemsController : ControllerBase {\n'
+            '  [HttpGet("{id}")]\n  public IActionResult Get(int id) => Ok();\n}\n',
+        },
+    )
+    assert _edge(conn, "Page", "GET /api/members/:p", "calls_operation")
+    assert _edge(conn, "ItemQueries.GetItemAsync", "GET /api/items/:p", "invokes")
+    assert not _unresolved(conn)
+
+
+def test_an_interface_typed_client_and_a_method_route(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "Clients/LendingClient.cs": "public class LendingClient {\n"
+            '  public Task<Item> GetItemAsync(string id) => _http.GetFromJsonAsync<Item>($"/api/items/{id}");\n}\n',
+            "Resolvers/ItemQueries.cs": '[ExtendObjectType("Query")]\npublic class ItemQueries {\n'
+            "  private readonly ILendingClient _lending;\n"
+            "  public Task<Item> GetItemAsync(string id) => _lending.GetItemAsync(id);\n}\n",
+            "Controllers/ItemsController.cs": '[ApiController]\n[Route("api/items")]\n'
+            "public class ItemsController : ControllerBase {\n"
+            '  [HttpGet]\n  [Route("{id}")]\n  public IActionResult Get(int id) => Ok();\n}\n',
+        },
+    )
+    assert _edge(conn, "ItemQueries.GetItemAsync", "GET /api/items/:p", "invokes")
+    assert _edge(conn, "GET /api/items/:p", "ItemsController.Get", "served_by")
+    assert not _unresolved(conn)
 
 
 # ---------------------------------------------------------------- GraphQL reader

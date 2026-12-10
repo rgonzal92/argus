@@ -221,7 +221,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux, Zod. Their ru
 CREATE TABLE meta(
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
-) STRICT, WITHOUT ROWID;                    -- current_build, inbox_seen, dict_version, deny_list_reviewed_ms
+) STRICT, WITHOUT ROWID;                    -- current_build, inbox_seen, dict_version, deny_list_reviewed_ms, v1_bug:<hash>, tsctx:<repo>, dirty:<repo>
 
 CREATE TABLE repos(
   repo_id        TEXT PRIMARY KEY,          -- short name from config: source_repos[].id
@@ -257,6 +257,7 @@ CREATE TABLE indexed_files(
   blake3_hash    TEXT NOT NULL,
   lang           TEXT NOT NULL CHECK(lang IN ('ts','tsx','js','jsx','csharp','graphql','json')),
   last_synced_ms INTEGER NOT NULL,
+  module         TEXT CHECK(module IS NULL OR json_valid(module)),  -- import specs, re-exports, unresolvable imports
   PRIMARY KEY(repo_id, rel_path)
 ) STRICT, WITHOUT ROWID;
 
@@ -845,8 +846,11 @@ Seed recipes (the operation that creates a record, where its id is in the respon
 
 ### 9.1 Sync (`map sync`)
 
-- Per repo in `source_repos`: list the files changed since the stored `head_sha` (`git diff --name-only`) plus uncommitted ones (`git status --porcelain`), hash each with BLAKE3, and re-parse only those whose hash differs from `indexed_files`. A deleted file's nodes and edges go by cascade.
+- Per repo in `source_repos`: list the files changed since the stored `head_sha`, committed or not (`git diff --no-renames -z --name-only`), the untracked ones (`git ls-files -z --others --exclude-standard`), the paths that were dirty or untracked at the previous sync (kept in `meta` as `dirty:<repo>`, which catches a reverted edit and a deleted untracked file) and indexed paths now missing on disk. Hash each with BLAKE3 and re-parse only those whose hash differs from `indexed_files`. A deleted file's nodes and edges go by cascade.
+- Without a stored `head_sha`, or on a full sync, every file `git ls-files -z --cached --others --exclude-standard` lists is checked; outside git the tree is walked. Both modes pick files by the same rules: the indexed extensions, no dependency or build output folder (`node_modules`, `bin`, `obj`, `dist`, `build`, …) at any depth, nothing git ignores, and a symlink only when it resolves to a regular file inside the repo.
+- `map sync` takes the full repo list: the rows of a repo no longer in `source_repos` are dropped.
 - Parsing runs in a process pool. Edges that cross files are resolved after all changed files are parsed, in one transaction.
+- Imports are resolved then, not at parse time: each file stores its import specs and re-exports in `indexed_files.module`, and every spec is resolved against the files indexed at that moment. A target that appears, moves (`Badge.tsx` to `Badge/index.tsx`) or goes away therefore needs no re-parse of its importers. A hash of each repo's resolved tsconfig is kept in `meta` as `tsctx:<repo>`; when it changes, every import is resolved again.
 - Zero LLM tokens. Budget: 50 ms in-process when nothing changed.
 - 30-day churn per page comes from `git log --since` in the same pass.
 
@@ -860,12 +864,12 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 |---|---|---|---|
 | **Dimension 1: routes, components, prop variants** | | | |
 | `route-jsx` | TSX | `<Route path=… element={<C …/>}>`, nested | `route` node; `renders` edge to the component |
-| `route-object` | TS, TSX | Any object literal with a `path` and an `element` or `Component` (the arrays given to `useRoutes` or a router factory); nested `children` join their parent's path | Same |
+| `route-object` | TS, TSX | Any object literal with a `path` and an `element` or `Component` (the arrays given to `useRoutes` or a router factory); nested `children` join their parent's path and render inside it (`route-nesting`) | Same |
 | `route-lazy` | TS, TSX | `lazy(() => import('…'))` bound to a name used as a route element | `imports` edge through the lazy boundary |
 | `route-nesting` | TS, TSX | A route nested in a layout route, or matched by a splat route (`/x/*`) | `renders` edge from the child route to the parent or splat route, so a layout change reaches every page inside it. Splat routes are containers, not pages. |
 | `component-def` | TSX | An exported function or constant that returns JSX, including one wrapped by `observer(…)`, `memo(…)` or `forwardRef(…)` | `component` node |
 | `component-use` | TSX | A JSX element whose tag resolves to a component | `renders` edge; `variant` is the sorted prop names plus any literal values |
-| `import` | TS, TSX | Static imports, re-exports and literal dynamic imports, resolved through `tsconfig` `paths` and `baseUrl` | `imports` edge; an unresolvable target becomes an `unresolved_edges` row |
+| `import` | TS, TSX | Static imports, re-exports (`export { X } from`, `export { X as Y } from`, `export * from`) and literal dynamic imports, resolved at resolve time through `tsconfig` `paths` and `baseUrl`, following relative `extends` up to 5 levels with the child's options winning and each `baseUrl` taken relative to the file that sets it. A name a file does not declare is followed through its re-exports, at most 5 hops (a barrel `index.ts`) | `imports` edge; an unresolvable target becomes an `unresolved_edges` row |
 | **Dimension 2: state, API and backend coupling** | | | |
 | `store-mobx` | TS | A class whose constructor calls `makeAutoObservable` or `makeObservable` | `store` node |
 | `store-read` | TSX | A member read on a store instance obtained from a hook or context | `reads_store` edge |
@@ -873,8 +877,8 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 | `gql-hook` | TS, TSX | `useQuery`, `useMutation`, `useLazyQuery`, `useSubscription` with a document argument; generated hooks named `use<Operation>Query`, `…Mutation`, `…Subscription` | `calls_operation` edge. The generated client itself is not read, because it is not checked in. |
 | `rest-call` | TS, TSX | `fetch(…)` and HTTP-client method calls with a literal or template path | `api_client` node; `calls_operation` edge |
 | `cs-resolver` | C# | Public methods of GraphQL resolver classes, both attribute-marked and code-first | `handler` node; `served_by` edge from the operation of the same name |
-| `cs-controller` | C# | Methods carrying `[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpDelete]`, `[HttpPatch]`, with the class `[Route]` prefix applied | `handler` node; `served_by` edge from a matching REST path |
-| `cs-rest-client` | C# | Typed client methods that send an HTTP request with a literal or interpolated path | `invokes` edge from the caller to the matching controller handler, across repos |
+| `cs-controller` | C# | Methods carrying `[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpDelete]`, `[HttpPatch]`, with the class `[Route]` prefix applied; a method-level `[Route("…")]` supplies the template when the verb attribute has none | `handler` node; `served_by` edge from a matching REST path |
+| `cs-rest-client` | C# | Typed client methods that send an HTTP request with a literal or interpolated path. A caller's field typed by the client's interface (`ILendingClient`) matches the class (`LendingClient`), and several methods or functions may share one path | `invokes` edge from the caller to the matching controller handler, across repos |
 | `cs-mediator` | C# | `Send(new XCommand(…))` and `Send(new XQuery(…))` | `invokes` edge to the handler class for `X` |
 | **Dimension 3: dark features** | | | |
 | `query-param` | TS, TSX | `useSearchParams` reads, `URLSearchParams.get('…')` | `query_param` node |
@@ -890,7 +894,7 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 | **Inactive unless detected** | | | |
 | `store-zustand`, `store-redux`, `schema-zod`, `schema-openapi` | TS, JSON | Specified in the roadmap; not in the target stack | Built only if `admin clean-diag` reports the package |
 
-Edges point from the dependent node to what it depends on; impact walks them backwards and a page's dependencies forwards. A dynamic import in a file that declares no node has nowhere to record its unresolved edge and is not counted.
+Edges point from the dependent node to what it depends on; impact walks them backwards and a page's dependencies forwards. An unresolvable import (static or dynamic) in a file that declares no node has nowhere to record its unresolved edge and is not counted.
 
 `admin clean-diag` reports, per rule, the integer number of matches and of files where a rule was expected and did not match. Those counts are how rules are tuned from the build PC without reading work source.
 

@@ -12,6 +12,7 @@ import msgspec
 
 Ref = tuple[str, str, str]
 Constraint = tuple[str, str, str]  # field, rule, value
+LIST_ATTRS = ("fn", "cs_method")  # several callers can share one REST path, so these accumulate
 
 
 class NodeFact(msgspec.Struct):
@@ -25,16 +26,21 @@ class NodeFact(msgspec.Struct):
 
 class FileFacts(msgspec.Struct):
     nodes: list[NodeFact] = []
-    unresolved: list[tuple[str, str]] = []  # (what the source wrote, reason)
+    unresolved: list[tuple[str, str]] = []  # (what the source wrote, reason), for imports no file can satisfy
+    imports: list[str] = []  # every import spec, resolved later against the files indexed then
+    reexports: dict[str, list[str]] = {}  # exported name -> [spec, original name]; '*' -> [specs]
 
     def node(self, kind: str, name: str, line: int, **attrs: Any) -> NodeFact:
         """The node of this kind and name, created on first use, so repeated hits merge."""
-        for n in self.nodes:
-            if n.kind == kind and n.name == name:
-                n.attrs.update(attrs)
-                return n
-        n = NodeFact(kind=kind, name=name, line=line, attrs=dict(attrs), refs=[], constraints=[])
-        self.nodes.append(n)
+        n = next((n for n in self.nodes if n.kind == kind and n.name == name), None)
+        if n is None:
+            n = NodeFact(kind=kind, name=name, line=line, attrs={}, refs=[], constraints=[])
+            self.nodes.append(n)
+        for k, v in attrs.items():
+            if k not in LIST_ATTRS:
+                n.attrs[k] = v
+            elif v not in n.attrs.setdefault(k, []):
+                n.attrs[k].append(v)
         return n
 
 

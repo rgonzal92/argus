@@ -1,7 +1,10 @@
 """map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
 
 Only files whose BLAKE3 hash changed are parsed. With a recorded commit, the candidates are what
-`git diff` and the untracked list report; without one, the whole tree is walked.
+`git diff` and the untracked list report, the paths that were dirty at the previous sync and indexed
+paths now gone; without one, every file git lists is checked (the whole tree outside git). Imports are
+resolved afterwards against the files indexed then, so when an import target appears, moves or goes
+away, or tsconfig paths change, no importer needs a re-parse.
 """
 
 import json
@@ -11,6 +14,7 @@ import subprocess
 import time
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
+from functools import cache
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
@@ -70,19 +74,37 @@ def _strip_jsonc(text: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", text)
 
 
+def _compiler_options(path: Path, depth: int = 0) -> dict[str, Any]:
+    """compilerOptions of a tsconfig over those of the relative configs it extends (5 levels), the child
+    winning. baseUrl comes back absolute, since it is relative to the file that sets it."""
+    data = json.loads(_strip_jsonc(path.read_text(encoding="utf-8")))
+    if not isinstance(data, dict):
+        return {}
+    ext = data.get("extends")
+    opts: dict[str, Any] = {}
+    for parent in ([ext] if isinstance(ext, str) else ext or []) if depth < 5 else []:
+        p = path.parent / str(parent)
+        p = p if p.is_file() else p.with_name(p.name + ".json")
+        if str(parent).startswith(".") and p.is_file():
+            opts |= _compiler_options(p, depth + 1)
+    own = data.get("compilerOptions") or {}
+    if "baseUrl" in own:
+        own = own | {"baseUrl": str(path.parent / own["baseUrl"])}
+    return opts | own
+
+
 def ts_context(root: Path, repo_id: str, names: CodemapNames) -> typescript.TsContext:
-    """Path aliases from tsconfig.json or tsconfig.base.json at the repo root."""
+    """Path aliases from tsconfig.json or tsconfig.base.json at the repo root, following `extends`."""
     for name in ("tsconfig.json", "tsconfig.base.json"):
         p = root / name
         if p.is_file():
             try:
-                opts = json.loads(_strip_jsonc(p.read_text(encoding="utf-8"))).get("compilerOptions", {})
+                opts = _compiler_options(p)
             except ValueError:
                 break
             paths = tuple((k, tuple(v)) for k, v in (opts.get("paths") or {}).items())
-            return typescript.TsContext(
-                repo_id=repo_id, root=str(root), base_url=opts.get("baseUrl", "."), aliases=paths, names=names
-            )
+            base_url = os.path.relpath(opts.get("baseUrl", root), root)
+            return typescript.TsContext(repo_id=repo_id, root=str(root), base_url=base_url, aliases=paths, names=names)
     return typescript.TsContext(repo_id=repo_id, root=str(root), names=names)
 
 
@@ -114,23 +136,61 @@ def _graphql_facts(text: str) -> FileFacts:
     return facts
 
 
+def _wanted(rel: str) -> bool:
+    """An indexed language, outside dependency and build output folders at any depth."""
+    return os.path.splitext(rel)[1] in LANGS and SKIP_DIRS.isdisjoint(rel.split("/")[:-1])
+
+
+def _regular(root: Path, rel: str) -> bool:
+    """A regular file, or a link to one inside the repo. Dangling and escaping links are skipped."""
+    real = os.path.realpath(root / rel)
+    return real.startswith(str(root) + os.sep) and os.path.isfile(real)
+
+
+def _listed(root: Path, *paths: str) -> set[str] | None:
+    """Those of `paths` that git tracks or would track (not ignored); None outside git."""
+    out = _git(
+        root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths
+    )
+    return None if out is None else set(out.split("\0"))
+
+
 def _walk(root: Path) -> set[str]:
-    out = set()
-    for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
-        out |= {os.path.relpath(os.path.join(d, f), root) for f in files if os.path.splitext(f)[1] in LANGS}
-    return out
+    """Every file to index: what git tracks or would track, or the whole tree outside git."""
+    paths = _listed(root, ".")
+    if paths is None:
+        paths = set()
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+            paths |= {os.path.relpath(os.path.join(d, f), root) for f in files}
+    return {p for p in paths if _wanted(p) and _regular(root, p)}
 
 
-def _candidates(root: Path, since_sha: str | None) -> set[str] | None:
-    """Changed paths since a commit (committed, uncommitted and untracked), or None to walk everything."""
-    if not since_sha:
-        return None
-    diff = _git(root, "diff", "--name-only", "--relative", since_sha, "--", ".")
-    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "--", ".")
+def _changed(root: Path, since: str) -> set[str] | None:
+    """Paths changed since a commit, committed or not, plus untracked ones; None when git cannot tell."""
+    diff = _git(root, "diff", "--no-renames", "-z", "--name-only", "--relative", since, "--", ".")
+    untracked = _git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", ".")
     if diff is None or untracked is None:
         return None
-    return {p for p in (diff + untracked).splitlines() if p and os.path.splitext(p)[1] in LANGS}
+    return {p for p in (diff + untracked).split("\0") if _wanted(p)}
+
+
+def _pick(
+    root: Path, since: str | None, head: str | None, indexed: dict[str, str], dirty_before: list[str]
+) -> tuple[set[str], set[str], set[str]]:
+    """(files to hash, indexed files to drop, paths dirty now) for one repo, by the same rules as a full
+    walk. The paths dirty at the previous sync are rechecked, which catches a reverted edit, a deleted
+    untracked file and an untracked file that is ignored now."""
+    changed = _changed(root, since) if since else None
+    dirty = changed if changed is not None or head is None else _changed(root, head)
+    if changed is None:
+        present = _walk(root)
+        return present, set(indexed) - present, dirty or set()
+    cands = changed | set(dirty_before) | {p for p in indexed if not os.path.isfile(root / p)}
+    present = {p for p in cands if _regular(root, p)}
+    listed = _listed(root, *sorted(present)) if present else set()
+    present = present if listed is None else present & listed
+    return present, (cands - present) & indexed.keys(), changed
 
 
 def _terms(name: str) -> str:
@@ -145,27 +205,42 @@ def sync(
     *,
     full: bool = False,
 ) -> SyncReport:
-    """Index every configured repo. `base` is the folder relative repo roots are taken from."""
+    """Index the configured repos. `repos` is the full list: the rows of any repo not in it are dropped.
+    `base` is the folder relative repo roots are taken from."""
     t0 = time.perf_counter()
     names = names or CodemapNames()
+    ids = _encode([r.id for r in repos]).decode()
+    with write(conn):  # a dropped repo's nodes go with its files, by cascade
+        dropped = conn.execute(
+            "DELETE FROM indexed_files WHERE repo_id NOT IN (SELECT value FROM json_each(?))", (ids,)
+        )
+        changed = dropped.rowcount > 0
+        dropped = conn.execute("DELETE FROM repos WHERE repo_id NOT IN (SELECT value FROM json_each(?))", (ids,))
+        changed |= dropped.rowcount > 0
+        conn.execute(
+            "DELETE FROM meta WHERE (key GLOB 'dirty:*' OR key GLOB 'tsctx:*')"
+            " AND substr(key, 7) NOT IN (SELECT value FROM json_each(?))",
+            (ids,),
+        )
+    meta = dict(conn.execute("SELECT key, value FROM meta WHERE key GLOB 'dirty:*' OR key GLOB 'tsctx:*'").fetchall())
+    new_meta: dict[str, str] = {}
+    contexts: dict[str, typescript.TsContext] = {}
     tasks: list[_Task] = []
     removed: list[tuple[str, str]] = []
     heads: dict[str, str | None] = {}
     for repo in repos:
         root = (base / repo.root).resolve()
         row = conn.execute("SELECT head_sha FROM repos WHERE repo_id = ?", (repo.id,)).fetchone()
-        heads[repo.id] = (_git(root, "rev-parse", "HEAD") or "").strip() or None
+        head = heads[repo.id] = (_git(root, "rev-parse", "HEAD") or "").strip() or None
         indexed = dict(
             conn.execute("SELECT rel_path, blake3_hash FROM indexed_files WHERE repo_id = ?", (repo.id,)).fetchall()
         )
-        cands = None if full or row is None else _candidates(root, row[0])
-        if cands is None:
-            present = _walk(root)
-            removed += [(repo.id, p) for p in indexed if p not in present]
-        else:
-            present = {p for p in cands if (root / p).is_file()}
-            removed += [(repo.id, p) for p in cands - present if p in indexed]
-        ctx = ts_context(root, repo.id, names)
+        since = None if full or row is None else row[0]
+        present, gone, dirty = _pick(root, since, head, indexed, json.loads(meta.get(f"dirty:{repo.id}", "[]")))
+        removed += [(repo.id, p) for p in sorted(gone)]
+        ctx = contexts[repo.id] = ts_context(root, repo.id, names)
+        new_meta[f"dirty:{repo.id}"] = _encode(sorted(dirty)).decode()
+        new_meta[f"tsctx:{repo.id}"] = content_hash(_encode(ctx))  # a change re-resolves every import
         for rel in sorted(present):
             path = root / rel
             if indexed.get(rel) != content_hash(path.read_bytes()):
@@ -182,24 +257,25 @@ def sync(
             results = list(pool.map(_parse, tasks, chunksize=16))
     else:
         results = [_parse(t) for t in tasks]
-    changed = bool(results or removed)
+    stale_meta = [(k, v) for k, v in new_meta.items() if meta.get(k) != v]
+    changed |= bool(results or removed) or any(k.startswith("tsctx:") for k, _ in stale_meta)
     with write(conn):
         for repo_id, rel in removed + [(r[0], r[1]) for r in results]:
             conn.execute("DELETE FROM indexed_files WHERE repo_id = ? AND rel_path = ?", (repo_id, rel))
         ts = now_ms()
         for repo_id, rel, digest, lang, facts in results:
-            conn.execute(
-                "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms) VALUES (?,?,?,?,?)",
-                (repo_id, rel, digest, lang, ts),
-            )
-            _insert_nodes(conn, repo_id, rel, facts)
+            _insert(conn, (repo_id, rel, digest, lang, ts), facts)
         if changed:
-            resolve_all(conn)
+            resolve_all(conn, contexts)
             sync_pages(conn)
         for repo in repos:
             conn.execute(
                 "UPDATE repos SET head_sha = ?, last_synced_ms = ? WHERE repo_id = ?", (heads[repo.id], ts, repo.id)
             )
+        conn.executemany(
+            "INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            stale_meta,
+        )
     if changed:
         file_churn = churn(conn)
         with write(conn):
@@ -218,14 +294,21 @@ def sync(
     )
 
 
-def _insert_nodes(conn: Any, repo_id: str, rel: str, facts: FileFacts) -> None:
-    for i, n in enumerate(facts.nodes):
-        attrs = dict(n.attrs, refs=n.refs)
-        if i == 0 and facts.unresolved:
-            attrs["unresolved"] = facts.unresolved
+def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -> None:
+    """One indexed_files row (repo, path, hash, lang, time) with its import data, then its nodes."""
+    repo_id, rel = file[:2]
+    imports = list(dict.fromkeys(facts.imports))
+    module = {
+        k: v for k, v in (("imports", imports), ("reexports", facts.reexports), ("unresolved", facts.unresolved)) if v
+    }
+    conn.execute(
+        "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms, module) VALUES (?,?,?,?,?,?)",
+        (*file, _encode(module).decode() if module else None),
+    )
+    for n in facts.nodes:
         cur = conn.execute(
             "INSERT INTO code_nodes(repo_id, rel_path, kind, name, terms, line, attrs) VALUES (?,?,?,?,?,?,?)",
-            (repo_id, rel, n.kind, n.name, _terms(n.name), n.line, _encode(attrs).decode()),
+            (repo_id, rel, n.kind, n.name, _terms(n.name), n.line, _encode(dict(n.attrs, refs=n.refs)).decode()),
         )
         conn.executemany(
             "INSERT OR IGNORE INTO schema_constraints(node_id, field, rule, value) VALUES (?,?,?,?)",
@@ -233,19 +316,51 @@ def _insert_nodes(conn: Any, repo_id: str, rel: str, facts: FileFacts) -> None:
         )
 
 
-def resolve_all(conn: Any) -> tuple[int, int]:
-    """Rebuild code_edges and unresolved_edges from the refs stored on every node."""
-    rows = conn.execute("SELECT node_id, repo_id, rel_path, kind, name, attrs FROM code_nodes").fetchall()
+def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[int, int]:
+    """Rebuild code_edges and unresolved_edges from the refs stored on every node and the import specs
+    stored on every file. Specs resolve against the files indexed now; a symbol a file does not declare
+    is looked for through its re-exports, at most 5 hops."""
+    files: dict[str, set[str]] = {}
+    modules: dict[tuple[str, str], dict[str, Any]] = {}
+    for repo_id, rel, module in conn.execute("SELECT repo_id, rel_path, module FROM indexed_files"):
+        files.setdefault(repo_id, set()).add(rel)
+        if module:
+            modules[(repo_id, rel)] = json.loads(module)
+    rows = conn.execute("SELECT node_id, repo_id, rel_path, kind, name, attrs FROM code_nodes ORDER BY node_id")
     by: dict[tuple[str, ...], list[int]] = {}
+    resolved: dict[tuple[str, str, str], tuple[str | None, str | None]] = {}
 
     def add(key: tuple[str, ...], node_id: int) -> None:
         by.setdefault(key, []).append(node_id)
 
+    def resolve(repo_id: str, rel: str, spec: str) -> tuple[str | None, str | None]:
+        key = (repo_id, os.path.dirname(rel) if spec.startswith(".") else "", spec)
+        if key not in resolved:
+            ctx = contexts.get(repo_id)
+            resolved[key] = typescript.resolve_spec(spec, rel, ctx, files.get(repo_id, set())) if ctx else (None, None)
+        return resolved[key]
+
+    @cache  # a name missing from a large barrel would otherwise walk its whole re-export tree per ref
+    def exported(tag: str, repo_id: str, rel: str, sym: str, hops: int = 0) -> list[int]:
+        found = by.get((tag, file_key(repo_id, rel), sym), [])
+        reexports = modules.get((repo_id, rel), {}).get("reexports", {})
+        if found or hops >= 5:
+            return found
+        via = [reexports[sym]] if sym in reexports else []
+        via += [[spec, sym] for spec in reexports.get("*", []) if sym != "default"]
+        for spec, orig in via:
+            path = resolve(repo_id, rel, spec)[0]
+            if path and (found := exported(tag, repo_id, path, orig, hops + 1)):
+                return found
+        return []
+
     nodes = []
+    first: dict[tuple[str, str], int] = {}  # a file's import problems are recorded on its first node
     for node_id, repo_id, rel, kind, name, raw in rows:
         a = json.loads(raw or "{}")
         fk = file_key(repo_id, rel)
-        nodes.append((node_id, kind, name, a))
+        nodes.append((node_id, repo_id, rel, kind, name, a))
+        first.setdefault((repo_id, rel), node_id)
         add(("node", fk, kind, name), node_id)
         add((kind, name), node_id)
         if kind == "component":
@@ -261,35 +376,46 @@ def resolve_all(conn: Any) -> tuple[int, int]:
             ("command", "cmd"),
             ("target", "validatorfor"),
         ):
-            if a.get(attr) and (attr != "const" or kind == "operation"):
-                add((tag, fk, a[attr]) if tag in ("opconst", "fn") else (tag, a[attr]), node_id)
+            values = a.get(attr)
+            if values and (attr != "const" or kind == "operation"):
+                for v in values if isinstance(values, list) else [values]:
+                    add((tag, fk, v) if tag in ("opconst", "fn") else (tag, v), node_id)
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
-    for node_id, kind, name, a in nodes:
+    for node_id, repo_id, rel, kind, name, a in nodes:
         for edge_kind, target, variant in a.get("refs", []):
             soft = target.startswith("?")
             tag, _, rest = target.lstrip("?").partition(":")
-            key: tuple[str, ...]
             if tag == "node":  # node:<file>#<kind>#<name>
-                f, k, sym = rest.split("#", 2)
-                key = ("node", f, k, sym)
-            elif tag in ("comp", "opconst", "fn"):  # <tag>:<file>#<symbol>
+                dsts = by.get(("node", *rest.split("#", 2)), [])
+            elif tag in ("comp", "opconst", "fn"):  # <tag>:<file>#<symbol>; an imported file is '@<spec>'
                 fk, _, sym = rest.rpartition("#")
-                key = (tag, fk, sym)
+                if not fk.startswith("@"):
+                    dsts = by.get((tag, fk, sym), [])
+                elif path := resolve(repo_id, rel, fk[1:])[0]:
+                    dsts = exported(tag, repo_id, path, sym)
+                else:
+                    continue  # an external package, or an import reported below from the file's specs
             elif tag in ("op", "store", "input"):
-                key = ({"op": "operation", "store": "store", "input": "validator"}[tag], rest)
+                dsts = by.get(({"op": "operation", "store": "store", "input": "validator"}[tag], rest), [])
+            elif tag == "csclient" and (tag, rest) not in by and re.match(r"I[A-Z]", rest):
+                dsts = by.get((tag, rest[1:]), [])  # a field typed by the interface: ILendingClient
             else:
-                key = (tag, rest)
-            dsts = [d for d in by.get(key, []) if d != node_id]
+                dsts = by.get((tag, rest), [])
+            dsts = [d for d in dsts if d != node_id]
             edges |= {(node_id, d, edge_kind, variant) for d in dsts}
             if not dsts and not soft:
                 unresolved.append((node_id, edge_kind, target, "other"))
-        for text, reason in a.get("unresolved", []):
-            unresolved.append((node_id, "imports", text, reason))
         if kind == "route" and not name.endswith("/*"):  # descendant routes render inside a splat route
-            for splat_id, s_kind, s_name, _ in nodes:
+            for splat_id, _, _, s_kind, s_name, _ in nodes:
                 if s_kind == "route" and s_name.endswith("/*") and (name + "/").startswith(s_name[:-1]):
                     edges.add((node_id, splat_id, "renders", ""))
+    for (repo_id, rel), module in modules.items():
+        if (src := first.get((repo_id, rel))) is not None:  # a file without nodes has nowhere to record them
+            unresolved += [
+                (src, "imports", s, r) for s in module.get("imports", []) if (r := resolve(repo_id, rel, s)[1])
+            ]
+            unresolved += [(src, "imports", text, reason) for text, reason in module.get("unresolved", [])]
     conn.execute("DELETE FROM code_edges")
     conn.execute("DELETE FROM unresolved_edges")
     conn.executemany("INSERT OR IGNORE INTO code_edges(src, dst, kind, variant) VALUES (?,?,?,?)", sorted(edges))

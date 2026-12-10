@@ -126,6 +126,7 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                 if not verbs:
                     continue
                 verb, template = verbs[0]
+                template = template or next((arg for a, arg in mattrs if a == "Route"), "")  # [HttpGet] [Route("{id}")]
                 h = facts.node(
                     "handler",
                     f"{cname}.{mname}",

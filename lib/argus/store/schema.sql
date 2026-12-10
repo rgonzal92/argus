@@ -2,7 +2,7 @@
 CREATE TABLE meta(
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
-) STRICT, WITHOUT ROWID;                    -- current_build, inbox_seen, dict_version, deny_list_reviewed_ms
+) STRICT, WITHOUT ROWID;                    -- current_build, inbox_seen, dict_version, deny_list_reviewed_ms, v1_bug:<hash>, tsctx:<repo>, dirty:<repo>
 
 CREATE TABLE repos(
   repo_id        TEXT PRIMARY KEY,          -- short name from config: source_repos[].id
@@ -38,6 +38,7 @@ CREATE TABLE indexed_files(
   blake3_hash    TEXT NOT NULL,
   lang           TEXT NOT NULL CHECK(lang IN ('ts','tsx','js','jsx','csharp','graphql','json')),
   last_synced_ms INTEGER NOT NULL,
+  module         TEXT CHECK(module IS NULL OR json_valid(module)),  -- import specs, re-exports, unresolvable imports
   PRIMARY KEY(repo_id, rel_path)
 ) STRICT, WITHOUT ROWID;
 
