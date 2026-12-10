@@ -207,6 +207,145 @@ def test_grafana_sources_are_stored_from_the_datasource_list(ctx: Ctx) -> None:
     assert call(ctx, "--grafana", "-", stdin=b"nope").exit == 1
 
 
+TWO_LOKI = [
+    {"uid": "loki-eu", "name": "Logs EU", "type": "loki"},
+    {"uid": "loki-us", "name": "Logs US", "type": "loki"},
+    {"uid": "tempo-1", "name": "Traces", "type": "tempo"},
+]
+
+
+def _uids(ctx: Ctx) -> dict[str, str]:
+    return {k: s.datasource_uid for k in ("loki", "tempo") if (s := grafana.source(ctx.db(), k))}
+
+
+def test_two_loki_sources_are_refused_without_a_choice_and_nothing_is_stored(ctx: Ctx) -> None:
+    r = call(ctx, "--grafana", "-", stdin=json.dumps(TWO_LOKI).encode())
+    assert r.exit == 1
+    assert "Logs EU" in r.err and "loki-eu" in r.err and "Logs US" in r.err and "loki-us" in r.err
+    assert "--uid" in r.err and "--name" in r.err
+    assert _uids(ctx) == {}  # not even the one Tempo source: a refusal stores nothing
+
+
+@pytest.mark.parametrize("pick", [["--uid", "loki-us"], ["--name", "Logs US"]])
+def test_uid_or_name_picks_one_of_several_sources_and_the_reply_names_it(ctx: Ctx, pick: list[str]) -> None:
+    r = call(ctx, "--grafana", "-", *pick, stdin=json.dumps(TWO_LOKI).encode())
+    assert r.exit == 0, r.err
+    assert _uids(ctx) == {"loki": "loki-us", "tempo": "tempo-1"}  # the only Tempo source needs no choice
+    assert "Logs US" in r.out and "loki-us" in r.out and "Traces" in r.out and "Logs EU" not in r.out
+
+
+def test_a_choice_matching_no_source_is_refused(ctx: Ctx) -> None:
+    r = call(ctx, "--grafana", "-", "--uid", "loki-asia", stdin=json.dumps(TWO_LOKI).encode())
+    assert r.exit == 1 and "loki-asia" in r.err
+    assert _uids(ctx) == {}
+    assert call(ctx, "--uid", "loki-us").exit == 2  # a choice means nothing without --grafana
+
+
+def test_a_choice_per_kind_when_both_kinds_have_several(ctx: Ctx) -> None:
+    listing = [*TWO_LOKI, {"uid": "tempo-2", "name": "Traces US", "type": "tempo"}]
+    assert call(ctx, "--grafana", "-", "--uid", "loki-eu", stdin=json.dumps(listing).encode()).exit == 1
+    r = call(ctx, "--grafana", "-", "--uid", "loki-eu", "--name", "Traces US", stdin=json.dumps(listing).encode())
+    assert r.exit == 0, r.err
+    assert _uids(ctx) == {"loki": "loki-eu", "tempo": "tempo-2"}
+
+
+def test_plain_setup_keeps_a_stored_source_and_drops_the_grafana_step(ctx: Ctx) -> None:
+    assert "admin setup --grafana -" in call(ctx).out.splitlines()[-1]  # nothing stored: the step is next
+    assert not (ctx.argus_dir / "argus.db").exists()  # asking did not create the store
+    call(ctx, "--grafana", "-", stdin=json.dumps(TWO_LOKI[1:]).encode())
+    r = call(ctx)
+    assert r.exit == 0, r.err
+    assert "--grafana" not in r.out and "next:" not in r.out
+    assert "loki-us" in r.out  # it says what is stored instead
+    assert _uids(ctx) == {"loki": "loki-us", "tempo": "tempo-1"}
+
+
+# ---------------------------------------------------------------- .argus/ kept out of git
+
+
+def _git(cwd: Path, *argv: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *argv], cwd=cwd, capture_output=True, text=True, check=False)
+
+
+def _repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    assert _git(path, "init", "-q").returncode == 0
+    return path
+
+
+def test_setup_in_a_git_workspace_excludes_argus_locally_once(ctx: Ctx) -> None:
+    _repo(ctx.workspace)
+    (ctx.workspace / ".git" / "info" / "exclude").unlink(missing_ok=True)  # the template may not make one
+    assert _git(ctx.workspace, "check-ignore", "-q", ".argus/").returncode == 1
+    r = call(ctx)
+    assert r.exit == 0, r.err
+    assert _git(ctx.workspace, "check-ignore", "-q", ".argus/").returncode == 0
+    assert "info/exclude" in r.out
+    call(ctx)
+    exclude = (ctx.workspace / ".git" / "info" / "exclude").read_text()
+    assert exclude.splitlines().count(".argus/") == 1
+    assert not (ctx.workspace / ".gitignore").exists()
+
+
+def test_setup_keeps_what_info_exclude_already_holds(ctx: Ctx) -> None:
+    _repo(ctx.workspace)
+    exclude = ctx.workspace / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text("*.log")  # no final newline
+    call(ctx)
+    assert exclude.read_text() == "*.log\n.argus/\n"
+
+
+def test_setup_in_a_linked_worktree_writes_the_shared_exclude(ctx: Ctx, tmp_path: Path) -> None:
+    main = _repo(tmp_path / "main")
+    (main / "f").write_text("x")
+    _git(main, "add", "f")
+    assert _git(main, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x").returncode == 0
+    wt = tmp_path / "wt"
+    assert _git(main, "worktree", "add", "-q", str(wt)).returncode == 0
+    (wt / ".argus").mkdir()
+    (wt / ".argus" / "config.toml").write_text(CONFIG)
+    c = Ctx(wt)
+    try:
+        assert call(c).exit == 0
+    finally:
+        c.close()
+    assert ".argus/" in (main / ".git" / "info" / "exclude").read_text().splitlines()
+    assert _git(wt, "check-ignore", "-q", ".argus/").returncode == 0
+
+
+def test_setup_in_a_subfolder_of_a_repo_writes_the_repo_exclude(tmp_path: Path, home: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    ws = repo / "qa" / "app"
+    (ws / ".argus").mkdir(parents=True)
+    (ws / ".argus" / "config.toml").write_text(CONFIG)
+    c = Ctx(ws)
+    try:
+        assert call(c).exit == 0
+    finally:
+        c.close()
+    assert ".argus/" in (repo / ".git" / "info" / "exclude").read_text().splitlines()
+    assert _git(ws, "check-ignore", "-q", ".argus/").returncode == 0
+    assert not (ws / ".git").exists()
+
+
+def test_setup_outside_git_touches_no_git_file(ctx: Ctx) -> None:
+    r = call(ctx)
+    assert r.exit == 0 and "info/exclude" not in r.out
+    assert not (ctx.workspace / ".git").exists()
+
+
+def test_doctor_warns_when_git_does_not_ignore_argus(ctx: Ctx) -> None:
+    call(ctx)
+    assert _line(call(ctx, doctor=True).out, "git ignore").startswith("PASS")  # not a git work tree
+    _repo(ctx.workspace)
+    (ctx.workspace / ".git" / "info" / "exclude").unlink(missing_ok=True)
+    line = _line(call(ctx, doctor=True).out, "git ignore")
+    assert line.startswith("WARN") and "argus admin setup" in line
+    call(ctx)
+    assert _line(call(ctx, doctor=True).out, "git ignore").startswith("PASS")
+
+
 # ---------------------------------------------------------------- admin doctor
 
 
@@ -296,6 +435,40 @@ def test_doctor_pings_the_daemon(ctx: Ctx, runtime: Path) -> None:
     with test_daemon.running(ctx.workspace) as (d, _):
         d.version = cli.version()
         assert _line(call(ctx, doctor=True).out, "daemon") == "PASS daemon: running, same version"
+
+
+def test_doctor_prints_the_version_and_commit(ctx: Ctx) -> None:
+    out = call(ctx, doctor=True).out
+    assert out.splitlines()[0].startswith("doctor:")
+    assert cli.about() in out.splitlines()[:2]
+    assert cli.head(str(admin.CHECKOUT))[:12] in cli.about()
+
+
+def test_doctor_self_tests_the_guard_without_logging_in_the_workspace(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    call(ctx)
+    out = call(ctx, doctor=True).out
+    assert _line(out, "guard script").startswith("PASS") and "hooks/guard.py" in _line(out, "guard script")
+    assert _line(out, "guard self-test") == "PASS guard self-test: an explorer's coordinator command is denied"
+    assert not (ctx.argus_dir / "guard").exists()  # the probe ran against a temp copy of the policy
+
+
+def test_doctor_fails_a_guard_that_lets_the_probe_through(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "plugin"
+    (root / "hooks").mkdir(parents=True)
+    (root / "hooks" / "guard.py").write_text("import sys\nsys.stdin.read()\n")  # decides nothing
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(root))
+    call(ctx)
+    r = call(ctx, doctor=True)
+    assert _line(r.out, "guard self-test").startswith("FAIL") and r.exit == 1
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(tmp_path / "nowhere"))
+    monkeypatch.setattr(admin, "CHECKOUT", tmp_path / "nowhere")
+    out = call(ctx, doctor=True).out
+    assert _line(out, "guard script").startswith("WARN") and " guard self-test:" not in out
 
 
 def test_doctor_bench_prints_the_latency_table(ctx: Ctx) -> None:

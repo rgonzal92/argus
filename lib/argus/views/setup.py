@@ -49,6 +49,9 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "daemon": ("WARN", "any argus command starts it"),
     "python3 for hooks": ("FAIL", "not on PATH: the guard cannot run"),
     "permission mode": ("WARN", "defaultMode bypassPermissions: the mint prompt may be skipped"),
+    "git ignore": ("WARN", "run argus admin setup, which adds it to .git/info/exclude"),
+    "guard script": ("WARN", "not found: the guard self-test is skipped"),
+    "guard self-test": ("FAIL", "the guard let an explorer run a coordinator command (agent.scope)"),
 }
 
 
@@ -105,39 +108,70 @@ def merge_settings(existing: object, rules: Mapping[str, list[str]]) -> dict[str
     return {**existing, "permissions": perms | merged} if isinstance(existing, dict) else {}
 
 
-def grafana_sources(doc: object, service_label: str) -> list[GrafanaSource]:
-    """The Loki and Tempo sources of a list_datasources reply (a list, or {"datasources": [...]})."""
+def _named(name: str, uid: str) -> str:
+    return f"{name!r} (uid {uid})" if name else f"uid {uid}"
+
+
+def grafana_sources(doc: object, service_label: str, picks: Sequence[str] = ()) -> list[tuple[GrafanaSource, str]]:
+    """The Loki and Tempo sources of a list_datasources reply (a list, or {"datasources": [...]}), each with its
+    name. A kind with several sources needs exactly one of them picked by uid or name; ValueError otherwise, or
+    for a pick that matches no Loki or Tempo source."""
     items = doc.get("datasources") if isinstance(doc, dict) else doc
     usable = [d for d in items if isinstance(d, dict) and d.get("uid")] if isinstance(items, list) else []
-    uids = {d["type"]: str(d["uid"]) for d in usable if d.get("type") in ("loki", "tempo")}
-    if not uids:
+    found = {(str(d["uid"]), str(d.get("name") or "")): d["type"] for d in usable if d.get("type") in ("loki", "tempo")}
+    if not found:
         raise ValueError("no Loki or Tempo datasource in the list")
-    return [GrafanaSource(kind=k, datasource_uid=u, service_label=service_label) for k, u in sorted(uids.items())]
+    if unknown := [p for p in picks if not any(p in s for s in found)]:
+        raise ValueError(f"{', '.join(unknown)} names no Loki or Tempo datasource in the list")
+    out = []
+    for kind in sorted(set(found.values())):
+        every = [s for s, k in found.items() if k == kind]
+        chosen = [s for s in every if set(s) & set(picks)] if len(every) > 1 else every
+        if len(chosen) != 1:
+            listed = "; ".join(_named(name, uid) for uid, name in every)
+            raise ValueError(f"{len(every)} {kind} datasources, pick one with --uid <uid> or --name <name>: {listed}")
+        out.append((GrafanaSource(kind=kind, datasource_uid=chosen[0][0], service_label=service_label), chosen[0][1]))
+    return out
 
 
-def grafana_stored(found: Sequence[GrafanaSource]) -> str:
-    return "grafana sources stored: " + ", ".join(f"{s.kind} {s.datasource_uid}" for s in found)
+def grafana_stored(found: Sequence[tuple[GrafanaSource, str]]) -> str:
+    return "grafana sources stored: " + ", ".join(f"{s.kind} {_named(name, s.datasource_uid)}" for s, name in found)
 
 
-def setup_report(policy: Path, reviewed_ms: int, rules: Mapping[str, list[str]], settings: Path, wrote: bool) -> str:
+def setup_report(
+    policy: Path,
+    reviewed_ms: int,
+    rules: Mapping[str, list[str]],
+    settings: Path,
+    wrote: bool,
+    *,
+    stored: Sequence[GrafanaSource] = (),
+    excluded: Path | None = None,
+) -> str:
+    """The Grafana step is next only while no source is stored; `excluded` is the git exclude file .argus/ was
+    just added to."""
     review = "reviewed" if reviewed_ms else "NOT reviewed: check [deny], then argus admin setup --deny-reviewed"
     how = "merged into" if wrote else "proposed for (not written; --write-settings merges them, never removes)"
     lines = [f"wrote {policy} (deny list {review})", f"permission rules {how} {settings}:"]
     lines += [f"  {kind} {rule}" for kind, found in rules.items() for rule in found]
+    lines += [f"added .argus/ to {excluded}: git ignores argus's files here"] if excluded else []
+    if stored:
+        return "\n".join([*lines, "grafana sources kept: " + ", ".join(f"{s.kind} {s.datasource_uid}" for s in stored)])
     return "\n".join(
         [*lines, f"next: call {rules['allow'][1]} with {{}}, pipe its reply to argus admin setup --grafana -"]
     )
 
 
-def doctor_report(found: Mapping[str, tuple[bool, str]]) -> tuple[str, bool]:
-    """('doctor: N PASS, ...' and one line per check, whether any check FAILed)."""
+def doctor_report(found: Mapping[str, tuple[bool, str]], *, version: str = "") -> tuple[str, bool]:
+    """('doctor: N PASS, ...', the argus version, and one line per check, whether any check FAILed)."""
     rows = [
         ("PASS", n, found[n][1]) if found[n][0] else (*CHECKS[n][:1], n, f"{found[n][1]}: {CHECKS[n][1]}")
         for n in CHECKS
         if n in found
     ]
     tally = ", ".join(f"{sum(r[0] == s for r in rows)} {s}" for s in ("PASS", "WARN", "FAIL"))
-    return "\n".join([f"doctor: {tally}", *(f"{s} {n}: {d}" for s, n, d in rows)]), any(r[0] == "FAIL" for r in rows)
+    lines = [f"doctor: {tally}", *([version] if version else []), *(f"{s} {n}: {d}" for s, n, d in rows)]
+    return "\n".join(lines), any(r[0] == "FAIL" for r in rows)
 
 
 def bench_table(measured: Mapping[str, float | None]) -> str:

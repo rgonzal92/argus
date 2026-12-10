@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -19,7 +20,7 @@ from argus.core.config import parse_policy
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, grafana, navigation, pages
 from argus.surface import cli, context
-from argus.surface.context import Args, Ctx, Failure, Refused, Reply, write_file
+from argus.surface.context import Args, Ctx, Failure, Refused, Reply, Usage, write_file
 from argus.views import setup
 
 WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography")
@@ -28,22 +29,54 @@ CHANNELS = {
     "chrome": ("/opt/google/chrome/chrome", "google-chrome"),
     "msedge": ("/opt/microsoft/msedge/msedge", "microsoft-edge"),
 }
+CHECKOUT = Path(cli.PKG).parents[1]  # this checkout: its hooks/ are the plugin's when it is installed from here
+_PROBE = "argus run plan --answer 999999 probe"  # a coordinator-only command; the guard denies it to an explorer
+_DENIED = "an explorer's coordinator command is denied"
+
+
+def _git(ws: Path, *argv: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(["git", "-C", str(ws), *argv], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _exclude(ws: Path) -> Path | None:
+    """Add `.argus/` to the repo's own info/exclude (shared by its worktrees; never .gitignore) when the workspace
+    is in a git work tree that does not ignore it yet. The file it added the line to, or None."""
+    where = _git(ws, "rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude")
+    lines = where.stdout.splitlines() if where and where.returncode == 0 else []
+    if lines[:1] != ["true"] or len(lines) != 2 or _ignored(ws):
+        return None
+    path = ws / lines[1]  # relative to the workspace, unless git printed an absolute path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    with path.open("a", encoding="utf-8") as f:
+        f.write(("\n" if text and not text.endswith("\n") else "") + ".argus/\n")
+    return path
+
+
+def _ignored(ws: Path) -> bool | None:
+    """Whether git ignores the workspace's .argus/; None outside a git work tree (or without git)."""
+    r = _git(ws, "check-ignore", "-q", ".argus/")
+    return None if r is None or r.returncode not in (0, 1) else r.returncode == 0
 
 
 def admin_setup(ctx: Ctx, args: Args) -> str:
-    source = args.opt("--grafana")
+    source, picks = args.opt("--grafana"), args.many("--uid") + args.many("--name")
     reviewed, write = args.flag("--deny-reviewed"), args.flag("--write-settings")
     args.finish(0, 0)
     cfg = ctx.config
+    if picks and source is None:
+        raise Usage("--uid and --name pick a datasource for --grafana -")
     if source is not None:
         try:
-            found = setup.grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label)
+            found = setup.grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
         except ValueError as e:
-            raise Refused(
-                f"--grafana: {e}", next_step="pipe the list_datasources reply to argus admin setup --grafana -"
-            ) from None
+            how = "pipe the list_datasources reply to argus admin setup --grafana - [--uid <uid> | --name <name>]"
+            raise Refused(f"--grafana: {e}", next_step=how) from None
         with db.write(ctx.db()):
-            grafana.put_sources(ctx.db(), found)
+            grafana.put_sources(ctx.db(), [s for s, _ in found])
         return setup.grafana_stored(found)
     path = ctx.argus_dir / "guard_policy.json"
     settings = (ctx.workspace / LOCAL_SETTINGS).resolve()  # a symlink is written through, and stays a link
@@ -61,7 +94,11 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
-    return setup.setup_report(path, reviewed_ms, rules, settings, write)
+    has_store = (ctx.argus_dir / context.STORE_FILE).exists()  # asking must not create the store
+    stored = [s for k in ("loki", "tempo") if has_store and (s := grafana.source(ctx.db(), k))]
+    return setup.setup_report(
+        path, reviewed_ms, rules, settings, write, stored=stored, excluded=_exclude(ctx.workspace)
+    )
 
 
 def _sqlite_ok() -> bool:
@@ -107,6 +144,39 @@ def _signed_out(ctx: Ctx, personas: list[str]) -> tuple[bool, str]:
     except VaultError as e:
         return False, str(e)
     return not missing, ", ".join(missing) or "every persona signed in"
+
+
+def _guard(ctx: Ctx) -> dict[str, tuple[bool, str]]:
+    """Run hooks/guard.py as gate.sh does, on a synthetic PreToolUse event of an argus-explorer running _PROBE: it
+    must deny it under agent.scope. ARGUS_WS and XDG_RUNTIME_DIR are a temp folder holding a copy of the policy,
+    so the denial's log line and the guard's runtime folders never land in the workspace."""
+    roots = [Path(r) for r in (os.environ.get("CLAUDE_PLUGIN_ROOT"), CHECKOUT) if r]
+    script, py = next((g for r in roots if (g := r / "hooks" / "guard.py").is_file()), None), shutil.which("python3")
+    if script is None:
+        return {"guard script": (False, "no hooks/guard.py under " + " or ".join(map(str, roots)))}
+    try:
+        policy = (ctx.argus_dir / "guard_policy.json").read_bytes()
+    except OSError:
+        policy = b""  # the config check says what to do
+    if not policy or py is None:
+        return {"guard script": (True, str(script))}
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / ".argus").mkdir()
+        (Path(tmp) / ".argus" / "guard_policy.json").write_bytes(policy)
+        ev = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": _PROBE}, "cwd": tmp}
+        ev |= {"agent_id": "argus-doctor", "agent_type": "argus-explorer"}
+        env = {"ARGUS_WS": tmp, "XDG_RUNTIME_DIR": tmp, "PATH": os.environ.get("PATH", "")}
+        argv = [py, "-I", "-S", str(script)]
+        try:
+            r = subprocess.run(
+                argv, input=json.dumps(ev), capture_output=True, text=True, env=env, timeout=10, check=False
+            )
+            out = json.loads(r.stdout or "{}").get("hookSpecificOutput", {})
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+            out = {}
+    said = f"{out.get('permissionDecision')}: {out.get('permissionDecisionReason')}" if out else "no decision"
+    ok = out.get("permissionDecision") == "deny" and "[agent.scope]" in str(out.get("permissionDecisionReason"))
+    return {"guard script": (True, str(script)), "guard self-test": (ok, _DENIED if ok else said)}
 
 
 def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
@@ -175,5 +245,8 @@ def _bench(ctx: Ctx) -> dict[str, float | None]:
 def admin_doctor(ctx: Ctx, args: Args) -> Reply:
     bench = args.flag("--bench")
     args.finish(0, 0)
-    report, failed = setup.doctor_report(_facts(ctx))
+    ignored = _ignored(ctx.workspace)
+    said = "not in a git work tree" if ignored is None else ".argus/ ignored" if ignored else ".argus/ not ignored"
+    git = {"git ignore": (ignored is not False, said)}
+    report, failed = setup.doctor_report(_facts(ctx) | git | _guard(ctx), version=cli.about())
     return Reply(out=report + ("\n\n" + setup.bench_table(_bench(ctx)) if bench else ""), exit=int(failed))

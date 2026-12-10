@@ -29,7 +29,8 @@ mkdir -p ~/qa/myapp/.argus && cd ~/qa/myapp
 cp ~/argus/config.example.toml .argus/config.toml
 $EDITOR .argus/config.toml
 
-# 4. Write the guard policy and review it (add --write-settings to merge the Claude Code permission rules it prints)
+# 4. Write the guard policy and review it (add --write-settings to merge the Claude Code permission rules it prints);
+#    in a git work tree it also adds .argus/ to .git/info/exclude, so argus's files stay out of commits
 argus admin setup
 argus admin setup --deny-reviewed      # after you have read the [deny] list
 
@@ -71,6 +72,9 @@ In Claude Code, from the workspace folder:
 ```
 
 Each `argus run …` command ends with a `next:` line naming the one command that moves the Run forward.
+
+From a shell: `argus help` lists every command, `argus <command> --help` (for example `argus map sync --help`)
+prints its usage, and `argus --version` prints the version and the checkout's commit.
 
 ## Development
 

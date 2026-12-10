@@ -928,7 +928,7 @@ Argus never speaks MCP. It synthesizes the exact arguments of each Grafana MCP c
 
 ### 10.1 Setup
 
-`admin setup` prints the one call that lists datasources. The coordinator runs it and passes the reply to `admin setup --grafana`, which stores the Loki and Tempo datasource ids, their label keys and the label that carries the service name in `grafana_sources`.
+`admin setup` prints the one call that lists datasources. The coordinator runs it and passes the reply to `admin setup --grafana`, which stores the Loki and Tempo datasource ids, their label keys and the label that carries the service name in `grafana_sources`. When the reply holds more than one source of a kind, it stores nothing and lists each candidate's name and uid; `--uid <uid>` or `--name <name>` (repeatable, one per kind) picks one. Its reply names each stored source (name and uid); the name is printed, not stored. A plain `admin setup` never touches `grafana_sources`: it prints the Grafana step as `next:` only while no source is stored, and otherwise names the stored uids.
 
 ### 10.2 Query plans (`core/observability.py`, pure functions)
 
@@ -978,7 +978,9 @@ The tool names and argument keys come from `[grafana.tools]` in configuration. T
 
 A guard error on a fenced call denies it. A guard error on any other call steps aside.
 
-The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts, ask rules for `bug publish --mint` and `admin setup`, and `Read` deny rules (absolute `//` paths) for the vault, the approvals, the data folder and `guard_policy.json`, because Claude Code applies Read rules to Grep and Glob too, which the guard's path checks cannot see into. `--write-settings` writes through a symlinked local settings file, leaving the link in place.
+The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts, ask rules for `bug publish --mint` and `admin setup`, and `Read` deny rules (absolute `//` paths) for the vault, the approvals, the data folder and `guard_policy.json`, because Claude Code applies Read rules to Grep and Glob too, which the guard's path checks cannot see into. `--write-settings` writes through a symlinked local settings file, leaving the link in place. When the workspace is inside a git work tree that does not ignore `.argus/` yet, `admin setup` appends `.argus/` to the repository's own exclude file (`git rev-parse --git-path info/exclude`, shared by its worktrees), never to `.gitignore`; once is enough, and a second run adds nothing.
+
+`admin doctor` self-tests this fence. It runs `hooks/guard.py` (under `CLAUDE_PLUGIN_ROOT`, else this checkout; neither: a WARN and no self-test) with `python3 -I -S`, as `gate.sh` does, on a synthetic `PreToolUse` event from an `argus-explorer` (`agent_id` set) running `argus run plan --answer 999999 probe`, and expects a deny under `agent.scope`. `ARGUS_WS` and `XDG_RUNTIME_DIR` point at a temp folder holding a copy of `guard_policy.json`, so the denial's line goes to the temp folder's `denials.log`, never the workspace's, and doctor still changes nothing. Doctor also WARNs when git does not ignore `.argus/` (`git check-ignore -q .argus/`), and its second line is the argus version.
 
 Output scrubbing happens where output is produced, in `core/sanitize.py`. A masked value never starts past its label's line, so masking fenced evidence again leaves the fence whole. A PostToolUse hook can now replace a tool's output (`updatedToolOutput`, section 16), but argus does not rely on it: scrubbing at the source also covers the files argus writes and any run without the plugin's hooks, and keeps the guard a decision only.
 
@@ -1039,6 +1041,7 @@ All values below are fictional.
 
 - `surface/cli.py` is the thin client: it imports `socket`, `struct`, `json`, `os` and `sys` and nothing from the rest of argus.
 - `--no-daemon`, or a daemon that cannot start: the client looks the operation up in a table of `"module:function"` strings and loads the handler with `importlib.import_module`. This is the only place that call is allowed; `tests/test_architecture_dag.py` treats it as an import everywhere else. Browser commands are refused on this path.
+- `argus --version` prints the package version (the checkout's `pyproject.toml`) and the checkout's commit, both read as files, as the daemon handshake reads the commit. `argus help` (or `--help`, `-h`) lists every operation with one line from the `USAGE` table next to `OPS`; `argus <op> --help` (or `-h`, before any `--`) prints that operation's usage line and exits 0. All three are answered by the client itself: no workspace, store, daemon or handler module is needed.
 - All output is plain text sized for a model to read, scrubbed and wrapped as in 8.3.
 
 ### 12.3 Operations
