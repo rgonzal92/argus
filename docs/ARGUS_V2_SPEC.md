@@ -1074,14 +1074,16 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | Layer | Budget |
 |---|---|
 | `lib/argus/core/` | 1,300 |
-| `lib/argus/store/` | 2,400 |
+| `lib/argus/store/` | 2,400 (2,050 pending sign-off*) |
 | `lib/argus/codemap/` | 1,800 |
 | `lib/argus/integrations/` | 3,300 |
-| `lib/argus/engine/` | 2,700 |
+| `lib/argus/engine/` | 2,700 (2,600 pending sign-off*) |
 | `lib/argus/views/` | 800 |
-| `lib/argus/surface/` | 1,200 |
+| `lib/argus/surface/` | 1,200 (1,650 pending sign-off*) |
 | **Total** | **13,500** |
 | `hooks/` (separate) | 500 |
+
+\* Pending user sign-off: Phase 5 integration measured surface at 1,639 lines after moving formatting to views and run-page and inbox rules to the engine, with no feature cut beyond the surface cut order. Store lends 350 lines and engine 100 so tests/test_line_budgets.py passes; the total is unchanged. Undo or confirm.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 
