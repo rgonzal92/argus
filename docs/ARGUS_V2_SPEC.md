@@ -976,7 +976,7 @@ A guard error on a fenced call denies it. A guard error on any other call steps 
 
 The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts, and ask rules for `bug publish --mint` and `admin setup`. `--write-settings` writes through a symlinked local settings file, leaving the link in place.
 
-Output scrubbing happens where output is produced, in `core/sanitize.py`. A PostToolUse hook can now replace a tool's output (`updatedToolOutput`, section 16), but argus does not rely on it: scrubbing at the source also covers the files argus writes and any run without the plugin's hooks, and keeps the guard a decision only.
+Output scrubbing happens where output is produced, in `core/sanitize.py`. A masked value never starts past its label's line, so masking fenced evidence again leaves the fence whole. A PostToolUse hook can now replace a tool's output (`updatedToolOutput`, section 16), but argus does not rely on it: scrubbing at the source also covers the files argus writes and any run without the plugin's hooks, and keeps the guard a decision only.
 
 ### 11.3 `guard_policy.json`
 

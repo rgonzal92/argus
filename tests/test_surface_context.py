@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from argus.core import sanitize
 from argus.core.config import parse_config
 from argus.surface import context
 from argus.surface.context import Args, Ctx, Refused, Reply, Unavailable, Usage
@@ -183,6 +184,16 @@ def test_output_is_masked(ws: Path) -> None:
 
     reply = context.invoke(leak, Ctx(ws), [])
     assert "abc123" not in reply.out and "s3cr3t" not in reply.err
+
+
+def test_output_masking_keeps_fenced_evidence_whole(ws: Path) -> None:
+    fenced = sanitize.for_model("Sign in\nEmail:\nPassword:", 100)  # a page whose last text is a bare label
+
+    def evidence(c: Ctx, a: Args) -> str:
+        return fenced
+
+    reply = context.invoke(evidence, Ctx(ws), [])
+    assert reply.out == fenced + "\n" and reply.out.rstrip("\n").endswith(">")
 
 
 def test_ainvoke_awaits_a_coroutine_handler(ws: Path) -> None:
