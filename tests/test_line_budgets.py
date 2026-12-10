@@ -3,13 +3,13 @@
 from conftest import ROOT
 
 BUDGETS = {
-    "core": 1300,
+    "core": 1210,  # lent 90 to codemap for /argus:explain (spec 13)
     "store": 2050,  # lent 350 to surface with the user's sign-off (spec 13)
-    "codemap": 1800,
+    "codemap": 2000,  # 1,800 plus 200 lent by core, engine and views for /argus:explain (spec 13)
     "integrations": 3300,
-    "engine": 2500,  # lent 200 to surface with the user's sign-off (spec 13)
-    "views": 800,
-    "surface": 1750,  # 1,200 plus 550 lent by store and engine with the user's sign-off (spec 13)
+    "engine": 2410,  # lent 200 to surface and 90 to codemap with the user's sign-off (spec 13)
+    "views": 720,  # lent 80 to surface and codemap for /argus:explain (spec 13)
+    "surface": 1810,  # 1,200 plus 610 lent by store, engine and views with the user's sign-off (spec 13)
 }
 HOOKS_BUDGET = 500
 

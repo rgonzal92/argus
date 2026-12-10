@@ -1077,17 +1077,19 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 
 | Layer | Budget |
 |---|---|
-| `lib/argus/core/` | 1,300 |
+| `lib/argus/core/` | 1,210† |
 | `lib/argus/store/` | 2,050* |
-| `lib/argus/codemap/` | 1,800 |
+| `lib/argus/codemap/` | 2,000† |
 | `lib/argus/integrations/` | 3,300 |
-| `lib/argus/engine/` | 2,500* |
-| `lib/argus/views/` | 800 |
-| `lib/argus/surface/` | 1,750* |
+| `lib/argus/engine/` | 2,410*† |
+| `lib/argus/views/` | 720*† |
+| `lib/argus/surface/` | 1,810*† |
 | **Total** | **13,500** |
 | `hooks/` (separate) | 500 |
 
 \* Shifted in Phase 5 with the user's sign-off: surface 1,750 = 1,200 + 350 from store (2,400 → 2,050) + 200 from engine (2,700 → 2,500); the total, 13,500, is unchanged.
+
+† Shifted for `/argus:explain` under the user's pre-approved rebalance rule: core lends 90 (1,300 → 1,210), engine 90 (2,500 → 2,410) and views 80 (800 → 720); codemap takes 200 (1,800 → 2,000) for the `pw-test` extractor and the explain packet, surface 60 (1,750 → 1,810). The total, 13,500, is unchanged.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 
