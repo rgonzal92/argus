@@ -1,0 +1,97 @@
+"""Environment seeding (spec section 8.6) against the twin: a recipe creates a record through the network layer and
+enters it in the fixtures ledger with its teardown resolved; records the page itself creates are entered too;
+teardown removes LIVE fixtures newest first, counts an already-gone record as torn down and orphans one it cannot
+remove after one retry."""
+
+import msgspec
+import pytest
+
+from argus.core.config import SeedCall
+from argus.core.enums import FixtureStatus
+from argus.integrations.browser_pool import Lease
+from argus.integrations.env_seed import SeedError, call_matches, seed, teardown, value_at, watch_creates
+from argus.store import fixtures
+from synthetic_twin.app.server import Twin
+from twin_browser import *  # noqa: F403
+from twin_browser import BROWSER, DENY_HTTP, TwinStore, app_url, members_frame, new_run, seed_recipes
+
+# ---------------------------------------------------------------- without a browser
+
+
+def test_value_at_reads_dotted_paths() -> None:
+    doc = {"data": {"createItem": {"id": 7}, "list": [{"id": "a"}], "flag": True}}
+    assert value_at(doc, "data.createItem.id") == "7" and value_at(doc, "data.list.0.id") == "a"
+    assert value_at(doc, "data.flag") is None and value_at(doc, "data.missing.id") is None
+
+
+def test_call_matches_operations_and_routes() -> None:
+    assert call_matches("ReserveItem", "POST", "http://app.example.com/graphql", "ReserveItem")
+    assert not call_matches("ReserveItem", "POST", "http://app.example.com/graphql", "")
+    assert call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members/12", "")
+    assert not call_matches("DELETE /api/members/:memberId", "GET", "http://app.example.com/api/members/12", "")
+    assert not call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members", "")
+
+
+# ---------------------------------------------------------------- in the browser
+
+
+@BROWSER
+async def test_seed_registers_the_resolved_teardown_and_teardown_is_lifo(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
+    item = await seed(twin_store.conn, admin, recipes["item"], base_url=base, run_id=run_id)
+    member = await seed(twin_store.conn, admin, recipes["member"], base_url=base, run_id=run_id)
+    assert item.remote_id in twin.items["north"] and member.remote_id in twin.members
+    assert item.teardown_args["body"] == {
+        "operationName": "DeleteItem",
+        "variables": {"branch": "north", "id": item.remote_id},
+    }
+    assert member.teardown_op == f"DELETE {twin.origin('members')}/api/members/{member.remote_id}"
+    assert [f.fixture_id for f in fixtures.live(twin_store.conn, run_id)] == [member.fixture_id, item.fixture_id]
+
+    twin.members.pop(member.remote_id)  # already gone: a 404 still counts as torn down
+    done = await teardown(twin_store.conn, admin.network, run_id)
+    assert [(f.kind, s) for f, s in done] == [("member", FixtureStatus.TORN_DOWN), ("item", FixtureStatus.TORN_DOWN)]
+    assert item.remote_id not in twin.items["north"] and not fixtures.live(twin_store.conn, run_id)
+
+
+@BROWSER
+async def test_a_teardown_that_keeps_failing_is_orphaned_after_one_retry(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    run_id, recipe = new_run(twin_store), seed_recipes(twin)["reservation"]
+    denied = DENY_HTTP.path.replace("*", "undo")
+    blocked = msgspec.structs.replace(recipe, teardown=SeedCall(method="POST", url=denied + "/{id}"))
+    fx = await seed(twin_store.conn, admin, blocked, base_url=twin.origin("app"), run_id=run_id)
+    admin.network.drain_blocks()
+    done = await teardown(twin_store.conn, admin.network, run_id)
+    assert done == [(fx, FixtureStatus.ORPHANED)]
+    assert len(admin.network.drain_blocks()) == 2  # the first try and one retry
+    twin.reservations.pop(fx.remote_id)
+
+
+@BROWSER
+async def test_watch_creates_ledgers_what_the_page_creates(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    run_id, recipes = new_run(twin_store), list(seed_recipes(twin).values())
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog/items/1"))
+    frame = members_frame(page)
+    async with watch_creates(twin_store.conn, admin, recipes, base_url=twin.origin("app"), run_id=run_id) as w:
+        await frame.get_by_test_id("reserve-btn").click()
+        await frame.get_by_test_id("confirm-reserve").click()
+        await frame.get_by_role("status").filter(has_text="Reserved").wait_for()
+    assert [(f.kind, f.remote_id in twin.reservations) for f in w.created] == [("reservation", True)]
+    await teardown(twin_store.conn, admin.network, run_id)
+    assert w.created[0].remote_id not in twin.reservations
+
+
+@BROWSER
+async def test_seed_refuses_a_response_without_an_id(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    recipe = seed_recipes(twin)["item"]
+    wrong = msgspec.structs.replace(recipe, id_path="data.createItem.nope")
+    before = set(twin.items["north"])
+    with pytest.raises(SeedError, match="no id at"):
+        await seed(twin_store.conn, admin, wrong, base_url=twin.origin("app"), run_id=new_run(twin_store))
+    for stray in set(twin.items["north"]) - before:  # created, but argus could not tell which record it was
+        twin.items["north"].pop(stray)

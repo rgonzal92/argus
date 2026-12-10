@@ -27,7 +27,9 @@ Fixtures (scope):
                           with a callback that clicks `login-<persona>`
   admin, readonly, anon (function)  a fresh Lease per test with that persona's state, released afterwards
 
-Helpers: `click_sign_in(persona)` is the sign-in callback; `app_url(twin, path)` and `members_frame(page)`.
+Helpers: `click_sign_in(persona)` is the sign-in callback; `app_url(twin, path)` and `members_frame(page)`;
+`seed_recipes(twin)` (item, reservation and member recipes, as an untracked config would hold them) and
+`new_run(store)`, a fresh `runs` row for the fixtures ledger to hang on.
 
 No tracked file holds the twin's ports: every host and origin above is built at run time."""
 
@@ -52,6 +54,8 @@ from argus.core.config import (
     GuardPolicy,
     HttpDeny,
     Persona,
+    SeedCall,
+    SeedRecipe,
     WorkspaceConfig,
     parse_config,
 )
@@ -59,6 +63,7 @@ from argus.integrations.browser_pool import Channel, Lease, Pool, WaitForHuman, 
 from argus.integrations.netlayer import NetConfig, StoreSink, net_config
 from argus.store import db
 from argus.store.cas import CAS
+from argus.store.db import now_ms
 from argus.store.pages import mutation_names
 from conftest import ROOT
 from synthetic_twin.app.server import PERSONAS, Twin, running
@@ -97,6 +102,58 @@ def app_url(twin: Twin, path: str) -> str:
 def members_frame(page: Page) -> FrameLocator:
     """The shell's module iframe (catalog or members)."""
     return page.frame_locator("#module")
+
+
+def _gql(op: str, **variables: object) -> SeedCall:
+    return SeedCall(method="POST", url="/graphql", body={"operationName": op, "variables": variables})
+
+
+def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
+    """The twin's seed recipes: items (standing in for the settings form), reservations (made by the reserve
+    form) and members (standing in for the members REST writes)."""
+    members = twin.origin("members")
+    return {
+        "item": SeedRecipe(
+            kind="item",
+            create=_gql("CreateItem", branch="north", input={"name": "argus fixture"}),
+            id_path="data.createItem.id",
+            teardown=_gql("DeleteItem", branch="north", id="{id}"),
+            persona="admin",
+            stands_in_for=("UpdateLoanLimits",),
+            bind_route="/catalog/items/:itemId/settings",
+            bind_var="itemId",
+        ),
+        "reservation": SeedRecipe(
+            kind="reservation",
+            create=_gql("ReserveItem", input={"itemId": "1", "days": 7}),
+            id_path="data.reserveItem.id",
+            teardown=_gql("DeleteReservation", id="{id}"),
+            persona="admin",
+            created_by=("ReserveItem",),
+        ),
+        "member": SeedRecipe(
+            kind="member",
+            create=SeedCall(method="POST", url=f"{members}/api/members", body={"name": "argus fixture"}),
+            id_path="id",
+            teardown=SeedCall(method="DELETE", url=f"{members}/api/members/{{id}}"),
+            persona="admin",
+            warm_route="/members",
+            stands_in_for=("DELETE /api/members/:memberId",),
+            bind_route="/members/:memberId",
+            bind_var="memberId",
+        ),
+    }
+
+
+def new_run(store: TwinStore) -> str:
+    run_id = f"run_{secrets.token_hex(4)}"
+    with db.write(store.conn):
+        store.conn.execute(
+            "INSERT INTO runs(run_id, mode, ticket_key, persona, status, created_ms, updated_ms)"
+            " VALUES (?, 'VERIFY', 'DEMO-1', 'admin', 'EXPLORING', ?, ?)",
+            (run_id, now_ms(), now_ms()),
+        )
+    return run_id
 
 
 def click_sign_in(persona: str) -> WaitForHuman:
