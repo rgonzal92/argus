@@ -1,0 +1,84 @@
+# argus workspace config: copy to <your workspace>/.argus/config.toml and edit.
+# Every host here is an RFC 2606 example. Replace them with your own staging hosts.
+# Unknown keys are rejected, so a typo fails `argus admin doctor` instead of being ignored.
+
+budget = "standard"   # default dispatch budget per Run: lean | standard | deep
+retention_days = 14   # how long `admin gc` keeps evidence
+
+[app]
+staging_hosts = ["app.staging.example.com", "api.staging.example.com"]  # the only hosts argus may write to; "host" or "host:port"
+auth_hosts = ["login.example.com"]          # sign-in hosts; writes there are allowed only during `auth login`
+api_origins = ["https://api.staging.example.com"]  # first-party APIs: trace ids and fault injection apply here only
+base_url = "https://app.staging.example.com"       # where routes are opened; must be on a staging host
+
+# Source checkouts the code map reads (read-only). Add one block per repo.
+[[source_repos]]
+id = "web"
+root = "/home/you/src/web"           # a Linux path, not /mnt/c (DrvFS is slow)
+role = "frontend"                    # frontend | backend | tests | other
+
+[[source_repos]]
+id = "api"
+root = "/home/you/src/api"
+role = "backend"
+service_name = "orders-api"          # the service label its logs carry in Loki
+
+[browser]
+backend = "system_channel"           # the system Chrome/Edge; argus never downloads a browser
+channel = "chrome"                   # chrome | msedge
+max_explorers = 3                    # 1 to 8 explorer leases at once
+
+[codemap.names]                      # app identifiers the rule catalog (spec 9.2) takes as parameters
+flag_accessors = ["useFeatureFlag"]
+guard_components = ["RequirePermission"]
+guard_hooks = ["usePermission"]
+
+[auth]
+origins = ["https://app.staging.example.com"]  # each is visited at `auth login` and checked by `auth status`
+check_path = "/api/me"                         # a cheap authenticated GET
+
+[[auth.personas]]
+name = "admin"
+roles = ["admin"]
+
+[[auth.personas]]
+name = "readonly"
+roles = ["viewer"]
+
+[env]                                # read by `env check` before a pre-pass
+version_path = "/version"
+build_key = "build"                  # dotted path to the Build id in the version JSON
+health_path = "/health"
+
+[jira]                               # argus only reads Jira; `bug publish` is the one approved write
+project_key = "PROJ"                 # where `bug update --stage` files new bugs
+inbox_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
+
+[grafana]                            # the Grafana MCP server installed in Claude Code
+server = "grafana"                   # tools are called mcp__<server>__<tool>
+service_label = "service_name"       # the Loki label holding the service name
+
+[grafana.tools]                      # tool and argument names, if your server differs
+list_datasources = "list_datasources"
+query_loki = "query_loki_logs"
+datasource = "datasourceUid"
+logql = "logql"
+start = "startRfc3339"
+end = "endRfc3339"
+limit = "limit"
+direction = "direction"
+
+[deny]                               # never sent by argus, even on staging; review with `admin setup --deny-reviewed`
+routes = ["/admin/purge*"]
+graphql_operations = ["PurgeAllRecords"]
+http = [{ method = "POST", path = "/api/commands/*" }]
+
+# Optional: how write probes create and remove a record of their own (spec D16).
+[[seed.recipes]]
+kind = "item"
+persona = "admin"
+id_path = "data.createItem.id"
+created_by = ["CreateItem"]
+stands_in_for = ["UpdateItem"]
+create = { method = "POST", url = "/graphql", body = { query = "mutation CreateItem { createItem(name: \"argus probe\") { id } }" } }
+teardown = { method = "POST", url = "/graphql", body = { query = "mutation DeleteItem { deleteItem(id: \"{id}\") }" } }

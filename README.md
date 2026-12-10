@@ -1,0 +1,83 @@
+# argus
+
+Token-lean QA for a web app on staging, driven from Claude Code. It reads a Jira ticket, maps the change to the
+pages it touches, runs a zero-token browser pre-pass, sends explorer subagents only where something is still open,
+and closes the Run with a QA Status. argus never writes to Jira on its own: bugs and verification comments are
+staged as drafts, and `argus bug publish` posts one only with a single-use token a human approved.
+
+- Spec: [`docs/ARGUS_V2_SPEC.md`](docs/ARGUS_V2_SPEC.md)
+- Module map: [`docs/ARGUS_ARCHITECTURE_MAP.md`](docs/ARGUS_ARCHITECTURE_MAP.md)
+
+## Requirements
+
+- WSL2 (Ubuntu) or Linux, Python 3.12+, `uv` (Astral)
+- Google Chrome or Microsoft Edge installed on the system (argus never downloads a browser)
+- Claude Code; for Jira, the Atlassian `acli` on `PATH`; for logs, a Grafana MCP server in Claude Code
+
+## Day 1 on WSL2
+
+```sh
+# 1. Get the code (keep it on the Linux filesystem, not under /mnt/c)
+gh repo clone rgonzal92/argus ~/argus   # or git clone over HTTPS/SSH
+cd ~/argus
+
+# 2. Install: uv sync --frozen with native TLS, no browser download, links ~/.local/bin/argus
+./scripts/wsl2_setup.sh
+
+# 3. Create a workspace for your app and describe it
+mkdir -p ~/qa/myapp/.argus && cd ~/qa/myapp
+cp ~/argus/config.example.toml .argus/config.toml
+$EDITOR .argus/config.toml
+
+# 4. Write the guard policy and review it (add --write-settings to merge the Claude Code permission rules it prints)
+argus admin setup
+argus admin setup --deny-reviewed      # after you have read the [deny] list
+
+# 5. Check everything
+argus admin doctor
+
+# 6. Build the code map and sign in once per persona (a browser window opens; sign in, then close it)
+argus map sync
+argus auth login admin
+argus auth status admin
+```
+
+## Install the Claude Code plugin
+
+The repo is its own plugin marketplace (`.claude-plugin/marketplace.json`). In Claude Code:
+
+```
+/plugin marketplace add rgonzal92/argus
+/plugin install argus@argus
+```
+
+From a local checkout instead: `/plugin marketplace add ~/argus`. From a shell:
+`claude plugin marketplace add rgonzal92/argus` then `claude plugin install argus@argus`.
+Update later with `/plugin marketplace update argus`.
+
+The plugin adds the `/argus:*` skills (`verify`, `explore`, `inbox`, `map`, `bug`, `publish`, `reverify`, `triage`,
+`feedback`), the `argus-explorer` and `argus-mapper` agents, and the hook guard (`hooks/`).
+
+## Everyday use
+
+In Claude Code, from the workspace folder:
+
+```
+/argus:inbox                 # your tickets, open Runs and staged drafts
+/argus:verify PROJ-123       # verify a ticket end to end
+/argus:explore /checkout     # explore pages without a ticket
+/argus:publish               # review a staged draft and, on your go, publish it
+```
+
+Each `argus run …` command ends with a `next:` line naming the one command that moves the Run forward.
+
+## Development
+
+```sh
+uv sync
+ARGUS_REQUIRE_BROWSER=1 uv run pytest     # full suite, including the real-browser tests
+uv run ruff format --check . && uv run ruff check . && uv run mypy
+shellcheck hooks/gate.sh scripts/wsl2_setup.sh
+```
+
+Each layer under `lib/argus/` has a line budget (`tests/test_line_budgets.py`, spec section 13).
