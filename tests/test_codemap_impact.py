@@ -86,10 +86,28 @@ def test_every_route_style_becomes_a_page(twin: sqlite3.Connection) -> None:
         ("SettingsPage", "canEditLimits", "guards"),
         ("ItemPage", "RequirePermission:items:reserve", "guards"),
         ("MembersController.Delete", "Authorize:admin", "guards"),
+        ("MembersController.Delete", "DeleteMember.Handler", "invokes"),  # a nested vertical slice
+        ("ReservationsController.Delete", "CancelReservation.Handler", "invokes"),
+        ("CancelReservation.Handler", "CancelReservation.Validator", "validates"),
+        ("StatsController.Get", "GetStats.Handler", "invokes"),  # Send(new GetStats.Query(branch))
+        ("GetStats.Handler", "GetStats.Validator", "validates"),
     ],
 )
 def test_edges_across_files_and_repos(twin: sqlite3.Connection, src: str, dst: str, kind: str) -> None:
     assert _edge(twin, src, dst, kind)
+
+
+def test_each_mediator_handler_validates_only_its_own_message(twin: sqlite3.Connection) -> None:
+    rows = twin.execute(
+        "SELECT s.name, d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src"
+        " JOIN code_nodes d ON d.node_id = e.dst WHERE e.kind = 'validates' AND s.kind = 'handler'"
+    ).fetchall()
+    assert {tuple(r) for r in rows} == {
+        ("UpdateLoanLimitsHandler", "UpdateLoanLimitsValidator"),
+        ("RequestRepairHandler", "RequestRepairValidator"),
+        ("CancelReservation.Handler", "CancelReservation.Validator"),
+        ("GetStats.Handler", "GetStats.Validator"),
+    }  # DeleteMember's slice has no validator, and no other slice's Command validator stands in for it
 
 
 def test_prop_variants_are_recorded(twin: sqlite3.Connection) -> None:
@@ -575,6 +593,46 @@ def test_empty_and_action_route_templates() -> None:
     }
 
 
+def _slice(name: str, message: str, validator: bool = True) -> str:
+    rules = f"  public class Validator : AbstractValidator<{message}> {{ public Validator() {{ RuleFor(x => x.Id).NotEmpty(); }} }}\n"
+    return (
+        f"public static class {name} {{\n  public record {message}(string Id) : IRequest<bool>;\n"
+        + (rules if validator else "")
+        + f"  public class Handler : IRequestHandler<{message}, bool> {{ }}\n}}\n"
+    )
+
+
+def test_nested_mediator_slices_link_each_handler_to_its_own_validator(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "Features/CreateLoan.cs": _slice("CreateLoan", "Command"),
+            "Features/ExtendLoan.cs": _slice("ExtendLoan", "Command"),
+            "Features/ReturnLoan.cs": _slice("ReturnLoan", "Command", validator=False),
+            "Features/GetLoan.cs": _slice("GetLoan", "Query"),
+            "Controllers/LoansController.cs": '[Route("api/loans")]\npublic class LoansController : ControllerBase {\n'
+            "  [HttpPost] public async Task<IActionResult> Create(string id) => Ok(await _m.Send(new CreateLoan.Command(id)));\n"
+            '  [HttpGet("{id}")] public async Task<IActionResult> Get(string id) => Ok(await _m.Send(new GetLoan.Query(id)));\n'
+            "}\n",
+        },
+    )
+    validates = conn.execute(
+        "SELECT s.name, d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src"
+        " JOIN code_nodes d ON d.node_id = e.dst WHERE e.kind = 'validates' ORDER BY 1"
+    ).fetchall()
+    assert [tuple(r) for r in validates] == [
+        ("CreateLoan.Handler", "CreateLoan.Validator"),
+        ("ExtendLoan.Handler", "ExtendLoan.Validator"),
+        ("GetLoan.Handler", "GetLoan.Validator"),
+    ]
+    assert _edge(conn, "LoansController.Create", "CreateLoan.Handler", "invokes")
+    assert _edge(conn, "LoansController.Get", "GetLoan.Handler", "invokes")
+    invoked = conn.execute("SELECT count(*) FROM code_edges WHERE kind = 'invokes'").fetchone()[0]
+    assert invoked == 2 and not _unresolved(conn)
+    counts = sync.rule_counts(conn)
+    assert (counts["rule.cs-mediator.matches"], counts["rule.cs-mediator.missed"]) == (2, 0)
+
+
 # ---------------------------------------------------------------- GraphQL reader
 
 
@@ -798,6 +856,7 @@ def test_a_rest_endpoint_places_the_bug_on_its_client_and_controller(placed: sql
         "web:src/members/MembersPage.tsx",
         "web:src/members/api.ts",
         "services:Controllers/MembersController.cs",
+        "services:Features/DeleteMember.cs",  # the slice the controller sends to
     }
 
 

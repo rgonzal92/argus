@@ -11,7 +11,7 @@ RESOLVER_ATTRS = {"ExtendObjectType", "ObjectType", "QueryType", "MutationType",
 RESOLVER_SUFFIXES = ("Queries", "Mutations", "Subscriptions", "Resolver", "Resolvers")
 HTTP_ATTRS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpDelete": "DELETE", "HttpPatch": "PATCH"}
 CLIENT_CALL = re.compile(r"^(Get|Post|Put|Delete|Patch)(?:AsJson|FromJson)?Async$")
-SEND = re.compile(r"\bSend\(\s*new\s+(\w+)")
+SEND = re.compile(r"\bSend\(\s*new\s+(\w+(?:\.\w+)*)")  # Send(new GetLoan.Query(id)): a nested type
 RULE_FOR = re.compile(r"^RuleFor\(\s*\w+\s*=>\s*\w+\.(\w+)\s*\)")
 RULE_CALL = re.compile(r"\.(\w+)\(([^()]*)\)")
 _STRING = re.compile(r'^\$?@?"(.*)"$', re.S)
@@ -90,6 +90,17 @@ def _client_vars(cls: SgNode) -> dict[str, str]:
     return out
 
 
+def _outer(cls: SgNode) -> tuple[str, set[str]]:
+    """('Outer.', the types Outer declares) for a class nested in Outer, as in a vertical slice
+    (`static class CreateLoan { record Command; class Validator; class Handler }`); ('', set()) otherwise."""
+    outer = next((a for a in cls.ancestors() if a.kind() == "class_declaration"), None)
+    body = outer.field("body") if outer else None
+    if outer is None or body is None or (name := outer.field("name")) is None:
+        return "", set()
+    kinds = ("class_declaration", "record_declaration", "struct_declaration", "interface_declaration")
+    return name.text() + ".", {n.text() for c in body.children() if c.kind() in kinds and (n := c.field("name"))}
+
+
 def _methods(cls: SgNode) -> list[tuple[SgNode, str, bool]]:
     body = cls.field("body") or next((c for c in cls.children() if c.kind() == "declaration_list"), None)
     out = []
@@ -111,12 +122,17 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
         cname, line = name_node.text(), cls.range().start.line + 1
         attrs, bases = _attrs(cls), _bases(cls)
         base_map = dict(bases)
+        outer, nested = _outer(cls)  # a nested slice's Validator and Handler are named, and match, by their slice
+        message = next(
+            (outer + t if t in nested else t for t in base_map.get("AbstractValidator", base_map.get("IRequestHandler", []))),
+            "",
+        )
         if "AbstractValidator" in base_map:
-            v = facts.node("validator", cname, line, target=(base_map["AbstractValidator"] or [""])[0])
+            v = facts.node("validator", outer + cname, line, target=message)
             _rules(facts, v, cls)
             _guard_branches(v, cls)
         elif "IRequestHandler" in base_map:
-            h = facts.node("handler", cname, line, command=(base_map["IRequestHandler"] or [""])[0])
+            h = facts.node("handler", outer + cname, line, command=message)
             h.refs.append(("validates", f"?validatorfor:{h.attrs['command']}", ""))
             _guard_branches(h, cls)
             _authorize(facts, h, attrs, line, key)

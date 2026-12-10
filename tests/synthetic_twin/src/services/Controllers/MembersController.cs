@@ -4,6 +4,10 @@ namespace Toolshed.Lending.Controllers;
 [Route("api/[controller]")]
 public class MembersController : ControllerBase
 {
+    private readonly IMediator _mediator;
+
+    public MembersController(IMediator mediator) => _mediator = mediator;
+
     [HttpGet]
     public IActionResult List() => Ok();
 
@@ -15,5 +19,9 @@ public class MembersController : ControllerBase
 
     [HttpDelete("{id}")]
     [Authorize(Roles = "admin")]
-    public IActionResult Delete(string id) => NoContent();
+    public async Task<IActionResult> Delete(string id)
+    {
+        await _mediator.Send(new DeleteMember.Command(id));
+        return NoContent();
+    }
 }
