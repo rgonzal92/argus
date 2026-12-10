@@ -6,11 +6,13 @@ Two rows of the matrix are proved where their capability is tested, and are not 
   renamed test id   tests/test_locators.py::test_a_renamed_test_id_heals_through_role_and_name_across_builds
   390 px overflow   tests/test_audits.py::test_layout_flags_the_report_table_at_390_only"""
 
+import asyncio
 import re
 import time
 
 import msgspec
 import pytest
+from playwright.async_api import Route
 
 from argus.codemap import impact
 from argus.core import observability
@@ -292,6 +294,34 @@ async def test_double_submit_doubles_only_a_click_seen_to_create_what_a_recipe_u
     orphaned = [e for e in events.for_run(twin_store.conn, run_id) if e.event_type == "fixture.orphaned"]
     assert orphaned and "reservation" in str(orphaned[0].payload)
     for rid in made:
+        twin.reservations.pop(rid)
+
+
+@BROWSER
+async def test_double_submit_is_not_judged_while_the_second_click_is_in_flight(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
+    w = _writes(twin_store, reviewed, list(recipes.values()), base, run_id)
+    reserve = _reserve_macro(twin_store, "reserve item 1, the second click slow")
+    before, reserves = set(twin.reservations), [0]
+
+    async def slow_second_click(route: Route) -> None:
+        if "ReserveItem" in (route.request.post_data or ""):
+            reserves[0] += 1
+            if reserves[0] == 3:  # the check, the first click, then this one
+                await asyncio.sleep(1.5)
+        await route.fallback()
+
+    monkeypatch.setattr(probes, "SETTLE_MS", 400)
+    await admin.context.route("**/graphql", slow_second_click)
+    result = await probes.double_submit(w, admin, reserve)
+    assert not result.ran and "still in flight" in result.reason, result.reason
+    orphaned = [e.payload for e in events.for_run(twin_store.conn, run_id) if e.event_type == "fixture.orphaned"]
+    assert orphaned and "still in flight" in str(orphaned)
+    assert await admin.network.idle(timeout_ms=5_000)
+    await _torn_down(twin_store, admin, run_id)
+    for rid in set(twin.reservations) - before:  # the late one, which argus could not ledger
         twin.reservations.pop(rid)
 
 

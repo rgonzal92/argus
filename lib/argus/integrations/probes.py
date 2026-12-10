@@ -45,6 +45,7 @@ from argus.store.navigation import macro_for_page
 from argus.store.signals import sensitive_calls
 
 QUIET_MS = 300
+SETTLE_MS = 10_000  # how long double_submit waits for its double click's calls before it gives up judging
 NOT_IN_ENUM = "argus-not-in-enum"
 Oracles = Mapping[str, frozenset[str]]  # call key (operation or 'METHOD /path') -> personas that must be refused
 
@@ -373,7 +374,8 @@ async def boundary_inputs(
 async def double_submit(w: Writes, lease: Lease, macro: NavMacro, *, build: str | None = None) -> ProbeResult:
     """Under `watch_creates`: replay a write macro once (booked, so verified), which must create what a recipe's
     `created_by` lists; replay it up to its last click, which must write nothing; click that twice in quick
-    succession. More than one record is a finding. A create whose id cannot be read fails the probe."""
+    succession. More than one record is a finding. A create whose id cannot be read fails the probe, and so does a
+    double click whose calls are still in flight after SETTLE_MS: both are logged as fixture.orphaned."""
     run = _gate("double_submit", w)
     if isinstance(run, ProbeResult):
         return run
@@ -402,12 +404,13 @@ async def double_submit(w: Writes, lease: Lease, macro: NavMacro, *, build: str 
                 found = await resolve(w.conn, page, page_id_of(w.conn, page) or pid, submit, build=build)
                 await found.target.click()
                 await found.target.click()
-                await lease.network.idle(QUIET_MS)
+                if not await lease.network.idle(QUIET_MS, SETTLE_MS):  # a create landing later would go unledgered
+                    watch.missed.append(f"{macro.name}: the double click was still in flight after {SETTLE_MS} ms")
         except (LocatorMiss, Error, TimeoutError) as e:
             why = f"replay of {macro.name!r} failed: {first_line(e)}"
     ids = tuple(f.remote_id for f in watch.created)
     if watch.missed or why:
-        why = f"a create left no id, so argus cannot remove it: {'; '.join(watch.missed)}" if watch.missed else why
+        why = f"argus cannot remove every record it created: {'; '.join(watch.missed)}" if watch.missed else why
         return _not_run("double_submit", why, ids)
     twice = watch.created[once:]
     title = f"submitting twice creates {len(twice)} {'/'.join(sorted({f.kind for f in twice}))} records"

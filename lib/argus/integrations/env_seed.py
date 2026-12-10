@@ -104,20 +104,34 @@ async def send(net: Net, method: str, url: str, body: JsonValue = None) -> tuple
 
 
 async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, base_url: str, run_id: str) -> Fixture:
-    """Create one record as the recipe says, on a lease of the recipe's persona, and enter it in the ledger."""
+    """Create one record as the recipe says, on a lease of the recipe's persona, and enter it in the ledger. A create
+    that went out but may have landed without argus learning its id (no response, or a 2xx without one) is logged
+    as a fixture.orphaned event before the SeedError; a refused or never-sent one is not."""
     if recipe.warm_route:
         page = await lease.page()
         await page.goto(urljoin(base_url, recipe.warm_route))
         await lease.network.idle(WARM_QUIET_MS)
     call: SeedCall = recipe.create
+    url = urljoin(base_url, call.url)
     try:
-        status, raw = await send(lease.network, call.method, urljoin(base_url, call.url), call.body)
-    except (Blocked, Error) as e:
+        status, raw = await send(lease.network, call.method, url, call.body)
+    except Blocked as e:
+        raise SeedError(f"seed {recipe.kind}: {e}") from None
+    except Error as e:
+        _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} got no response ({e})")
         raise SeedError(f"seed {recipe.kind}: {e}") from None
     remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None
     if remote_id is None:
+        if 200 <= status < 300:
+            _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} returned no id")
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")
     return enter(conn, recipe, remote_id, base_url, run_id)
+
+
+def _orphaned(conn: sqlite3.Connection, run_id: str, *missed: str) -> None:
+    """A record argus may have created and cannot remove: the person removes it by hand."""
+    with db.write(conn):
+        events.append(conn, run_id, "daemon", "fixture.orphaned", {"missed": list(missed)})
 
 
 class CreateWatch:
@@ -147,7 +161,7 @@ class CreateWatch:
         except Error:
             remote_id = None
         if remote_id is None:
-            self.missed.append(f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path}")
+            self.missed.append(f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path} returned no id")
         else:
             self.created.append(enter(self.conn, recipe, remote_id, self.base_url, self.run_id))
 
@@ -175,8 +189,7 @@ async def watch_creates(
         lease.context.remove_listener("response", watch._on_response)
         await watch.settle()
         if watch.missed:
-            with db.write(conn):
-                events.append(conn, run_id, "daemon", "fixture.orphaned", {"missed": list(watch.missed)})
+            _orphaned(conn, run_id, *watch.missed)
 
 
 async def _undo(net: Net, fx: Fixture) -> bool:
