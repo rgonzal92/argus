@@ -1,0 +1,424 @@
+"""engine/triage.py: bug identity (fingerprint, v1 rebind), REGRESSED, own_change, the two-strike reverify, the
+steps a reverify replays, the pre-close backend sweep and the create_bug Draft."""
+
+import sqlite3
+import subprocess
+from collections.abc import Collection, Sequence
+
+import pytest
+from msgspec.structs import replace
+
+from argus.core.enums import (
+    BugStatus,
+    DraftAction,
+    DraftStatus,
+    FixtureStatus,
+    MacroOp,
+    ObligationKind,
+    ObligationStatus,
+    PageReason,
+    ResolvedBy,
+    RunMode,
+    Severity,
+)
+from argus.core.fingerprint import bug_fingerprint
+from argus.core.models import Bug, BugObservation, Fixture, JsonValue, RunRecord
+from argus.engine import triage
+from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
+from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
+from argus.store.pages import ensure_page
+
+KEY = "DEMO-7"
+TRACE_A, TRACE_B = (f"{n:032x}" for n in (0xA1, 0xB2))
+OBS = BugObservation(
+    route_pattern="/dashboard",
+    title="Badge shows NaN",
+    symptom="The loans badge renders NaN after the stats call fails",
+    severity=Severity.HIGH,
+    http_status=500,
+    error_class="TypeError",
+    top_frame="at Badge (Badge.tsx:5:3)",
+    endpoint="GET /api/stats",
+)
+
+
+class Facts:
+    """A CodeFacts double: place() answers `placed`; touched_files() answers `touched` for the ticket."""
+
+    def __init__(self, placed: set[str] | None = None, touched: set[str] | None = None) -> None:
+        self.placed, self.touched = placed, touched or set()
+        self.place_calls = 0
+
+    def touched_files(self, ticket_key: str) -> set[str]:
+        return self.touched if ticket_key == KEY else set()
+
+    def impact_of_files(self, files: Collection[str]) -> Sequence[Hit]:
+        return []
+
+    def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[Hit]:
+        return []
+
+    def dark_features(self, page_id: int) -> dict[str, list[str]]:
+        return {}
+
+    def services(self, page_id: int) -> list[str]:
+        return ["stats"]
+
+    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+        self.place_calls += 1
+        return self.placed
+
+
+NOT_OWN = Facts(placed={"web:src/shared/Badge.tsx"}, touched={"web:src/dashboard/DashboardPage.tsx"})
+
+
+def _run(conn: sqlite3.Connection, mode: RunMode = RunMode.VERIFY) -> RunRecord:
+    with db.write(conn):
+        run = runs.create(conn, mode=mode, persona="admin", ticket_key=KEY if mode is RunMode.VERIFY else None)
+        runs.set_fields(conn, run.run_id, {"build": "b1", "prepass_started_ms": 1_000})
+        run_pages.add(conn, run.run_id, ensure_page(conn, "/dashboard"), PageReason.TICKET, 1.0)
+        run_pages.add(conn, run.run_id, ensure_page(conn, "/items/:id"), PageReason.IMPACT, 0.5)
+    got = runs.get(conn, run.run_id)
+    assert got
+    return got
+
+
+def _observe(
+    conn: sqlite3.Connection,
+    run_id: str,
+    obs: BugObservation = OBS,
+    facts: Facts = NOT_OWN,
+    actor: str = "prepass",
+    trace_id: str | None = None,
+) -> str:
+    with db.write(conn):
+        page_id = ensure_page(conn, obs.route_pattern)
+        return triage.observe(conn, run_id, obs, facts=facts, page_id=page_id, trace_id=trace_id, actor=actor)
+
+
+def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
+    bug = bugs.get(conn, bug_id)
+    assert bug
+    return bug
+
+
+# ---------------------------------------------------------------- observe: identity
+
+
+def test_observe_runs_inside_the_callers_write(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    with pytest.raises(RuntimeError, match="write"):
+        triage.observe(conn, run.run_id, OBS, facts=NOT_OWN, page_id=1, actor="prepass")
+
+
+def test_first_sight_inserts_a_suspected_bug_with_a_strike_one_sighting(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id, trace_id=TRACE_A)
+    bug = _bug(conn, bug_id)
+    assert (bug.status, bug.strikes, bug.last_build) == (BugStatus.SUSPECTED, 1, "b1")
+    [s] = bugs.run_sightings(conn, run.run_id)
+    assert (s.bug_id, s.strike, s.own_change, s.trace_id, s.build) == (bug_id, 1, False, TRACE_A, "b1")
+    [e] = events.of_type(conn, triage.BUG_OBSERVED, run_id=run.run_id)
+    assert e.payload == {"bug_id": bug_id, "tier": 0, "lease_id": None, "own_change": False}
+
+
+def test_the_same_fingerprint_is_one_bug_across_sightings_and_runs(conn: sqlite3.Connection) -> None:
+    run1, run2 = _run(conn), _run(conn)
+    first = _observe(conn, run1.run_id)
+    assert _observe(conn, run1.run_id) == first
+    assert _observe(conn, run2.run_id) == first
+    assert conn.execute("SELECT count(*) FROM bugs").fetchone()[0] == 1
+    assert [s.strike for s in bugs.run_sightings(conn, run1.run_id)] == [1]
+    assert [s.strike for s in bugs.run_sightings(conn, run2.run_id)] == [1]
+    assert [e.payload["tier"] for e in events.of_type(conn, triage.BUG_OBSERVED)] == [0, 1, 1]
+
+
+def test_a_near_match_rebinds_an_imported_v1_bug(conn: sqlite3.Connection) -> None:
+    with db.write(conn):
+        v1 = bugs.insert_bug(conn, OBS, fingerprint="v1:abc123")
+    moved = replace(OBS, top_frame="at LoanBadge (LoanBadge.tsx:9:1)")
+    run = _run(conn)
+    assert _observe(conn, run.run_id, moved) == v1
+    assert _bug(conn, v1).fingerprint == bug_fingerprint(
+        moved.route_pattern, moved.http_status, moved.top_frame, moved.error_class
+    )
+    assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["tier"] == 2
+
+
+def test_a_near_match_on_a_native_bug_is_a_new_bug(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    first = _observe(conn, run.run_id)
+    second = _observe(conn, run.run_id, replace(OBS, top_frame="at LoanBadge (LoanBadge.tsx:9:1)"))
+    assert second != first
+
+
+def test_an_unrelated_v1_bug_is_not_rebound(conn: sqlite3.Connection) -> None:
+    other = replace(OBS, title="Members table is empty", symptom="No rows after paging to the end")
+    with db.write(conn):
+        v1 = bugs.insert_bug(conn, other, fingerprint="v1:abc123")
+    run = _run(conn)
+    assert _observe(conn, run.run_id) != v1
+    assert _bug(conn, v1).fingerprint == "v1:abc123"
+
+
+def test_a_fixed_bug_seen_again_is_regressed(conn: sqlite3.Connection) -> None:
+    run1 = _run(conn)
+    bug_id = _observe(conn, run1.run_id)
+    with db.write(conn):
+        bugs.set_status(conn, bug_id, BugStatus.FIXED)
+    run2 = _run(conn)
+    _observe(conn, run2.run_id)
+    bug = _bug(conn, bug_id)
+    assert (bug.status, bug.regressed_count) == (BugStatus.REGRESSED, 1)
+
+
+def test_a_confirmed_bug_seen_in_a_new_run_takes_its_strike_count(conn: sqlite3.Connection) -> None:
+    run1 = _run(conn)
+    bug_id = _observe(conn, run1.run_id)
+    with db.write(conn):
+        bugs.set_status(conn, bug_id, BugStatus.CONFIRMED)
+    run2 = _run(conn)
+    _observe(conn, run2.run_id)
+    assert [s.strike for s in bugs.run_sightings(conn, run2.run_id)] == [2]
+
+
+# ---------------------------------------------------------------- observe: own change
+
+
+def test_own_change_when_the_placed_files_meet_the_touched_files(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    own = Facts(placed={"web:src/dashboard/DashboardPage.tsx"}, touched={"web:src/dashboard/DashboardPage.tsx"})
+    _observe(conn, run.run_id, facts=own)
+    assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [True]
+
+
+def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _observe(conn, run.run_id, facts=NOT_OWN)
+    assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
+    assert decisions.open_blocking(conn, KEY, run.run_id) == []
+
+
+def test_an_unplaceable_bug_asks_a_blocking_run_question(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id, facts=Facts(placed=None, touched={"web:x.tsx"}))
+    [d] = decisions.open_blocking(conn, None, run.run_id)
+    assert d.blocking and d.question == triage.unplaced_question(run.run_id, bug_id)
+    assert d.question.startswith(f"[{run.run_id}] ") and d.ticket_key is None
+    assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
+    assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["own_change"] is None
+
+
+def test_an_explore_run_never_owns_a_bug_and_asks_nothing(conn: sqlite3.Connection) -> None:
+    run = _run(conn, RunMode.EXPLORE)
+    facts = Facts(placed=None)
+    _observe(conn, run.run_id, facts=facts)
+    _observe(conn, run.run_id, replace(OBS, http_status=502), facts=Facts(placed={"a"}, touched={"a"}))
+    assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False, False]
+    assert decisions.open_blocking(conn, None, run.run_id) == [] and facts.place_calls == 0
+
+
+# ---------------------------------------------------------------- two strikes
+
+
+def _reverify(conn: sqlite3.Connection, run_id: str, bug_id: str, reproduced: bool | None) -> BugStatus:
+    with db.write(conn):
+        return triage.record_reverify(conn, run_id, bug_id, reproduced, evidence_cas="cas_1")
+
+
+def test_a_reproduced_bug_is_confirmed_with_a_strike_two_sighting(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    own = Facts(placed={"a"}, touched={"a"})
+    bug_id = _observe(conn, run.run_id, facts=own)
+    assert _reverify(conn, run.run_id, bug_id, True) is BugStatus.CONFIRMED
+    bug = _bug(conn, bug_id)
+    assert (bug.status, bug.strikes) == (BugStatus.CONFIRMED, 2)
+    sightings = bugs.run_sightings(conn, run.run_id)
+    assert [(s.strike, s.own_change, s.evidence_cas) for s in sightings] == [(1, True, None), (2, True, "cas_1")]
+    [e] = events.of_type(conn, triage.BUG_REVERIFIED, run_id=run.run_id)
+    assert e.payload == {"bug_id": bug_id, "reproduced": True}
+
+
+@pytest.mark.parametrize("reproduced", [False, None])
+def test_a_bug_not_reproduced_stays_suspected(conn: sqlite3.Connection, reproduced: bool | None) -> None:
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id)
+    assert _reverify(conn, run.run_id, bug_id, reproduced) is BugStatus.SUSPECTED
+    assert (_bug(conn, bug_id).status, _bug(conn, bug_id).strikes) == (BugStatus.SUSPECTED, 1)
+    assert [s.strike for s in bugs.run_sightings(conn, run.run_id)] == [1]
+    [e] = events.of_type(conn, triage.BUG_REVERIFIED, run_id=run.run_id)
+    assert e.payload == {"bug_id": bug_id, "reproduced": reproduced}
+
+
+def test_reverify_runs_inside_a_write_and_needs_a_known_bug(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id)
+    with pytest.raises(RuntimeError, match="write"):
+        triage.record_reverify(conn, run.run_id, bug_id, True)
+    with db.write(conn), pytest.raises(ValueError, match="no bug"):
+        triage.record_reverify(conn, run.run_id, "bug_missing", True)
+
+
+# ---------------------------------------------------------------- steps_for
+
+
+def _step(conn: sqlite3.Connection, run_id: str, lease: str, op: MacroOp, target: str) -> None:
+    with db.write(conn):
+        payload: dict[str, JsonValue] = {"lease_id": lease, "op": op.value, "target": target, "value": ""}
+        events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, payload)
+
+
+def test_steps_for_replays_the_sightings_lease_since_its_last_goto(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _step(conn, run.run_id, "lease_a", MacroOp.GOTO, "/items")
+    _step(conn, run.run_id, "lease_a", MacroOp.CLICK, "first item")
+    _step(conn, run.run_id, "lease_b", MacroOp.GOTO, "/members")
+    _step(conn, run.run_id, "lease_a", MacroOp.GOTO, "/dashboard")
+    _step(conn, run.run_id, "lease_b", MacroOp.CLICK, "next page")
+    _step(conn, run.run_id, "lease_a", MacroOp.CLICK, "loans badge")
+    bug_id = _observe(conn, run.run_id, actor="explorer:lease_a")
+    _step(conn, run.run_id, "lease_a", MacroOp.CLICK, "after the bug")
+    steps = triage.steps_for(conn, run.run_id, bug_id)
+    assert [(s["lease_id"], s["op"], s["target"]) for s in steps] == [
+        ("lease_a", "goto", "/dashboard"),
+        ("lease_a", "click", "loans badge"),
+    ]
+
+
+def test_steps_for_is_empty_without_a_lease_or_a_goto(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    assert triage.steps_for(conn, run.run_id, _observe(conn, run.run_id, actor="prepass")) == []
+    _step(conn, run.run_id, "lease_c", MacroOp.CLICK, "loans badge")
+    bug_id = _observe(conn, run.run_id, replace(OBS, http_status=502), actor="explorer:lease_c")
+    assert triage.steps_for(conn, run.run_id, bug_id) == []
+
+
+# ---------------------------------------------------------------- the backend sweep
+
+
+def _sweep_obligation(conn: sqlite3.Connection, run_id: str) -> int:
+    with db.write(conn):
+        return coverage.add(conn, run_id, ObligationKind.BACKEND_SWEEP, "backend", "Backend logs are clean")
+
+
+def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str) -> None:
+    with db.write(conn):
+        page_id = ensure_page(conn, route)
+        events.append(conn, run_id, "prepass", NET_TRACE, {"trace_id": trace_id}, page_id=page_id, trace_id=trace_id)
+
+
+def _record(conn: sqlite3.Connection, run_id: str, results: list[list[str]] | None) -> ObligationStatus:
+    with db.write(conn):
+        return triage.record_sweep(conn, run_id, results, facts=NOT_OWN)
+
+
+def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    assert triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=5_000) == []
+
+
+def test_sweep_plan_queries_the_runs_trace_and_fixture_ids(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_A)
+    with db.write(conn):
+        live = fixtures.register(
+            conn, Fixture(run_id=run.run_id, kind="item", remote_id="item41", teardown_op="d", teardown_args={})
+        )
+        fixtures.register(
+            conn, Fixture(run_id=run.run_id, kind="item", remote_id="item42", teardown_op="d", teardown_args={})
+        )
+        fixtures.mark(conn, live, FixtureStatus.TORN_DOWN)
+    [q] = triage.sweep_plan(conn, run.run_id, ["stats", "gateway"], "service_name", now=5_000)
+    assert (q.start_ms, q.end_ms, q.limit) == (1_000, 5_000, 40)
+    assert all(token in q.logql for token in (TRACE_A, "item41", "item42")) and "service_name=~" in q.logql
+
+
+def test_sweep_plan_splits_long_runs_into_hour_windows(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_A)
+    plans = triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=1_000 + 2 * 3_600_000 + 1)
+    assert len(plans) == 3
+
+
+@pytest.mark.parametrize("results", [[], [[], []]])
+def test_no_ids_or_no_lines_verify_the_sweep(conn: sqlite3.Connection, results: list[list[str]]) -> None:
+    run = _run(conn)
+    ob = _sweep_obligation(conn, run.run_id)
+    assert _record(conn, run.run_id, results) is ObligationStatus.VERIFIED
+    [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert (o.obligation_id, o.status, o.resolved_by, o.bug_id) == (
+        ob,
+        ObligationStatus.VERIFIED,
+        ResolvedBy.COORDINATOR,
+        None,
+    )
+    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    assert e.payload == {"outcome": "VERIFIED", "queries": len(results), "lines": 0, "bug_ids": []}
+
+
+def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_B)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    line = f"level=error trace={TRACE_A} NullReferenceException in ItemsController Authorization: Bearer abcdefgh123"
+    assert _record(conn, run.run_id, [[], [line]]) is ObligationStatus.FAILED
+    [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert (o.status, o.resolved_by) == (ObligationStatus.FAILED, ResolvedBy.COORDINATOR)
+    bug = _bug(conn, o.bug_id or "")
+    assert bug.page_id == ensure_page(conn, "/items/:id") and bug.status is BugStatus.SUSPECTED
+    assert "abcdefgh123" not in bug.symptom and "NullReferenceException" in bug.symptom
+    [s] = bugs.run_sightings(conn, run.run_id)
+    assert s.trace_id == TRACE_A
+    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    assert e.payload == {"outcome": "FAILED", "queries": 2, "lines": 1, "bug_ids": [bug.bug_id]}
+
+
+def test_without_a_grafana_source_the_sweep_stays_open(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    assert _record(conn, run.run_id, None) is ObligationStatus.OPEN
+    [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert o.status is ObligationStatus.OPEN
+    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    assert e.payload["outcome"] == "OPEN"
+
+
+# ---------------------------------------------------------------- staging a create_bug Draft
+
+
+def test_stage_refuses_a_suspected_bug(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id)
+    with db.write(conn), pytest.raises(ValueError, match="CONFIRMED"):
+        triage.stage(conn, bug_id, project_key="DEMO")
+    assert conn.execute("SELECT count(*) FROM jira_drafts").fetchone()[0] == 0
+
+
+def test_stage_drafts_a_confirmed_bug_masked_and_capped_without_acli(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_subprocess(*a: object, **k: object) -> None:
+        raise AssertionError("stage must never run acli")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", no_subprocess)
+    noisy = replace(OBS, symptom="token=s3cr3tvalue " + "very long symptom line\n" * 2_000)
+    run = _run(conn)
+    bug_id = _observe(conn, run.run_id, noisy)
+    _reverify(conn, run.run_id, bug_id, True)
+    with db.write(conn):
+        draft_id = triage.stage(conn, bug_id, project_key="DEMO")
+    d = drafts.get(conn, draft_id)
+    assert d and (d.action, d.status, d.target_key, d.bug_id) == (
+        DraftAction.CREATE_BUG,
+        DraftStatus.STAGED,
+        "DEMO",
+        bug_id,
+    )
+    assert d.payload["projectKey"] == "DEMO" and d.payload["type"] == "Bug"
+    assert d.payload["summary"] == "Badge shows NaN"
+    description = str(d.payload["description"])
+    assert "s3cr3tvalue" not in description and "[masked]" in description
+    assert len(description) <= triage.DESCRIPTION_TOKENS * 4 and "more lines left out" in description
+    assert _bug(conn, bug_id).status is BugStatus.CONFIRMED
