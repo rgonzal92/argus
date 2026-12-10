@@ -243,6 +243,30 @@ def test_an_expiry_that_blocks_another_runs_last_page_ends_its_exploring(conn: s
     assert (run := runs.get(conn, run_id)) and run.status is S.AWAITING_CLOSE_DECISION
 
 
+def test_an_abort_ends_the_runs_leases(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0, "/b": 1.0})
+    other, _ = _run(conn, {"/c": 1.0})
+    claim = _claim(conn, run_id, 1_000, max_explorers=1)
+    assert leases.claim(conn, other, now=1_001, max_explorers=1) is None
+    fsm.abort(conn, run_id, "wrong build", "human")
+    assert not leases.heartbeat(conn, claim.lease_id, now=1_002)
+    with pytest.raises(StaleLease):
+        leases.record_page(conn, claim.lease_id, outcome="done", resolutions={}, now=1_003)
+    assert _claim(conn, other, 1_004, max_explorers=1)
+    assert _status(conn, run_id) == {ids["/a"]: P.QUEUED, ids["/b"]: P.QUEUED}
+    (released,) = events.of_type(conn, "lease.released", run_id=run_id)
+    assert (released.page_id, released.payload["lease_id"]) == (ids["/a"], claim.lease_id)
+
+
+def test_a_lease_of_a_terminal_run_is_not_live(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0})
+    claim = _claim(conn, run_id, 1_000)
+    conn.execute("UPDATE runs SET status = 'ABORTED' WHERE run_id = ?", (run_id,))  # a lease left over
+    assert not leases.heartbeat(conn, claim.lease_id, now=1_001)
+    with pytest.raises(StaleLease):
+        leases.record_page(conn, claim.lease_id, outcome="done", resolutions={}, now=1_002)
+
+
 def test_next_step_claims_again_when_the_claimed_page_lease_expired(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0})
     stale = _claim(conn, run_id, 1_000)  # expired long ago, though no claim has re-queued it yet

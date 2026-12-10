@@ -21,7 +21,7 @@ Conn = sqlite3.Connection
 Payload = Mapping[str, JsonValue]
 TRANSITION_EVENT = "run.transition"
 AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
-REVERIFIED_EVENT, WAIVED_EVENT = "bug.reverified", "obligation.waived"
+REVERIFIED_EVENT, WAIVED_EVENT, RELEASED_EVENT = "bug.reverified", "obligation.waived", "lease.released"
 AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
 CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED})  # a FILED bug was CONFIRMED first
 NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
@@ -344,8 +344,13 @@ def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
 
 
 def abort(conn: Conn, run_id: str, reason: str, actor: str) -> RunRecord:
-    """T14: refused while the Run has a LIVE fixture; abort_with_teardown removes them first."""
+    """T14: refused while the Run has a LIVE fixture; abort_with_teardown removes them first. Every lease the Run
+    holds ends with it: the page goes back to QUEUED (unexplored, not BLOCKED), logged as lease.released."""
     with db.write(conn):
+        for p in _pages(conn, run_id, Q.CLAIMED):
+            if p.lease_id and run_pages.release(conn, p.lease_id):
+                ended: dict[str, JsonValue] = {"lease_id": p.lease_id, "attempts": p.attempts, "to": Q.QUEUED.value}
+                events.append(conn, run_id, actor, RELEASED_EVENT, ended | {"reason": "aborted"}, page_id=p.page_id)
         runs.set_fields(conn, run_id, {"abort_reason": reason})
         return transition(conn, run_id, S.ABORTED, actor=actor, payload={"reason": reason})
 

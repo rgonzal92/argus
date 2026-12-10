@@ -16,7 +16,7 @@ from argus.store.db import now_ms
 LEASE_TTL_MS = 180_000
 MAX_EXPLORERS = 3
 MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
-CLAIMED, EXPIRED, RELEASED, RECORDED = "lease.claimed", "lease.expired", "lease.released", "page.recorded"
+CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", "page.recorded", fsm.RELEASED_EVENT
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
 
 Q, BLOCKED = PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED
@@ -99,12 +99,15 @@ def claim(
 
 
 def _live(conn: sqlite3.Connection, lease_id: str, now: int) -> RunPage | None:
-    return next((p for p in run_pages.live_leases(conn, now) if p.lease_id == lease_id), None)
+    """The lease's page while the lease runs and its Run is neither REPORTED nor ABORTED."""
+    page = next((p for p in run_pages.live_leases(conn, now) if p.lease_id == lease_id), None)
+    run = runs.get(conn, page.run_id) if page else None
+    return page if run and run.status not in fsm.TERMINAL else None
 
 
 def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int | None = None, ttl_ms: int = LEASE_TTL_MS) -> bool:
     """Push a live lease's expiry to now + ttl_ms (every browser command does). False when the lease is not live,
-    including one that expired before any claim re-queued it. Logs nothing."""
+    including one that expired before any claim re-queued it, or one of a terminal Run. Logs nothing."""
     now = now or now_ms()
     with db.write(conn):
         return _live(conn, lease_id, now) is not None and run_pages.heartbeat(conn, lease_id, now=now, ttl_ms=ttl_ms)
