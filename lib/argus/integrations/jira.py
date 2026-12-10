@@ -37,7 +37,7 @@ def _view_argv(key: str) -> list[str]:
 
 
 def _search_argv(jql: str) -> list[str]:
-    return ["jira", "workitem", "search", "--jql", jql, "--json"]
+    return ["jira", "workitem", "search", "--jql", jql, "--paginate", "--json"]  # every result, not the first page
 
 
 def _create_argv(payload_file: Path) -> list[str]:

@@ -26,6 +26,7 @@ from argus.views import run as view
 _RUN_ID = re.compile(r"run_[0-9a-z]+")
 REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
 _drift_checked: set[str] = set()  # Runs whose ticket this process re-read at claim-page
+KEY_BATCH = 50  # FILED keys per `key in (...)` search: a key deleted in Jira fails only its own batch
 
 
 @contextmanager
@@ -255,9 +256,24 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
         return view.written(paths, fsm.next_step(conn, run_id) if run_id else "argus run status")
 
 
+def _fixed(conn: sqlite3.Connection, keys: list[str]) -> tuple[list[Bug], str]:
+    """The FILED bugs whose ticket is done, asked KEY_BATCH keys at a time, now FIXED; and why any batch could
+    not be read ('' when every one was)."""
+    done, failed = [], []
+    for batch in (keys[i : i + KEY_BATCH] for i in range(0, len(keys), KEY_BATCH)):
+        try:
+            done += [t.key for t in inbox_view.tickets(jira.search(f"key in ({', '.join(batch)})")) if t.done]
+        except jira.JiraError as e:
+            failed.append(f"{len(batch)} key(s) from {batch[0]}: {e}")
+    with db.write(conn):
+        fixed = triage.fixed_in_jira(conn, done)
+    return fixed, f"FILED bugs not checked for FIXED: {'; '.join(failed)}" if failed else ""
+
+
 def inbox(ctx: Ctx, args: Args) -> str:
     """INBOX.md; a FILED bug whose Jira ticket is in the Done status category becomes FIXED (v1's rule). When
-    Jira cannot be read, the local work is listed all the same, under a warning, and no bug is marked FIXED."""
+    Jira cannot be read, the local work is listed all the same, under a warning, and no bug is marked FIXED; a
+    batch of FILED keys that cannot be read (a ticket deleted in Jira fails its query) leaves only its own."""
     args.finish(0, 0)
     with _engine(ctx) as conn:
         assigned: list[inbox_view.Ticket] | str
@@ -266,14 +282,9 @@ def inbox(ctx: Ctx, args: Args) -> str:
         except jira.JiraError as e:
             assigned = str(e)
         fixed: list[Bug] | str = "Jira was not read" if isinstance(assigned, str) else []
+        unchecked = ""
         if isinstance(fixed, list) and (keyed := triage.filed(conn)):
-            try:
-                done = inbox_view.tickets(jira.search(f"key in ({', '.join(keyed)})"))
-            except jira.JiraError as e:
-                fixed = f"FILED bugs not checked for FIXED: {e}"
-            else:
-                with db.write(conn):
-                    fixed = triage.fixed_in_jira(conn, [t.key for t in done if t.done])
-        text, summary = inbox_view.inbox(conn, assigned, fixed)
+            fixed, unchecked = _fixed(conn, sorted(keyed))
+        text, summary = inbox_view.inbox(conn, assigned, fixed, unchecked)
         path = write_file(ctx.views_dir / "INBOX.md", text)
-        return f"{inbox_view.warning(assigned, fixed)}inbox: {path}\n{summary}\n"
+        return f"{inbox_view.warning(assigned, fixed, unchecked)}inbox: {path}\n{summary}\n"

@@ -164,7 +164,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
   - public: `DAY_MS`, `map_sync`, `map_impact`, `map_dossier`, `map_explain`, `bug_search`, `bug_attach_logs`, `bug_update`, `bug_publish`, `ci_triage`, `nav_stats`, `feedback_analyze`, `admin_quota`, `admin_gc`, `admin_migrate_v1`, `admin_clean_diag`, `ping`
 - `argus.surface.cmd_run`: The run ops without a browser (spec 12.3): env check, plan hydrate, run start / plan / claim-page / record-page / close / status / report / compile-spec, inbox.
-  - public: `REFUSED`, `env_check`, `plan_hydrate`, `run_start`, `run_plan`, `run_claim_page`, `run_record_page`, `run_close`, `run_status`, `run_report`, `run_compile_spec`, `inbox`
+  - public: `REFUSED`, `KEY_BATCH`, `env_check`, `plan_hydrate`, `run_start`, `run_plan`, `run_claim_page`, `run_record_page`, `run_close`, `run_status`, `run_report`, `run_compile_spec`, `inbox`
 - `argus.surface.context`: What every command handler gets: the workspace (Ctx), its arguments (Args), and the failures that become exit codes.
   - public: `EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_UNAVAILABLE`, `EXIT_RELOAD`, `STORE_FILE`, `Failure`, `Refused`, `Usage`, `Unavailable`, `Reply`, `Args`, `Ctx`, `write_file`, `Handler`, `AsyncHandler`, `reply_for`, `invoke`, `ainvoke`
 - `argus.surface.daemon`: argusd (spec section 12.1): one asyncio Unix-socket server per workspace that runs the OPS handlers for the thin client.

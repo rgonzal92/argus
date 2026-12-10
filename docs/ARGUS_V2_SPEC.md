@@ -744,7 +744,7 @@ A bug is the ticket's own when the code map connects it to a file the ticket's c
 
 ## 7. The Jira boundary
 
-Reads are automatic and go through `acli` (`workitem view`, `workitem search`). Argus tolerates `acli` returning an error body with exit code 0. Argus stores no Jira credential.
+Reads are automatic and go through `acli` (`workitem view`, `workitem search --paginate`, so a search returns every result rather than its first page). Argus tolerates `acli` returning an error body with exit code 0. Argus stores no Jira credential. `inbox` asks about FILED bugs' tickets with `key in (...)` searches of at most 50 keys each: a ticket deleted in Jira fails only its own batch, which is reported under a `[WARN]` line, and the other batches still mark their done tickets' bugs `FIXED`.
 
 Writes follow one path. There are two kinds: `create_bug` and `comment`.
 

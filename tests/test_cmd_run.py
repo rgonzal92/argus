@@ -647,10 +647,39 @@ def test_inbox_skips_fixed_marking_when_the_filed_keys_cannot_be_read(
 
     monkeypatch.setattr(jira, "search", no_key_search)
     out = ok(ctx, cmd_run.inbox)
-    assert out.startswith("[WARN] Jira sync skipped: FILED bugs not checked for FIXED: acli timed out after 60s\n")
+    why = f"FILED bugs not checked for FIXED: 1 key(s) from {FILED_KEY}: acli timed out after 60s"
+    assert out.startswith(f"[WARN] Jira sync skipped: {why}\n")
     assert "2 assigned tickets" in out and "FIXED" not in out.splitlines()[-1]  # the fake acli lists every issue
     bug = bugs.get(ctx.db(), bug_id)
     assert bug and bug.status is BugStatus.FILED
+
+
+def test_inbox_checks_filed_keys_in_batches_and_a_failing_batch_spares_the_others(
+    ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FILED key deleted in Jira fails its batch's `key in (...)` query, not every FILED bug's."""
+    monkeypatch.setattr(cmd_run, "KEY_BATCH", 2)
+    run_id, first, _, _ = _inbox_work(ctx, acli)  # FILED_KEY, done in Jira
+    gone, later = (f"DEMO-{n}" for n in (101, 102))  # sorted after FILED_KEY: batches [FILED_KEY, gone], [later]
+    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
+    filed = {}
+    with db.write(conn):
+        for key, status in ((gone, 502), (later, 503)):  # a status of its own: a bug of its own (tier 1)
+            obs = BugObservation(
+                route_pattern="/dashboard", title=key, symptom="x", severity=Severity.LOW, http_status=status
+            )
+            filed[key] = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
+            bugs.set_status(conn, filed[key], BugStatus.CONFIRMED)
+            drafts.mark_published(conn, triage.stage(conn, filed[key], project_key="DEMO"), key)
+    done = {"key": later, "fields": {"summary": "s", "status": {"name": "Done", "statusCategory": {"key": "done"}}}}
+    (acli / f"{later}.json").write_text(json.dumps(done))
+    out = ok(ctx, cmd_run.inbox)
+    assert out.startswith(f"[WARN] Jira sync skipped: FILED bugs not checked for FIXED: 2 key(s) from {FILED_KEY}: ")
+    assert f"'{gone}' does not exist" in out.splitlines()[0] and "1 bug FIXED" in out
+    status = {k: getattr(bugs.get(conn, b), "status", None) for k, b in {FILED_KEY: first, **filed}.items()}
+    assert status == {FILED_KEY: BugStatus.FILED, gone: BugStatus.FILED, later: BugStatus.FIXED}
+    text = (ctx.views_dir / "INBOX.md").read_text()
+    assert f"{filed[later]} FILED -> FIXED ({later})" in text and "Not checked: FILED bugs not checked" in text
 
 
 # ---------------------------------------------------------------- views on their own
