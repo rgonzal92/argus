@@ -143,15 +143,12 @@ def test_the_client_loads_only_its_allowed_modules() -> None:
 
 
 def test_a_no_daemon_op_loads_no_asyncio_or_playwright(ws: Path) -> None:
-    pytest.importorskip("argus.surface.cmd_misc")
-    proc = subprocess.run(
-        [sys.executable, "-X", "importtime", "-m", "argus.surface.cli", "ping", "--no-daemon"],
-        capture_output=True,
-        text=True,
-        cwd=ws,
-    )
-    assert proc.returncode == 0, proc.stderr
-    imported = {line.rsplit("|", 1)[-1].strip() for line in proc.stderr.splitlines() if line.startswith("import time:")}
+    # sys.modules after the op, not -X importtime: importtime does not report a module that importlib.import_module
+    # loads itself (only the ones it imports in turn), and cli loads the handler's module that way.
+    code = "import sys; from argus.surface import cli; rc = cli.main(['ping', '--no-daemon']); print(rc, *sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ws).stdout
+    pong, rc, *imported = out.split()
+    assert (pong, rc) == ("pong", "0")
     assert "argus.surface.cmd_misc" in imported
     assert not {m for m in imported if m.split(".")[0] in {"asyncio", "playwright"}}
 
