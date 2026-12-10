@@ -640,6 +640,67 @@ def test_a_default_export_through_an_export_clause_is_rendered(tmp_path: Path) -
     assert not _unresolved(conn)
 
 
+def test_styled_components_are_components(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/styles.ts": "import styled from '@emotion/styled';\nimport { Base } from './Base';\n"
+            "export const Box = styled('div')({ padding: 4 });\n"
+            "export const Card = styled(Base)(({ theme }) => ({ margin: theme.spacing(1) }));\n"
+            "export const Title = styled.h1`font-size: 2em;`;\n"
+            "export const Row = styled.div.attrs({ role: 'row' })`display: flex;`;\n",
+            "src/Base.tsx": "export function Base() { return <div />; }\n",
+            "src/Page.tsx": "import { Box, Card, Title, Row } from './styles';\n"
+            "const Local = styled(Box)`color: red;`;\n"
+            "export function Page() { return <Box><Card /><Title /><Row /><Local /></Box>; }\n",
+        },
+    )
+    rendered = {r[0] for r in conn.execute("SELECT name FROM code_nodes WHERE kind = 'component'")}
+    assert rendered == {"Base", "Box", "Card", "Title", "Row", "Local", "Page"}
+    assert all(_edge(conn, "Page", c, "renders") for c in ("Box", "Card", "Title", "Row", "Local"))
+    assert _edge(conn, "Card", "Base", "renders") and _edge(conn, "Local", "Box", "renders")  # what it styles
+    assert not _unresolved(conn)
+
+
+def test_a_default_export_wrapped_in_higher_order_calls_is_its_component(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/A.tsx": "function APage() { return <p />; }\nexport default observer(withRouter(APage));\n",
+            "src/B.tsx": "function BPage() { return <p />; }\nexport default hoc(BPage, { title: 'b' });\n",
+            "src/C.tsx": "export default memo(function CPage() { return <p />; });\n",
+            "src/D.tsx": "function DPage() { return <p />; }\nexport default connect(mapState)(DPage);\n",
+            "src/App.tsx": "import { lazy } from 'react';\nimport { Route, Routes } from 'react-router-dom';\n"
+            "import B from './B';\nimport C from './C';\nimport D from './D';\n"
+            "const A = lazy(() => import('./A'));\n"
+            "export default function App() {\n  return (\n    <Routes>\n"
+            '      <Route path="/a" element={<A />} />\n      <Route path="/b" element={<B />} />\n'
+            '      <Route path="/c" element={<C />} />\n      <Route path="/d" element={<D />} />\n'
+            "    </Routes>\n  );\n}\n",
+        },
+    )
+    assert _edge(conn, "/a", "APage", "imports")  # through lazy()
+    assert all(_edge(conn, f"/{p.lower()}", f"{p}Page", "renders") for p in "BCD")
+    assert not _unresolved(conn)
+
+
+def test_a_barrel_that_imports_then_exports_is_followed(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/shared/X.tsx": "export default function X() { return <i />; }\n",
+            "src/shared/Y.tsx": "const Y = () => <b />;\nexport default Y;\n",
+            "src/shared/Z.tsx": "export default function Z() { return <u />; }\n",
+            "src/shared/index.ts": "import X from './X';\nimport Y from './Y';\n"
+            "export { X };\nexport { Y as Why };\nexport { default as Z } from './Z';\n",
+            "src/Page.tsx": "import { X, Why, Z } from './shared';\n"
+            "export function Page() { return <div><X /><Why /><Z /></div>; }\n",
+        },
+    )
+    assert all(_edge(conn, "Page", c, "renders") for c in "XYZ")
+    assert not _unresolved(conn)
+
+
 def test_hooks_with_a_document_they_cannot_read_invent_no_operation() -> None:
     src = (
         "import { ITEM } from './docs';\nexport function Page() {\n  useLazyQuery(Docs.ITEM);\n"

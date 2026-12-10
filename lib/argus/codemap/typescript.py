@@ -93,7 +93,15 @@ def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
                     ids = [i.text() for i in s.children() if i.kind() == "identifier"]
                     out[ids[-1]] = ("@" + spec, ids[0], False)
     for exp in root.find_all(kind="export_statement"):
-        if (source := _str(exp.field("source"))) is None:
+        if (source := _str(exp.field("source"))) is None:  # import X from './X'; export { X }, or export default X
+            pairs = [
+                (s.field("name"), s.field("alias") or s.field("name")) for s in exp.find_all(kind="export_specifier")
+            ]
+            named = [(n.text(), a.text()) for n, a in pairs if n is not None and a is not None]
+            value = exp.field("value")
+            for local, as_name in named + ([(value.text(), "default")] if value is not None else []):
+                if local in out:
+                    facts.reexports[as_name] = [out[local][0][1:], out[local][1]]
             continue
         facts.imports.append(source)
         clause = next((c for c in exp.children() if c.kind() == "export_clause"), None)
@@ -126,6 +134,23 @@ def _jsx(node: SgNode | None, tsx: bool) -> list[SgNode]:
     if node is None or not tsx:
         return []
     return [e for k in JSX for e in ([node] if node.kind() == k else []) + node.find_all(kind=k)]
+
+
+def _wrapped(call: SgNode) -> list[SgNode]:
+    """The arguments of a higher-order call, those of the calls among them included."""
+    return [w for a in _args(call) for w in (_wrapped(a) if a.kind() == "call_expression" else [a])]
+
+
+def _styled(node: SgNode) -> SgNode | None:
+    """The call or member applied to `styled` in `styled('div')(…)`, `styled(Base)`…`` or `styled.div.attrs(…)`…``."""
+    while node.kind() in ("call_expression", "member_expression"):
+        inner = node.field("function") or node.field("object")
+        if inner is None:
+            return None
+        if inner.kind() == "identifier" and inner.text() == "styled":
+            return node
+        node = inner
+    return None
 
 
 def _calls_hook(node: SgNode) -> bool:
@@ -186,8 +211,9 @@ class _File:
                 for c in inner:
                     if c.kind() == "identifier" and is_default:
                         defaults.add(c.text())
-                    elif c.kind() == "call_expression" and is_default:
-                        defaults |= {a.text() for a in _args(c) if a.kind() == "identifier"}
+                    elif c.kind() == "call_expression" and is_default:  # observer(X), a(b(X)), connect(m)(X)
+                        defaults |= {a.text() for a in _wrapped(c) if a.kind() == "identifier"}
+                        tops += [(a, True) for a in _wrapped(c) if a.kind() == "function_expression"]
                         if (f := c.field("function")) is not None and f.text() == "gql":
                             self._gql(c, ["default"])
                     elif is_default and c.kind() in ("arrow_function", "function_expression") and _jsx(c, self.tsx):
@@ -198,7 +224,8 @@ class _File:
                 tops.append((child, False))
         for node, is_default in tops:
             for name, body in self._named(node):
-                if self.tsx and name[:1].isupper() and (_jsx(body, True) or _calls_hook(body)):
+                tsx = self.tsx and (_jsx(body, True) or _calls_hook(body))
+                if name[:1].isupper() and (tsx or _styled(body) is not None):
                     self.local_components.add(name)
                     if is_default:
                         defaults.add(name)
@@ -213,6 +240,9 @@ class _File:
                     comp = self.facts.node("component", name, self.line(body), default=name in defaults)
                     self.facts.tally("component-def")
                     self._component_body(comp, body)
+                    base = _args(styled) if (styled := _styled(body)) and styled.kind() == "call_expression" else []
+                    if base and (target := self.comp_target(base[0].text())):  # styled(Base): renders Base
+                        comp.refs.append(("renders", target[0], ""))
                 elif body.kind() == "call_expression" and (f := body.field("function")) and f.text() == "gql":
                     self._gql(body, [name, "default"] if name in defaults else [name])
                 elif not name[:1].isupper():
@@ -220,7 +250,7 @@ class _File:
                     self._wrapper(name, body)
 
     def _named(self, node: SgNode) -> list[tuple[str, SgNode]]:
-        if node.kind() == "function_declaration" and node.field("name"):
+        if node.kind() in ("function_declaration", "function_expression") and node.field("name"):
             return [(node.field("name").text(), node)]  # type: ignore[union-attr]
         if node.kind() == "lexical_declaration":
             return [
