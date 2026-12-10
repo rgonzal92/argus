@@ -369,6 +369,24 @@ def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tup
     return added, refused
 
 
+def pair_sources(conn: sqlite3.Connection) -> dict[int, tuple[str, str, str, str]]:
+    """The stored pairs' source nodes by key (repo, file, kind, name), taken before files are parsed again."""
+    ids = msgspec.json.encode([p[0] for p in _pairs(conn)]).decode()
+    sql = "SELECT node_id, repo_id, rel_path, kind, name FROM code_nodes"
+    sql += " WHERE node_id IN (SELECT value FROM json_each(?))"
+    return {r[0]: (r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (ids,))}
+
+
+def rekey_pairs(conn: sqlite3.Connection, sources: dict[int, tuple[str, str, str, str]]) -> None:
+    """After files are parsed again, inside the caller's write: each pair points at the node that now has its source's
+    key (a full sync parses an unchanged file again). A pair whose source is gone is dropped."""
+    if not (pairs := _pairs(conn)):
+        return
+    sql = "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND kind = ? AND name = ?"
+    found = {old: row[0] for old, key in sources.items() if (row := conn.execute(sql, key).fetchone())}
+    _pairs(conn, [(found[p[0]], *p[1:]) for p in pairs if p[0] in found])
+
+
 def reapply_pairs(conn: sqlite3.Connection) -> int:
     """After a re-resolve, inside the caller's write: the stored pairs add their edges again and delete the rows the
     re-resolve brought back. A pair whose source file changed (its hash) or whose target is gone is dropped, so its

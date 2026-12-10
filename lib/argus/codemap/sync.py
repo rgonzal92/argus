@@ -4,7 +4,8 @@ Only files whose BLAKE3 hash changed are parsed. With a recorded commit, the can
 `git diff` and the untracked list report, the paths that were dirty at the previous sync and indexed
 paths now gone; without one, every file git lists is checked (the whole tree outside git). Imports are
 resolved afterwards against the files indexed then, so when an import target appears, moves or goes
-away, or tsconfig paths change, no importer needs a re-parse.
+away, or tsconfig paths change, no importer needs a re-parse. A full sync parses every file again, and so does
+a change of what the rules read a repo with: its role, `[codemap.names]` or RULES_VERSION (meta `rules:<repo>`).
 
 Rule counts (spec 9.2, for `admin clean-diag`): each file's extraction counts, per rule, matches (each fact the
 rule records: a node, a ref, a constraint, an import spec) and misses (its syntactic trigger is there but a part it
@@ -41,7 +42,7 @@ import msgspec
 
 from argus.codemap import csharp, graphql, pwtest, typescript
 from argus.codemap.facts import FileFacts, file_key
-from argus.codemap.impact import reapply_pairs, recompute_risk
+from argus.codemap.impact import pair_sources, reapply_pairs, recompute_risk, rekey_pairs
 from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
@@ -59,6 +60,7 @@ LANGS = {
 }
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
+RULES_VERSION = 1  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -241,11 +243,13 @@ def sync(
         dropped = conn.execute("DELETE FROM repos WHERE repo_id NOT IN (SELECT value FROM json_each(?))", (ids,))
         changed |= dropped.rowcount > 0
         conn.execute(
-            "DELETE FROM meta WHERE (key GLOB 'dirty:*' OR key GLOB 'tsctx:*' OR key GLOB 'rule_counts:*')"
+            "DELETE FROM meta WHERE (key GLOB 'dirty:*' OR key GLOB 'tsctx:*' OR key GLOB 'rule_counts:*'"
+            " OR key GLOB 'rules:*')"
             " AND substr(key, instr(key, ':') + 1) NOT IN (SELECT value FROM json_each(?))",
             (ids,),
         )
-    meta = dict(conn.execute("SELECT key, value FROM meta WHERE key GLOB 'dirty:*' OR key GLOB 'tsctx:*'").fetchall())
+    sql = "SELECT key, value FROM meta WHERE key GLOB 'dirty:*' OR key GLOB 'tsctx:*' OR key GLOB 'rules:*'"
+    meta = dict(conn.execute(sql).fetchall())
     new_meta: dict[str, str] = {}
     contexts: dict[str, typescript.TsContext] = {}
     tasks: list[_Task] = []
@@ -253,15 +257,16 @@ def sync(
     heads: dict[str, str | None] = {}
     for repo in repos:
         root = (base / repo.root).resolve()
-        row = conn.execute("SELECT head_sha, role FROM repos WHERE repo_id = ?", (repo.id,)).fetchone()
+        row = conn.execute("SELECT head_sha FROM repos WHERE repo_id = ?", (repo.id,)).fetchone()
         head = heads[repo.id] = (_git(root, "rev-parse", "HEAD") or "").strip() or None
         indexed = dict(
             conn.execute("SELECT rel_path, blake3_hash FROM indexed_files WHERE repo_id = ?", (repo.id,)).fetchall()
         )
-        if row is not None and row[1] != repo.role:  # the role picks the rules (pw-test): read every file again
+        rules = new_meta[f"rules:{repo.id}"] = content_hash(_encode([RULES_VERSION, repo.role, names]))
+        reread = full or meta.get(f"rules:{repo.id}") != rules  # what the rules read, or the rules, changed
+        if reread:
             indexed = dict.fromkeys(indexed, "")
-            row = None
-        since = None if full or row is None else row[0]
+        since = None if reread or row is None else row[0]
         present, gone, dirty = _pick(root, since, head, indexed, json.loads(meta.get(f"dirty:{repo.id}", "[]")))
         removed += [(repo.id, p) for p in sorted(gone)]
         ctx = contexts[repo.id] = ts_context(root, repo.id, names)
@@ -286,11 +291,14 @@ def sync(
     stale_meta = [(k, v) for k, v in new_meta.items() if meta.get(k) != v]
     changed |= bool(results or removed) or any(k.startswith("tsctx:") for k, _ in stale_meta)
     with write(conn):
+        sources = pair_sources(conn) if results else {}  # a file parsed again gives its nodes new ids
         for repo_id, rel in removed + [(r[0], r[1]) for r in results]:
             conn.execute("DELETE FROM indexed_files WHERE repo_id = ? AND rel_path = ?", (repo_id, rel))
         ts = now_ms()
         for repo_id, rel, digest, lang, facts in results:
             _insert(conn, (repo_id, rel, digest, lang, ts), facts)
+        if results:
+            rekey_pairs(conn, sources)
         if changed:
             resolve_all(conn, contexts)
             reapply_pairs(conn)  # the mapper's pairs outlive a re-resolve
@@ -408,6 +416,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 for v in values if isinstance(values, list) else [values]:
                     add((tag, fk, v) if tag in ("opconst", "fn") else (tag, v), node_id)
     routes = [key[1] for key in by if len(key) == 2 and key[0] == "route"]
+    splats = [(n[0], n[4]) for n in nodes if n[3] == "route" and n[4].endswith("/*")]
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
     for node_id, repo_id, rel, kind, name, a in nodes:
@@ -437,9 +446,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             if not dsts and not soft:
                 unresolved.append((node_id, edge_kind, target, "other"))
         if kind == "route" and not name.endswith("/*"):  # descendant routes render inside a splat route
-            for splat_id, _, _, s_kind, s_name, _ in nodes:
-                if s_kind == "route" and s_name.endswith("/*") and (name + "/").startswith(s_name[:-1]):
-                    edges.add((node_id, splat_id, "renders", ""))
+            edges |= {(node_id, s_id, "renders", "") for s_id, s_name in splats if (name + "/").startswith(s_name[:-1])}
     for (repo_id, rel), module in modules.items():
         if (src := first.get((repo_id, rel))) is not None:  # a file without nodes has nowhere to record them
             unresolved += [

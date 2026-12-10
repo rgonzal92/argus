@@ -8,6 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import msgspec
 import pytest
 
 import twin_workspace as tw
@@ -240,6 +241,32 @@ def test_incremental_sync_reparses_only_changed_files(tmp_path: Path) -> None:
     assert impact.files_for_ticket(repo, "DEMO-1") >= {"src/App.tsx"}
     assert impact.files_for_ticket(repo, "DEMO-12") == set()
     assert conn.execute("SELECT max(churn_30d) FROM pages").fetchone()[0] > 0
+
+
+def test_a_full_sync_or_a_change_of_rules_reads_every_file_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "web"
+    shutil.copytree(TWIN_SRC / "web", repo)
+    _git(repo, "init", "-q")
+    _commit(repo, "init")
+    cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
+    conn = db.connect(tmp_path / "s.db")
+    every = sync.sync(conn, cfg, tmp_path, NAMES).parsed
+    assert every == len(sync._walk(repo)) and sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
+    assert sync.sync(conn, cfg, tmp_path, NAMES, full=True).parsed == every
+
+    guards = "SELECT count(*) FROM code_nodes WHERE kind = 'guard' AND name GLOB 'usePermission:*'"
+    assert conn.execute(guards).fetchone()[0] > 0
+    unnamed = msgspec.structs.replace(NAMES, guard_hooks=())  # [codemap.names] changed: the rules read differently
+    assert sync.sync(conn, cfg, tmp_path, unnamed).parsed == every
+    assert conn.execute(guards).fetchone()[0] == 0
+    assert sync.sync(conn, cfg, tmp_path, unnamed).parsed == 0
+
+    monkeypatch.setattr(sync, "RULES_VERSION", sync.RULES_VERSION + 1)  # an extractor changed
+    assert sync.sync(conn, cfg, tmp_path, unnamed).parsed == every
+    assert sync.sync(conn, cfg, tmp_path, unnamed).parsed == 0
+    conn.close()
 
 
 def test_tsconfig_with_comments_and_trailing_commas(tmp_path: Path) -> None:
@@ -598,7 +625,7 @@ def test_empty_and_action_route_templates() -> None:
 
 
 def _slice(name: str, message: str, validator: bool = True) -> str:
-    rules = f"  public class Validator : AbstractValidator<{message}> {{ public Validator() {{ RuleFor(x => x.Id).NotEmpty(); }} }}\n"
+    rules = f"  public class Validator : AbstractValidator<{message}> {{ public Validator() => RuleFor(x => x.Id); }}\n"
     return (
         f"public static class {name} {{\n  public record {message}(string Id) : IRequest<bool>;\n"
         + (rules if validator else "")
@@ -615,8 +642,8 @@ def test_nested_mediator_slices_link_each_handler_to_its_own_validator(tmp_path:
             "Features/ReturnLoan.cs": _slice("ReturnLoan", "Command", validator=False),
             "Features/GetLoan.cs": _slice("GetLoan", "Query"),
             "Controllers/LoansController.cs": '[Route("api/loans")]\npublic class LoansController : ControllerBase {\n'
-            "  [HttpPost] public async Task<IActionResult> Create(string id) => Ok(await _m.Send(new CreateLoan.Command(id)));\n"
-            '  [HttpGet("{id}")] public async Task<IActionResult> Get(string id) => Ok(await _m.Send(new GetLoan.Query(id)));\n'
+            "  [HttpPost] public IActionResult Create(string id) => Ok(_m.Send(new CreateLoan.Command(id)));\n"
+            '  [HttpGet("{id}")] public IActionResult Get(string id) => Ok(_m.Send(new GetLoan.Query(id)));\n'
             "}\n",
         },
     )

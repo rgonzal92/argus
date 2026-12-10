@@ -177,8 +177,8 @@ class _File:
         for child in self.root.children():
             if child.kind() == "export_statement":
                 for s in [] if child.field("source") else child.find_all(kind="export_specifier"):
-                    if (alias := s.field("alias")) and alias.text() == "default" and (name := s.field("name")):
-                        defaults.add(name.text())  # export { Page as default }
+                    if (alias := s.field("alias")) and alias.text() == "default" and (local := s.field("name")):
+                        defaults.add(local.text())  # export { Page as default }
                 is_default = any(c.text() == "default" for c in child.children())
                 inner = [c for c in child.children() if c.is_named()]
                 for c in inner:

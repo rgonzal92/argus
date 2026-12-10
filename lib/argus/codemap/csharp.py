@@ -123,10 +123,8 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
         attrs, bases = _attrs(cls), _bases(cls)
         base_map = dict(bases)
         outer, nested = _outer(cls)  # a nested slice's Validator and Handler are named, and match, by their slice
-        message = next(
-            (outer + t if t in nested else t for t in base_map.get("AbstractValidator", base_map.get("IRequestHandler", []))),
-            "",
-        )
+        args = base_map.get("AbstractValidator") or base_map.get("IRequestHandler") or [""]
+        message = outer + args[0] if args[0] in nested else args[0]
         if "AbstractValidator" in base_map:
             v = facts.node("validator", outer + cname, line, target=message)
             _rules(facts, v, cls)
