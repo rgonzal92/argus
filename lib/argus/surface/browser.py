@@ -87,10 +87,10 @@ def page_check(
 ) -> PageCheck:
     """The pre-pass check of one page: reach it (its macro, or its route), compare it with its visual baseline (the
     first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES (the
-    auth matrix with the page's oracles for `personas`), with
-    the monitors attached; report the hits, the findings and the trace ids the page sent. A Section skips
-    nav_resilience: it has no URL of its own. A signed-in persona whose page ends on a sign-in URL (is_auth_call, the
-    rule `auth status` reads redirects with; no extra request) has an expired sign-in: auth_expired, nothing else."""
+    auth matrix with the page's oracles for `personas`), with the monitors attached; report the hits, the findings
+    and the trace ids the page sent. A Section skips nav_resilience: it has no URL of its own. A signed-in persona
+    whose page ends on a sign-in URL (is_auth_call, the rule `auth status` reads redirects with; no extra request)
+    has an expired sign-in: auth_expired, nothing else."""
 
     async def lease_as(persona: str) -> Lease:
         return await pool.lease(f"prepass-{secrets.token_hex(4)}", states.get(persona), persona=persona)
@@ -442,10 +442,10 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     return view.status(conn, run_id, head=f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
 
 
-Torn = list[tuple[Fixture, FixtureStatus]]
+_Torn = list[tuple[Fixture, FixtureStatus]]
 
 
-async def _teardown(ctx: Ctx, run_id: str) -> Torn:
+async def _teardown(ctx: Ctx, run_id: str) -> _Torn:
     """The Run's fixtures removed newest first, each as the persona of its kind's recipe (anon for a kind no recipe
     names any more), on one lease per persona."""
     if not (live := fixtures.live(ctx.db(), run_id)):
@@ -461,7 +461,7 @@ async def _teardown(ctx: Ctx, run_id: str) -> Torn:
             await hub.release(lease)
 
 
-def _torn(done: Torn, *, orphans_only: bool = False) -> str:
+def _torn(done: _Torn, *, orphans_only: bool = False) -> str:
     """One line per fixture; one left ORPHANED names the call that would remove it, for the person to make."""
     return "".join(
         f"{fx.kind} {fx.remote_id}: {status}"
@@ -493,7 +493,7 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
     """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14; the fixtures left ORPHANED
     come first in the output."""
     run_id, *why = args.finish(1)
-    conn, done = ctx.db(), Torn()
+    conn, done = ctx.db(), _Torn()
 
     async def teardown() -> None:
         done.extend(await _teardown(ctx, run_id))
