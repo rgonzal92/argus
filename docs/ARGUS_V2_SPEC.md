@@ -1091,7 +1091,7 @@ Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `js
 
 1. The thin client does not import `msgspec` (D6).
 2. The `--no-daemon` path never imports `asyncio` or `playwright`.
-3. `hooks/guard.py` imports `json`, `os`, `sys` and `time` only.
+3. `hooks/guard.py` imports `json`, `os`, `re`, `sys` and `time` only (`json` loads `re` anyway, so it adds no start-up cost).
 
 `tests/test_latency_budgets.py` asserts the ceilings column on the build PC and prints what it measured (also to `argus-latency.txt` in the session's pytest temp folder); a missed ceiling is reported, never raised. On the laptop, `admin doctor --bench` prints the same table and asserts nothing: WSL2 timings are unknown until then.
 
