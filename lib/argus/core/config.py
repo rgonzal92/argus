@@ -97,7 +97,9 @@ class AppConfig(_Cfg, frozen=True):
 
 class Persona(_Cfg, frozen=True):
     name: str
-    roles: tuple[str, ...] = ()  # the app roles this persona holds; the auth matrix compares them
+    # The app roles (or [Authorize] policy names) this persona holds. The auth matrix expects it refused a call
+    # that reaches an [Authorize] guard naming none of them; empty: no expectation beyond what anon gets.
+    roles: tuple[str, ...] = ()
 
 
 class AuthConfig(_Cfg, frozen=True):

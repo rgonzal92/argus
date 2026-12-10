@@ -29,7 +29,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.enums`: Closed vocabularies.
   - public: `RunMode`, `RunStatus`, `BudgetMode`, `QAStatus`, `PageQueueStatus`, `ObligationKind`, `ObligationStatus`, `BugStatus`, `Severity`, `MacroOp`, `FixtureStatus`, `DraftAction`, `TokenKind`, `DraftStatus`, `SignalKind`, `PrepassResult`, `PageReason`, `ResolvedBy`
 - `argus.core.fingerprint`: BLAKE3 hashing and the tier-1 bug fingerprint.
-  - public: `content_hash`, `normalize_route`, `normalize_frame`, `normalize_error_class`, `bug_fingerprint`
+  - public: `ID_IN_TEXT`, `content_hash`, `normalize_route`, `normalize_frame`, `normalize_error_class`, `bug_fingerprint`
 - `argus.core.ids`: Typed ids.
   - public: `TokenId`, `TOKEN_ID_RE`, `TICKET_KEY_RE`, `new_id`, `new_token_id`
 - `argus.core.minhash`: MinHash over character shingles, 64 values packed into 128 bytes: the tier-3 rerank of bug search.
@@ -143,13 +143,13 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.netlayer`: The network layer (spec section 8.4), applied to every browser context by route interception.
   - public: `READ_METHODS`, `CORRELATION_HEADERS`, `API_RESOURCE_TYPES`, `FaultKind`, `Block`, `Blocked`, `NetConfig`, `net_config`, `origin_of`, `graphql_ops`, `check`, `Shape`, `is_auth_call`, `classify`, `Sink`, `StoreSink`, `CallRecord`, `Fault`, `Net`, `install`
 - `argus.integrations.probes`: The five probes (spec section 8.6), each returning a ProbeResult.
-  - public: `QUIET_MS`, `NOT_IN_ENUM`, `Oracles`, `Bound`, `Writes`, `nav_resilience`, `network_fault`, `auth_matrix`, `boundary_inputs`, `double_submit`, `render`, `ProbeEnv`, `register`
+  - public: `QUIET_MS`, `SETTLE_MS`, `NOT_IN_ENUM`, `Oracles`, `Bound`, `Writes`, `nav_resilience`, `network_fault`, `auth_matrix`, `boundary_inputs`, `double_submit`, `render`, `ProbeEnv`, `register`
 - `argus.integrations.recorder`: The flight recorder (spec section 8.4): a 15-second ring of requests, responses and console lines per browser context, flushed to the CAS with a screenshot when a monitor fires.
   - public: `WINDOW_MS`, `BODY_CAP`, `MAX_ENTRIES`, `TEXT_CAP`, `SECRET_HEADERS`, `Entry`, `Recorder`
 - `argus.integrations.session`: The `browser` command handlers (spec section 8.3), transport-neutral: the daemon maps each command onto a method of a Session bound to the command's lease, and passes the returned text to the model.
   - public: `Drain`, `Probe`, `PROBES`, `Found`, `SETTLE_QUIET_MS`, `ACTION_TIMEOUT_MS`, `CHANGE_TOKENS`, `MAX_NOTE_LINES`, `SessionError`, `Session`
 - `argus.integrations.snapshot`: What the model sees of a page (spec section 8.3): the ai-mode aria snapshot with element refs, a change report that compares two snapshots line by line with the refs stripped, and the rendering every browser output goes through: notes first, then the body, cleaned, masked, capped at 250 to 600 tokens with a count of what was cut, fenced as untrusted evidence, and booked in the token ledger as `browser_output`.
-  - public: `MIN_TOKENS`, `MAX_TOKENS`, `SNAPSHOT_TIMEOUT_MS`, `NO_CHANGE`, `snapshot`, `strip_refs`, `diff`, `render`
+  - public: `MIN_TOKENS`, `MAX_TOKENS`, `SNAPSHOT_TIMEOUT_MS`, `NO_CHANGE`, `MASKED_INPUTS`, `snapshot`, `password_values`, `hide_passwords`, `strip_refs`, `diff`, `render`
 - `argus.integrations.vault`: The vault (spec section 8.1): small secrets, such as a persona's browser state, encrypted at rest.
   - public: `KEYFILE`, `VaultError`, `Vault`
 
@@ -158,7 +158,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.admin`: `admin setup`: guard_policy.json (0600, atomic), the Claude Code permission rules (printed; merged with --write-settings) and, with `--grafana -`, the datasources.
   - public: `WHEELS`, `LOCAL_SETTINGS`, `CHANNELS`, `admin_setup`, `admin_doctor`
 - `argus.surface.browser`: The daemon's browser commands (spec section 8.3).
-  - public: `BREAKER`, `STEP_OPS`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `LOGIN_TIMEOUT_S`, `States`, `page_check`, `BrowserHub`, `hub_for`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `auth_login`, `auth_status`
+  - public: `BREAKER`, `COMMAND_S`, `STEP_OPS`, `AUTHORIZE`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `LOGIN_TIMEOUT_S`, `States`, `oracles`, `look_key`, `page_check`, `BrowserHub`, `hub_for`, `stop_sessions`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `auth_login`, `auth_status`
 - `argus.surface.cli`: `argus`, the thin client (spec section 12.2).
   - public: `DAEMON_ONLY`, `READS_STDIN`, `OPS`, `PKG`, `daemon_only`, `reads_stdin`, `split`, `resolve`, `socket_path`, `private`, `head`, `version`, `ask`, `main`
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
@@ -226,7 +226,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.integrations.netlayer` | `argus.core.config`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.core.traceparent`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.pages`, `argus.store.signals`, `argus.store.write_queue` |
 | `argus.integrations.probes` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.integrations.audits`, `argus.integrations.browser_pool`, `argus.integrations.env_seed`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.monitors`, `argus.integrations.netlayer`, `argus.integrations.session`, `argus.store.cas`, `argus.store.db`, `argus.store.navigation`, `argus.store.signals` |
 | `argus.integrations.recorder` | `argus.core.models`, `argus.core.sanitize`, `argus.integrations.netlayer`, `argus.store.cas`, `argus.store.db` |
-| `argus.integrations.session` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.snapshot`, `argus.store.cas`, `argus.store.db`, `argus.store.navigation`, `argus.store.pages` |
+| `argus.integrations.session` | `argus.core.enums`, `argus.core.models`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.snapshot`, `argus.store.cas`, `argus.store.db`, `argus.store.navigation`, `argus.store.pages` |
 | `argus.integrations.snapshot` | `argus.core.enums`, `argus.core.sanitize`, `argus.store.events` |
 | `argus.store.approvals` | `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.db` |
 | `argus.store.bugs` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.ids`, `argus.core.minhash`, `argus.core.models`, `argus.store.db`, `argus.store.pages` |

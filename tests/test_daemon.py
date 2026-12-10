@@ -123,6 +123,7 @@ class FakeHub:
     def __init__(self, broken: bool = False) -> None:
         self.calls: list[tuple[object, ...]] = []
         self.broken = broken
+        self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
 
     async def finish(self, lease_id: str, ac_macros: list[str], *, source_run: str) -> None:
         self.calls.append(("finish", lease_id, ac_macros, source_run))
@@ -137,13 +138,25 @@ class FakeHub:
 
 
 def fake_browser(hub: FakeHub, closed: list[bool]) -> types.ModuleType:
+    async def stop_sessions() -> None:
+        hub.calls.append(("stop_sessions",))
+        hub.stopped.set()
+
     async def shutdown() -> None:
+        hub.calls.append(("shutdown",))
         closed.append(True)
 
     fake = types.ModuleType(BROWSER)
     fake.hub_for = lambda ctx: hub  # type: ignore[attr-defined]
+    fake.stop_sessions = stop_sessions  # type: ignore[attr-defined]
     fake.shutdown = shutdown  # type: ignore[attr-defined]
     return fake
+
+
+async def hung_command(ctx: Ctx, args: Args) -> str:
+    """A browser command that never ends on its own: it ends when the hub's sessions are stopped."""
+    await sys.modules[BROWSER].hub_for(ctx).stopped.wait()
+    return "ended by the stop\n"
 
 
 BROWSER = cli.OPS["browser goto"][0].partition(":")[0]
@@ -338,6 +351,23 @@ def test_a_recorded_lease_harvests_and_drops_its_session_and_the_hub_closes_on_e
         assert ("finish", "L1", [f"ac:DEMO-7:AC-{1}"], "R1") in hub.calls
         wait_for(lambda: ("drop_dead",) in hub.calls)
     assert closed == [True]  # on the way out, after the drain
+
+
+def test_a_stop_closes_the_browser_sessions_before_it_waits_for_requests_in_flight(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub, closed = FakeHub(), list[bool]()
+    monkeypatch.setitem(sys.modules, BROWSER, fake_browser(hub, closed))
+    monkeypatch.setitem(cli.OPS, "test hang", ("test_daemon:hung_command", 0))
+    in_flight: list[dict[str, object] | None] = []
+    with running(ws) as (d, result):
+        t = threading.Thread(target=lambda: in_flight.append(ask(d.path, request("test hang"))))
+        t.start()
+        wait_for(lambda: d.busy > 0)
+        assert ask(d.path, request("admin daemon-stop"))
+        t.join(10)
+    assert result == [0] and in_flight == [{"ok": True, "out": "ended by the stop\n", "err": "", "exit": 0}]
+    assert [c for c in hub.calls if c != ("drop_dead",)] == [("stop_sessions",), ("shutdown",)] and closed == [True]
 
 
 def test_a_daemon_without_a_browser_op_never_loads_the_browser(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:

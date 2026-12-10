@@ -20,7 +20,6 @@ from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, encode_json
-from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
@@ -266,12 +265,12 @@ class Session:
                 intent = None
         if intent is not None:
             self.steps.append(Taken(MacroStep(op=op, target=intent, value=value), started, secret))
-        return await self._changes(page, before, notes, hide=value if secret else "")
+        return await self._changes(page, before, notes)
 
-    async def _changes(self, page: Page, before: str, notes: list[str], hide: str = "") -> str:
+    async def _changes(self, page: Page, before: str, notes: list[str]) -> str:
+        """What changed since `before`; snapshot() has masked every password value."""
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
-        body = diff(before, await self._full(page))
-        return self._output(page, body.replace(hide, MASK) if hide else body, notes, CHANGE_TOKENS)
+        return self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
     def _output(self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS) -> str:
         self.page_id = page_id_of(self.conn, page)

@@ -5,17 +5,19 @@ remove after one retry."""
 
 import asyncio
 import sqlite3
+from types import SimpleNamespace
 from typing import cast
 
 import msgspec
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from argus.core.config import SeedCall, SeedRecipe
 from argus.core.enums import FixtureStatus
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import SeedError, call_matches, enter, seed, teardown, value_at, watch_creates
-from argus.integrations.netlayer import Net
-from argus.store import db, fixtures
+from argus.integrations.netlayer import Block, Blocked, Net
+from argus.store import db, events, fixtures
 from argus.store.db import now_ms
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
@@ -72,13 +74,50 @@ def test_teardown_counts_a_graphql_error_as_not_removed(conn: sqlite3.Connection
                 (run_id, now_ms(), now_ms()),
             )
         enter(conn, recipe, "7", "http://app.example.com", run_id)
-        [(_, status)] = asyncio.run(teardown(conn, cast(Net, net), run_id))
+        [(_, status)] = asyncio.run(teardown(conn, lambda _: cast(Net, net), run_id))
         return status
 
     refused = _FakeNet(200, b'{"errors": [{"message": "forbidden"}]}')
     assert run_with(refused) is FixtureStatus.ORPHANED and refused.sent == 2  # the first try and one retry
     assert run_with(_FakeNet(200, b'{"data": {"deleteItem": true}}')) is FixtureStatus.TORN_DOWN
     assert run_with(_FakeNet(404)) is FixtureStatus.TORN_DOWN  # already gone
+
+
+class _TimedOut(_FakeNet):
+    async def request(self, method: str, url: str, **_: object) -> _Reply:
+        self.sent += 1
+        raise PlaywrightError("Timeout 10000ms exceeded")
+
+
+class _Blocking(_FakeNet):
+    async def request(self, method: str, url: str, **_: object) -> _Reply:
+        raise Blocked(Block(rule="deny.http", entry="POST /graphql", method=method, url=url))
+
+
+def test_a_create_that_may_have_landed_without_an_id_is_logged_orphaned(conn: sqlite3.Connection) -> None:
+    create = SeedCall(method="POST", url="/graphql", body={"operationName": "CreateItem"})
+    undo = SeedCall(method="POST", url="/graphql", body={"operationName": "DeleteItem", "variables": {"id": "{id}"}})
+    recipe = SeedRecipe(kind="item", create=create, id_path="data.createItem.id", teardown=undo, persona="admin")
+
+    def orphaned_after(net: _FakeNet) -> list[str]:
+        run_id = f"run_{type(net).__name__}_{net.status}"
+        with db.write(conn):
+            conn.execute(
+                "INSERT INTO runs(run_id, mode, persona, created_ms, updated_ms) VALUES (?, 'EXPLORE', 'admin', ?, ?)",
+                (run_id, now_ms(), now_ms()),
+            )
+        lease = cast(Lease, SimpleNamespace(network=net))
+        with pytest.raises(SeedError):
+            asyncio.run(seed(conn, lease, recipe, base_url="http://app.example.com", run_id=run_id))
+        assert not fixtures.live(conn, run_id)
+        return [str(e.payload["missed"]) for e in events.for_run(conn, run_id) if e.event_type == "fixture.orphaned"]
+
+    [timed_out] = orphaned_after(_TimedOut(0))
+    assert "item: POST /graphql got no response" in timed_out and "Timeout" in timed_out
+    [no_id] = orphaned_after(_FakeNet(200, b'{"data": {"createItem": {}}}'))
+    assert "item: POST /graphql returned no id" in no_id
+    assert orphaned_after(_FakeNet(403, b'{"error": "forbidden"}')) == []  # refused: nothing was created
+    assert orphaned_after(_Blocking(0)) == []  # never sent
 
 
 # ---------------------------------------------------------------- in the browser
@@ -100,7 +139,7 @@ async def test_seed_registers_the_resolved_teardown_and_teardown_is_lifo(
     assert [f.fixture_id for f in fixtures.live(twin_store.conn, run_id)] == [member.fixture_id, item.fixture_id]
 
     twin.members.pop(member.remote_id)  # already gone: a 404 still counts as torn down
-    done = await teardown(twin_store.conn, admin.network, run_id)
+    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert [(f.kind, s) for f, s in done] == [("member", FixtureStatus.TORN_DOWN), ("item", FixtureStatus.TORN_DOWN)]
     assert item.remote_id not in twin.items["north"] and not fixtures.live(twin_store.conn, run_id)
 
@@ -114,7 +153,7 @@ async def test_a_teardown_that_keeps_failing_is_orphaned_after_one_retry(
     blocked = msgspec.structs.replace(recipe, teardown=SeedCall(method="POST", url=denied + "/{id}"))
     fx = await seed(twin_store.conn, admin, blocked, base_url=twin.origin("app"), run_id=run_id)
     admin.network.drain_blocks()
-    done = await teardown(twin_store.conn, admin.network, run_id)
+    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert done == [(fx, FixtureStatus.ORPHANED)]
     assert len(admin.network.drain_blocks()) == 2  # the first try and one retry
     twin.reservations.pop(fx.remote_id)
@@ -131,7 +170,7 @@ async def test_watch_creates_ledgers_what_the_page_creates(admin: Lease, twin: T
         await frame.get_by_test_id("confirm-reserve").click()
         await frame.get_by_role("status").filter(has_text="Reserved").wait_for()
     assert [(f.kind, f.remote_id in twin.reservations) for f in w.created] == [("reservation", True)]
-    await teardown(twin_store.conn, admin.network, run_id)
+    await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert w.created[0].remote_id not in twin.reservations
 
 

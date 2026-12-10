@@ -2,6 +2,7 @@
 the overflow check at 390x844 and 1440x900 (the twin's report table overflows at 390 only), and the Pillow
 perceptual diff against a stored visual baseline."""
 
+import asyncio
 import io
 import sqlite3
 from pathlib import Path
@@ -161,3 +162,18 @@ async def test_layout_flags_the_report_table_at_390_only(admin: Lease, twin: Twi
     assert "/modules/catalog/dashboard" in table[0].frame_url
     assert "390x844" in table[0].sig_key and table[0].rule == "overflow-x"
     assert await layout(page, viewports=("1440x900",)) == []
+
+
+@BROWSER
+async def test_layout_returns_with_a_hidden_cross_origin_iframe(admin: Lease, twin: Twin) -> None:
+    """A display:none out-of-process frame never runs requestAnimationFrame: the check falls back to a timer."""
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog"))
+    await members_frame(page).locator("#list li").first.wait_for()
+    hidden = f'<iframe style="display:none" src="{twin.origin("members")}/modules/members/members"></iframe>'
+    await page.evaluate("html => document.body.insertAdjacentHTML('beforeend', html)", hidden)
+    frame = page.frames[-1]
+    await frame.wait_for_load_state()
+    assert frame.url.startswith(twin.origin("members"))
+    async with asyncio.timeout(10):
+        assert await layout(page, viewports=("1440x900",)) == []

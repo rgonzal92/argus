@@ -678,7 +678,7 @@ Zero LLM tokens. It runs in every budget.
 2. For each run page, in priority order, on the browser pool:
    1. Reach the page: replay its macro, or go to its route.
    2. Resolve its cached locators and check each one is present; heal once on a miss.
-   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion.
+   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion. A page has one baseline per viewport, tenant and persona, since what it shows depends on who looks: `visual_baselines.tenant` holds `<tenant>|<persona>`.
    4. Run the built-in accessibility checks: controls without an accessible name, `aria-labelledby` pointing nowhere, dialogs without a role, duplicate ids, inputs without a label.
    5. Compare each JSON response with the schema constraints of its operation.
    6. Run the probes the page is eligible for (8.6).
@@ -832,8 +832,8 @@ Monitors (passive, always on): uncaught script and promise errors; hydration mis
 |---|---|---|
 | `probe_nav_resilience` | No | Back, forward and reload in the middle of a flow. |
 | `probe_network_fault` | No | Fails a first-party API call and checks the page handles it. |
-| `probe_auth_matrix` | Only when replaying a write | Replays each `sensitive` request as every other persona and as `anon`; a success where a 401 or 403 was due is a bug. |
-| `probe_boundary_inputs` | Yes | Submits a cached form with values just outside each schema constraint. |
+| `probe_auth_matrix` | Only when replaying a write | Replays each `sensitive` request as every other persona and as `anon`; a success where a 401 or 403 was due is a bug. A refusal is due for `anon` always, and for a persona with `roles` set when the call reaches, in the code map, an `[Authorize]` guard that names none of them. |
+| `probe_boundary_inputs` | Yes | Submits a cached form with values just outside each schema constraint of the page (the code map's constraints). |
 | `probe_double_submit` | Yes | Submits a cached form twice in quick succession. |
 
 Rules for a probe that can write:
@@ -841,6 +841,8 @@ Rules for a probe that can write:
 1. It does not run until the deny list has been marked reviewed (D10).
 2. It runs only where argus can undo it: the form must belong to a seed recipe with a teardown. Elsewhere it is skipped and reported as not run.
 3. Every record it creates is entered in `fixtures_ledger` and removed in last-in-first-out order at the end of the Run. Teardown touches ledger rows only.
+4. Teardown removes each record as the persona of its kind's seed recipe (`anon` for a kind no recipe names), on one context per persona. A record it cannot remove after one retry is left `ORPHANED`; `seed teardown` and `run close --abort` list it with the call that would remove it, for the person to make.
+5. A create that may have landed without argus learning its id (no response, a 2xx without one, or a double click still in flight after 10 s) is logged as a `fixture.orphaned` event, and the probe reports not run.
 
 Seed recipes (the operation that creates a record, where its id is in the response, the operation that removes it) are app-specific and live in untracked configuration.
 
@@ -1028,7 +1030,7 @@ All values below are fictional.
 - Each connection's peer uid is checked with `SO_PEERCRED` and must equal the daemon's.
 - Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd, stdin}`: `cwd` is the client's working folder, which relative path arguments (`admin migrate-v1 <path>`, `ci triage --tests-root`) are read from, never the daemon's; `stdin` is the piped standard input as latin-1 text (JSON has no bytes), or null when the op reads none. Reply: `{ok, out, err, exit}`.
 - `v` is the code version: a hash of the argus checkout's current commit id and of `schema.sql`. The client computes it by reading two files under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
-- The daemon holds the browser. It exits after 15 minutes idle.
+- The daemon holds the browser. It exits after 15 minutes idle. A `browser` or `probe` command that runs past 120 seconds is cancelled and counts as a failure toward the lease's circuit breaker. When the daemon stops it closes the explorers' browser sessions first, which ends any command still running on them, then finishes the other requests in flight.
 - Its stdout and stderr go to `.argus/daemon.log`, which the client moves to `daemon.log.1` before starting a daemon once it is over 1 MiB. A failed browser chore is logged masked (`core/sanitize.py`).
 
 ### 12.2 `argus`

@@ -87,3 +87,28 @@ async def test_snapshot_reaches_the_iframe_and_scopes(admin: Lease, twin: Twin) 
     assert "Member 2" not in scoped and 'link "Members"' in scoped
     shallow = await snapshot(page, depth=1)
     assert len(shallow.splitlines()) < len(full.splitlines())
+
+
+PASSWORDS = """<!doctype html><html><body>
+<label>Password <input type="password" value="prefilled-pw-1"></label>
+<label>Quoted <input type="password" value='say "hi" pw-2'></label>
+<label>New password <input type="text" autocomplete="new-password" value="typed-pw-3"></label>
+<label>Name <input value="visible-name"></label>
+<iframe srcdoc="<label>Frame password <input type=password value=frame-pw-4></label>"></iframe>
+</body></html>"""
+
+
+@BROWSER
+async def test_snapshot_masks_password_values_in_every_frame(admin: Lease) -> None:
+    page = await admin.page()
+    await page.set_content(PASSWORDS)
+    await page.frames[-1].wait_for_load_state()
+    await page.get_by_label("Name").fill("visible-name")
+    await page.frame_locator("iframe").get_by_label("Frame password").wait_for()
+    full = await snapshot(page)
+    for secret in ("prefilled-pw-1", "pw-2", "typed-pw-3", "frame-pw-4"):
+        assert secret not in full, full
+    assert "visible-name" in full and full.count(MASK) >= 4, full
+    await page.get_by_label("Password", exact=True).fill("hunter2-typed")
+    scoped = await snapshot(page, page.locator("body"))
+    assert "hunter2" not in scoped and MASK in scoped, scoped

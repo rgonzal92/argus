@@ -5,30 +5,56 @@ fenced as untrusted evidence, and booked in the token ledger as `browser_output`
 
 `snapshot` is the only place argus takes an aria snapshot. Any aria snapshot of a frame, in ai or default mode,
 replaces the snapshot that frame's refs resolve against (measured on Playwright 1.65), so internal code finds
-elements with selector queries and DOM evaluation only, and the model's refs stay valid."""
+elements with selector queries and DOM evaluation only, and the model's refs stay valid.
+
+The snapshot prints a textbox's value, a password's too: before it is returned, the value of every password input
+(type=password, or an autocomplete naming a password) in every frame is read from the DOM and replaced by the mask,
+as written and as JSON would quote it."""
 
 import difflib
+import json
 import re
 import sqlite3
 from collections.abc import Sequence
 
-from playwright.async_api import Locator, Page
+from playwright.async_api import Error, Locator, Page
 
 from argus.core.enums import TokenKind
-from argus.core.sanitize import est_tokens, for_model
+from argus.core.sanitize import MASK, est_tokens, for_model
 from argus.store.events import record_tokens
 
 MIN_TOKENS, MAX_TOKENS = 250, 600
 SNAPSHOT_TIMEOUT_MS = 10_000
 NO_CHANGE = "(no change in the page structure)"
 _REF = re.compile(r" \[ref=(?:f\d+)?e\d+\]")
+MASKED_INPUTS = "input[type=password i], input[autocomplete*=password i]"
 
 
 async def snapshot(page: Page, scope: Locator | None = None, depth: int | None = None) -> str:
     """The ai-mode snapshot of the page, iframes included, or of one element's subtree. Refs that it does not
     show stop resolving in the frames it covers."""
     target = scope if scope is not None else page
-    return await target.aria_snapshot(mode="ai", depth=depth, timeout=SNAPSHOT_TIMEOUT_MS)
+    text = await target.aria_snapshot(mode="ai", depth=depth, timeout=SNAPSHOT_TIMEOUT_MS)
+    return hide_passwords(text, await password_values(page))
+
+
+async def password_values(page: Page) -> set[str]:
+    """The values of the password inputs in every frame, open shadow roots included. A frame that detaches or
+    navigates meanwhile is skipped."""
+    values: set[str] = set()
+    for frame in page.frames:
+        try:
+            values.update(await frame.locator(MASKED_INPUTS).evaluate_all("els => els.map(e => e.value)"))
+        except Error:
+            continue
+    return values - {""}
+
+
+def hide_passwords(text: str, values: set[str]) -> str:
+    """Each value, as written and JSON-quoted (without its quotes), replaced by the mask; longest first."""
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(json.dumps(value, ensure_ascii=False)[1:-1], MASK).replace(value, MASK)
+    return text
 
 
 def strip_refs(text: str) -> str:

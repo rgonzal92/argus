@@ -22,7 +22,7 @@ from playwright.async_api import ConsoleMessage, Error, Page, Request, Response,
 
 from argus.core.config import host_allowed
 from argus.core.enums import SignalKind
-from argus.core.fingerprint import normalize_frame, normalize_route
+from argus.core.fingerprint import ID_IN_TEXT, normalize_frame, normalize_route
 from argus.core.models import MonitorHit
 from argus.core.sanitize import clean, mask
 from argus.integrations.audits import Finding, run_in_frames
@@ -72,10 +72,10 @@ return out;
 
 
 def normalize_message(text: str) -> str:
-    """One masked line with URLs reduced to their route and every number replaced by '#'."""
+    """One masked line with URLs reduced to their route, and every UUID, hex id and number replaced by '#'."""
     line = " ".join(mask(clean(text)).split())
     line = _URL.sub(lambda m: normalize_route(m.group(0)), line)
-    return _NUMBER.sub("#", line)[:KEY_CAP]
+    return _NUMBER.sub("#", ID_IN_TEXT.sub("#", line))[:KEY_CAP]
 
 
 def console_kind(text: str) -> SignalKind:

@@ -18,8 +18,9 @@ from urllib.parse import urljoin
 
 from playwright.async_api import Error, Page, StorageState, ViewportSize
 
+from argus.codemap import impact
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, GuardPolicy, SeedRecipe
+from argus.core.config import ANON, GuardPolicy, Persona, SeedRecipe
 from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
 from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, ProbeResult
 from argus.core.sanitize import MASK
@@ -40,7 +41,9 @@ from argus.views import run as view
 from argus.views import setup
 
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
+COMMAND_S = 120.0  # one browser command's time limit, under the lease's 180 s TTL that its heartbeat renews
 STEP_OPS = frozenset(op.value for op in MacroOp)
+AUTHORIZE = "Authorize"  # the code map's guard for a C# [Authorize] attribute: 'Authorize' or 'Authorize:<roles>'
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
 LOGIN_TIMEOUT_S = 600.0  # how long `auth login` waits for the person to sign in and close the window
@@ -51,14 +54,43 @@ def _path(route: str) -> str:
     return re.sub(r":\w+", "1", route)
 
 
+def oracles(conn: Connection, page_id: int, personas: Sequence[Persona]) -> probes.Oracles:
+    """Who must be refused each operation and REST call the page reaches (probes.Oracles; anon is always due a
+    refusal and is not listed). A persona is due one when it lists `roles` and holds none of the comma-separated
+    roles of an `[Authorize]` guard the call reaches ('Authorize:admin,staff'). A persona without roles and a guard
+    without any ('Authorize') set no expectation."""
+    known, out = [p for p in personas if p.roles], dict[str, frozenset[str]]()
+    for node_id, _, _, kind, name in impact.dependencies(conn, page_id) if known else []:
+        if kind not in ("operation", "api_client"):
+            continue
+        guards = [d[4].partition(":") for d in impact.dependencies(conn, None, [node_id]) if d[3] == "guard"]
+        needs = [{r.strip() for r in roles.split(",")} - {""} for head, _, roles in guards if head == AUTHORIZE]
+        if refused := frozenset(p.name for p in known for need in needs if need and not need & set(p.roles)):
+            out[name] = refused
+    return out
+
+
+def look_key(task: PageTask) -> str:
+    """The visual_baselines.tenant a page's look is kept under: '<tenant>|<persona>', since what a page shows
+    depends on who looks (no schema change: the column was the tenant alone)."""
+    return f"{task.tenant or ''}|{task.persona}"
+
+
 def page_check(
-    pool: Pool, states: States, base: str, conn: Connection, cas: CAS, recipes: Sequence[SeedRecipe] = ()
+    pool: Pool,
+    states: States,
+    base: str,
+    conn: Connection,
+    cas: CAS,
+    recipes: Sequence[SeedRecipe] = (),
+    personas: Sequence[Persona] = (),
 ) -> PageCheck:
     """The pre-pass check of one page: reach it (its macro, or its route), compare it with its visual baseline (the
-    first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES, with
-    the monitors attached; report the hits, the findings and the trace ids the page sent. A Section skips
-    nav_resilience: it has no URL of its own. A signed-in persona whose page ends on a sign-in URL (is_auth_call, the
-    rule `auth status` reads redirects with; no extra request) has an expired sign-in: auth_expired, nothing else."""
+    first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES (the
+    auth matrix with the page's oracles for `personas`), with the monitors attached; report the hits, the findings
+    and the trace ids the page sent. A Section skips nav_resilience: it has no URL of its own. A signed-in persona
+    whose page ends on a sign-in URL (is_auth_call, the rule `auth status` reads redirects with; no extra request)
+    has an expired sign-in: auth_expired, nothing else."""
 
     async def lease_as(persona: str) -> Lease:
         return await pool.lease(f"prepass-{secrets.token_hex(4)}", states.get(persona), persona=persona)
@@ -69,10 +101,12 @@ def page_check(
     async def matrix(task: PageTask, lease: Lease) -> ProbeResult:
         w = probes.Writes(conn, cas, pool.net_cfg.policy, recipes, base, task.run_id)
         others = {ANON, *states} - {task.persona} if w.policy.deny.reviewed_ms else set()
-        extra = {p: await lease_as(p) for p in others}
+        extra: dict[str, Lease] = {}
         try:
-            mine = {task.persona: lease, **extra}
-            return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles={}, page_id=task.page_id)
+            for p in others:  # one by one inside the try: a lease that fails to open leaves none behind
+                extra[p] = await lease_as(p)
+            mine, due = {task.persona: lease, **extra}, oracles(conn, task.page_id, personas)
+            return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles=due, page_id=task.page_id)
         finally:
             for other in extra.values():
                 await pool.release(other.lease_id)
@@ -94,7 +128,7 @@ def page_check(
             if task.persona != ANON and is_auth_call(pool.net_cfg.policy, page.url):
                 why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
                 return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
-            look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=task.tenant or "")
+            look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=look_key(task))
             moved = f"{look.ratio:.1%} differs from the baseline"
             drift = audits.Finding(
                 kind=SignalKind.VISUAL_DRIFT, rule="baseline", selector="", frame_url=page.url, message=moved
@@ -136,6 +170,7 @@ class BrowserHub:
         self._locks: dict[str, asyncio.Lock] = {}
         self._pool: Pool | None = None
         self._starting = asyncio.Lock()
+        self.stopping = False  # the daemon is stopping: no session opens any more
 
     async def start_pool(self, *, headless: bool = True) -> Pool:
         """A new pool on the configured system channel, or the other one; the caller stops it."""
@@ -152,9 +187,13 @@ class BrowserHub:
             if self._pool is None:
                 self._pool = await self.start_pool()
                 cfg = self.ctx.config
-                personas = (ANON, *(p.name for p in cfg.auth.personas))
                 env = probes.ProbeEnv(
-                    cfg.seed.recipes, personas=personas, lease_for=self.lease_for, release=self.release
+                    cfg.seed.recipes,
+                    oracles=lambda page_id: oracles(self.ctx.db(), page_id, self.ctx.config.auth.personas),
+                    constraints=lambda page_id: impact.constraints(self.ctx.db(), page_id),
+                    personas=(ANON, *(p.name for p in cfg.auth.personas)),
+                    lease_for=self.lease_for,
+                    release=self.release,
                 )
                 probes.register(env)
             return self._pool
@@ -185,26 +224,35 @@ class BrowserHub:
         """engine.ports.PageCheck for `run prepass`, as every signed-in persona and anon."""
         cfg, saved = self.ctx.config, {ANON, *self.ctx.vault.names()}
         states = {p: self.state(p) for p in (ANON, *(p.name for p in cfg.auth.personas)) if p in saved}
-        check = page_check(await self.pool(), states, cfg.app.base_url, self.ctx.db(), self.ctx.cas, cfg.seed.recipes)
+        pool, conn, base = await self.pool(), self.ctx.db(), cfg.app.base_url
+        check = page_check(pool, states, base, conn, self.ctx.cas, cfg.seed.recipes, cfg.auth.personas)
         return await check(task)
 
     async def session(self, lease_id: str) -> Session:
         """The lease's session, opened on its first command as the Run's persona, monitors attached."""
         if (s := self.sessions.get(lease_id)) is not None:
             return s
+        if self.stopping:
+            raise Refused("the argus daemon is stopping; run the command again")
         conn, cas = self.ctx.db(), self.ctx.cas
         page = next((p for p in run_pages.live_leases(conn, now_ms()) if p.lease_id == lease_id), None)
         if page is None or (run := runs.get(conn, page.run_id)) is None:
             raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
-        actor, base = f"explorer:{lease_id}", self.ctx.config.app.base_url
+        actor, base, pool = f"explorer:{lease_id}", self.ctx.config.app.base_url, await self.pool()
         sink = StoreSink(conn, cas=cas, run_id=run.run_id, actor=actor, build=run.build)
-        lease = await (await self.pool()).lease(lease_id, self.state(run.persona), persona=run.persona, sink=sink)
-        mon = monitors.attach(lease, conn, cas, run_id=run.run_id, build=run.build)
-        s = Session(lease, conn, cas, base_url=base, run_id=run.run_id, build=run.build, actor=actor, drain=mon.drain)
+        lease = await pool.lease(lease_id, self.state(run.persona), persona=run.persona, sink=sink)
+        try:
+            mon = monitors.attach(lease, conn, cas, run_id=run.run_id, build=run.build)
+            drain = mon.drain
+            s = Session(lease, conn, cas, base_url=base, run_id=run.run_id, build=run.build, actor=actor, drain=drain)
+        except BaseException:
+            await pool.release(lease_id)
+            raise
         return self.sessions.setdefault(lease_id, s)
 
     async def run(self, lease_id: str, op: str, argv: list[str], call: Callable[[Session], Awaitable[str]]) -> str:
-        """One command on the lease's session, under its lock and breaker; a macro step is logged as browser.step."""
+        """One command on the lease's session, under its lock and breaker, within COMMAND_S (a command still running
+        then is cancelled and counts as a failure); a macro step is logged as browser.step."""
         conn = self.ctx.db()
         if self.fails.get(lease_id, 0) >= BREAKER:
             why = f"{BREAKER} browser commands in a row failed on lease {lease_id}"
@@ -213,12 +261,14 @@ class BrowserHub:
             raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
             s = await self.session(lease_id)
-            before = len(s.steps)
+            before, limit = len(s.steps), asyncio.timeout(COMMAND_S)
             try:
-                out = await call(s)
-            except (SessionError, Error) as e:
+                async with limit:
+                    out = await call(s)
+            except (SessionError, Error, TimeoutError) as e:
                 self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
-                raise Refused(f"{op}: {macros.first_line(e)}", next_step=f"argus browser snapshot {lease_id}") from None
+                why = f"did not finish within {COMMAND_S:g} s" if limit.expired() else macros.first_line(e)
+                raise Refused(f"{op}: {why}", next_step=f"argus browser snapshot {lease_id}") from None
             self.fails[lease_id] = 0
             if op in STEP_OPS:
                 taken = s.steps[-1] if len(s.steps) > before and op != MacroOp.GOTO else None
@@ -283,12 +333,20 @@ class BrowserHub:
             await self._pool.release(lease_id)
 
     async def drop_dead(self, now: int) -> list[str]:
-        """The watchdog's reaper: drop each session whose lease is not live at `now`; returns their lease ids."""
+        """The watchdog's reaper: drop each session, or lock of a session that never opened, whose lease is not live
+        at `now`; returns their lease ids."""
         live = {p.lease_id for p in run_pages.live_leases(self.ctx.db(), now)}
-        dead = [lease_id for lease_id in self.sessions if lease_id not in live]
+        dead = [lease_id for lease_id in dict.fromkeys([*self.sessions, *self._locks]) if lease_id not in live]
         for lease_id in dead:
             await self.drop(lease_id)
         return dead
+
+    async def stop_sessions(self) -> None:
+        """The daemon is stopping: close every session, failing the commands in flight on it, and open none more.
+        The pool stays up for the other requests in flight; close() stops it."""
+        self.stopping = True
+        for lease_id in list(self.sessions):
+            await self.drop(lease_id)
 
     async def close(self) -> None:
         for lease_id in list(self.sessions):
@@ -306,6 +364,12 @@ def hub_for(ctx: Ctx) -> BrowserHub:
     global _HUB
     _HUB = _HUB or BrowserHub(ctx)
     return _HUB
+
+
+async def stop_sessions() -> None:
+    """The daemon stops: close the hub's sessions, when a hub was made, before it waits for the requests in flight."""
+    if _HUB is not None:
+        await _HUB.stop_sessions()
 
 
 async def shutdown() -> None:
@@ -378,11 +442,33 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     return view.status(conn, run_id, head=f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
 
 
-async def _teardown(ctx: Ctx, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
-    if not fixtures.live(ctx.db(), run_id):
+_Torn = list[tuple[Fixture, FixtureStatus]]
+
+
+async def _teardown(ctx: Ctx, run_id: str) -> _Torn:
+    """The Run's fixtures removed newest first, each as the persona of its kind's recipe (anon for a kind no recipe
+    names any more), on one lease per persona."""
+    if not (live := fixtures.live(ctx.db(), run_id)):
         return []
-    async with hub_for(ctx).fresh(next((r.persona for r in ctx.config.seed.recipes), ANON)) as lease:
-        return await env_seed.teardown(ctx.db(), lease.network, run_id)
+    persona_of = {r.kind: r.persona for r in ctx.config.seed.recipes}
+    hub, held = hub_for(ctx), dict[str, Lease]()
+    try:
+        for persona in dict.fromkeys(persona_of.get(fx.kind, ANON) for fx in live):
+            held[persona] = await hub.lease_for(persona)
+        return await env_seed.teardown(ctx.db(), lambda fx: held[persona_of.get(fx.kind, ANON)].network, run_id)
+    finally:
+        for lease in held.values():
+            await hub.release(lease)
+
+
+def _torn(done: _Torn, *, orphans_only: bool = False) -> str:
+    """One line per fixture; one left ORPHANED names the call that would remove it, for the person to make."""
+    return "".join(
+        f"{fx.kind} {fx.remote_id}: {status}"
+        + (f" (remove it by hand: {fx.teardown_op})\n" if status is FixtureStatus.ORPHANED else "\n")
+        for fx, status in done
+        if status is FixtureStatus.ORPHANED or not orphans_only
+    )
 
 
 async def seed_setup(ctx: Ctx, args: Args) -> str:
@@ -400,19 +486,23 @@ async def seed_setup(ctx: Ctx, args: Args) -> str:
 
 async def seed_teardown(ctx: Ctx, args: Args) -> str:
     (run_id,) = args.finish(1, 1)
-    done = await _teardown(ctx, run_id)
-    return "".join(f"{fx.kind} {fx.remote_id}: {status}\n" for fx, status in done) or f"{run_id}: no live fixtures\n"
+    return _torn(await _teardown(ctx, run_id)) or f"{run_id}: no live fixtures\n"
 
 
 async def run_abort(ctx: Ctx, args: Args) -> str:
-    """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14."""
+    """`run close --abort <run> "<reason>"`: tear the Run's fixtures down, then T14; the fixtures left ORPHANED
+    come first in the output."""
     run_id, *why = args.finish(1)
-    conn = ctx.db()
+    conn, done = ctx.db(), _Torn()
+
+    async def teardown() -> None:
+        done.extend(await _teardown(ctx, run_id))
+
     try:
-        run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, lambda: _teardown(ctx, run_id))
+        run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, teardown)
     except fsm.FsmError as e:
         raise Refused(str(e), next_step=f'argus run close --abort {run_id} "<why>"') from None
-    return view.status(conn, run_id, head=f"run {run_id}: {run.status}")
+    return _torn(done, orphans_only=True) + view.status(conn, run_id, head=f"run {run_id}: {run.status}")
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
