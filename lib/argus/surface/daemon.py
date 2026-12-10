@@ -1,0 +1,162 @@
+"""argusd (spec section 12.1): one asyncio Unix-socket server per workspace that runs the OPS handlers for the thin
+client. Peers must be this user; a client on another code version makes it drain and exit; it stops when idle."""
+
+import asyncio
+import fcntl
+import inspect
+import os
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
+from typing import cast
+
+import msgspec
+
+from argus.surface import cli, context
+from argus.surface.context import Args, Ctx, Reply
+
+MAX_FRAME = 16 * 1024 * 1024
+READ_S = 10.0  # a peer that sends no whole request in this long is dropped
+LOCK_WAIT_S = 5.0  # a daemon started for a reload waits this long for the old one to drain
+
+
+class Request(msgspec.Struct, frozen=True):
+    v: str
+    op: str
+    argv: list[str]
+    cwd: str
+    stdin: str | None = None  # the bytes as latin-1 text: JSON has no bytes
+
+
+def peer_uid(sock: socket.socket) -> int:
+    """The uid of the process at the other end of a Unix socket (SO_PEERCRED: pid, uid, gid)."""
+    return int(struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1])
+
+
+def admin_daemon_stop(ctx: Ctx, args: Args) -> Reply:
+    """`argus admin daemon-stop`: the daemon finishes the requests in flight, then exits."""
+    args.finish(0, 0)
+    return Reply(out="argus daemon stopping\n", meta={"stop": True})
+
+
+def _refused(reason: str) -> Reply:
+    return context.reply_for(context.Failure(reason))
+
+
+class Daemon:
+    def __init__(self, ws: Path, *, expected_uid: int | None = None, version: str | None = None, idle_s: float = 900):
+        self.ctx, self.path, self.idle_s = Ctx(ws), cli.socket_path(str(ws)), idle_s
+        self.expected_uid = os.getuid() if expected_uid is None else expected_uid
+        self.version = cli.version() if version is None else version
+        self.busy, self.last = 0, time.monotonic()
+        self._stopping = asyncio.Event()
+        self._server: asyncio.Server | None = None
+
+    def stop(self) -> None:
+        """Stop accepting at once (the socket goes too), then drain the requests in flight and exit."""
+        if self._server is not None and self._server.is_serving():
+            self._server.close()
+            with suppress(FileNotFoundError):
+                os.unlink(self.path)  # still ours: the lock is held until serve() returns
+        self._stopping.set()
+
+    async def serve(self) -> int:
+        """Serve until stopped; 0 also when another daemon holds the workspace's lock. PermissionError when the
+        socket's folder is not a private one of ours."""
+        os.makedirs(folder := os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        if not cli.private(folder):
+            raise PermissionError(f"{folder} must be a folder of yours with mode 0700")
+        lock = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            for _ in range(int(LOCK_WAIT_S / 0.02)):
+                with suppress(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                print(f"argusd: another daemon serves {self.ctx.workspace}", file=sys.stderr)
+                return 0
+            with suppress(FileNotFoundError):
+                os.unlink(self.path)  # stale: whoever made it no longer holds the lock
+            await asyncio.to_thread(self.ctx.db)  # applies forward migrations before the first request
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(self.path)
+            os.chmod(self.path, 0o600)
+            self._server = await asyncio.start_unix_server(self._handle, sock=sock)
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    asyncio.get_running_loop().add_signal_handler(sig, self.stop)
+            while not self._stopping.is_set():  # the watchdog
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._stopping.wait(), min(30.0, self.idle_s / 4))
+                if not self.busy and time.monotonic() - self.last > self.idle_s:
+                    self.stop()
+            while self.busy:
+                await asyncio.sleep(0.02)
+        finally:
+            os.close(lock)
+        return 0
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.busy += 1
+        try:
+            if peer_uid(writer.get_extra_info("socket")) == self.expected_uid:
+                r = await self._answer(reader)
+                body = msgspec.json.encode({"ok": r.exit == 0, "out": r.out, "err": r.err, "exit": r.exit})
+                writer.write(struct.pack(">I", len(body)) + body)
+                await writer.drain()
+        except (OSError, asyncio.IncompleteReadError, TimeoutError):
+            pass  # the peer went away or sent no whole request
+        finally:
+            writer.close()
+            self.busy -= 1
+            self.last = time.monotonic()
+
+    async def _answer(self, reader: asyncio.StreamReader) -> Reply:
+        async with asyncio.timeout(READ_S):
+            (size,) = struct.unpack(">I", await reader.readexactly(4))
+            if size > MAX_FRAME:
+                return _refused(f"request of {size} bytes is over the 16 MiB limit")
+            body = await reader.readexactly(size)
+        try:
+            req = msgspec.json.decode(body, type=Request)
+            stdin = None if req.stdin is None else req.stdin.encode("latin-1")
+        except (msgspec.DecodeError, UnicodeEncodeError) as e:
+            return _refused(f"malformed request: {e}")
+        if req.v != self.version:
+            self.stop()
+            return Reply(err="argus: the daemon runs another argus version; restarting it\n", exit=context.EXIT_RELOAD)
+        try:
+            fn = cli.resolve(req.op)
+        except KeyError:
+            return _refused(f"unknown command: {req.op}")
+        except (ImportError, AttributeError, TypeError) as e:
+            return _refused(f"cannot load {req.op}: {e}")
+        if inspect.iscoroutinefunction(fn):
+            reply = await context.ainvoke(cast(context.AsyncHandler, fn), self.ctx, req.argv, stdin=stdin)
+        else:
+            reply = await asyncio.to_thread(context.invoke, cast(context.Handler, fn), self.ctx, req.argv, stdin=stdin)
+        if reply.meta.get("stop"):
+            self.stop()
+        return reply
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        sys.exit("usage: python -m argus.surface.daemon <workspace>")
+    try:
+        return asyncio.run(Daemon(Path(argv[0])).serve())
+    except PermissionError as e:
+        print(f"argusd: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    with suppress(PermissionError):  # already a group leader when a shell started it
+        os.setsid()  # leave the session, and the terminal, of the client that started it
+    sys.exit(main(sys.argv[1:]))

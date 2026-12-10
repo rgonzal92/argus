@@ -1,0 +1,276 @@
+"""argusd (spec section 12.1): who may talk to it, its frames, one daemon per workspace, reload on a new code
+version, idle exit and SIGTERM. Handlers for the tests live here and are put in cli.OPS with monkeypatch."""
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from argus.surface import cli, daemon
+from argus.surface.context import Args, Ctx, Reply
+
+V = "test-version"
+GATE = threading.Event()
+
+
+def slow(ctx: Ctx, args: Args) -> str:
+    """Blocks until the test opens GATE, so a request stays in flight."""
+    assert GATE.wait(10)
+    return "slow done\n"
+
+
+def nap(ctx: Ctx, args: Args) -> str:
+    time.sleep(0.1)
+    return " ".join(args.finish()) + "\n"
+
+
+async def anap(ctx: Ctx, args: Args) -> str:
+    await asyncio.sleep(0.1)
+    return "async " + " ".join(args.finish()) + "\n"
+
+
+def stdin_len(ctx: Ctx, args: Args) -> Reply:
+    args.finish(1, 1)
+    return Reply(out=args.stdin().hex())
+
+
+@pytest.fixture
+def runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A short XDG_RUNTIME_DIR: a Unix socket path must fit in 108 bytes."""
+    path = Path(tempfile.mkdtemp(prefix="ar-"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(path))
+    yield path
+    shutil.rmtree(path)
+
+
+@pytest.fixture
+def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Path) -> Path:
+    (tmp_path / "ws" / ".argus").mkdir(parents=True)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    for name, fn in (("slow", "slow"), ("nap", "nap"), ("anap", "anap"), ("stdin", "stdin_len")):
+        monkeypatch.setitem(cli.OPS, f"test {name}", (f"test_daemon:{fn}", cli.READS_STDIN))
+    GATE.clear()
+    assert len(cli.socket_path(str(tmp_path / "ws")).encode()) < 108
+    return tmp_path / "ws"
+
+
+def frame(payload: dict[str, object] | bytes) -> bytes:
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return struct.pack(">I", len(body)) + body
+
+
+def ask(path: str, data: bytes) -> dict[str, object] | None:
+    """Send raw bytes, read one reply frame; None when the daemon closes without a reply."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(15)
+        s.connect(path)
+        s.sendall(data)
+        f = s.makefile("rb")
+        try:
+            head = f.read(4)
+        except ConnectionResetError:  # closed with our request unread
+            return None
+        if not head:
+            return None
+        reply: dict[str, object] = json.loads(f.read(struct.unpack(">I", head)[0]))
+        return reply
+
+
+def request(op: str, *argv: str, v: str = V, stdin: str | None = None) -> bytes:
+    return frame({"v": v, "op": op, "argv": list(argv), "cwd": "/", "stdin": stdin})
+
+
+def wait_for(cond: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def listening(path: str) -> bool:
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(path)
+        except OSError:
+            return False
+        return True
+
+
+@contextmanager
+def running(
+    ws: Path, *, expected_uid: int | None = None, idle_s: float = 900.0
+) -> Iterator[tuple[daemon.Daemon, list[int]]]:
+    """A daemon serving in a thread of this process, so monkeypatched OPS reach it."""
+    d = daemon.Daemon(ws, version=V, expected_uid=expected_uid, idle_s=idle_s)
+    result: list[int] = []
+    t = threading.Thread(target=lambda: result.append(asyncio.run(d.serve())), daemon=True)
+    t.start()
+    wait_for(lambda: listening(d.path) or not t.is_alive())
+    try:
+        yield d, result
+    finally:
+        if t.is_alive() and listening(d.path):
+            ask(d.path, request("admin daemon-stop"))
+        t.join(10)
+        assert not t.is_alive()
+
+
+def test_peer_uid_reads_so_peercred() -> None:
+    a, b = socket.socketpair(socket.AF_UNIX)
+    with a, b:
+        assert daemon.peer_uid(a) == daemon.peer_uid(b) == os.getuid()
+
+
+def test_the_socket_and_its_folder_are_private(ws: Path, runtime: Path) -> None:
+    with running(ws) as (d, _):
+        assert d.path == cli.socket_path(str(ws))
+        assert Path(d.path).parent == runtime / "argus"
+        assert os.stat(d.path).st_mode & 0o777 == 0o600
+        assert os.stat(runtime / "argus").st_mode & 0o777 == 0o700
+        assert ask(d.path, request("test nap", "hi")) == {"ok": True, "out": "hi\n", "err": "", "exit": 0}
+
+
+def test_a_peer_with_another_uid_gets_no_reply(ws: Path) -> None:
+    with running(ws, expected_uid=os.getuid() + 1, idle_s=0.5) as (d, result):
+        assert ask(d.path, request("test nap", "hi")) is None
+        assert ask(d.path, request("admin daemon-stop")) is None  # refused too; it stops when idle
+        assert listening(d.path)
+    assert result == [0]
+
+
+def test_twenty_clients_are_served_concurrently(ws: Path) -> None:
+    with running(ws) as (d, _), ThreadPoolExecutor(20) as pool:
+        start = time.monotonic()
+        ops = [("test nap", "test anap")[i % 2] for i in range(20)]
+        replies = list(pool.map(lambda i: ask(d.path, request(ops[i], str(i))), range(20)))
+        elapsed = time.monotonic() - start
+    want = [f"{'async ' if i % 2 else ''}{i}\n" for i in range(20)]
+    assert [r and r["out"] for r in replies] == want
+    assert elapsed < 20 * 0.1  # slower than this only when served one at a time
+
+
+def test_stdin_bytes_survive_the_frame(ws: Path) -> None:
+    raw = bytes(range(256))
+    with running(ws) as (d, _):
+        reply = ask(d.path, request("test stdin", "-", stdin=raw.decode("latin-1")))
+    assert reply and reply["out"] == raw.hex()
+
+
+@pytest.mark.parametrize(
+    ("data", "why"),
+    [
+        (struct.pack(">I", 16 * 1024 * 1024 + 1), "over the 16 MiB limit"),
+        (frame(b"{not json"), "malformed request"),
+        (frame({"op": "ping"}), "malformed request"),
+        (frame({"v": V, "op": "ping", "argv": "x", "cwd": "/"}), "malformed request"),
+        (request("no such op"), "unknown command"),
+    ],
+)
+def test_bad_frames_get_an_error_reply(ws: Path, data: bytes, why: str) -> None:
+    with running(ws) as (d, _):
+        reply = ask(d.path, data)
+        assert reply is not None
+        assert reply["exit"] == 1
+        assert why in str(reply["err"])
+        assert ask(d.path, request("test nap", "still")) == {"ok": True, "out": "still\n", "err": "", "exit": 0}
+
+
+def test_a_stale_socket_is_replaced(ws: Path, runtime: Path) -> None:
+    path = cli.socket_path(str(ws))
+    (runtime / "argus").mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind(path)  # a socket file nobody listens on, as a killed daemon leaves
+    assert not listening(path)
+    with running(ws) as (d, _):
+        assert ask(d.path, request("test nap", "x")) == {"ok": True, "out": "x\n", "err": "", "exit": 0}
+    assert not os.path.exists(path)
+
+
+def test_two_daemons_racing_leave_one_serving(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daemon, "LOCK_WAIT_S", 0.3)
+    daemons = [daemon.Daemon(ws, version=V) for _ in range(2)]
+    results: dict[int, int] = {}
+    start = threading.Barrier(2)
+
+    def serve(i: int) -> None:
+        start.wait()
+        results[i] = asyncio.run(daemons[i].serve())
+
+    threads = [threading.Thread(target=serve, args=(i,), daemon=True) for i in range(2)]
+    for t in threads:
+        t.start()
+    wait_for(lambda: len(results) == 1)  # the one without the lock gives up, and leaves the socket alone
+    winner = daemons[1 - next(iter(results))]
+    assert list(results.values()) == [0]
+    assert ask(winner.path, request("test nap", "one")) == {"ok": True, "out": "one\n", "err": "", "exit": 0}
+    assert ask(winner.path, request("admin daemon-stop")) == {
+        "ok": True,
+        "out": "argus daemon stopping\n",
+        "err": "",
+        "exit": 0,
+    }
+    for t in threads:
+        t.join(10)
+    assert results == {0: 0, 1: 0}
+    assert not os.path.exists(winner.path)
+
+
+def test_a_folder_with_the_wrong_mode_is_refused(ws: Path, runtime: Path) -> None:
+    (runtime / "argus").mkdir(mode=0o755)
+    os.chmod(runtime / "argus", 0o755)  # noqa: S103 (the mode under test)
+    with pytest.raises(PermissionError, match="0700"):
+        asyncio.run(daemon.Daemon(ws, version=V).serve())
+    assert daemon.main([str(ws)]) == 1
+    assert list((runtime / "argus").iterdir()) == []
+
+
+def test_it_exits_when_idle(ws: Path) -> None:
+    with running(ws, idle_s=0.3) as (d, result):
+        assert ask(d.path, request("test nap", "x"))
+        wait_for(lambda: bool(result), timeout=5)
+    assert result == [0]
+    assert not os.path.exists(d.path)
+
+
+def test_a_new_version_drains_then_restarts(
+    ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The in-process daemon is 'old'. The client's request gets 75; the old daemon stops accepting, finishes the
+    request in flight and exits; the client starts a current daemon and retries, here with daemon-stop."""
+    monkeypatch.chdir(ws)
+    in_flight: list[dict[str, object] | None] = []
+    with running(ws) as (old, result):
+        t = threading.Thread(target=lambda: in_flight.append(ask(old.path, request("test slow"))))
+        t.start()
+        wait_for(lambda: old.busy > 0)
+        threading.Timer(0.3, GATE.set).start()
+        assert cli.main(["admin", "daemon-stop"]) == 0
+        t.join(10)
+    assert result == [0]
+    assert in_flight == [{"ok": True, "out": "slow done\n", "err": "", "exit": 0}]
+    assert capsys.readouterr().out == "argus daemon stopping\n"
+    wait_for(lambda: not os.path.exists(old.path))
+
+
+def test_sigterm_stops_it_gracefully(ws: Path) -> None:
+    proc = subprocess.Popen([sys.executable, "-m", "argus.surface.daemon", str(ws)])
+    path = cli.socket_path(str(ws))
+    wait_for(lambda: listening(path))
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(10) == 0
+    assert not os.path.exists(path)
+    assert (ws / ".argus" / "argus.db").exists()  # the new daemon migrated the store

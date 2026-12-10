@@ -1,0 +1,192 @@
+"""The thin client's main(): argv and exit codes, the in-process fallback when no daemon serves, what it forwards,
+and what it loads. Fake handlers are put in cli.OPS with monkeypatch."""
+
+import io
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import test_daemon
+from argus.surface import cli
+from argus.surface.context import Args, Ctx, Reply, Usage
+from test_daemon import running
+
+runtime = test_daemon.runtime  # a fixture: a short XDG_RUNTIME_DIR
+
+ALLOWED = {"socket", "struct", "json", "os", "sys", "zlib", "time", "importlib"}
+
+
+def echo(ctx: Ctx, args: Args) -> str:
+    loud = args.flag("--loud")
+    words = " ".join(args.finish())
+    return f"{words.upper() if loud else words} from {ctx.workspace.name}\n"
+
+
+def stdin_hex(ctx: Ctx, args: Args) -> Reply:
+    args.finish()
+    try:
+        return Reply(out=args.stdin().hex() + "\n")
+    except Usage:
+        return Reply(out="no stdin\n")
+
+
+@pytest.fixture
+def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Path) -> Path:
+    (tmp_path / "ws" / ".argus").mkdir(parents=True)
+    (tmp_path / "ws" / "sub").mkdir()
+    monkeypatch.chdir(tmp_path / "ws" / "sub")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("ARGUS_NO_DAEMON", raising=False)
+    monkeypatch.setitem(cli.OPS, "test echo", ("test_cli_client:echo", 0))
+    monkeypatch.setitem(cli.OPS, "test stdin", ("test_cli_client:stdin_hex", cli.READS_STDIN))
+    monkeypatch.setitem(cli.OPS, "test nostdin", ("test_cli_client:stdin_hex", 0))
+    return tmp_path / "ws"
+
+
+def test_no_daemon_runs_the_handler_in_process(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["test", "echo", "--no-daemon", "hi", "--loud"]) == 0
+    assert capsys.readouterr().out == "HI from ws\n"
+
+
+def test_the_environment_variable_also_skips_the_daemon(
+    ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARGUS_NO_DAEMON", "1")
+    assert cli.main(["test", "echo", "hi"]) == 0
+    assert capsys.readouterr().out == "hi from ws\n"
+    assert not (ws / ".argus" / "daemon.log").exists()  # no daemon was started
+
+
+def test_an_unusable_socket_folder_falls_back_in_process(
+    ws: Path, runtime: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (runtime / "argus").mkdir(mode=0o700)
+    (runtime / "argus").chmod(0o755)
+    assert cli.main(["test", "echo", "hi"]) == 0
+    assert capsys.readouterr().out == "hi from ws\n"
+
+
+def test_a_running_daemon_serves_the_op(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with running(ws) as (d, _):
+        d.version = cli.version()
+        assert cli.main(["test", "echo", "hi"]) == 0
+    assert capsys.readouterr().out == "hi from ws\n"
+
+
+@pytest.mark.parametrize("via_daemon", [False, True])
+def test_stdin_is_forwarded_only_for_a_dash_on_a_stdin_op(
+    ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, via_daemon: bool
+) -> None:
+    raw = b"\x00\xff caf\xc3\xa9\n"
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+    flag = [] if via_daemon else ["--no-daemon"]
+    with running(ws) as (d, _):
+        d.version = cli.version()
+        assert cli.main(["test", "nostdin", "-", *flag]) == 0
+        assert cli.main(["test", "stdin", *flag]) == 0
+        assert cli.main(["test", "stdin", "-", *flag]) == 0
+    assert capsys.readouterr().out == f"no stdin\nno stdin\n{raw.hex()}\n"
+
+
+def test_a_daemon_only_op_without_the_daemon_exits_3(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--no-daemon", "probe", "--lease", "L1", "double_submit"]) == 3
+    err = capsys.readouterr().err
+    assert err.startswith("argus: probe runs on the daemon only")
+    assert "next:" in err
+
+
+def test_daemon_stop_without_a_daemon_succeeds(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["admin", "daemon-stop"]) == 0
+    assert capsys.readouterr().out == "no argus daemon is running\n"
+    assert not (ws / ".argus" / "daemon.log").exists()
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        ([], "unknown command: (none)"),
+        (["nope"], "unknown command: nope"),
+        (["run"], "unknown command: run"),
+        (["--no-daemon"], "unknown command: (none)"),
+        (["test", "echo", "--no-daemon", "--bogus"], "unknown option --bogus"),
+        (["test", "echo", "--no-daemon", "--loud=yes"], "--loud takes no value"),
+    ],
+)
+def test_usage_errors_exit_2(ws: Path, capsys: pytest.CaptureFixture[str], argv: list[str], message: str) -> None:
+    assert cli.main(argv) == 2
+    assert capsys.readouterr().err.startswith(f"argus: {message}")
+
+
+def test_outside_a_workspace_it_says_where_to_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runtime: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(cli.OPS, "test echo", ("test_cli_client:echo", 0))
+    assert cli.main(["test", "echo"]) == 3
+    assert "no .argus/ folder" in capsys.readouterr().err
+
+
+def _loaded(code: str, cwd: Path | None = None) -> set[str]:
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=cwd).stdout
+    return set(out.split())
+
+
+def test_the_client_loads_only_its_allowed_modules() -> None:
+    baseline = _loaded(f"import sys, {', '.join(sorted(ALLOWED))}; print(*sys.modules)")
+    with_cli = _loaded("import sys, argus.surface.cli; print(*sys.modules)")
+    assert with_cli - baseline == {"argus", "argus.surface", "argus.surface.cli"}
+
+
+def test_a_no_daemon_op_loads_no_asyncio_or_playwright(ws: Path) -> None:
+    pytest.importorskip("argus.surface.cmd_misc")
+    proc = subprocess.run(
+        [sys.executable, "-X", "importtime", "-m", "argus.surface.cli", "ping", "--no-daemon"],
+        capture_output=True,
+        text=True,
+        cwd=ws,
+    )
+    assert proc.returncode == 0, proc.stderr
+    imported = {line.rsplit("|", 1)[-1].strip() for line in proc.stderr.splitlines() if line.startswith("import time:")}
+    assert "argus.surface.cmd_misc" in imported
+    assert not {m for m in imported if m.split(".")[0] in {"asyncio", "playwright"}}
+
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {".git/HEAD": "ref: refs/heads/main\n", ".git/refs/heads/main": SHA + "\n"},
+        {
+            ".git/HEAD": "ref: refs/heads/main\n",
+            ".git/packed-refs": f"# pack-refs\n{SHA[::-1]} refs/heads/x\n{SHA} refs/heads/main\n",
+        },
+        {".git/HEAD": SHA + "\n"},
+        {
+            ".git": "gitdir: {root}/main/.git/worktrees/wt\n",
+            "main/.git/worktrees/wt/HEAD": "ref: refs/heads/feat\n",
+            "main/.git/worktrees/wt/commondir": "../..\n",
+            "main/.git/refs/heads/feat": SHA + "\n",
+        },
+    ],
+    ids=["loose", "packed", "detached", "worktree"],
+)
+def test_head_reads_the_commit_without_git(tmp_path: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text.format(root=tmp_path))
+    assert cli.head(str(tmp_path)) == SHA
+    assert cli.head(str(tmp_path / "nowhere")) == ""
+
+
+def test_the_version_follows_this_checkout() -> None:
+    root = Path(cli.__file__).parents[3]
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout
+    assert cli.head(str(root)) == head.strip()
+    assert len(cli.version()) == 8
