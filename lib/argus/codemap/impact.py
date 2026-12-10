@@ -231,9 +231,14 @@ def recompute_risk(conn: sqlite3.Connection, churn_by_file: dict[tuple[str, str]
 
 def _fts(conn: sqlite3.Connection, table: str, terms: list[str]) -> list[int]:
     """Node ids whose column matches any term, best BM25 first. Every term is a quoted string, so no ticket text is
-    read as FTS5 syntax."""
+    read as FTS5 syntax. E2e tests are left out: their titles read like ticket text, and no page is reached from
+    them (their 'covers' edges point at the routes)."""
     query = " OR ".join('"' + t.replace('"', '""') + '"' for t in dict.fromkeys(terms))
-    sql = f"SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY bm25({table}) LIMIT {SEARCH_CANDIDATES}"
+    sql = (
+        f"SELECT rowid FROM {table} WHERE {table} MATCH ?"
+        " AND rowid NOT IN (SELECT node_id FROM code_nodes WHERE kind = 'e2e_test')"
+        f" ORDER BY bm25({table}) LIMIT {SEARCH_CANDIDATES}"
+    )
     return [r[0] for r in conn.execute(sql, (query,))] if query else []
 
 

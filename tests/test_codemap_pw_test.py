@@ -1,0 +1,260 @@
+"""The pw-test rule (spec 9.2): Playwright suites and tests in a tests repo become e2e_test nodes with the routes,
+test ids and GraphQL operations they name, 'covers' edges to the route and operation nodes those resolve to, and
+codemap.pwtest.e2e_tests_for, the read /argus:explain lists linked tests with."""
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from argus.codemap import impact, pwtest, sync
+from argus.core.allowlists import CLEAN_DIAG_KEYS, RULE_NAMES
+from argus.core.config import CodemapNames, RepoConfig, parse_config
+from argus.store import db
+from argus.store.pages import ensure_page
+from conftest import ROOT
+
+TWIN = ROOT / "tests" / "synthetic_twin"
+CONFIG = parse_config((TWIN / "config.toml").read_text())
+
+SPEC = """
+import { test, expect } from '@playwright/test';
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('/home');
+});
+
+test.describe('catalog', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto('/catalog?sort=name');
+  });
+
+  test('lists the items', async ({ page }) => {
+    await expect(page.getByTestId('catalog-list')).toBeVisible();
+  });
+
+  test.describe('an item', () => {
+    test.only('reserves it', async ({ page }) => {
+      await page.goto(`/catalog/items/${7}`);
+      const done = page.waitForResponse((r) => r.request().postDataJSON()?.operationName === 'ReserveItem');
+      await page.locator('[data-testid="reserve-btn"]').click();
+      await done;
+    });
+
+    test.skip('edits its settings', { tag: '@slow' }, async ({ page }) => {
+      await page.goto('/catalog/items/7/settings#loans/limits');
+      await page.route('**/graphql', (route) => route.fulfill({ json: { query: 'mutation UpdateLoanLimits { x }' } }));
+      await mockOperation(page, 'CatalogItem');
+    });
+  });
+});
+
+it('works with it()', async () => {
+  await fetch('/dashboard');
+});
+
+for (const persona of ['admin', 'readonly']) {
+  test(`signs in as ${persona}`, async ({ page }) => {});
+}
+test(title, async () => {});
+test.skip(({ browserName }) => browserName === 'webkit', 'not there');
+test.describe.configure({ mode: 'serial' });
+test.step('not a test', async () => {});
+"""
+
+
+def _facts() -> dict[str, dict[str, Any]]:
+    facts = pwtest.extract(SPEC, "tests/catalog.spec.ts")
+    return {n.name: dict(n.attrs, line=n.line, refs=n.refs) for n in facts.nodes if n.kind == "e2e_test"}
+
+
+def test_suites_and_tests_become_nodes_named_by_their_title_path() -> None:
+    nodes = _facts()
+    assert set(nodes) == {
+        "catalog",
+        "catalog › lists the items",
+        "catalog › an item",
+        "catalog › an item › reserves it",
+        "catalog › an item › edits its settings",
+        "works with it()",
+    }
+    assert nodes["catalog › lists the items"]["line"] == 13
+    assert nodes["catalog"].get("suite") is True and "suite" not in nodes["catalog › lists the items"]
+
+
+def test_each_test_keeps_what_it_and_its_suites_name() -> None:
+    nodes = _facts()
+    listed = nodes["catalog › lists the items"]
+    assert listed["routes"] == ["/catalog", "/home"]  # its suite's and the file's beforeEach
+    assert listed["test_ids"] == ["catalog-list"] and listed["operations"] == []
+    reserves = nodes["catalog › an item › reserves it"]
+    assert reserves["routes"] == ["/catalog", "/catalog/items/:p", "/home"]
+    assert reserves["test_ids"] == ["reserve-btn"] and reserves["operations"] == ["ReserveItem"]
+    edits = nodes["catalog › an item › edits its settings"]
+    assert edits["routes"] == ["/catalog", "/catalog/items/7/settings", "/home"]
+    assert edits["operations"] == ["UpdateLoanLimits"]
+    assert ("covers", "?op:CatalogItem", "") in edits["refs"]  # a name that may be a known operation
+    assert "reserve-btn" not in edits["test_ids"]  # a sibling test's names stay with it
+    suite = nodes["catalog › an item"]  # a suite names everything inside it
+    assert suite["test_ids"] == ["reserve-btn"] and suite["operations"] == ["ReserveItem", "UpdateLoanLimits"]
+    assert nodes["works with it()"]["routes"] == ["/dashboard", "/home"]
+
+
+def test_refs_point_at_routes_and_operations() -> None:
+    refs = _facts()["catalog › an item › reserves it"]["refs"]
+    assert ("covers", "?url:/catalog/items/:p", "") in refs and ("covers", "?op:ReserveItem", "") in refs
+
+
+def test_rule_counts_tests_extracted_and_dynamic_titles() -> None:
+    counts = pwtest.extract(SPEC, "tests/catalog.spec.ts").counts
+    assert counts == {"rule.pw-test.matches": 6, "rule.pw-test.missed": 2}  # `signs in as ${persona}`, title
+    assert set(counts) <= CLEAN_DIAG_KEYS
+    assert "pw-test" in RULE_NAMES
+    assert {"rule.pw-test.matches", "rule.pw-test.missed"} <= CLEAN_DIAG_KEYS
+
+
+def test_a_dynamic_suite_title_is_missed_and_its_tests_keep_the_rest_of_the_path() -> None:
+    src = "test.describe(name, () => { test.describe('inner', () => { test('t', () => {}); }); });\n"
+    facts = pwtest.extract(src, "a.spec.ts")
+    assert [n.name for n in facts.nodes] == ["inner", "inner › t"]
+    assert facts.counts == {"rule.pw-test.matches": 2, "rule.pw-test.missed": 1}
+
+
+@pytest.mark.parametrize(
+    ("path", "best"),
+    [
+        ("/catalog", "/catalog"),
+        ("/catalog/items/7", "/catalog/items/:itemId"),
+        ("/catalog/items/:p", "/catalog/items/:itemId"),
+        ("/catalog/items/new", "/catalog/items/new"),
+        ("/catalog/items/7/settings", "/catalog/items/:itemId/settings"),
+        ("/", "/"),
+        ("/members/3/extra", None),
+        ("/api/members", None),
+    ],
+)
+def test_best_route(path: str, best: str | None) -> None:
+    patterns = ["/", "/catalog", "/catalog/items/:itemId", "/catalog/items/new", "/catalog/items/:itemId/settings"]
+    assert pwtest.best_route(path, [*patterns, "/members/*"]) == best
+
+
+def test_spec_files_only() -> None:
+    assert pwtest.is_spec("e2e/catalog.spec.ts") and pwtest.is_spec("x.test.ts")
+    assert not pwtest.is_spec("e2e/helpers.ts") and not pwtest.is_spec("Page.spec.tsx")
+
+
+# ---------------------------------------------------------------- through map sync
+
+WEB = """
+export const routes = [
+  { path: '/catalog', element: <Catalog /> },
+  { path: '/catalog/items/:itemId', element: <Item /> },
+];
+function Catalog() { return <p />; }
+function Item() { return <p />; }
+const Q = gql`query ReserveItem { a }`;
+"""
+
+
+def _sync(tmp_path: Path) -> sqlite3.Connection:
+    files = {"web/src/App.tsx": WEB, "e2e/tests/catalog.spec.ts": SPEC, "e2e/tests/helpers.ts": "export const x = 1;\n"}
+    files["web/src/catalog.spec.ts"] = "test('a frontend unit test', () => {});\n"
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    conn = db.connect(tmp_path / "argus.db")
+    repos = [RepoConfig(id="web", root="web", role="frontend"), RepoConfig(id="e2e", root="e2e", role="tests")]
+    sync.sync(conn, repos, tmp_path, CodemapNames())
+    return conn
+
+
+def _covers(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    sql = (
+        "SELECT s.name, d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src"
+        " JOIN code_nodes d ON d.node_id = e.dst WHERE e.kind = 'covers'"
+    )
+    return {(r[0], r[1]) for r in conn.execute(sql)}
+
+
+def test_sync_links_tests_to_routes_and_operations(tmp_path: Path) -> None:
+    conn = _sync(tmp_path)
+    tests = {r[0]: r[1] for r in conn.execute("SELECT name, repo_id FROM code_nodes WHERE kind = 'e2e_test'")}
+    assert set(tests) == set(_facts()) and set(tests.values()) == {"e2e"}  # not the frontend's own spec file
+    covers = _covers(conn)
+    assert ("catalog › lists the items", "/catalog") in covers
+    assert ("catalog › an item › reserves it", "/catalog/items/:itemId") in covers
+    assert ("catalog › an item › reserves it", "ReserveItem") in covers
+    assert not {d for _, d in covers} - {"/catalog", "/catalog/items/:itemId", "ReserveItem"}
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0  # unmatched refs are dropped
+    attrs = json.loads(
+        conn.execute("SELECT attrs FROM code_nodes WHERE name = 'catalog › lists the items'").fetchone()[0]
+    )
+    assert attrs["test_ids"] == ["catalog-list"]
+    counts = sync.rule_counts(conn)
+    assert (counts["rule.pw-test.matches"], counts["rule.pw-test.missed"]) == (6, 2)
+
+
+def test_a_repo_whose_role_changes_is_read_again(tmp_path: Path) -> None:
+    conn = _sync(tmp_path)
+    count = "SELECT count(*) FROM code_nodes WHERE kind = 'e2e_test'"
+    repos = [RepoConfig(id="web", root="web", role="frontend"), RepoConfig(id="e2e", root="e2e", role="other")]
+    assert sync.sync(conn, repos, tmp_path, CodemapNames()).parsed == 2  # the e2e repo's two files
+    assert conn.execute(count).fetchone()[0] == 0
+    repos[1] = RepoConfig(id="e2e", root="e2e", role="tests")
+    sync.sync(conn, repos, tmp_path, CodemapNames())
+    assert conn.execute(count).fetchone()[0] == len(_facts())
+
+
+def test_e2e_tests_for_pages_operations_and_test_ids(tmp_path: Path) -> None:
+    conn = _sync(tmp_path)
+    item = conn.execute("SELECT page_id FROM pages WHERE route_pattern = '/catalog/items/:itemId'").fetchone()[0]
+    op = conn.execute("SELECT node_id FROM code_nodes WHERE kind = 'operation' AND name = 'ReserveItem'").fetchone()[0]
+    reserves = ("catalog › an item › reserves it", "e2e", "tests/catalog.spec.ts", 18)
+    assert pwtest.e2e_tests_for(conn, page_ids=[item]) == [reserves]  # suites are left out: titles carry them
+    assert pwtest.e2e_tests_for(conn, operation_ids=[op]) == [reserves]
+    assert pwtest.e2e_tests_for(conn, test_ids=["catalog-list", "nope"]) == [
+        ("catalog › lists the items", "e2e", "tests/catalog.spec.ts", 13)
+    ]
+    with db.write(conn):
+        section = ensure_page(conn, "/catalog/items/:itemId#loans/limits")
+    assert pwtest.e2e_tests_for(conn, page_ids=[section]) == [reserves]  # a Section is covered on its host route
+    assert pwtest.e2e_tests_for(conn) == [] and pwtest.e2e_tests_for(conn, page_ids=[9999]) == []
+    both = pwtest.e2e_tests_for(conn, page_ids=[item], test_ids=["catalog-list"])
+    assert [t[0] for t in both] == ["catalog › lists the items", "catalog › an item › reserves it"]
+
+
+def test_code_search_leaves_e2e_tests_out(tmp_path: Path) -> None:
+    """A test title reads like ticket text but reaches no page: in search it would only crowd real code out."""
+    conn = _sync(tmp_path)
+    found = [n for n, _ in impact.search_nodes(conn, "catalog lists the items reserves it")]
+    kinds = {conn.execute("SELECT kind FROM code_nodes WHERE node_id = ?", (n,)).fetchone()[0] for n in found}
+    assert found and "e2e_test" not in kinds
+
+
+# ---------------------------------------------------------------- the twin's e2e repo
+
+
+@pytest.fixture(scope="module")
+def twin(tmp_path_factory: pytest.TempPathFactory) -> sqlite3.Connection:
+    conn = db.connect(tmp_path_factory.mktemp("pw") / "argus.db")
+    sync.sync(conn, CONFIG.source_repos, TWIN, CONFIG.codemap.names)
+    return conn
+
+
+def test_the_twin_declares_a_tests_repo() -> None:
+    assert [(r.id, r.role) for r in CONFIG.source_repos if r.role == "tests"] == [("e2e", "tests")]
+
+
+def test_twin_tests_cover_its_routes_and_operations(twin: sqlite3.Connection) -> None:
+    covered = {d for _, d in _covers(twin)}
+    assert {"/catalog", "/catalog/items/:itemId", "/catalog/items/:itemId/settings", "/dashboard"} <= covered
+    assert {"/members/:memberId", "ReserveItem", "UpdateLoanLimits", "DashboardStats"} <= covered
+    settings = twin.execute("SELECT page_id FROM pages WHERE route_pattern = '/catalog/items/:itemId/settings'")
+    titles = [t[0] for t in pwtest.e2e_tests_for(twin, page_ids=[settings.fetchone()[0]])]
+    assert "item settings › loans/limits section › saves the loan limits" in titles
+    by_id = pwtest.e2e_tests_for(twin, test_ids=["confirm-reserve"])
+    assert [t[0] for t in by_id] == ["catalog › reserves an item from its page"]
+    counts = sync.rule_counts(twin)
+    assert counts["rule.pw-test.matches"] > 0 and counts["rule.pw-test.missed"] == 1  # one title built in a loop

@@ -19,9 +19,10 @@ an identifier; rest-call, `fetch()` without a literal path from '/'; query-param
 key; guard, a configured guard without a literal permission; cs-controller, a public action without an HTTP verb
 attribute; cs-rest-client, an HTTP call with a non-literal path; cs-mediator, a `Send(` not followed (no
 `new X(...)`, or outside a controller or resolver); cs-fluent, a rule outside the catalog or a RuleFor lambda that
-is not a plain member. overlay, ts-type, guard-branch, cs-resolver and gql-input never miss; the four inactive
-rules never run. Counts are kept per file in indexed_files.module and summed into meta `rule_counts:<repo>` at
-each sync that changes the map; rule_counts() adds the repos up.
+is not a plain member; pw-test, a test or suite title that is not a static string. overlay, ts-type,
+guard-branch, cs-resolver and gql-input never miss; the four inactive rules never run. Counts are kept per file in
+indexed_files.module and summed into meta `rule_counts:<repo>` at each sync that changes the map; rule_counts()
+adds the repos up.
 """
 
 import json
@@ -38,7 +39,7 @@ from typing import Any
 
 import msgspec
 
-from argus.codemap import csharp, graphql, typescript
+from argus.codemap import csharp, graphql, pwtest, typescript
 from argus.codemap.facts import FileFacts, file_key
 from argus.codemap.impact import reapply_pairs, recompute_risk
 from argus.core.allowlists import RULE_NAMES
@@ -76,6 +77,7 @@ class _Task(msgspec.Struct, frozen=True):
     rel: str
     path: str
     ts: typescript.TsContext
+    tests: bool = False  # the repo's role is 'tests': its spec files are read by the pw-test rule
 
 
 def _git(root: Path, *args: str) -> str | None:
@@ -134,6 +136,8 @@ def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts]:
         facts = csharp.extract(text, task.rel, file_key(task.repo_id, task.rel))
     elif lang == "graphql":
         facts = _graphql_facts(text)
+    elif task.tests and pwtest.is_spec(task.rel):
+        facts = pwtest.extract(text, task.rel)
     else:
         facts = typescript.extract(text, task.rel, task.ts)
     return task.repo_id, task.rel, content_hash(data), lang, facts
@@ -249,11 +253,14 @@ def sync(
     heads: dict[str, str | None] = {}
     for repo in repos:
         root = (base / repo.root).resolve()
-        row = conn.execute("SELECT head_sha FROM repos WHERE repo_id = ?", (repo.id,)).fetchone()
+        row = conn.execute("SELECT head_sha, role FROM repos WHERE repo_id = ?", (repo.id,)).fetchone()
         head = heads[repo.id] = (_git(root, "rev-parse", "HEAD") or "").strip() or None
         indexed = dict(
             conn.execute("SELECT rel_path, blake3_hash FROM indexed_files WHERE repo_id = ?", (repo.id,)).fetchall()
         )
+        if row is not None and row[1] != repo.role:  # the role picks the rules (pw-test): read every file again
+            indexed = dict.fromkeys(indexed, "")
+            row = None
         since = None if full or row is None else row[0]
         present, gone, dirty = _pick(root, since, head, indexed, json.loads(meta.get(f"dirty:{repo.id}", "[]")))
         removed += [(repo.id, p) for p in sorted(gone)]
@@ -263,7 +270,7 @@ def sync(
         for rel in sorted(present):
             path = root / rel
             if indexed.get(rel) != content_hash(path.read_bytes()):
-                tasks.append(_Task(repo_id=repo.id, rel=rel, path=str(path), ts=ctx))
+                tasks.append(_Task(repo_id=repo.id, rel=rel, path=str(path), ts=ctx, tests=repo.role == "tests"))
         with write(conn):
             conn.execute(
                 "INSERT INTO repos(repo_id, root, role, service_name) VALUES (?,?,?,?)"
@@ -400,6 +407,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             if values and (attr != "const" or kind == "operation"):
                 for v in values if isinstance(values, list) else [values]:
                     add((tag, fk, v) if tag in ("opconst", "fn") else (tag, v), node_id)
+    routes = [key[1] for key in by if len(key) == 2 and key[0] == "route"]
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
     for node_id, repo_id, rel, kind, name, a in nodes:
@@ -416,6 +424,8 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                     dsts = exported(tag, repo_id, path, sym)
                 else:
                     continue  # an external package, or an import reported below from the file's specs
+            elif tag == "url":  # a path an e2e test visits: the route pattern it is on
+                dsts = by.get(("route", pwtest.best_route(rest, routes) or ""), [])
             elif tag in ("op", "store", "input"):
                 dsts = by.get(({"op": "operation", "store": "store", "input": "validator"}[tag], rest), [])
             elif tag == "csclient" and (tag, rest) not in by and re.match(r"I[A-Z]", rest):
