@@ -144,8 +144,11 @@ def record(
 
 
 def finish(conn: sqlite3.Connection, run_id: str) -> RunRecord:
-    """T6, the dispatch policy, then advance (T9 when nothing is queued), in one write."""
+    """T6, the dispatch policy, then advance (T9 when nothing is queued), in one write. A Run no longer
+    PREPASS_RUNNING (another process moved it) is returned as it is."""
     with db.write(conn):
+        if (run := _run(conn, run_id)).status is not S.PREPASS_RUNNING:
+            return run
         fsm.transition(conn, run_id, S.DISPATCHED, actor=ACTOR)
         dispatcher.apply(conn, run_id)
         return fsm.advance(conn, run_id)

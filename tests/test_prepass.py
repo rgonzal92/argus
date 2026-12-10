@@ -290,6 +290,14 @@ def test_finish_dispatches_and_advances_in_one_write(conn: sqlite3.Connection) -
     assert _log(conn, run_id)[-1] == "T6"
 
 
+@pytest.mark.parametrize("status", [S.AWAITING_PLAN_APPROVAL, S.DISPATCHED, S.ABORTED])
+def test_finish_leaves_a_run_that_moved_on_as_it_is(conn: sqlite3.Connection, status: RunStatus) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0}, status=status, build="a")
+    before = _log(conn, run_id)
+    assert prepass.finish(conn, run_id) == _get(conn, run_id)
+    assert _get(conn, run_id).status is status and _log(conn, run_id) == before
+
+
 # ---------------------------------------------------------------- run
 
 
