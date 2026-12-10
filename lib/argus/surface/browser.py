@@ -43,6 +43,7 @@ BREAKER = 5  # browser commands failing in a row on one lease before its command
 STEP_OPS = frozenset(op.value for op in MacroOp)
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
+LOGIN_TIMEOUT_S = 600.0  # how long `auth login` waits for the person to sign in and close the window
 States = Mapping[str, StorageState | None]  # persona -> sign-in state
 
 
@@ -430,15 +431,22 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
 
 
 def human_signs_in(policy: GuardPolicy) -> WaitForHuman:
-    """Returns once the page has been on a sign-in URL and left it: the person signed in."""
+    """Returns once the person closes the sign-in window, within LOGIN_TIMEOUT_S; sign_in then exports the state
+    from a fresh page of the same context. Refused when the window was closed still on a sign-in URL or a blank
+    page: the person gave up. No sign-in host need be visited: a single sign-on may need none."""
 
     async def wait(page: Page) -> None:
-        seen = False
-        while not (seen and not is_auth_call(policy, page.url)):
-            if page.is_closed():
-                raise Refused("the sign-in window was closed before signing in")
-            seen |= is_auth_call(policy, page.url)
-            await asyncio.sleep(0.25)
+        closed = asyncio.Event()
+        page.on("close", lambda _: closed.set())
+        if page.is_closed():
+            closed.set()
+        try:
+            async with asyncio.timeout(LOGIN_TIMEOUT_S):
+                await closed.wait()
+        except TimeoutError:
+            raise Refused(f"the sign-in window was not closed within {LOGIN_TIMEOUT_S:g} s") from None
+        if page.url in ("", "about:blank") or is_auth_call(policy, page.url):  # the last URL it showed
+            raise Refused("the sign-in window was closed before signing in")
 
     return wait
 

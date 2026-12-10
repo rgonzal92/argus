@@ -9,15 +9,16 @@ The workspace holds the twin's config and policy, a copy of the e2e module's cod
 sources, and the twin's personas in the vault. Skips without Chrome or Edge, like twin_browser, and fails instead
 under ARGUS_REQUIRE_BROWSER=1."""
 
+import asyncio
 import json
 import shutil
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import msgspec
 import pytest
 import pytest_asyncio
-from playwright.async_api import StorageState
+from playwright.async_api import Page, StorageState
 
 import test_engine_e2e as e2e
 import twin_workspace as tw
@@ -29,6 +30,7 @@ from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
 from argus.integrations import audits, probes
+from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.surface import browser
@@ -296,3 +298,70 @@ async def test_a_page_check_that_lands_on_sign_in_reports_an_expired_sign_in(ctx
     assert "sign-in" in outcome.error and len(outcome.evidence_cas) == 1 and not outcome.findings
     anon = await check(msgspec.structs.replace(task, persona=ANON))  # anon on a sign-in screen is no expiry
     assert not anon.auth_expired and anon.result is not PrepassResult.ERROR
+
+
+REAL_HUMAN_SIGNS_IN = browser.human_signs_in
+Act = Callable[[Page], Awaitable[object]]
+
+
+def _person(act: Act) -> Callable[[GuardPolicy], WaitForHuman]:
+    """`auth login`'s real wait, with a stand-in person doing `act` in the window meanwhile (headless)."""
+
+    def waiter(policy: GuardPolicy) -> WaitForHuman:
+        async def wait(page: Page) -> None:
+            acting = asyncio.create_task(act(page))
+            try:
+                await REAL_HUMAN_SIGNS_IN(policy)(page)
+            finally:
+                await acting
+
+        return wait
+
+    return waiter
+
+
+async def _signs_in_and_closes(page: Page) -> None:
+    await click_sign_in("readonly")(page)
+    await page.close()
+
+
+async def _closes_on(page: Page, url: str | None) -> None:
+    if url:
+        await page.goto(url)
+    await page.close()
+
+
+@BROWSER
+async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "human_signs_in", _person(_signs_in_and_closes))
+    ctx.vault.delete("readonly")
+    await _ok(browser.auth_login, ctx, "readonly")
+    out = await _ok(browser.auth_status, ctx, "readonly")  # both the app and the members origin
+    assert "signed in" in out and "signed out" not in out and "not signed in" not in out
+
+
+@BROWSER
+@pytest.mark.parametrize("url", [None, "about:blank"])  # closed on the sign-in screen, or on a blank page
+async def test_auth_login_refuses_a_window_closed_before_signing_in(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, url: str | None
+) -> None:
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "human_signs_in", _person(lambda page: _closes_on(page, url)))
+    ctx.vault.delete("readonly")
+    r = await _call(browser.auth_login, ctx, "readonly")
+    assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
+    assert "readonly" not in ctx.vault.names()
+
+
+@BROWSER
+async def test_auth_login_gives_up_when_the_window_stays_open(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "LOGIN_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(browser, "human_signs_in", _person(click_sign_in("readonly")))  # signs in, never closes
+    ctx.vault.delete("readonly")
+    r = await _call(browser.auth_login, ctx, "readonly")
+    assert r.exit == EXIT_FAILED and "not closed within 0.5 s" in r.err
+    assert "readonly" not in ctx.vault.names()

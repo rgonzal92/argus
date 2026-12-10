@@ -171,9 +171,9 @@ class Pool:
 async def sign_in(
     pool: Pool, persona: str, origins: Sequence[str], wait_for_human: WaitForHuman, save: SaveState | None = None
 ) -> StorageState:
-    """Open the first origin in a signing-in context, wait while the person signs in, then visit every origin so
-    each keeps its own session, and export the state. `save` receives it (the vault); it is returned as well. Run
-    on a headed pool for a person; the tests pass a callback that clicks the sign-in button."""
+    """Open the first origin in a signing-in context, wait while the person signs in (they may close the page when
+    done: the context lives on), then visit every origin so each keeps its own session, and export the state. `save`
+    receives it (the vault); it is returned as well. Run headed for a person; tests pass a sign-in callback."""
     if not origins:
         raise ValueError("sign_in needs at least one origin (auth.origins)")
     if persona == ANON:
@@ -183,6 +183,8 @@ async def sign_in(
         page = await ctx.new_page()
         await page.goto(origins[0])
         await wait_for_human(page)
+        if page.is_closed():
+            page = await ctx.new_page()
         for origin in origins:
             await page.goto(origin)
         state = await ctx.storage_state()
