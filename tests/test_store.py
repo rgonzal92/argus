@@ -1,3 +1,4 @@
+import enum
 import os
 import re
 import sqlite3
@@ -43,9 +44,7 @@ def test_schema_matches_the_spec() -> None:
         (enums.TokenKind, "token_ledger", "kind"),
     ],
 )
-def test_enums_match_schema_checks(
-    conn: sqlite3.Connection, enum: type[enums.StrEnum], table: str, column: str
-) -> None:
+def test_enums_match_schema_checks(conn: sqlite3.Connection, enum: type[enum.StrEnum], table: str, column: str) -> None:
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
     m = re.search(rf"\b{column}\b[^\n]*?CHECK\({column} IN \(([^)]*)\)", sql, re.S)
     assert m, f"no CHECK list for {table}.{column}"

@@ -33,7 +33,8 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["lib/argus"]
+files = ["lib/argus", "tests"]
+mypy_path = ["lib", "tests"]
 
 [tool.ruff]
 line-length = 120

@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -87,7 +88,9 @@ class Browser:
         with self.opener.open(urllib.request.Request(f"{twin.origin('login')}/login", data=form), timeout=5) as r:
             assert r.status == 200 and "Toolshed" in r.read().decode()
 
-    def gql(self, twin: Twin, op: str, variables: dict[str, object], trace: str | None = None) -> tuple[int, dict]:
+    def gql(
+        self, twin: Twin, op: str, variables: dict[str, object], trace: str | None = None
+    ) -> tuple[int, dict[str, Any]]:
         headers = {"traceparent": trace} if trace else {}
         status, text = self.send(
             f"{twin.origin('app')}/graphql", "POST", {"operationName": op, "variables": variables}, **headers

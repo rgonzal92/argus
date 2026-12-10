@@ -19,6 +19,7 @@ Planted defects, one per capability that must find it (spec section 14):
 import argparse
 import asyncio
 import contextlib
+import functools
 import html
 import json
 import re
@@ -126,7 +127,7 @@ class Twin:
 
     async def start(self) -> None:
         for role in ("app", "members", "login"):
-            server = await asyncio.start_server(lambda r, w, role=role: self._conn(role, r, w), "127.0.0.1", 0)
+            server = await asyncio.start_server(functools.partial(self._conn, role), "127.0.0.1", 0)
             self.ports[role] = server.sockets[0].getsockname()[1]
             self._servers.append(server)
 
@@ -254,8 +255,9 @@ class Twin:
         branch = v.get("branch") or req.headers.get("x-branch") or BRANCHES[0]
         items = self.items.get(branch, self.items[BRANCHES[0]])
         inp = v.get("input") or {}
+        data: dict[str, object]
         if op == "CatalogItems":
-            data = {"items": [i for i in items.values() if (v.get("filter") or "").lower() in i["name"].lower()]}
+            data = {"items": [i for i in items.values() if (v.get("filter") or "").lower() in str(i["name"]).lower()]}
         elif op == "CatalogItem":
             data = {"item": items.get(str(v.get("id")))}
         elif op == "ReserveItem":  # defect: no idempotency key, so a double submit books twice
@@ -284,7 +286,10 @@ class Twin:
             data = {"stats": {"onLoan": 4, "overdue": None, "members": len(self.members)}}  # overdue missing: NaN
         else:
             return Response.json({"errors": [{"message": f"unknown operation {op}"}]}, 400)
-        return Response.json({"data": data}, **({"x-trace-id": trace} if trace else {}))
+        resp = Response.json({"data": data})
+        if trace:
+            resp.headers["x-trace-id"] = trace
+        return resp
 
     async def _repair_job(self, item_id: str, trace: str | None) -> None:
         await asyncio.sleep(0.2)
