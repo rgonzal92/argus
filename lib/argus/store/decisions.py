@@ -89,14 +89,14 @@ def answered_for(
     tenant: str | None = None,
 ) -> list[Decision]:
     """Answered decisions about the ticket or the page; with neither, every answered one. With a tenant, those
-    for that tenant or for none."""
+    for that tenant or for none. Never a Run's own (run_question): no other Run recalls its answer."""
     rows = conn.execute(
         f"SELECT {_COLS} FROM decisions WHERE answer IS NOT NULL"
         " AND ((:key IS NULL AND :page IS NULL) OR ticket_key = :key OR page_id = :page)"
         " AND (:tenant IS NULL OR tenant IS NULL OR tenant = :tenant) ORDER BY decision_id",
         {"key": ticket_key, "page": page_id, "tenant": tenant},
     )
-    return [_decision(r) for r in rows]
+    return [d for d in map(_decision, rows) if not is_run_scoped(d.question)]
 
 
 def about(

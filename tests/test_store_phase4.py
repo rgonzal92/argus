@@ -379,6 +379,16 @@ def test_answered_for_filters_by_ticket_page_and_tenant(conn: sqlite3.Connection
     assert len(decisions.answered_for(conn)) == 4
 
 
+def test_answered_for_leaves_out_a_runs_own_rulings(conn: sqlite3.Connection) -> None:
+    (p,) = _pages(conn, "/a")
+    mine = decisions.ask(conn, decisions.run_question("run_a", "is bug_x this change's own?"), page_id=p)
+    kept = decisions.ask(conn, "q1", page_id=p)
+    for d in (mine, kept):
+        decisions.answer(conn, d, "yes")
+    assert [d.decision_id for d in decisions.answered_for(conn, page_id=p)] == [kept]
+    assert [d.decision_id for d in decisions.answered_for(conn)] == [kept]
+
+
 # ---------------------------------------------------------------- bugs
 
 
