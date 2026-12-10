@@ -124,7 +124,8 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     tasks = []
     for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None):
         macro = navigation.macro_for_page(conn, p.page_id)
-        names = [ac_macro_name(run.ticket_key, o.ref) for o in open_acs if run.ticket_key and o.page_id == p.page_id]
+        key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
+        names = [ac_macro_name(key, o.ref, o.text) for o in mine] if key else []
         acs = tuple(n for n in names if navigation.macro_by_name(conn, n))
         task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build, persona=run.persona)
         tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))

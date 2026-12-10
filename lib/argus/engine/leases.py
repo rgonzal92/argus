@@ -207,4 +207,4 @@ def record_page(
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         key = run.ticket_key if run else None
         verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
-        return Recorded(done, found, tuple(ac_macro_name(key, o.ref) for o in verified if key))
+        return Recorded(done, found, tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key))

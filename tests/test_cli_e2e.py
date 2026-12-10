@@ -35,7 +35,7 @@ import twin_workspace as tw
 from argus.core.config import AppConfig, AuthConfig, GrafanaConfig, Persona, WorkspaceConfig, parse_config
 from argus.engine.ports import ac_macro_name
 from argus.integrations.vault import Vault
-from argus.store import db, navigation
+from argus.store import coverage, db, navigation
 from argus.surface import cli
 from synthetic_twin.app.server import Twin
 from synthetic_twin.grafana_stub import query_loki
@@ -200,7 +200,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
 
     assert bug_id and step == f"argus bug reverify {bug_id}"
     with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:  # the daemon kept the verified lease's steps
-        macro = navigation.macro_by_name(conn, ac_macro_name(KEY, f"AC-{2}"))
+        (ac2,) = [o for o in coverage.for_run(conn, run_id) if o.ref == f"AC-{2}"]
+        macro = navigation.macro_by_name(conn, ac_macro_name(KEY, ac2.ref, ac2.text))
         assert macro is not None and [s.target for s in macro.steps][:1] == ["/catalog"]
     out = ws.out("bug", "reverify", bug_id)
     assert f"bug {bug_id}: CONFIRMED (reproduced: True)" in out, out

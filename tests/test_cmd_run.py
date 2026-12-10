@@ -393,10 +393,12 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     assert {o.status for o in coverage.for_run(conn, run_id) if o.page_id == page_id} == {ObligationStatus.VERIFIED}
     assert last(out) == f"next: argus run claim-page {run_id}"
     acs = [
-        o.ref for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION) if o.page_id == page_id
+        ac_macro_name(KEY, o.ref, o.text)
+        for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)
+        if o.page_id == page_id
     ]
     assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
-    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": [ac_macro_name(KEY, ref) for ref in acs]}
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": acs}
 
 
 def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:

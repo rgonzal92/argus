@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Protocol
 
 from argus.core.enums import PrepassResult
+from argus.core.fingerprint import content_hash
 from argus.core.models import BugObservation, JsonValue, MonitorHit, Struct
 
 BROWSER_STEP = "browser.step"  # one browser command an explorer ran; bug reverify replays them
@@ -15,9 +16,16 @@ EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bu
 NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sweep queries by it
 
 
-def ac_macro_name(ticket_key: str, ac_id: str) -> str:
-    """The name of the macro recorded for an acceptance criterion; replaying it cleanly verifies the criterion."""
-    return f"ac:{ticket_key}:{ac_id}"
+def ac_macro_prefix(ticket_key: str) -> str:
+    """What the names of every macro recorded for the ticket's acceptance criteria start with."""
+    return f"ac:{ticket_key}:"
+
+
+def ac_macro_name(ticket_key: str, ac_id: str, text: str) -> str:
+    """The name of the macro recorded for an acceptance criterion, 'ac:<ticket>:<AC id>:<hash of its text>';
+    replaying it cleanly verifies the criterion. AC ids are positional, so the text's hash keeps a macro recorded
+    for a criterion's old text from verifying its rewrite."""
+    return f"{ac_macro_prefix(ticket_key)}{ac_id}:{content_hash(text.encode())[:8]}"
 
 
 class Hit(Protocol):

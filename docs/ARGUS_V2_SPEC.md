@@ -684,7 +684,7 @@ Zero LLM tokens. It runs in every budget.
    6. Run the probes the page is eligible for (8.6).
    7. Monitors watch throughout; any error records its trace id.
 3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached, its check ran past 60 s, or the sign-in had expired). An expired sign-in also stops the pre-pass: no further page is checked, the Run takes T7 and waits at the plan Gate until the human signs in again and answers yes, and the next `run prepass` re-checks the pages the expiry left in `error`.
-4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer.
+4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer. The macro is named `ac:<ticket>:<AC id>:<first 8 hex of the BLAKE3 hash of the criterion's text>`: AC ids are positional, so a criterion whose text was rewritten has no macro until an explorer verifies it again.
 
 `plan hydrate` and `map impact`, which the roadmap lists as pre-pass steps, run earlier, at T2 and T3. They are also zero-token.
 

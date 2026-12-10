@@ -103,7 +103,7 @@ def page_check(
             for name in task.ac_macros:
                 found = navigation.macro_by_name(conn, name)
                 if found and (await macros.replay(conn, lease, found, base_url=base, run_id=task.run_id)).ok:
-                    passed.append(name.rsplit(":", 1)[-1])
+                    passed.append(name.rsplit(":", 2)[1])  # ac:<ticket>:<AC id>:<text hash>
             await mon.scan(page)
             audited = [*await audits.layout(page), *await audits.wcag(page)]
             await mon.report(page, [drift, *audited] if look.drifted else audited)
