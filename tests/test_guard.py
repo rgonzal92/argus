@@ -115,6 +115,18 @@ def test_raw_acli_write_verbs_are_denied(ws: Ws, command: str) -> None:
     assert ws.denials()[-1]["rule"] == "jira.acli_write"
 
 
+def test_the_acli_denial_says_what_may_run(ws: Ws) -> None:
+    command = "for c in view create; do acli jira workitem $c; done"
+    ev: dict[str, object] = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": str(ws.root),
+    }
+    reason = json.loads(ws.hook(ev).stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "written out" in reason and "argus bug publish" in reason
+
+
 def test_acli_reads_pass(ws: Ws) -> None:
     assert ws.bash("acli jira workitem view PROJ-1 --json") is None
     assert ws.bash("acli jira workitem search --jql 'project = PROJ' | head") is None
@@ -130,6 +142,8 @@ def test_acli_reads_pass(ws: Ws) -> None:
         "acli --help",
         "acli jira workitem create --project PROJ --help",
         "acli jira workitem create --summary=x --help",
+        "acli jira workitem create --generate-json",  # prints a template; written out exactly, nothing else
+        "acli jira workitem create --generate-json > template.json",
     ],
 )
 def test_acli_help_passes(ws: Ws, command: str) -> None:
@@ -147,6 +161,9 @@ def test_acli_help_passes(ws: Ws, command: str) -> None:
         "acli jira workitem create --help=false --summary x",
         "acli jira workitem create -xh",
         "acli jira workitem create --help; acli jira workitem create --summary x",
+        "acli jira workitem create --generate-json --summary x --project PROJ",  # only the exact template command
+        "acli jira workitem create --from-json f.json --generate-json",
+        'for c in "view --help" "create --help"; do acli jira workitem $c; done',  # $c may be any command
     ],
 )
 def test_acli_help_that_may_still_run_the_command_is_denied(ws: Ws, command: str) -> None:
@@ -573,6 +590,9 @@ EXPLORER = {"agent_id": "a1", "agent_type": "argus:argus-explorer"}
         "cd src & grep -r token .",
         "cd src && grep -r x . || grep -r token .",
         "cd src && cd .. && grep -r token .",
+        "cd src | true && grep -r token .",  # the cd ran in a pipe's subshell
+        "cd src && grep -r x . | head || grep -r token .",
+        "cd src && grep -r x . |& head; grep -r token .",
         "cd - && grep -r token .",
         "cd ~+ && grep -r token .",
     ],
@@ -674,6 +694,8 @@ REPORT = "cat >> report.md <<'EOF'\n## Guard\nThe vault, approvals, keyfile and 
         "grep -rn x lib/argus",  # an operand that exists nowhere: grep reads nothing, it does not walk its folder
         "cd ~/argus && grep -rn x",  # a plain ~ is a known folder: the && chain runs only there
         "cd ~ && grep -rn x argus",
+        'cd ~/argus && grep -rn -i "/version\\|build_url" . 2>/dev/null | grep -v "^./tests" | head -15',  # pipes
+        "cd ~/argus && grep -rn x . 2>&1 | head",
         "find src -name '.a*'",  # find walks src; '.a*' is a name it looks for
         "cd .argus && sqlite3 argus.db 'SELECT count(*) FROM code_nodes'",
         "sqlite3 -readonly .argus/argus.db \"SELECT count(*) FROM pages WHERE path NOT LIKE '%.argus/vault/%'\"",

@@ -24,7 +24,7 @@ def emit(decision: str, reason: str) -> None:
 
 
 _ACLI = ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list"]
-_ACLI += ["workitem attachment list", "project list", "project view", "auth status"]  # leaf commands of `acli jira`
+_ACLI += ["workitem attachment list", "project list", "project view", "auth status", "workitem create --generate-json"]
 _MASKS = [r"(?i)(authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*\S+", r"(?i)bearer\s+[a-z0-9._-]+"]  # setup's
 _LISTS = {
     "jira.acli_read_commands": _ACLI,
@@ -182,8 +182,7 @@ def runs(c: list[str], *progs: str) -> list[list[str]]:
 
 
 def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[str]]:
-    """Commands, redirection targets and heredoc texts, two levels into sh -c, eval, $(...), `...` and a shell's input
-    (also into each heredoc when the text holds arithmetic, whose << would have been read as one)."""
+    """Commands, redirection targets and heredoc texts, two levels into sh -c, eval, $(...), `...` and shell input."""
     cmds, redirs, subs, texts = lex(text)
     for c in cmds:
         subs += [" ".join(a) for a in runs(c, "eval")]
@@ -191,7 +190,7 @@ def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[s
             at = [k for k, w in enumerate(a[:-1]) if w[:1] == "-" and w[1:2] != "-" and "c" in w]
             subs += [a[at[0] + 1]] if at else []
     shell = any(runs(c, *_SHELLS) or c[0] in (".", "source") for c in cmds)  # a shell's input is code
-    subs += texts if shell or "((" in text or "$[" in text else []
+    subs += texts if shell or "((" in text or "$[" in text else []  # arithmetic: its << was read as a heredoc
     for s in subs if depth < 2 else []:
         more, r, t = parse(s, depth + 1)
         cmds, redirs, texts = cmds + more, redirs + r, texts + t
@@ -300,9 +299,10 @@ class Call:
 
     def fence_jira(self, c: list[str]) -> Hit | None:
         """Fence 1 for one shell command: raw acli writes, the agents' scope, mint, and the approval token."""
-        reads = [["jira", *r.split()] for r in self.pol.lists["jira.acli_read_commands"]]  # leaf commands
-        if any(all(a[: len(r)] != r for r in reads) and not _asks_help(a) for a in runs(c, "acli")):  # words first
-            return "deny", "jira.acli_write", "raw acli may only run the listed Jira reads; use `argus bug publish`"
+        words = [["jira", *r.split()] for r in self.pol.lists["jira.acli_read_commands"]]  # leaf commands
+        reads = [(r, None if r[-1][:1] == "-" else len(r)) for r in words]  # ending in an option: those words only
+        if any(all(a[:n] != r for r, n in reads) and not _asks_help(a) for a in runs(c, "acli")):  # words first
+            return "deny", "jira.acli_write", "only listed acli reads may run, written out; writes: argus bug publish"
         lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
         for a in runs(c, "argus"):  # (family, verb) is any two adjacent non-option words: options may come first
             nf, token = [w for w in a if w[:1] != "-"], opt(a, "--approve-token")
@@ -397,7 +397,8 @@ class Call:
         dirs += list(map(os.path.realpath, dirs))
         for d in (cds := [a[-1] if a else "~" for c in self.cmds for a in runs(c, "cd", "pushd")]):  # every folder a
             self.bases |= {_resolve(b, d) for b in self.bases}  # later word may start in, from each: subshells undo cds
-        alone = not set(self.text.replace("&&", "")) & set(";|&()\n$`")  # an && chain: nothing undoes or skips a cd
+        head, chain, rest = self.text.partition("&&")  # cd D && a | b: the pipe's subshells start in D too
+        alone = chain and not set(head + re.sub(r"&&|\d?>&\d|(?<!\|)\|(?![|&])", "", rest)) & set(";|&()\n$`")
         if alone and self.cmds[:1] == [["cd", *cds]] and ((cds[0] + "/")[:2] == "~/" or cds[0][:1] not in "-~"):
             self.bases = {_resolve(self.cwd, cds[0])}  # so `cd D && ...` runs only in D (~ and ~/... too, not ~+ ~-)
         if len(self.bases) > 64:
@@ -477,8 +478,7 @@ class Call:
         return "deny", "breaker", f"too many failures; run `argus run record-page --lease {lease} --blocked`"
 
     def log(self, event: str, rule: str) -> None:
-        """One JSON line in .argus/guard/denials.log. Of the tool input only the cwd and a preview: the first 200
-        characters of the command (or the tool's path), masked with mask_patterns. A decision stands without it."""
+        """A line in .argus/guard/denials.log; of the input, the cwd and its first 200 characters, masked (or none)."""
         text = (self.text or field(self.inp, "file_path") or field(self.inp, "path"))[:4096]  # where a match ends
         try:
             spans = [m.span() for p in self.pol.lists["secrets.mask_patterns"] for m in re.finditer(p, text)]

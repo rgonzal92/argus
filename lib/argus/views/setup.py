@@ -18,6 +18,7 @@ MASK_PATTERNS = ("(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S
 # The only `acli jira` commands the guard lets run raw: leaf reads, so no word after one is a subcommand.
 _ACLI_READS = ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list"]
 _ACLI_READS += ["workitem link list", "workitem attachment list", "project list", "project view", "auth status"]
+_ACLI_READS += ["workitem create --generate-json"]  # prints a template; ends in an option: those words only
 JIRA = {
     "acli_read_commands": _ACLI_READS,
     "mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
