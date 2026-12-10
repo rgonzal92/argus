@@ -584,17 +584,21 @@ EXPLORER = {"agent_id": "a1", "agent_type": "argus:argus-explorer"}
         "rg -. token",
         "ag -u token",
         "(cd src) && grep -r token .",  # a cd that may not hold for the reader: a subshell, a failure, a pipe
-        "cd src; grep -r token .",
+        "cd gone; grep -r token .",
         "cd src || grep -r token .",
         "cd src | grep -r token .",
         "cd src & grep -r token .",
-        "cd src && grep -r x . || grep -r token .",
+        "cd gone && grep -r x . || grep -r token .",
         "cd src && cd .. && grep -r token .",
         "cd src | true && grep -r token .",  # the cd ran in a pipe's subshell
-        "cd src && grep -r x . | head; grep -r token .",  # the second grep runs where the shell was when cd failed
+        "cd gone && grep -r x . | head; grep -r token .",  # the second grep runs where the shell was when cd failed
+        "cd nowhere; grep -r token .",  # no such folder: the cd fails and grep walks the workspace
+        "cd $HOME/argus; grep -r token .",  # a computed folder may be anything
+        "cd ~/argus & grep -r token .",  # a backgrounded cd runs in a subshell
+        "cd .argus; grep -r token .",  # the folder itself holds the vault
         "cd src && grep -r x .; cd .. && grep -r token .",
-        "cd src && grep -r x . | head || grep -r token .",
-        "cd src && grep -r x . |& head; grep -r token .",
+        "cd gone && grep -r x . | head || grep -r token .",
+        "cd gone && grep -r x . |& head; grep -r token .",
         "cd - && grep -r token .",
         "cd ~+ && grep -r token .",
     ],
@@ -699,7 +703,10 @@ REPORT = "cat >> report.md <<'EOF'\n## Guard\nThe vault, approvals, keyfile and 
         'cd ~/argus && grep -rn -i "/version\\|build_url" . 2>/dev/null | grep -v "^./tests" | head -15',  # pipes
         "cd ~/argus && grep -rn x . 2>&1 | head",
         'cd ~/argus && grep -rn -i "version_path" . 2>/dev/null | head -5; echo "exit ${{PIPESTATUS[0]}}"',  # verify 3
-        "cd ~/argus && grep -rn x . | head || echo none",  # what follows a ; or || may start anywhere, but says no path
+        "cd ~/argus && grep -rn x . | head || echo none",
+        "cd {co} && echo where; grep -rln x . | head -5; echo ---; grep -rhn y --include=*.cs .",  # DIR is there
+        "cd {co}; grep -rn x .",
+        "cd ~/argus\ngrep -rn x .",  # what follows a ; or || may start anywhere, but says no path
         "find src -name '.a*'",  # find walks src; '.a*' is a name it looks for
         "cd .argus && sqlite3 argus.db 'SELECT count(*) FROM code_nodes'",
         "sqlite3 -readonly .argus/argus.db \"SELECT count(*) FROM pages WHERE path NOT LIKE '%.argus/vault/%'\"",

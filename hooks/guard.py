@@ -405,8 +405,11 @@ class Call:
         lead = re.split(r";|\n|\|\||(?<![&>|])&(?![&>])", self.text)[0]  # cd D && a | b, up to a ;, ||, & or newline
         head, chain, rest = lead.partition("&&")  # the pipe's subshells start in D too
         alone = chain and not set(head + re.sub(r"&&|\d?>&\d|(?<!\|)\|(?![|&])", "", rest)) & set(";|&()\n$`")
-        ok = alone and self.cmds[:1] == [["cd", *cds]] and ((cds[0] + "/")[:2] == "~/" or cds[0][:1] not in "-~")
-        lone, first = (len(lex(lead)[0]), {_resolve(self.cwd, cds[0])}) if ok else (0, self.bases)  # D: ~, ~/.. too
+        ok = self.cmds[:1] == [["cd", *cds]] and ((cds[0] + "/")[:2] == "~/" or cds[0][:1] not in "-~")  # D: ~ too
+        d, sep = _resolve(self.cwd, cds[0]) if ok else "", re.search(r"&&|[;\n|&()]", self.text)
+        sure = bool(ok and sep and sep[0] in ("&&", ";", "\n") and not set(self.text[: sep.start()]) & set("$`"))
+        sure = sure and os.path.isdir(d) and os.access(d, os.X_OK)  # D is there, so the cd succeeds: all runs in D
+        lone, first = (len(self.cmds) if sure else len(lex(lead)[0]) * bool(alone), {d}) if ok else (0, self.bases)
         if len(self.bases) > 64:
             return "deny", "secrets.path", "too many folder changes to check this command's paths; split it up"
         words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
