@@ -200,12 +200,8 @@ class _File:
                         defaults.add(name)
         for node, _ in tops:
             k = node.kind()
-            if k == "class_declaration" and any(
-                (f := c.field("function")) is not None and f.text() in STORE_INIT
-                for c in node.find_all(kind="call_expression")
-            ):
-                self.facts.node("store", node.field("name").text(), self.line(node))  # type: ignore[union-attr]
-                self.facts.tally("store-mobx")
+            if k == "class_declaration":
+                self._class(node)
             elif k in ("type_alias_declaration", "enum_declaration"):
                 self._type(node)
             for name, body in self._named(node):
@@ -261,14 +257,29 @@ class _File:
             add_operation(self.facts, op, const=const)
 
     # ---------------------------------------------------------------- bodies
-    def _function_body(self, fn: str, body: SgNode) -> None:
+    def _class(self, node: SgNode) -> None:
+        """Methods, constructor and arrow properties are read like a function body. A MobX store (a class that calls
+        makeObservable or makeAutoObservable) is a `store` node that calls the REST paths they send to."""
+        name = node.field("name")
+        init = any((f := c.field("function")) and f.text() in STORE_INIT for c in node.find_all(kind="call_expression"))
+        store = self.facts.node("store", name.text(), self.line(node)) if name is not None and init else None
+        self.facts.tally("store-mobx", n=store is not None)
+        for key in self._function_body(None, node):
+            if store is not None:
+                store.refs.append(("calls_operation", f"node:{self.key}#api_client#{key}", ""))
+
+    def _function_body(self, fn: str | None, body: SgNode) -> list[str]:
+        """The REST paths called in a function's body (an `api_client` node each); `fn` names the function, so a
+        component calling it imported reaches them."""
+        keys: list[str] = []
         for call in body.find_all(kind="call_expression"):
-            key = self._rest(call)
-            if key:
-                self.facts.node("api_client", key, self.line(call), fn=fn).refs.append(
+            if key := self._rest(call):
+                self.facts.node("api_client", key, self.line(call), **({"fn": fn} if fn else {})).refs.append(
                     ("served_by", f"?rest:{key}", "")
                 )
                 self.facts.tally("rest-call")
+                keys += [key] if key not in keys else []
+        return keys
 
     def _rest(self, call: SgNode) -> str | None:
         fn, args = call.field("function"), _args(call)

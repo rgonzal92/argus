@@ -73,6 +73,10 @@ def test_every_route_style_becomes_a_page(twin: sqlite3.Connection) -> None:
         ("/members", "/members/*", "renders"),  # descendant of a splat route
         ("/dashboard", "/", "renders"),  # nested page inside the layout route
         ("CatalogPage", "CatalogStore", "reads_store"),
+        ("MemberPage", "MemberStore", "reads_store"),
+        ("MemberStore", "GET /api/members/:p", "calls_operation"),  # an HTTP call in a store's arrow property
+        ("MemberStore", "GET /api/members", "calls_operation"),  # and in a method
+        ("GET /api/members/:p", "MembersController.Get", "served_by"),
         ("ItemPage", "CatalogItem", "calls_operation"),  # useQuery(imported gql const)
         ("ItemPage", "ReserveItem", "calls_operation"),  # generated hook
         ("MembersPage", "DELETE /api/members/:p", "calls_operation"),  # REST via an imported function
@@ -631,6 +635,24 @@ def test_nested_mediator_slices_link_each_handler_to_its_own_validator(tmp_path:
     assert invoked == 2 and not _unresolved(conn)
     counts = sync.rule_counts(conn)
     assert (counts["rule.cs-mediator.matches"], counts["rule.cs-mediator.missed"]) == (2, 0)
+
+
+def test_http_calls_inside_classes_are_read_and_a_store_calls_them(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/LoanStore.ts": "import { makeAutoObservable } from 'mobx';\nexport class LoanStore {\n"
+            "  constructor() { makeAutoObservable(this); fetch(url); }\n"
+            "  load = () => http.get('/api/loans');\n"
+            "  async renew(id: string) { await http.put(`/api/loans/${id}`, {}); }\n}\n"
+            "class Pinger { ping() { return fetch('/api/ping'); } }\n",
+        },
+    )
+    assert _edge(conn, "LoanStore", "GET /api/loans", "calls_operation")
+    assert _edge(conn, "LoanStore", "PUT /api/loans/:p", "calls_operation")
+    assert _ids(conn, "POST /api/ping") == [] and len(_ids(conn, "GET /api/ping")) == 1  # a plain class: no store
+    counts = sync.rule_counts(conn)
+    assert (counts["rule.rest-call.matches"], counts["rule.rest-call.missed"]) == (3, 1)  # fetch(url) in a class
 
 
 # ---------------------------------------------------------------- GraphQL reader
