@@ -633,7 +633,7 @@ The importer opens the v1 database read-only, is idempotent, and prints row coun
 | v1 | Argus | Rule |
 |---|---|---|
 | `bugs.hash` | `bugs.fingerprint` | Stored as `v1:<hash>`. The two algorithms differ, so tier 1 cannot match an imported bug; tier 2 does, and the first accepted re-sighting replaces the fingerprint. |
-| `bugs.page` | `bugs.page_id` | Looked up in `pages.route_pattern`; the page row is created if missing. |
+| `bugs.page` | `bugs.page_id` | The page the path is on, matched as any URL is (`/items/42` is on the code map's `/items/:itemId`); failing that, the normalized route's page, created if missing. `locators.page` and `questions.page` are looked up the same way. |
 | `bugs.title`, `symptom`, `severity`, `endpoint`, `jira_key` | same names | Copied. |
 | `bugs.status` | `bugs.status`, `strikes` | `FILED`, `FIXED`, `INVALID`, `REGRESSED` copy. `OPEN` becomes `CONFIRMED` (2 strikes) or `SUSPECTED` (1 strike) according to `bugs.classification`, which v1 writes as `CONFIRMED` or `SUSPECTED` (inspected). |
 | `bugs.first_seen`, `last_seen` | `first_seen_ms`, `last_seen_ms` | ISO text to milliseconds. |

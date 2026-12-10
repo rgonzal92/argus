@@ -13,7 +13,7 @@ from argus.core.fingerprint import normalize_route
 from argus.core.models import FRAME_SEP, BugObservation, Locator
 from argus.store import bugs, navigation
 from argus.store.db import now_ms, write
-from argus.store.pages import ensure_page
+from argus.store.pages import ensure_page, page_for_path
 
 _COPY_STATUS = {"FILED", "FIXED", "INVALID", "REGRESSED"}
 _Q = r"""(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")"""
@@ -67,6 +67,11 @@ def _ms(text: str | None, default: int) -> int:
     return int((dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp() * 1000)
 
 
+def _page(conn: sqlite3.Connection, path: str | None) -> int:
+    """The page a v1 path is on: the code map's ('/items/42' is on '/items/:itemId'), else its normalized route."""
+    return page_for_path(conn, path or "/") or ensure_page(conn, normalize_route(path or "/"))
+
+
 def _tables(v1: sqlite3.Connection) -> set[str]:
     return {r[0] for r in v1.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
@@ -110,8 +115,9 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
                     severity=Severity.__members__.get(sev_text, Severity.MEDIUM),
                     endpoint=b["endpoint"],
                 )
+                page_id, fp = _page(conn, b["page"]), f"v1:{b['hash']}"
                 existing = bugs.insert_bug(
-                    conn, obs, status=status, build=b["first_build"], fingerprint=f"v1:{b['hash']}", ts_ms=first
+                    conn, obs, status=status, build=b["first_build"], fingerprint=fp, page_id=page_id, ts_ms=first
                 )
                 conn.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, existing))
                 conn.execute(
@@ -137,7 +143,7 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
             if anchors is None or not loc["name"]:
                 n_skip += 1
                 continue
-            page_id = ensure_page(conn, normalize_route(loc["page"] or "/"))
+            page_id = _page(conn, loc["page"])
             if navigation.get_locator(conn, page_id, loc["name"]) is None:
                 navigation.save_locator(
                     conn,
@@ -152,7 +158,7 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
                 "INSERT INTO decisions(page_id, ticket_key, tenant, question, answer, asked_ms, answered_ms)"
                 " VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (
-                    ensure_page(conn, normalize_route(q["page"])),
+                    _page(conn, q["page"]),
                     q["ticket"],
                     q["scope"],
                     q["text"],

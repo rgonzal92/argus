@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from argus.core.models import FRAME_SEP
-from argus.store import bugs, db, navigation
+from argus.store import bugs, db, navigation, pages
 from argus.store.migrate_v1 import migrate, parse_locator
 from argus.store.pages import ensure_page
 
@@ -193,6 +193,20 @@ def test_imported_locators_and_decisions(conn: sqlite3.Connection, v1: Path) -> 
         ("Is the limit inclusive?", "Yes", None, "DEMO-1"),
         ("Per tenant?", "Only branch B", "branch-b", None),
     ]
+
+
+def test_imports_land_on_the_code_maps_page_for_the_path(conn: sqlite3.Connection, v1: Path) -> None:
+    with db.write(conn):
+        mapped = ensure_page(conn, "/items/:itemId")  # the code map's name for /items/42
+    migrate(conn, v1)
+    on = {
+        r[0]: r[1]
+        for r in conn.execute("SELECT b.fingerprint, p.route_pattern FROM bugs b JOIN pages p USING (page_id)")
+    }
+    assert (on["v1:h1"], on["v1:h4"], on["v1:h2"]) == ("/items/:itemId", "/items/:itemId", "/dashboard")
+    assert navigation.get_locator(conn, mapped, "save button") is not None
+    assert {r[0] for r in conn.execute("SELECT page_id FROM decisions")} == {mapped}
+    assert pages.page_id(conn, "/items/:id") is None  # no orphan page beside the mapped one
 
 
 def test_rerun_after_a_rebind_imports_nothing(conn: sqlite3.Connection, v1: Path) -> None:
