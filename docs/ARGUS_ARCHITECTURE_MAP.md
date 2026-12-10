@@ -56,7 +56,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.db`: SQLite connection, write transactions and forward migrations.
   - public: `PRAGMAS`, `MIN_SQLITE`, `MIGRATIONS`, `now_ms`, `connect`, `migrate`, `write`
 - `argus.store.decisions`: Decisions: ambiguities and their answers, kept across Runs.
-  - public: `run_question`, `ask`, `get`, `answer`, `open_blocking`, `answered_for`
+  - public: `run_question`, `is_run_scoped`, `ask`, `get`, `answer`, `open_blocking`, `answered_for`
 - `argus.store.drafts`: Jira Drafts: the staged payload of a Jira write and its hash (spec section 7).
   - public: `payload_sha256`, `stage`, `get`, `staged`, `claim`, `release`, `mark_published`, `mark_failed`
 - `argus.store.events`: The append-only run_events ledger and the token_ledger.
