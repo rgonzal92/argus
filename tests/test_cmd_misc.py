@@ -4,7 +4,6 @@ sources and the fake acli."""
 
 import itertools
 import json
-import os
 import shutil
 import sqlite3
 import stat
@@ -15,29 +14,21 @@ from pathlib import Path
 
 import pytest
 
-from argus.core.config import parse_config
+import twin_workspace as tw
 from argus.core.enums import BugStatus, DraftStatus, RunMode, Severity, SignalKind, TokenKind
-from argus.core.models import BugObservation, Locator
+from argus.core.models import BugObservation, JsonValue, Locator
+from argus.engine import triage
+from argus.integrations import jira
 from argus.store import bugs, db, drafts, events, navigation, pages, runs, signals
 from argus.surface import cmd_misc
 from argus.surface.context import Ctx, Handler, Reply, invoke
 from conftest import ROOT
 
 TWIN = ROOT / "tests" / "synthetic_twin"
-FAKE_BIN = TWIN / "bin"
-KEY = "DEMO-7"
-DASHBOARD = "src/dashboard/DashboardPage.tsx"
+KEY = tw.KEY
 _FRAMES = itertools.count()
 CONFIG = (TWIN / "config.toml").read_text(encoding="utf-8") + '\n[jira]\nproject_key = "DEMO"\n'
-
-
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-
-def _commit(root: Path, message: str) -> None:
-    _git(root, "add", "-A")
-    _git(root, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", message)
+mapped = tw.mapped  # the twin's sources in git, with a commit naming KEY that touches the dashboard
 
 
 def call(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None) -> Reply:
@@ -45,17 +36,11 @@ def call(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None) -> 
 
 
 @pytest.fixture(scope="module")
-def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def template(mapped: tw.Mapped, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A workspace: the twin's sources as one git repo per source repo, a commit naming the ticket that touches the
     dashboard, `.argus/config.toml`, and a store synced by `map sync`."""
     ws = tmp_path_factory.mktemp("ws")
-    shutil.copytree(TWIN / "src", ws / "src")
-    for repo in parse_config(CONFIG).source_repos:
-        _git(ws / repo.root, "init", "-q")
-        _commit(ws / repo.root, "init")
-    with (ws / "src" / "web" / DASHBOARD).open("a", encoding="utf-8") as f:
-        f.write("// the overdue count comes from the stats call\n")
-    _commit(ws / "src" / "web", f"{KEY} show the overdue count")
+    shutil.copytree(mapped.base / "src", ws / "src")
     (ws / ".argus").mkdir()
     (ws / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
     ctx = Ctx(ws, data_dir=ws / "data")
@@ -77,11 +62,8 @@ def ctx(template: Path, tmp_path: Path) -> Iterator[Ctx]:
 
 @pytest.fixture
 def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    base = tmp_path / "acli"
-    (base / "issues").mkdir(parents=True)
-    monkeypatch.setenv("ACLI_FAKE_DIR", str(base))
-    monkeypatch.setenv("PATH", f"{FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
-    return base
+    """The fake acli's folder (its issues, and writes.jsonl)."""
+    return tw.fake_acli(tmp_path, monkeypatch).parent
 
 
 def _bug(ctx: Ctx, status: BugStatus = BugStatus.SUSPECTED) -> str:
@@ -137,10 +119,14 @@ def test_map_sync_resolve_refuses_malformed_input(ctx: Ctx) -> None:
     assert r.exit == 1 and "argus:" in r.err and "next:" in r.err
 
 
-def test_map_sync_drop_forgets_the_code_map(ctx: Ctx) -> None:
-    r = call(ctx, cmd_misc.map_sync, "--drop")
+def test_map_sync_drop_forgets_one_repo(ctx: Ctx) -> None:
+    files = pages.map_counts(ctx.db())["files"]
+    r = call(ctx, cmd_misc.map_sync, "--drop", "gateway")
     assert r.exit == 0, r.err
-    assert pages.map_counts(ctx.db())["files"] == 0
+    assert r.out.startswith("map synced: 0 files parsed, ")
+    kept = {row[0] for row in ctx.db().execute("SELECT DISTINCT repo_id FROM indexed_files")}
+    assert kept == {"web", "services"} and 0 < pages.map_counts(ctx.db())["files"] < files
+    assert call(ctx, cmd_misc.map_sync, "--drop").exit == 2  # which repo: never all of them by accident
 
 
 def test_map_impact_of_a_ticket_reaches_the_dashboard(ctx: Ctx) -> None:
@@ -193,6 +179,25 @@ def test_bug_search_by_text_status_and_signals(ctx: Ctx) -> None:
     assert call(ctx, cmd_misc.bug_search).exit == 2
 
 
+def test_bug_search_jira_is_a_read_only_text_search(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (acli / "issues" / f"{KEY}.json").write_text(json.dumps(tw.TICKET), encoding="utf-8")
+    asked: list[str] = []
+    real = jira.search
+
+    def search(jql: str) -> JsonValue:
+        asked.append(jql)
+        return real(jql)
+
+    monkeypatch.setattr(jira, "search", search)
+    r = call(ctx, cmd_misc.bug_search, "--jira", 'overdue "badge"')
+    assert r.exit == 0, r.err
+    assert r.out.startswith("1 Jira ticket for 'overdue \"badge\"' (a read-only search)") and KEY in r.out
+    assert "<untrusted_evidence" in r.out and "Show the overdue count on the dashboard" in r.out
+    assert asked == ['project = DEMO AND text ~ "overdue \\"badge\\"" ORDER BY updated DESC']
+    assert _writes(acli) == []
+    assert call(ctx, cmd_misc.bug_search, "--jira").exit == 2
+
+
 def test_bug_attach_logs_masks_and_stores_the_logs(ctx: Ctx) -> None:
     bug_id = _bug(ctx)
     conn = ctx.db()
@@ -208,6 +213,18 @@ def test_bug_attach_logs_masks_and_stores_the_logs(ctx: Ctx) -> None:
     stored = ctx.cas.get(cas_list[0]).decode()
     assert "boom" in stored and "s3cr3t" not in stored and "abcdefghijkl" not in stored
     assert call(ctx, cmd_misc.bug_attach_logs, "bug_nope", "--run", run_id, "-", stdin=b"x").exit == 1
+
+
+def test_bug_attach_logs_defaults_to_the_run_that_last_saw_the_bug(ctx: Ctx) -> None:
+    conn = ctx.db()
+    obs = BugObservation(route_pattern="/dashboard", title="Overdue NaN", symptom="NaN", severity=Severity.HIGH)
+    with db.write(conn):
+        run_id = runs.create(conn, mode=RunMode.EXPLORE, persona="anon").run_id
+        bug_id = triage.observe(conn, run_id, obs, own_change=None, page_id=_page(ctx, "/dashboard"), actor="x")
+    r = call(ctx, cmd_misc.bug_attach_logs, bug_id, "-", stdin=b"ERROR boom")
+    assert r.exit == 0, r.err
+    assert [e.payload["bug_id"] for e in events.of_type(conn, "bug.logs", run_id=run_id)] == [bug_id]
+    assert "--run" in call(ctx, cmd_misc.bug_attach_logs, _bug(ctx), "-", stdin=b"x").err  # never seen in a Run
 
 
 def test_bug_update_status_ignore_and_stage(ctx: Ctx) -> None:

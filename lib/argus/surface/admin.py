@@ -52,10 +52,8 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
     write_file(path, text)
     if write:
         try:
-            merged = setup.merge_settings(
-                json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}"),
-                setup.settings_rules(cfg),
-            )
+            old = json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}")
+            merged = setup.merge_settings(old, setup.settings_rules(cfg))
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
@@ -133,11 +131,8 @@ def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
         cfg, policy = ctx.config, ctx.policy
     except Failure as e:
         return found | {"config": (False, e.reason)}
-    same = (policy.staging_hosts, policy.auth_hosts, setup.deny_entries(policy.deny)) == (
-        cfg.app.staging_hosts,
-        cfg.app.auth_hosts,
-        setup.deny_entries(cfg.deny),
-    )
+    mine = (cfg.app.staging_hosts, cfg.app.auth_hosts, setup.deny_entries(cfg.deny))
+    same = (policy.staging_hosts, policy.auth_hosts, setup.deny_entries(policy.deny)) == mine
     return found | {
         "config": (True, "config.toml and guard_policy.json parse"),
         "policy": (same, "agrees with config.toml" if same else "differs from config.toml"),

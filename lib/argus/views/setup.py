@@ -41,7 +41,7 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "browser channel": ("FAIL", "not installed: install it, or set [browser] channel"),
     "acli": ("WARN", "not on PATH: Jira reads fail"),
     "vault key": ("FAIL", "must be mode 0600 and yours"),
-    "persona sign-ins": ("WARN", "no sign-in: argus auth login"),
+    "persona sign-ins": ("WARN", "not signed in: argus auth login <persona>, for each one listed"),
     "socket dir": ("FAIL", "must be mode 0700 and yours"),
     "daemon": ("WARN", "any argus command starts it"),
     "python3 for hooks": ("FAIL", "not on PATH: the guard cannot run"),

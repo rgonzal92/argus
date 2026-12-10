@@ -196,7 +196,7 @@ def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
 
 def test_a_persona_without_a_vault_entry_is_sent_to_sign_in(ctx: Ctx) -> None:
     r = call(ctx, cmd_run.run_start, KEY, "--persona", "readonly", exit=1)
-    assert r.err == "argus: persona readonly is not signed in\nnext: argus auth login --persona readonly\n"
+    assert r.err == "argus: persona readonly is not signed in\nnext: argus auth login readonly\n"
     assert "not in auth.personas" in call(ctx, cmd_run.run_start, KEY, "--persona", "nobody", exit=2).err
     assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started run_")  # built in, no state
 
@@ -312,6 +312,9 @@ def test_record_page_refuses_bad_input_before_writing(ctx: Ctx) -> None:
     assert bugs.run_sightings(conn, run_id) == []
     assert "--severity" in call(ctx, cmd_run.run_record_page, lease, "--done", "--severity", "odd", exit=2).err
     assert "not live" in call(ctx, cmd_run.run_record_page, "lease_nope", "--done", exit=1).err
+    bad = call(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--verifed", "1", exit=2)
+    assert "unknown option --verifed" in bad.err  # with --lease given too
+    assert "expected 0 arguments" in call(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "x", exit=2).err
 
 
 def test_release_puts_the_page_back(ctx: Ctx) -> None:

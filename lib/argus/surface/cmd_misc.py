@@ -18,6 +18,7 @@ from argus.integrations import jira
 from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
 from argus.surface.context import Args, Ctx, Refused, Usage, write_file
 from argus.views import dossier, tables
+from argus.views.inbox import tickets
 from argus.views.setup import clean_diag_text
 
 DAY_MS = 86_400_000
@@ -48,14 +49,15 @@ def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
 
 
 def map_sync(ctx: Ctx, args: Args) -> str:
-    status, drop, full, resolve = args.flag("--status"), args.flag("--drop"), args.flag("--full"), args.opt("--resolve")
+    status, drop, full, resolve = args.flag("--status"), args.opt("--drop"), args.flag("--full"), args.opt("--resolve")
     conn, _ = ctx.db(), args.finish(0, 0)
     if status:
         return tables.map_status(pages.map_counts(conn), unresolved_rows(conn))
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))
-    cfg, repos = ctx.config, () if drop else ctx.config.source_repos  # sync drops every repo it is not given
+    cfg = ctx.config
+    repos = tuple(r for r in cfg.source_repos if r.id != drop)  # sync drops every repo it is not given
     return tables.sync_report(sync.sync(conn, repos, ctx.workspace, cfg.codemap.names, full=full))
 
 
@@ -75,23 +77,33 @@ def map_dossier(ctx: Ctx, args: Args) -> str:
 
 
 def bug_search(ctx: Ctx, args: Args) -> str:
-    status, sigs, route, conn = args.opt("--status"), args.flag("--signals"), args.opt("--route"), ctx.db()
-    if (words := " ".join(args.finish())) and not (status or sigs):
+    """Bugs by words (three tiers), --status or active --signals; `--jira <words>`: a read-only Jira text search."""
+    status, sigs, route = args.opt("--status"), args.flag("--signals"), args.opt("--route")
+    in_jira, words, conn = args.flag("--jira"), " ".join(args.finish()), ctx.db()
+    if in_jira and words:
+        key, text = ctx.config.jira.project_key, words.replace("\\", "\\\\").replace('"', '\\"')
+        with _refused():
+            found = jira.search(f'{f"project = {key} AND " * bool(key)}text ~ "{text}" ORDER BY updated DESC')
+        return tables.jira_hits(words, tickets(found))
+    if words and not (status or sigs or in_jira):
         return tables.bug_hits(words, bugs.search(conn, words))
     if sigs:
         return tables.signal_rows(signals.active(conn, _page(conn, route) if route else None))
     if not status:
-        raise Usage("give search words, --status STATUS or --signals")
+        raise Usage("give search words (Jira's with --jira), --status STATUS or --signals")
     found = bugs.for_pages(conn, [p[0] for p in pages.listing(conn)], statuses=[_status(status)])
     return tables.bug_list(conn, status.upper(), found)
 
 
 def bug_attach_logs(ctx: Ctx, args: Args) -> str:
-    run_id, rest, conn = args.opt("--run"), args.finish(2, 2), ctx.db()
-    if not run_id or rest[1] != "-":
-        raise Usage("usage: bug attach-logs BUG --run RUN - (the logs on standard input)")
-    if (bug := bugs.get(conn, rest[0])) is None or runs.get(conn, run_id) is None:
-        raise Refused(f"no bug {rest[0]} or no run {run_id}")
+    """`bug attach-logs BUG [--run RUN] -`: masked logs from stdin, evidence of the Run (the last to see the bug)."""
+    run_id, (bug_id, dash), conn = args.opt("--run"), args.finish(2, 2), ctx.db()
+    if dash != "-":
+        raise Usage("usage: bug attach-logs BUG [--run RUN] - (the logs on standard input)")
+    seen = [e.run_id for e in events.of_type(conn, triage.BUG_OBSERVED) if e.payload.get("bug_id") == bug_id]
+    run_id = run_id or next(reversed(seen), None)
+    if (bug := bugs.get(conn, bug_id)) is None or run_id is None or runs.get(conn, run_id) is None:
+        raise Refused(f"no bug {bug_id}, or no Run for it", next_step=f"argus bug attach-logs {bug_id} --run <run> -")
     h = ctx.cas.put(data := mask_json(clean(args.stdin().decode("utf-8", errors="replace"))).encode())
     with db.write(conn):
         events.append(conn, run_id, "coordinator", "bug.logs", {"bug_id": bug.bug_id, "cas": [h]}, page_id=bug.page_id)

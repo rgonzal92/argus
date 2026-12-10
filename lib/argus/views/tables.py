@@ -15,6 +15,7 @@ from argus.engine.ci_triage import CiFailure
 from argus.store import events, navigation, pages
 from argus.store.approvals import TTL_MS
 from argus.store.signals import Signal
+from argus.views.inbox import Ticket
 
 BODY_TOKENS = 1_500
 MAPPER_SHARE = 0.05  # spec 9.4: the mapper only runs below this share of unresolved edges
@@ -65,6 +66,11 @@ def top_pages(listing: Sequence[tuple[int, str, str, float]], n: int) -> str:
 def bug_hits(text: str, hits: Sequence[BugHit]) -> str:
     rows = [f"{h.bug_id} {h.status} score {h.score:.2f} tier {h.tier}: {h.title}" for h in hits]
     return _fenced(f"{_n(len(hits), 'bug')} match {text!r}", rows)
+
+
+def jira_hits(text: str, found: Sequence[Ticket]) -> str:
+    rows = [f"{t.key} {t.status}: {t.summary}" for t in found]
+    return _fenced(f"{_n(len(found), 'Jira ticket')} for {text!r} (a read-only search)", rows)
 
 
 def bug_list(conn: sqlite3.Connection, status: str, found: Sequence[Bug]) -> str:

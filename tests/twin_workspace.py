@@ -77,6 +77,11 @@ def mapped(tmp_path_factory: pytest.TempPathFactory) -> Mapped:
 @pytest.fixture
 def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The fake acli on PATH, serving the ticket; returns its issues folder."""
+    return fake_acli(tmp_path, monkeypatch)
+
+
+def fake_acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The `acli` fixture's work, for a module that wants it under another name or shape."""
     issues = tmp_path / "acli" / "issues"
     issues.mkdir(parents=True)
     (issues / f"{KEY}.json").write_text(json.dumps(TICKET), encoding="utf-8")

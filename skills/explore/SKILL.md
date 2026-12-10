@@ -6,7 +6,7 @@ argument-hint: "<route or page ...> | <run id> [--budget lean|standard|deep]"
 
 Explore: $ARGUMENTS
 
-1. **Start or resume.** A run id: resume it. Otherwise `argus run start --explore <route> [<route> ...] [--budget <mode>]`. Not sure which pages matter: `argus map impact --top` ranks them by risk. Note the run id.
+1. **Start or resume.** A run id: resume it. Otherwise `argus run start --explore --target <route> [--target <route> ...] [--budget <mode>]`. Not sure which pages matter: `argus map impact --top 10` ranks them by risk. Note the run id.
 2. **Loop.** `argus run status <run>`. Its last line, `next: <command>`, is the one move; make it, then read status again. Never invent or skip a step.
    - `argus run claim-page <run>` prints an explorer brief with a lease. Spawn an `argus-explorer` subagent (`argus:argus-explorer`) in the background with the brief **verbatim** as its whole prompt. Claim again until `max_explorers` (default 3) are live or nothing is queued.
    - `next: argus run record-page <lease>`: an explorer holds it; wait for one to return. If its explorer has already stopped without recording, `argus run record-page --lease <lease> --release`.

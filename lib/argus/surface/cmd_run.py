@@ -79,7 +79,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
         raise Usage(f"--persona {p} is not in auth.personas, or --budget {budget} is not lean, standard or deep")
     try:  # signed in: the vault holds the persona's browser state; anon has none
         if p != ANON and p not in ctx.vault.names():
-            raise Refused(f"persona {p} is not signed in", next_step=f"argus auth login --persona {p}")
+            raise Refused(f"persona {p} is not signed in", next_step=f"argus auth login {p}")
     except VaultError as e:
         raise Refused(str(e)) from None
     with _engine(ctx) as conn:
@@ -125,7 +125,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     lease, outcome = args.opt("--lease"), [f[2:] for f in ("--done", "--blocked", "--release") if args.flag(f)]
     verified, failed = args.many("--verified"), args.many("--failed")
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
-    lease = lease or next(iter(args.finish(0, 0 if lease else 1)), None)
+    rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
+    lease = lease or next(iter(rest), None)
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
         raise Usage("name the lease and one of --done, --blocked, --release; --severity is LOW to CRITICAL")
     if bool(failed or title or symptom) > bool(title and symptom):

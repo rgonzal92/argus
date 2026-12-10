@@ -1,21 +1,31 @@
 """The Claude Code plugin files (spec section 4.2): manifest shapes, skill and agent frontmatter, agent tool lists
 inside the guard's fences, and every `argus <family> <verb>` the plugin or the engine tells a model to run being
-a real op of the CLI."""
+a real op of the CLI. Every whole command line, in the skills and agents and in any string argus prints (the
+engine's next step and brief, the surface's and views' hints, the guard's messages), is also parsed by its op's
+real handler: its options must be ones the handler asks for, with a value where it takes one, and its positionals
+as many as it takes. A handler asks for its options before it calls Args.finish() (context.py), so the parse
+stops there and nothing runs."""
 
 import ast
+import asyncio
+import inspect
 import json
 import re
+import shlex
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
-from argus.surface import cli
+from argus.surface import browser, cli
+from argus.surface.context import Args, Ctx, Failure
 from conftest import ROOT
 
 PLUGIN = ROOT / ".claude-plugin"
 SKILLS = ROOT / "skills"
 AGENTS = ROOT / "agents"
 ENGINE = ROOT / "lib" / "argus" / "engine"
+PRINTED = [*sorted((ROOT / "lib" / "argus").rglob("*.py")), ROOT / "hooks" / "guard.py"]  # where printed text lives
 SKILL_NAMES = {"inbox", "verify", "explore", "map", "bug", "publish", "feedback", "reverify", "triage"}
 SKILL_MAX_LINES = 40
 AGENT_BASE_TOOLS = {"Bash", "Read", "Grep", "Glob"}
@@ -146,3 +156,133 @@ def test_the_command_scan_fires() -> None:
     assert commands_in_markdown(md) == ["argus run status", "argus bug reverify", "argus nope verb"]
     with pytest.raises(ValueError):
         _op("argus nope verb")
+
+
+# ---------------------------------------------------------------- whole command lines, parsed by their handlers
+
+PLACEHOLDER = re.compile(r"<[^<>\s][^<>]*>|\{\}")  # `<run>`, `<ref|intent>`, an f-string's `{}`
+STOP_WORDS = ("<", "|", ">", "&&", ";")  # a redirect, a pipe or the next command ends the argus one
+
+
+def command_argv(command: str) -> list[str]:
+    """A documented command as argv after `argus`: placeholders become `1`, optional `[...]` parts are kept
+    (their options must parse too), a `...` repeat is dropped, and a redirect or pipe ends it."""
+    text = PLACEHOLDER.sub("1", command).replace("[", " ").replace("]", " ")  # `1`: every option takes it
+    words = shlex.split(text)
+    cut = next((i for i, w in enumerate(words) if w.startswith(STOP_WORDS)), len(words))
+    return [w for w in words[1:cut] if w not in ("...", "--no-daemon")]
+
+
+def whole_commands_in_markdown(text: str) -> list[str]:
+    """Each code span or code-block line that starts with `argus `, whole."""
+    found, fenced = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        spans = [line.strip()] if fenced else CODE_SPAN.findall(line)
+        found += [s for s in spans if s.startswith("argus ")]
+    return found
+
+
+def printed_commands(path: Path) -> list[str]:
+    """`argus <op> <arguments>` inside the module's string literals, up to the end of the line, a backtick or a
+    comma. A bare op (`... go through argus bug publish`) names it rather than runs it, and a permission rule's
+    prefix (`Bash(argus ...:*)`) is a pattern: both are left out."""
+    tree, found = ast.parse(path.read_text(encoding="utf-8")), []
+    pieces = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
+    for s in [s for n in ast.walk(tree) if id(n) not in pieces for s in _strings_at(n)]:
+        for m in ARGUS_CMD.finditer(s):
+            command = re.split(r"[`\n,]", s[m.start() :])[0].strip()
+            try:
+                if ":*" not in command and cli.split(command_argv(command))[1]:
+                    found.append(command)
+            except ValueError:
+                continue  # prose that mentions argus
+    return found
+
+
+def _strings_at(node: ast.AST) -> list[str]:
+    """The node's own string: a literal, or an f-string with its replacement fields as `{}`."""
+    if isinstance(node, ast.JoinedStr):
+        return ["".join(str(v.value) if isinstance(v, ast.Constant) else "{}" for v in node.values)]
+    return [node.value] if isinstance(node, ast.Constant) and isinstance(node.value, str) else []
+
+
+class _Parsed(Exception):
+    pass
+
+
+class _ParseOnly(Args):
+    def finish(self, least: int = 0, most: int | None = None) -> list[str]:
+        super().finish(least, most)
+        raise _Parsed
+
+
+def handler_refusal(ctx: Ctx, command: str) -> str | None:
+    """None when the op's handler takes the command's options and positionals; else what it said."""
+    argv = command_argv(command)
+    op, rest = cli.split(argv)
+    fn = cli.resolve(op)
+    assert callable(fn)
+    try:
+        result = fn(ctx, _ParseOnly(rest, stdin=b"" if "-" in rest else None))
+        if inspect.isawaitable(result):
+            asyncio.run(_wait(result))
+    except _Parsed:
+        return None
+    except Failure as e:
+        return f"{op}: {e.reason}"
+    return f"{op}: the handler ran without calling Args.finish()"
+
+
+async def _wait(result: object) -> None:
+    assert inspect.isawaitable(result)
+    await result
+
+
+@pytest.fixture
+def parse_ctx(tmp_path: Path) -> Iterator[Ctx]:
+    """A workspace for the handlers to read their defaults from; nothing in it is used past the parse."""
+    (tmp_path / "ws" / ".argus").mkdir(parents=True)
+    (tmp_path / "ws" / ".argus" / "config.toml").write_text(
+        (ROOT / "tests" / "synthetic_twin" / "config.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (tmp_path / "ws" / ".argus" / "guard_policy.json").write_text('{"version": 1}', encoding="utf-8")
+    ctx = Ctx(tmp_path / "ws", data_dir=tmp_path / "data")
+    yield ctx
+    asyncio.run(browser.shutdown())  # a handler may have made the module's hub for this workspace
+    ctx.close()
+
+
+def _refusals(ctx: Ctx, commands: Sequence[str]) -> list[str]:
+    return [f"{c!r} -> {why}" for c in commands if (why := handler_refusal(ctx, c))]
+
+
+def test_every_skill_and_agent_command_parses_with_its_handler(parse_ctx: Ctx) -> None:
+    commands = [c for p in _md_files() for c in whole_commands_in_markdown(p.read_text(encoding="utf-8"))]
+    assert len(commands) >= 40, "the scan found too few commands to mean anything"
+    assert not _refusals(parse_ctx, commands), "\n".join(_refusals(parse_ctx, commands))
+
+
+def test_every_command_argus_prints_parses_with_its_handler(parse_ctx: Ctx) -> None:
+    commands = [c for p in PRINTED for c in printed_commands(p)]
+    assert {"argus run close --sweep {} --results -", "argus run record-page --lease {} --done | --blocked"} <= set(
+        commands
+    )
+    assert not _refusals(parse_ctx, commands), "\n".join(_refusals(parse_ctx, commands))
+
+
+def test_the_handler_parse_catches_what_a_handler_does_not_take(parse_ctx: Ctx) -> None:
+    assert command_argv("argus run start PROJ-123 [--budget <mode>] < <log file>") == [
+        "run",
+        "start",
+        "PROJ-123",
+        "--budget",
+        "1",
+    ]
+    assert handler_refusal(parse_ctx, "argus run status <run>") is None
+    assert handler_refusal(parse_ctx, "argus browser goto <route> --lease L") is None
+    assert handler_refusal(parse_ctx, "argus run status --nope") == "run status: unknown option --nope"
+    assert handler_refusal(parse_ctx, "argus map impact --top") == "map impact: --top needs a value"
+    assert handler_refusal(parse_ctx, "argus bug reverify") == "bug reverify: expected 1 arguments, got 0"

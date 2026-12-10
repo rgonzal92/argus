@@ -44,7 +44,7 @@ BREAKER = 5  # browser commands failing in a row on one lease before its command
 STEP_OPS = frozenset(op.value for op in MacroOp)
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
-_ARGC = {
+_ARGC = {  # verb -> its positionals after the lease
     "goto": 1,
     "snapshot": 0,
     "click": 1,
@@ -96,9 +96,8 @@ def page_check(
             else:
                 await macros.replay(conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id)
             await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-            look = audits.perceptual_diff(
-                conn, cas, task.page_id, "1440x900", await page.screenshot(), tenant=task.tenant or ""
-            )
+            shot = await page.screenshot()
+            look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=task.tenant or "")
             moved = f"{look.ratio:.1%} differs from the baseline"
             drift = audits.Finding(
                 kind=SignalKind.VISUAL_DRIFT, rule="baseline", selector="", frame_url=page.url, message=moved
@@ -161,9 +160,8 @@ class BrowserHub:
 
     async def lease_for(self, persona: str) -> Lease:
         """A context of the persona's own, outside any explorer lease; give it back with release()."""
-        return await (await self.pool()).lease(
-            f"{persona}-{secrets.token_hex(4)}", self.state(persona), persona=persona
-        )
+        name = f"{persona}-{secrets.token_hex(4)}"
+        return await (await self.pool()).lease(name, self.state(persona), persona=persona)
 
     async def release(self, lease: Lease) -> None:
         await (await self.pool()).release(lease.lease_id)
@@ -310,8 +308,7 @@ async def shutdown() -> None:
 
 def _verb(op: str) -> AsyncHandler:
     async def verb(ctx: Ctx, args: Args) -> str:
-        """`browser <op> <args> --lease L` (the lease may also come first); snapshot and screenshot take an optional
-        scope, positional or --scope, and snapshot --depth N."""
+        """`browser <op> <args> --lease L` (or the lease first); snapshot, screenshot: [--scope S]; snapshot: --depth"""
         scoped = op in ("snapshot", "screenshot")
         lease, scope = args.opt("--lease"), args.opt("--scope") if scoped else None
         kw = {"depth": d} if op == "snapshot" and (d := args.int_opt("--depth", 0)) else {}
@@ -343,9 +340,8 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
         raise Refused(f"no run {run_id}", next_step="argus run status")
     env = await asyncio.to_thread(env_report, cfg.app.base_url, cfg.env)
     if run.ticket_key:
-        hydrator.check_drift(
-            conn, run_id, hydrator.ticket_from_json(await asyncio.to_thread(jira.view, run.ticket_key))
-        )
+        ticket = hydrator.ticket_from_json(await asyncio.to_thread(jira.view, run.ticket_key))
+        hydrator.check_drift(conn, run_id, ticket)
     try:
         async with asyncio.timeout(max_s):
             check, n = hub_for(ctx).page_check, cfg.browser.max_explorers
