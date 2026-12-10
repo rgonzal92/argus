@@ -101,13 +101,13 @@ class Daemon:
             with suppress(FileNotFoundError):
                 os.unlink(self.path)  # stale: whoever made it no longer holds the lock
             await asyncio.to_thread(self.ctx.db)  # applies forward migrations before the first request
+            if threading.current_thread() is threading.main_thread():  # before listening: a client may signal at once
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    asyncio.get_running_loop().add_signal_handler(sig, self.stop)
             sock = socket.socket(socket.AF_UNIX)
             sock.bind(self.path)
             os.chmod(self.path, 0o600)
             self._server = await asyncio.start_unix_server(self._handle, sock=sock)
-            if threading.current_thread() is threading.main_thread():
-                for sig in (signal.SIGTERM, signal.SIGINT):
-                    asyncio.get_running_loop().add_signal_handler(sig, self.stop)
             while not self._stopping.is_set():  # the watchdog
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), min(30.0, self.idle_s / 4))
