@@ -11,7 +11,7 @@ import msgspec
 from argus.core.models import Decision
 from argus.store.db import now_ms
 
-_RUN_SCOPED = re.compile(r"\[run_[0-9a-z]+\] ")
+_RUN_SCOPED = re.compile(r"\[(run_[0-9a-z]+)\] ")
 _COLS = "decision_id, page_id, ticket_key, tenant, question, assumption, answer, blocking, asked_ms, answered_ms"
 
 
@@ -25,7 +25,13 @@ def run_question(run_id: str, text: str) -> str:
 
 def is_run_scoped(question: str) -> bool:
     """A Run's own question (run_question): no other Run recalls its answer."""
-    return _RUN_SCOPED.match(question) is not None
+    return scoped_run(question) is not None
+
+
+def scoped_run(question: str) -> str | None:
+    """The id of the Run whose own question this is (run_question), else None."""
+    m = _RUN_SCOPED.match(question)
+    return m[1] if m else None
 
 
 def ask(

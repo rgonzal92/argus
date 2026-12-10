@@ -306,6 +306,19 @@ def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
     assert f"run {run_id} PREPASS_RUNNING" in out
 
 
+def test_a_standalone_answer_to_a_runs_own_question_is_refused_with_the_run_form(ctx: Ctx) -> None:
+    """A Run's own question ([run_...]) has effects (an unplaced bug's own_change, the Gate): only the Run form
+    applies them."""
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    with db.write(ctx.db()):
+        asked = decisions.ask(ctx.db(), decisions.run_question(run_id, "is bug_x this change's own?"), blocking=True)
+    err = call(ctx, cmd_run.run_plan, "--answer", str(asked), "yes", exit=1).err
+    assert f"decision {asked} is {run_id}'s own question" in err
+    assert last(err) == f'next: argus run plan {run_id} --answer {asked} "<answer>"'
+    got = decisions.get(ctx.db(), asked)
+    assert got and got.answer is None
+
+
 def test_an_answered_standalone_decision_is_recalled_by_a_later_runs_dossier(ctx: Ctx) -> None:
     asks = {
         "page": ["--ask", "Does the badge count archived items?", "--page", "/dashboard"],

@@ -110,6 +110,10 @@ def _answer(ctx: Ctx, decision: str, text: str) -> str:
     if not decision.isdecimal() or not text.strip():
         raise Usage("--answer takes a decision id and the answer's text")
     with _engine(ctx) as conn, db.write(conn):
+        asked = decisions.get(conn, int(decision))
+        if asked and (run_id := decisions.scoped_run(asked.question)):  # its effects come with the Run's form only
+            step = f'argus run plan {run_id} --answer {decision} "<answer>"'
+            raise Refused(f"decision {decision} is {run_id}'s own question: answer it through the Run", next_step=step)
         if not decisions.answer(conn, int(decision), text):
             raise Refused(f"no decision {decision}")
     return f"decision {decision} answered\n"
@@ -119,7 +123,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
     """Two forms, told apart by the first positional. A run id (`run_` and lowercase letters or numbers) names the
     Run whose plan Gate this is: `<run> [--page <route>...]` plans, or `--approve`, `--replan`, `--answer <id>
     <text>`. Anything else is standalone, with no Run: `--ask <question> [--page <route>] [--ticket <key>] [--tenant
-    <t>] [--assumption <text>]` parks a question, and `--answer <id> <text>` answers any decision."""
+    <t>] [--assumption <text>]` parks a question, and `--answer <id> <text>` answers any decision but a Run's own."""
     if (question := args.opt("--ask")) is not None:
         return _park(ctx, args, question.strip())
     approve, replan, extra = args.flag("--approve"), args.flag("--replan"), args.many("--page")
