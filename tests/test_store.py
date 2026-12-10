@@ -244,6 +244,39 @@ def test_cas_dictionary_versions(tmp_path: Path) -> None:
     assert cas.train_dictionary(samples) == 2
 
 
+def _samples(tag: str) -> list[bytes]:
+    return [msgspec.json.encode({"kind": tag, "name": f"{tag} {i}", "n": list(range(i % 5))}) for i in range(200)]
+
+
+def test_racing_trainers_keep_both_dictionaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = CAS(tmp_path / "cas"), CAS(tmp_path / "cas")
+    assert a.train_dictionary(_samples("alpha")) == 1
+    with monkeypatch.context() as m:
+        m.setattr(Path, "iterdir", lambda self: iter(()))  # b listed the folder before a published dict_v1
+        assert b.train_dictionary(_samples("beta")) == 2
+    h = a.put(_samples("alpha")[7] + b" more")
+    assert CAS(tmp_path / "cas").get(h) == _samples("alpha")[7] + b" more"
+
+
+def test_get_names_a_missing_dictionary(tmp_path: Path) -> None:
+    cas = CAS(tmp_path / "cas")
+    cas.train_dictionary(_samples("alpha"))
+    h = cas.put(_samples("alpha")[3] + b" more")
+    for p in cas.dict_dir.iterdir():
+        p.unlink()
+    with pytest.raises(ValueError, match="dictionary"):
+        CAS(tmp_path / "cas").get(h)
+
+
+def test_put_of_existing_bytes_refreshes_the_gc_grace(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    cas = CAS(tmp_path / "cas")
+    h = cas.put(b"seen before")
+    os.utime(cas.path(h), ns=(0, 0))
+    assert cas.put(b"seen before") == h  # a new run stores the same bytes; its event row is not committed yet
+    cas.gc(conn, retention_days=14)
+    assert cas.path(h).exists()
+
+
 def test_cas_gc(conn: sqlite3.Connection, tmp_path: Path) -> None:
     cas = CAS(tmp_path / "cas")
     day = 86_400_000
@@ -345,16 +378,16 @@ def test_token_lifecycle(tmp_path: Path) -> None:
     t = approvals.mint(d, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
     assert oct(d.stat().st_mode & 0o777) == "0o700"
     assert oct((d / f"{t.token_id}.json").stat().st_mode & 0o777) == "0o600"
-    assert approvals.check(d, t.token_id, DraftAction.COMMENT, "DEMO-7") == t
+    assert approvals.check(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7") == t
     with pytest.raises(approvals.ApprovalError, match="different"):
-        approvals.check(d, t.token_id, DraftAction.CREATE_BUG, "DEMO-7")
+        approvals.check(d, t.token_id, "draft_1", DraftAction.CREATE_BUG, "DEMO-7")
     with pytest.raises(approvals.ApprovalError, match="changed"):
-        approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", "b" * 64)
-    approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", SHA)
+        approvals.consume(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7", "b" * 64)
+    approvals.consume(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
     with pytest.raises(approvals.ApprovalError, match=r"already used|no such"):
-        approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", SHA)
+        approvals.consume(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
     with pytest.raises(approvals.ApprovalError, match="malformed"):
-        approvals.check(d, "../x", DraftAction.COMMENT, "DEMO-7")
+        approvals.check(d, "../x", "draft_1", DraftAction.COMMENT, "DEMO-7")
 
 
 def test_token_refused_when_loosened_or_expired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,11 +395,11 @@ def test_token_refused_when_loosened_or_expired(tmp_path: Path, monkeypatch: pyt
     t = approvals.mint(d, "draft_1", DraftAction.CREATE_BUG, "DEMO", SHA)
     os.chmod(d / f"{t.token_id}.json", 0o644)
     with pytest.raises(approvals.ApprovalError, match="private"):
-        approvals.check(d, t.token_id, DraftAction.CREATE_BUG, "DEMO")
+        approvals.check(d, t.token_id, "draft_1", DraftAction.CREATE_BUG, "DEMO")
     os.chmod(d / f"{t.token_id}.json", 0o600)
     monkeypatch.setattr(approvals, "now_ms", lambda: t.expires_ms)
     with pytest.raises(approvals.ApprovalError, match="expired"):
-        approvals.check(d, t.token_id, DraftAction.CREATE_BUG, "DEMO")
+        approvals.check(d, t.token_id, "draft_1", DraftAction.CREATE_BUG, "DEMO")
     (d / ("f" * 32 + ".json")).write_text("junk")
     assert approvals.sweep(d) == 2 and not list(d.iterdir())
 
@@ -381,7 +414,7 @@ def test_racing_publishers_consume_a_token_once(tmp_path: Path) -> None:
         def publish(barrier: threading.Barrier = barrier, token_id: str = t.token_id, wins: list[int] = wins) -> None:
             barrier.wait()
             try:
-                approvals.consume(d, token_id, DraftAction.COMMENT, "DEMO-7", SHA)
+                approvals.consume(d, token_id, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
                 wins.append(1)
             except approvals.ApprovalError:
                 pass
@@ -399,3 +432,46 @@ def test_sweep_removes_a_named_token(tmp_path: Path) -> None:
     t = approvals.mint(d, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
     assert approvals.sweep(d, t.token_id) == 1
     assert approvals.sweep(tmp_path / "missing") == 0
+
+
+def test_token_is_bound_to_its_draft(tmp_path: Path) -> None:
+    d = tmp_path / "approvals"
+    t = approvals.mint(d, "draft_A", DraftAction.COMMENT, "DEMO-7", SHA)
+    with pytest.raises(approvals.ApprovalError, match="different"):
+        approvals.check(d, t.token_id, "draft_B", DraftAction.COMMENT, "DEMO-7")
+    with pytest.raises(approvals.ApprovalError, match="different"):
+        approvals.consume(d, t.token_id, "draft_B", DraftAction.COMMENT, "DEMO-7", SHA)
+    assert approvals.consume(d, t.token_id, "draft_A", DraftAction.COMMENT, "DEMO-7", SHA) == t
+
+
+def test_mint_tightens_an_existing_directory(tmp_path: Path) -> None:
+    d = tmp_path / "approvals"
+    d.mkdir()
+    os.chmod(d, 0o740)  # created earlier with a looser mode
+    approvals.mint(d, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
+    assert oct(d.stat().st_mode & 0o777) == "0o700"
+
+
+def test_sweep_during_mint_never_sees_a_half_written_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = tmp_path / "approvals"
+    real_fdopen = os.fdopen
+
+    def sweep_then_open(fd: int, mode: str) -> object:
+        approvals.sweep(d)  # a sweep running while mint writes the token
+        return real_fdopen(fd, mode)
+
+    monkeypatch.setattr(os, "fdopen", sweep_then_open)
+    t = approvals.mint(d, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
+    monkeypatch.undo()
+    assert approvals.check(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7") == t
+
+
+def test_a_malformed_token_file_is_an_approval_error(tmp_path: Path) -> None:
+    d = tmp_path / "approvals"
+    t = approvals.mint(d, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
+    (d / f"{t.token_id}.json").write_bytes(b'{"token_id": 1}')
+    with pytest.raises(approvals.ApprovalError, match="malformed"):
+        approvals.check(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7")
+    (d / f"{t.token_id}.json").write_bytes(b"not json")
+    with pytest.raises(approvals.ApprovalError, match="malformed"):
+        approvals.check(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7")

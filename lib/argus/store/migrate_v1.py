@@ -72,7 +72,7 @@ def _tables(v1: sqlite3.Connection) -> set[str]:
 
 
 def migrate(conn: sqlite3.Connection, v1_path: Path) -> MigrateReport:
-    v1 = sqlite3.connect(f"file:{v1_path}?mode=ro", uri=True)
+    v1 = sqlite3.connect(f"{v1_path.resolve().as_uri()}?mode=ro", uri=True)
     v1.row_factory = sqlite3.Row
     try:
         with write(conn):
@@ -85,9 +85,9 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
     n_bugs = n_sight = n_loc = n_skip = n_dec = n_remap = 0
     t0 = now_ms()
     by_hash: dict[str, tuple[str, int]] = {}
+    last_fields: list[tuple[str | None, int, str]] = []  # set after the sightings, which would overwrite them
     if "bugs" in tables:
         for b in v1.execute("SELECT * FROM bugs"):
-            fp = f"v1:{b['hash']}"
             first, last = _ms(b["first_seen"], t0), _ms(b["last_seen"], t0)
             status_text = (b["status"] or "").upper()
             if status_text in _COPY_STATUS:
@@ -98,7 +98,10 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
                 status = BugStatus.CONFIRMED if confirmed else BugStatus.SUSPECTED
             sev_text = (b["severity"] or "").upper()
             n_remap += sev_text not in Severity.__members__
-            existing = bugs.find_by_fingerprint(conn, fp)
+            # Keyed in meta, not by the 'v1:' fingerprint, which a re-sighting rebinds.
+            key = f"v1_bug:{b['hash']}"
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            existing = str(row[0]) if row else None
             if existing is None:
                 obs = BugObservation(
                     route_pattern=normalize_route(b["page"] or "/"),
@@ -108,13 +111,14 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
                     endpoint=b["endpoint"],
                 )
                 existing = bugs.insert_bug(
-                    conn, obs, status=status, build=b["first_build"], fingerprint=fp, ts_ms=first
+                    conn, obs, status=status, build=b["first_build"], fingerprint=f"v1:{b['hash']}", ts_ms=first
                 )
+                conn.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, existing))
                 conn.execute(
-                    "UPDATE bugs SET jira_key = ?, last_build = ?, fixed_build = ?, regressed_count = ?,"
-                    " last_seen_ms = ? WHERE bug_id = ?",
-                    (b["jira_key"], b["last_build"], b["fixed_build"], b["regressed_count"] or 0, last, existing),
+                    "UPDATE bugs SET jira_key = ?, fixed_build = ?, regressed_count = ? WHERE bug_id = ?",
+                    (b["jira_key"], b["fixed_build"], b["regressed_count"] or 0, existing),
                 )
+                last_fields.append((b["last_build"], last, existing))
                 n_bugs += 1
             by_hash[b["hash"]] = (existing, first)
     if "sightings" in tables:
@@ -122,6 +126,9 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
             if s["hash"] in by_hash:
                 bug_id, first = by_hash[s["hash"]]
                 n_sight += bugs.add_sighting(conn, bug_id, s["run_id"], build=s["build"], ts_ms=first)
+    conn.executemany(
+        "UPDATE bugs SET last_build = coalesce(?, last_build), last_seen_ms = ? WHERE bug_id = ?", last_fields
+    )
     if "locators" in tables:
         for loc in v1.execute(
             "SELECT page, name, locator, build, last_verified FROM locators WHERE coalesce(stale, 0) = 0"

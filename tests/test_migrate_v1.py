@@ -1,10 +1,11 @@
+import shutil
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from argus.core.models import FRAME_SEP
-from argus.store import navigation
+from argus.store import bugs, db, navigation
 from argus.store.migrate_v1 import migrate, parse_locator
 from argus.store.pages import ensure_page
 
@@ -192,6 +193,37 @@ def test_imported_locators_and_decisions(conn: sqlite3.Connection, v1: Path) -> 
         ("Is the limit inclusive?", "Yes", None, "DEMO-1"),
         ("Per tenant?", "Only branch B", "branch-b", None),
     ]
+
+
+def test_rerun_after_a_rebind_imports_nothing(conn: sqlite3.Connection, v1: Path) -> None:
+    migrate(conn, v1)
+    with db.write(conn):
+        bugs.rebind_fingerprint(conn, _bug_id(conn, "v1:h1"), "f" * 64)
+    assert migrate(conn, v1).bugs == 0
+    assert conn.execute("SELECT count(*) FROM bugs").fetchone()[0] == 4
+
+
+def test_out_of_order_sightings_keep_the_v1_last_build(conn: sqlite3.Connection, v1: Path) -> None:
+    c = sqlite3.connect(v1)
+    c.execute("INSERT INTO sightings VALUES ('r3', 'explorer', 'h1', '/items/42', 'b2')")  # read after b3
+    c.commit()
+    c.close()
+    migrate(conn, v1)
+    row = conn.execute("SELECT last_build, last_seen_ms FROM bugs WHERE fingerprint = 'v1:h1'").fetchone()
+    assert tuple(row) == ("b3", 1775037600000)
+
+
+def test_a_hash_sign_in_the_v1_path_still_opens_it_read_only(conn: sqlite3.Connection, v1: Path) -> None:
+    odd = v1.parent / "v1#copy.db"
+    shutil.copyfile(v1, odd)
+    assert migrate(conn, odd).bugs == 4
+    assert not (v1.parent / "v1").exists()  # the URI was not cut at '#' into a new, empty database
+
+
+def _bug_id(conn: sqlite3.Connection, fingerprint: str) -> str:
+    bug_id = bugs.find_by_fingerprint(conn, fingerprint)
+    assert bug_id is not None
+    return bug_id
 
 
 def test_missing_v1_tables_are_skipped(conn: sqlite3.Connection, tmp_path: Path) -> None:

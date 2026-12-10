@@ -2,14 +2,9 @@
 
 import sqlite3
 
-import msgspec
-
 from argus.core.enums import TokenKind
-from argus.core.models import Event, JsonValue, TokenTotals
+from argus.core.models import Event, JsonValue, TokenTotals, decode_json_object, encode_json
 from argus.store.db import now_ms
-
-_encode = msgspec.json.Encoder().encode
-_decode_payload = msgspec.json.Decoder(dict[str, JsonValue]).decode
 
 
 def append(
@@ -28,7 +23,7 @@ def append(
         raise RuntimeError("run_events rows are appended inside the transaction that changes state")
     cur = conn.execute(
         "INSERT INTO run_events(run_id, page_id, actor, event_type, payload, trace_id, ts_ms) VALUES (?,?,?,?,?,?,?)",
-        (run_id, page_id, actor, event_type, _encode(payload or {}).decode(), trace_id, ts_ms or now_ms()),
+        (run_id, page_id, actor, event_type, encode_json(payload or {}).decode(), trace_id, ts_ms or now_ms()),
     )
     return int(cur.lastrowid or 0)
 
@@ -46,7 +41,7 @@ def for_run(conn: sqlite3.Connection, run_id: str, after_seq: int = 0) -> list[E
             page_id=r["page_id"],
             actor=r["actor"],
             event_type=r["event_type"],
-            payload=_decode_payload(r["payload"]),
+            payload=decode_json_object(r["payload"]),
             trace_id=r["trace_id"],
             ts_ms=r["ts_ms"],
         )

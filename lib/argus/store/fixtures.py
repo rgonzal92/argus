@@ -2,21 +2,16 @@
 
 import sqlite3
 
-import msgspec
-
 from argus.core.enums import FixtureStatus
-from argus.core.models import Fixture, JsonValue
+from argus.core.models import Fixture, decode_json_object, encode_json
 from argus.store.db import now_ms
-
-_encode = msgspec.json.Encoder().encode
-_decode_args = msgspec.json.Decoder(dict[str, JsonValue]).decode
 
 
 def register(conn: sqlite3.Connection, fx: Fixture) -> int:
     cur = conn.execute(
         "INSERT INTO fixtures_ledger(run_id, kind, remote_id, tenant, teardown_op, teardown_args, created_ms)"
         " VALUES (?,?,?,?,?,?,?)",
-        (fx.run_id, fx.kind, fx.remote_id, fx.tenant, fx.teardown_op, _encode(fx.teardown_args).decode(), now_ms()),
+        (fx.run_id, fx.kind, fx.remote_id, fx.tenant, fx.teardown_op, encode_json(fx.teardown_args).decode(), now_ms()),
     )
     return int(cur.lastrowid or 0)
 
@@ -36,7 +31,7 @@ def live(conn: sqlite3.Connection, run_id: str) -> list[Fixture]:
             remote_id=r[3],
             tenant=r[4],
             teardown_op=r[5],
-            teardown_args=_decode_args(r[6]),
+            teardown_args=decode_json_object(r[6]),
         )
         for r in rows
     ]

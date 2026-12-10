@@ -7,6 +7,7 @@ one atomic step, so of two racing publishers exactly one proceeds.
 
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import msgspec
@@ -32,6 +33,7 @@ def _path(directory: Path, token_id: str) -> Path:
 
 def mint(directory: Path, draft_id: str, action: DraftAction, target_key: str, payload_sha256: str) -> ApprovalToken:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)  # mkdir leaves an existing directory's mode as it was
     token = ApprovalToken(
         token_id=new_token_id(),
         draft_id=draft_id,
@@ -40,14 +42,19 @@ def mint(directory: Path, draft_id: str, action: DraftAction, target_key: str, p
         payload_sha256=payload_sha256,
         expires_ms=now_ms() + TTL_MS,
     )
-    fd = os.open(_path(directory, token.token_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(msgspec.json.encode(token))
+    # Write a private temp file, then link it into place: a sweep never sees a half-written token.
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(msgspec.json.encode(token))
+        os.link(tmp, _path(directory, token.token_id))
+    finally:
+        os.unlink(tmp)
     return token
 
 
-def check(directory: Path, token_id: str, action: DraftAction, target_key: str) -> ApprovalToken:
-    """Raises ApprovalError unless the token exists, is private, unexpired and names this action and target."""
+def check(directory: Path, token_id: str, draft_id: str, action: DraftAction, target_key: str) -> ApprovalToken:
+    """Raises ApprovalError unless the token exists, is private, unexpired and names this draft, action and target."""
     p = _path(directory, token_id)
     try:
         st = p.lstat()
@@ -56,17 +63,22 @@ def check(directory: Path, token_id: str, action: DraftAction, target_key: str) 
         raise ApprovalError("no such token: it was never minted, already used, or swept") from None
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
         raise ApprovalError("token file is not a private regular file owned by this user")
-    token = _decode(data)
+    try:
+        token = _decode(data)
+    except msgspec.DecodeError:  # ValidationError included
+        raise ApprovalError("token file is malformed") from None
     if token.token_id != token_id or token.expires_ms <= now_ms():
         raise ApprovalError("token expired")
-    if token.action is not action or token.target_key != target_key:
-        raise ApprovalError("token was minted for a different action or target")
+    if token.draft_id != draft_id or token.action is not action or token.target_key != target_key:
+        raise ApprovalError("token was minted for a different draft, action or target")
     return token
 
 
-def consume(directory: Path, token_id: str, action: DraftAction, target_key: str, payload_sha256: str) -> ApprovalToken:
+def consume(
+    directory: Path, token_id: str, draft_id: str, action: DraftAction, target_key: str, payload_sha256: str
+) -> ApprovalToken:
     """Validate, compare the payload hash, then unlink. Only the caller whose unlink succeeds may write."""
-    token = check(directory, token_id, action, target_key)
+    token = check(directory, token_id, draft_id, action, target_key)
     if token.payload_sha256 != payload_sha256:
         raise ApprovalError("the draft changed after it was approved")
     try:

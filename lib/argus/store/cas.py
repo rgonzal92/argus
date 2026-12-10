@@ -55,8 +55,11 @@ class CAS:
     def put(self, data: bytes) -> str:
         h = content_hash(data)
         dest = self.path(h)
-        if dest.exists():
+        try:
+            os.utime(dest)  # restart the gc grace: the new reference may not be committed yet
             return h
+        except FileNotFoundError:
+            pass
         dest.parent.mkdir(parents=True, exist_ok=True)
         cctx = (
             zstandard.ZstdCompressor(level=6, dict_data=self._latest)
@@ -71,6 +74,8 @@ class CAS:
         dict_id = zstandard.get_frame_parameters(blob).dict_id
         if dict_id and dict_id not in self._dicts:
             self._load_dicts()
+            if dict_id not in self._dicts:
+                raise ValueError(f"CAS blob {h[:12]} needs zstd dictionary {dict_id}, missing from {self.dict_dir}")
         dctx = zstandard.ZstdDecompressor(dict_data=self._dicts[dict_id]) if dict_id else zstandard.ZstdDecompressor()
         data = dctx.decompress(blob)
         if content_hash(data) != h:
@@ -86,7 +91,20 @@ class CAS:
         self.dict_dir.mkdir(parents=True, exist_ok=True)
         current = [int(m.group(1)) for p in self.dict_dir.iterdir() if (m := _DICT_FILE.fullmatch(p.name))]
         version = max(current, default=0) + 1
-        _atomic_write(self.dict_dir / f"dict_v{version}.zstd", d.as_bytes())
+        # Link, never replace: a concurrent trainer that picked the same version moves on to the next one,
+        # so no dictionary a blob was compressed with is ever overwritten.
+        fd, tmp = tempfile.mkstemp(dir=self.dict_dir, prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(d.as_bytes())
+            while True:
+                try:
+                    os.link(tmp, self.dict_dir / f"dict_v{version}.zstd")
+                    break
+                except FileExistsError:
+                    version += 1
+        finally:
+            os.unlink(tmp)
         self._dicts[d.dict_id()] = d
         self._latest = d
         return version

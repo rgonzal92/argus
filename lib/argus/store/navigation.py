@@ -4,10 +4,9 @@ import sqlite3
 
 import msgspec
 
-from argus.core.models import Locator, MacroStep, NavMacro
+from argus.core.models import Locator, MacroStep, NavMacro, encode_json
 from argus.store.db import now_ms
 
-_encode = msgspec.json.Encoder().encode
 _decode_steps = msgspec.json.Decoder(tuple[MacroStep, ...]).decode
 _ANCHORS = ("frame_chain", "test_id", "aria_role", "aria_name", "stable_selector", "component_ref")
 
@@ -52,7 +51,7 @@ def save_macro(conn: sqlite3.Connection, macro: NavMacro, *, source_run: str | N
         "INSERT INTO nav_macros(name, target_page_id, steps, writes, source_run, created_ms) VALUES (?,?,?,?,?,?)"
         " ON CONFLICT(name) DO UPDATE SET target_page_id = excluded.target_page_id, steps = excluded.steps,"
         " writes = excluded.writes, verified_build = NULL, source_run = excluded.source_run RETURNING macro_id",
-        (macro.name, macro.target_page_id, _encode(macro.steps).decode(), int(macro.writes), source_run, now_ms()),
+        (macro.name, macro.target_page_id, encode_json(macro.steps).decode(), int(macro.writes), source_run, now_ms()),
     )
     return int(cur.fetchone()[0])
 
