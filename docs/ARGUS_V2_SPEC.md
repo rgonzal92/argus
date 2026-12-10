@@ -977,7 +977,7 @@ The tool names and argument keys come from `[grafana.tools]` in configuration. T
 
 A guard error on a fenced call denies it. A guard error on any other call steps aside.
 
-The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts, and ask rules for `bug publish --mint` and `admin setup`. `--write-settings` writes through a symlinked local settings file, leaving the link in place.
+The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts, ask rules for `bug publish --mint` and `admin setup`, and `Read` deny rules (absolute `//` paths) for the vault, the approvals, the data folder and `guard_policy.json`, because Claude Code applies Read rules to Grep and Glob too, which the guard's path checks cannot see into. `--write-settings` writes through a symlinked local settings file, leaving the link in place.
 
 Output scrubbing happens where output is produced, in `core/sanitize.py`. A masked value never starts past its label's line, so masking fenced evidence again leaves the fence whole. A PostToolUse hook can now replace a tool's output (`updatedToolOutput`, section 16), but argus does not rely on it: scrubbing at the source also covers the files argus writes and any run without the plugin's hooks, and keeps the guard a decision only.
 
@@ -1101,7 +1101,7 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | `lib/argus/views/` | 960 |
 | `lib/argus/surface/` | 2,410 |
 | **Total** | **18,000** |
-| `hooks/` (separate) | 510 |
+| `hooks/` (separate) | 520 |
 
 History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface (core 1,210, store 2,050, codemap 2,000, integrations 3,300, engine 2,410, views 720, surface 1,810), each with the user's sign-off. The user then raised the total to 18,000; every layer's budget was scaled by the same factor, 4/3, and rounded to a multiple of 5.
 

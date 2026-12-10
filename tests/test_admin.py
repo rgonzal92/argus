@@ -146,12 +146,25 @@ def test_write_settings_merges_and_never_removes(ctx: Ctx) -> None:
     r = call(ctx, "--write-settings")
     assert r.exit == 0, r.err
     doc = json.loads(path.read_text())
-    assert doc["x"] == 1 and doc["permissions"]["deny"] == ["Read(./secret)"]
+    assert doc["x"] == 1 and doc["permissions"]["deny"][0] == "Read(./secret)"
     assert doc["permissions"]["allow"][0] == "Bash(ls:*)" and "Bash(argus:*)" in doc["permissions"]["allow"]
     assert doc["permissions"]["ask"] == ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"]
     call(ctx, "--write-settings")
     again = json.loads(path.read_text())
     assert again == doc
+
+
+def test_setup_denies_built_in_reads_of_the_secret_folders(ctx: Ctx) -> None:
+    """Grep and Glob honour Read deny rules: they may not walk the vault, the approvals or the keyfile's folder."""
+    path = _settings(ctx)
+    assert call(ctx, "--write-settings").exit == 0
+    deny = json.loads(path.read_text())["permissions"]["deny"]
+    want = [ctx.argus_dir / "vault", ctx.argus_dir / "approvals", ctx.data_dir]
+    assert deny == [f"Read(/{p.resolve()}/**)" for p in want] + [
+        f"Read(/{(ctx.argus_dir / 'guard_policy.json').resolve()})"
+    ]
+    assert all(rule.startswith("Read(//") for rule in deny)  # '//' is an absolute path in a permission rule
+    assert f"deny Read(/{ctx.data_dir.resolve()}/**)" in call(ctx).out
 
 
 def test_write_settings_writes_through_a_symlinked_settings_file(ctx: Ctx, tmp_path: Path) -> None:

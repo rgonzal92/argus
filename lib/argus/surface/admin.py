@@ -53,14 +53,15 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         previous = None
     text, reviewed_ms = setup.guard_policy(cfg, previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None)
     write_file(path, text)
+    rules = setup.settings_rules(cfg, ctx.argus_dir, ctx.data_dir)
     if write:
         try:
             old = json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}")
-            merged = setup.merge_settings(old, setup.settings_rules(cfg))
+            merged = setup.merge_settings(old, rules)
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
-    return setup.setup_report(path, reviewed_ms, setup.settings_rules(cfg), settings, write)
+    return setup.setup_report(path, reviewed_ms, rules, settings, write)
 
 
 def _sqlite_ok() -> bool:

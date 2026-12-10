@@ -85,12 +85,15 @@ def guard_policy(
     return json.dumps(doc, indent=2) + "\n", reviewed
 
 
-def settings_rules(cfg: WorkspaceConfig) -> dict[str, list[str]]:
+def settings_rules(cfg: WorkspaceConfig, argus_dir: Path, data_dir: Path) -> dict[str, list[str]]:
     """Commands of argus and the read-only Grafana tools run without a prompt; minting a Jira approval and
-    rewriting the guard policy (`admin setup`) always ask."""
+    rewriting the guard policy (`admin setup`) always ask. Read rules also bind Grep and Glob, so they deny the
+    secret folders the guard fences ('//' starts an absolute path in a permission rule)."""
     g = cfg.grafana
     allow = ["Bash(argus:*)", g.mcp_name(g.tools.list_datasources), g.mcp_name(g.tools.query_loki)]
-    return {"allow": allow, "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"]}
+    secret = [argus_dir / "vault", argus_dir / "approvals", data_dir]
+    deny = [f"Read(/{d.resolve()}/**)" for d in secret] + [f"Read(/{(argus_dir / 'guard_policy.json').resolve()})"]
+    return {"allow": allow, "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"], "deny": deny}
 
 
 def merge_settings(existing: object, rules: Mapping[str, list[str]]) -> dict[str, Any]:
