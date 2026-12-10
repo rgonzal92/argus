@@ -20,7 +20,6 @@ from argus.store import bugs, coverage, db, decisions, events, pages, runs
 from argus.store.cas import CAS
 
 ACTOR = "coordinator"
-RUN_STARTED = "run.started"  # its payload's "targets" are an EXPLORE Run's routes
 RENDER_CAP = 800
 DRIFT_REF = "ticket"
 _FENCE_TOKENS = est_tokens(fence("")) + 1
@@ -175,7 +174,7 @@ def ask(conn: sqlite3.Connection, ticket_key: str | None, amb: Sequence[Ambiguit
 
 
 def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
-    started = events.of_type(conn, RUN_STARTED, run_id=run_id)
+    started = events.of_type(conn, fsm.STARTED_EVENT, run_id=run_id)  # its targets: an EXPLORE Run's routes
     raw = started[-1].payload.get("targets") if started else None
     if not isinstance(raw, list) or not raw:
         raise HydrateError(f"{run_id}: an EXPLORE run needs target pages (run.started names none)")

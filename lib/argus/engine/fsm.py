@@ -22,7 +22,7 @@ Conn = sqlite3.Connection
 Payload = Mapping[str, JsonValue]
 TRANSITION_EVENT = "run.transition"
 AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
-REVERIFIED_EVENT, WAIVED_EVENT, RELEASED_EVENT = "bug.reverified", "obligation.waived", "lease.released"
+WAIVED_EVENT, RELEASED_EVENT = "obligation.waived", "lease.released"
 AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
 CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED})  # a FILED bug was CONFIRMED first
 NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
@@ -142,7 +142,7 @@ def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
     """SUSPECTED bugs sighted in this Run with no bug.reverified event here at or after their last sighting."""
     sightings = bugs.run_sightings(conn, run.run_id)  # oldest first, so each bug keeps its last sighting
     last = {s.bug_id: s.ts_ms for s in sightings if s.bug_status is BugStatus.SUSPECTED}
-    tries = events.of_type(conn, REVERIFIED_EVENT, run_id=run.run_id)
+    tries = events.of_type(conn, triage.BUG_REVERIFIED, run_id=run.run_id)
     return [b for b, ts in last.items() if not any(e.payload.get("bug_id") == b and e.ts_ms >= ts for e in tries)]
 
 
@@ -382,9 +382,8 @@ def _comment(conn: Conn, run: RunRecord) -> str:
     return "\n".join(lines)
 
 
-def report(conn: Conn, run_id: str, actor: str, *, project_key: str | None = None) -> tuple[RunRecord, Draft | None]:
-    """T13; stages a VERIFY Run's comment Draft (section 7 step 1), cleaned and masked; publishes nothing.
-    project_key: unused yet."""
+def report(conn: Conn, run_id: str, actor: str) -> tuple[RunRecord, Draft | None]:
+    """T13; stages a VERIFY Run's comment Draft (section 7 step 1), cleaned and masked; publishes nothing."""
     with db.write(conn):
         run, draft = _get(conn, run_id, live=True), None
         if run.mode is RunMode.VERIFY and run.ticket_key:
