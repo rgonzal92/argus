@@ -115,7 +115,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux, Zod. Their ru
 | `session-check` | `auth status`, `env check` | |
 | `login-finish` | `auth login` | Sign-in state goes to the vault instead of being copied between sessions. |
 | `session-close` | `admin daemon-stop` | |
-| `session-reset` | `auth login --reset` | |
+| `session-reset` | `auth login <persona>` | No `--reset`: `auth login` always starts from an empty context and overwrites the persona's vault entry. |
 | `page-start` | `browser goto` | Monitors attach automatically. |
 | `api-probe` | Retired | Monitors record every response; the pre-pass validates them against schema constraints. |
 | `probe` | `probe` | The probe set changes: narrow-width and broken-resource checks become monitors; dark-mode, keyboard and canary probes are retired; the five roadmap probes are new. |
@@ -769,9 +769,9 @@ Rules:
 
 - One browser per daemon: `chromium.launch(channel="chrome" | "msedge", headless=True)`. The channel values are documented by Playwright (inspected). Gap Card 4 says which one the laptop has.
 - One isolated `BrowserContext` per lease and per pre-pass worker: `browser.new_context(storage_state=<the persona's state>)`. `launch_persistent_context` is not used, because it returns the only context of its browser (inspected) and argus needs several.
-- **Sign-in.** `auth login <persona>` launches the same channel headed. The human signs in. Argus then visits every origin listed in `auth.origins`, so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault. `anon` is a built-in persona with empty state.
+- **Sign-in.** `auth login <persona>` launches the same channel headed, in an empty context. The human signs in and closes the window; no visit to a sign-in host is required, since a single sign-on may need none. Argus waits up to 10 minutes, and refuses when the window closed on a sign-in URL or a blank page. It then opens a fresh page in the same context, visits every origin listed in `auth.origins`, so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault, replacing the persona's entry. `anon` is a built-in persona with empty state.
 - **Vault.** `.argus/vault/`, encrypted with ChaCha20-Poly1305; the key is derived with Scrypt and kept in a `0600` keyfile under the user's data directory. The OS keyring is never used (user decision, 2026-12-09): the laptop is WSL2, no keyring package is an allowed dependency, and a keyring call can hang.
-- **Expiry.** `auth status` makes one cheap authenticated request per origin. A sign-in that expires mid-Run ends the page as `error` and the Run waits at a Gate until the human signs in again.
+- **Expiry.** `auth status` makes one cheap authenticated request per origin. A sign-in that expires mid-Run ends the page as `error` and the Run waits at a Gate until the human signs in again. The pre-pass reads it from the page itself: a signed-in persona's page that ends on a sign-in URL (the rule `auth status` reads redirects with) is an expired sign-in.
 - **Tenant.** Switching tenant is a macro, recorded once on the laptop.
 
 ### 8.2 `cdp_attach` (specified, not built unless Gap Cards 2 and 8 pass)
@@ -1022,9 +1022,10 @@ All values below are fictional.
 
 - An `asyncio` Unix-socket server at `$XDG_RUNTIME_DIR/argus/argusd-<workspace hash>.sock`, or `/tmp/argus-<uid>/` when that variable is unset. The directory is `0700`. Never on a Windows-mounted filesystem.
 - Each connection's peer uid is checked with `SO_PEERCRED` and must equal the daemon's.
-- Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd}`. Reply: `{ok, out, err, exit}`.
+- Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd, stdin}`: `cwd` is the client's working folder, which relative path arguments (`admin migrate-v1 <path>`, `ci triage --tests-root`) are read from, never the daemon's; `stdin` is the piped standard input as latin-1 text (JSON has no bytes), or null when the op reads none. Reply: `{ok, out, err, exit}`.
 - `v` is the code version: a hash of the argus checkout's current commit id and of `schema.sql`. The client computes it by reading two files under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
 - The daemon holds the browser. It exits after 15 minutes idle.
+- Its stdout and stderr go to `.argus/daemon.log`, which the client moves to `daemon.log.1` before starting a daemon once it is over 1 MiB. A failed browser chore is logged masked (`core/sanitize.py`).
 
 ### 12.2 `argus`
 
@@ -1059,6 +1060,8 @@ Measured on the build PC on 2026-12-09, mean of 40 runs (Python 3.14 system inte
 | Impact query | 5 ms | In-process only | Not measured in Phase 5 | n/a |
 | Locator cache hit | 5 ms | In-process only | Not measured in Phase 5 | n/a |
 | Bug search, three tiers | 1.5 ms | In-process only | Not measured in Phase 5 | n/a |
+
+Against the roadmap's in-process budgets, the wall-clock measurements meet the thin CLI round trip (14–16 ms for 15 ms, with the daemon running) and the daemon's dispatch (0.05 ms for 2 ms). They do not meet the hook's 10 ms (16–18 ms, mostly the interpreter starting; the shell pre-gate alone is 0.8 ms) or the `--no-daemon` 40 ms (67–75 ms, the interpreter and argus's imports). Both stay inside the ceilings the test asserts. The `--no-daemon` path is the fallback; the daemon path is the one sized for an agent's command loop.
 
 Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `json` 5.2 ms, `sqlite3` 2.9 ms, `socket` 2.4 ms, `asyncio` 31 ms.
 
@@ -1233,4 +1236,4 @@ Nothing here blocks approving this spec. Each is proved, or the design changed, 
 | A hook can answer "ask" for one command even when the session auto-approves others; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
 | A hook cannot rewrite a tool's output. | Section 11.2 | Disproved in Phase 5: a PostToolUse hook can replace a tool's output with `updatedToolOutput`. argus still scrubs where output is produced (`core/sanitize.py`); no fence depends on rewriting output. |
 | `acli` has a comment command. | Section 7 | Gap Card 7 |
-| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop. The build PC is inside every ceiling with room to spare (section 12.4, Phase 5 column); the laptop is not measured yet. |
+| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop. The build PC is inside every ceiling (section 12.4, Phase 5 column: hook 16–18 ms, pre-gate 0.8 ms, `argus ping` through the daemon 14–16 ms, `--no-daemon ping` 67–75 ms, dispatch 0.05 ms), but not inside the roadmap's own 10 ms hook and 40 ms `--no-daemon` budgets; the laptop is not measured yet. |
