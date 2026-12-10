@@ -114,7 +114,8 @@ def test_env_report_reads_the_build_and_health_and_reports_a_failure(twin: Twin)
     down = env_report(twin.origin("members"), EnvConfig(health_path="/api/no-such-path"))
     assert (down.build, down.healthy) == ("a", False) and "HTTP Error 401" in down.detail
     html = env_report(twin.origin("app"), EnvConfig(build_key="build.id", health_path="/catalog"))
-    assert html == EnvReport(build=None, healthy=True)  # a 2xx page that is not JSON is healthy; no Build there
+    assert (html.build, html.healthy) == (None, False)  # build.id is not in the version JSON: no Build, unhealthy
+    assert "no 'build.id' in" in html.detail
 
 
 @BROWSER
