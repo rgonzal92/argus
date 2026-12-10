@@ -42,6 +42,7 @@ from argus.store.grafana import GrafanaSource
 from argus.surface import cmd_run
 from argus.surface.context import Ctx, Handler, Reply, invoke
 from argus.views import run as view
+from argus.views import tables
 from conftest import ROOT
 from synthetic_twin.app.server import Twin, running
 
@@ -533,6 +534,7 @@ def test_preview_shows_the_exact_payload_and_its_hash() -> None:
         payload_sha256=sha,
         created_ms=1,
     )
-    out = view.preview(d)
-    assert out.splitlines()[0] == f"draft draft_1 STAGED: comment on {KEY}"
-    assert f"payload_sha256: {d.payload_sha256}" in out and '"body": "QA Status: PASSED"' in out
+    out = tables.preview(d)
+    assert out.splitlines()[0] == f"draft draft_1: comment on {KEY} (STAGED)"
+    assert f"payload sha256 {d.payload_sha256}" in out and '"body": "QA Status: PASSED"' in out
+    assert out.splitlines()[-1].startswith("next: show this to the human; only on their go:")

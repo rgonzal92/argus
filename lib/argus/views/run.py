@@ -188,9 +188,3 @@ def reported(path: Path, draft: Draft | None, conn: sqlite3.Connection, run_id: 
 def written(paths: Sequence[Path], step: str) -> str:
     return ended("\n".join(f"wrote {p}" for p in paths), step)
 
-
-def preview(draft: Draft) -> str:
-    """`bug publish --preview`: the exact payload a publish sends, and the hash an approval must carry."""
-    body = json.dumps(draft.payload, indent=2, sort_keys=True, ensure_ascii=False)
-    head = f"draft {draft.draft_id} {draft.status}: {draft.action} on {draft.target_key}"
-    return f"{head}\npayload_sha256: {draft.payload_sha256}\n{fence(body)}\n"
