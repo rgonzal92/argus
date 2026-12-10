@@ -1,6 +1,9 @@
 """Signals (deduplicated monitor and audit hits), the API call shapes the recorder saw, and visual baselines."""
 
 import sqlite3
+from typing import Literal
+
+import msgspec
 
 from argus.core.enums import SignalKind
 from argus.core.models import ApiCall, Viewport
@@ -8,6 +11,7 @@ from argus.core.sanitize import mask
 from argus.store.db import now_ms
 
 SAMPLE_CAP = 500  # characters of one sample hit kept on the signal
+SignalStatus = Literal["ACTIVE", "IGNORED", "PROMOTED"]
 
 
 def record_signal(
@@ -44,6 +48,44 @@ def record_signal(
         },
     ).fetchone()
     return int(row[0])
+
+
+class Signal(msgspec.Struct, frozen=True, kw_only=True):
+    signal_id: int
+    page_id: int
+    route: str
+    kind: SignalKind
+    sig_key: str
+    sample: str | None
+    status: SignalStatus
+    bug_id: str | None
+    seen_runs: int
+    first_build: str | None
+    last_build: str | None
+    first_seen_ms: int
+    last_seen_ms: int
+
+
+def active(conn: sqlite3.Connection, page_id: int | None = None, *, limit: int = 50) -> list[Signal]:
+    """ACTIVE signals, of one page or all: seen in the most Runs first, then the latest."""
+    rows = conn.execute(
+        "SELECT s.signal_id, s.page_id, p.route_pattern, s.kind, s.sig_key, s.sample, s.status, s.bug_id,"
+        " s.seen_runs, s.first_build, s.last_build, s.first_seen_ms, s.last_seen_ms"
+        " FROM signals s JOIN pages p USING (page_id)"
+        " WHERE s.status = 'ACTIVE' AND (:page IS NULL OR s.page_id = :page)"
+        " ORDER BY s.seen_runs DESC, s.last_seen_ms DESC, s.signal_id LIMIT :limit",
+        {"page": page_id, "limit": limit},
+    )
+    return [msgspec.convert(dict(zip(Signal.__struct_fields__, r, strict=True)), Signal) for r in rows]
+
+
+def set_status(conn: sqlite3.Connection, signal_id: int, status: SignalStatus, *, bug_id: str | None = None) -> bool:
+    """IGNORED hides a signal from `active` (a recurring hit stays ignored); PROMOTED links it to the bug it became
+    and needs `bug_id`; ACTIVE restores it and drops the link. False when there is no such signal."""
+    if status not in ("ACTIVE", "IGNORED", "PROMOTED") or (status == "PROMOTED") != (bug_id is not None):
+        raise ValueError(f"signal status {status!r} with bug_id {bug_id!r}: only PROMOTED takes, and needs, a bug")
+    cur = conn.execute("UPDATE signals SET status = ?, bug_id = ? WHERE signal_id = ?", (status, bug_id, signal_id))
+    return cur.rowcount == 1
 
 
 _CALL_COLS = (
