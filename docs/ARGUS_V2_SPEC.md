@@ -658,7 +658,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 | T4 | `PLANNED` | `AWAITING_PLAN_APPROVAL` | automatic | None. |
 | T5 | `AWAITING_PLAN_APPROVAL` | `PREPASS_RUNNING` | automatic, or `run plan --approve` | Automatic when the plan Gate has nothing to decide (6.4). Otherwise a human approves. |
 | T6 | `PREPASS_RUNNING` | `DISPATCHED` | `run prepass` completes | Every run page holds a pre-pass result for the Run's Build. |
-| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails | Records a blocking ambiguity naming the failure. |
+| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails, or the persona's sign-in expires on a page | Records a blocking ambiguity naming the failure; for a sign-in, the persona and `argus auth login <persona>`. |
 | T8 | `DISPATCHED` | `EXPLORING` | first `run claim-page` that returns a lease | A page is `QUEUED`. |
 | T9 | `DISPATCHED` | `AWAITING_CLOSE_DECISION` | automatic | The dispatch policy left no page `QUEUED`. |
 | T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved. |
@@ -682,7 +682,7 @@ Zero LLM tokens. It runs in every budget.
    5. Compare each JSON response with the schema constraints of its operation.
    6. Run the probes the page is eligible for (8.6).
    7. Monitors watch throughout; any error records its trace id.
-3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached or the sign-in had expired).
+3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached or the sign-in had expired). An expired sign-in also stops the pre-pass: no further page is checked, the Run takes T7 and waits at the plan Gate until the human signs in again and answers yes, and the next `run prepass` re-checks the pages the expiry left in `error`.
 4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer.
 
 `plan hydrate` and `map impact`, which the roadmap lists as pre-pass steps, run earlier, at T2 and T3. They are also zero-token.

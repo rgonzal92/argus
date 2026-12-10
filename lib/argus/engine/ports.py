@@ -85,6 +85,7 @@ class PageOutcome(Struct, frozen=True):
     trace_ids: tuple[str, ...] = ()
     evidence_cas: tuple[str, ...] = ()
     error: str = ""  # why the page could not be checked, when result is ERROR
+    auth_expired: bool = False  # the persona's sign-in expired: the page is an ERROR and the Run waits for a new one
 
 
 PageCheck = Callable[[PageTask], Awaitable[PageOutcome]]

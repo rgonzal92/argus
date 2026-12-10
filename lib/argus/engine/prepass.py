@@ -5,10 +5,15 @@ finish() takes T6 with the dispatch policy. run() drives them, awaiting the inje
 A Build change waits at the plan Gate on a run-scoped blocking question naming both Builds. Answering it is a
 human's call: a yes lets the Gate pass (fsm.answer advances), and the next apply_env with that Build is the hook
 that continues: every pre-pass result is discarded and every VERIFIED obligation reopens, in one write. Anything
-else is a refusal, and the Run is aborted instead. The only engine module with an event loop."""
+else is a refusal, and the Run is aborted instead.
+
+A sign-in that expires mid-pre-pass (spec 8.1) ends the page as an error and takes T7 on a run-scoped blocking
+question that names the persona; nothing more is recorded until the human signs in again and answers. The next
+apply_env puts the pages the expiry left in error back in the queue. The only engine module with an event loop."""
 
 import asyncio
 import sqlite3
+from collections.abc import Callable
 
 import msgspec
 
@@ -43,13 +48,32 @@ def build_question(run_id: str, old: str, new: str) -> str:
     )
 
 
-def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
-    """T7 with a new blocking question: an earlier failure's answered question must not stand in for this one."""
+def _hold(
+    conn: sqlite3.Connection, run: RunRecord, question: Callable[[int], str], build: str | None, now: int
+) -> None:
+    """T7 with a new blocking question, numbered by the Run's T7s so that an earlier hold's answered question cannot
+    stand in for this one."""
     moves = events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run.run_id)
     n = 1 + sum(e.payload.get("transition") == "T7" for e in moves)
-    q = f"env check {n} failed on build {env.build or 'unknown'}: {env.detail or 'unhealthy'}; answer when healthy."
-    decisions.ask(conn, decisions.run_question(run.run_id, q), blocking=True, ts_ms=now)
-    fsm.transition(conn, run.run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload={"build": env.build}, ts_ms=now)
+    decisions.ask(conn, decisions.run_question(run.run_id, question(n)), blocking=True, ts_ms=now)
+    fsm.transition(conn, run.run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload={"build": build}, ts_ms=now)
+
+
+def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
+    why = f"{env.detail or 'unhealthy'}; answer when healthy."
+    _hold(conn, run, lambda n: f"env check {n} failed on build {env.build or 'unknown'}: {why}", env.build, now)
+
+
+def _signed_out(conn: sqlite3.Connection, run: RunRecord, now: int) -> None:
+    p = run.persona
+    say = f"persona '{p}' was signed out during the pre-pass. Run `argus auth login {p}`, then answer yes to re-check"
+    _hold(conn, run, lambda n: f"sign-in {n} expired: {say} the pages it left in error.", run.build, now)
+
+
+def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:
+    """Pages whose last pre-pass result is the error an expired sign-in left."""
+    last = {e.page_id: e.payload for e in events.of_type(conn, PREPASS_PAGE, run_id=run_id)}
+    return [p for p, body in last.items() if p is not None and body.get("auth_expired")]
 
 
 def _changed(conn: sqlite3.Connection, run: RunRecord, new: str, continued: bool, now: int) -> None:
@@ -81,6 +105,8 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
             run_pages.reset_prepass(conn, run_id)
             coverage.reopen_verified(conn, run_id, ts_ms=now)
             _changed(conn, run, new, True, now)
+        elif signed_out := _left_in_error(conn, run_id):
+            run_pages.reset_prepass(conn, run_id, signed_out)
         fields: dict[str, str | int | None] = {"build": env.build} if env.build else {}
         if run.prepass_started_ms is None:
             fields["prepass_started_ms"] = now
@@ -110,7 +136,12 @@ def record(
     """Store one page's outcome in one write; False (nothing written) unless the Run is PREPASS_RUNNING and the page
     has no result yet. A hit or a finding makes a clean page an anomaly. Clean: its impacted_page obligation is
     VERIFIED. Passed criteria are VERIFIED. Each finding is observed (a SUSPECTED bug), each trace id logged as
-    net.trace with the page's first service, then prepass.page with the evidence. The code map is asked first."""
+    net.trace with the page's first service, then prepass.page with the evidence. The code map is asked first.
+    An expired sign-in keeps only the error and its evidence (the rest is a sign-in screen's), then takes T7."""
+    if outcome.auth_expired:
+        outcome = PageOutcome(
+            PrepassResult.ERROR, evidence_cas=outcome.evidence_cas, error=outcome.error, auth_expired=True
+        )
     now, result = now or now_ms(), outcome.result
     if result is PrepassResult.CLEAN and (outcome.hits or outcome.findings):
         result = PrepassResult.ANOMALY
@@ -139,7 +170,10 @@ def record(
             events.append(conn, run_id, ACTOR, NET_TRACE, body, page_id=page_id, trace_id=t, ts_ms=now)
         page: dict[str, JsonValue] = {"result": result.value, "cas": list(outcome.evidence_cas)}
         page |= {"hits": len(outcome.hits), "bugs": list(dict.fromkeys(found)), "error": outcome.error}
+        page["auth_expired"] = outcome.auth_expired
         events.append(conn, run_id, ACTOR, PREPASS_PAGE, page, page_id=page_id, ts_ms=now)
+        if outcome.auth_expired:
+            _signed_out(conn, _run(conn, run_id), now)
         return True
 
 
@@ -159,13 +193,16 @@ async def run(
 ) -> RunRecord:
     """`run prepass`: the env check, then up to `concurrency` page checks at once, each awaited outside any write
     and recorded as it completes (a check that raises records an error), then finish() once every page holds a
-    result. Returns the Run; it stays put when the env check failed or another process moved it."""
+    result. An expired sign-in stops it: no further page is checked. Returns the Run; it stays put when the env
+    check failed or another process moved it."""
     if not apply_env(conn, run_id, env):
         return _run(conn, run_id)
-    gate = asyncio.Semaphore(max(1, concurrency))
+    gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
 
     async def one(task: PageTask) -> None:
         async with gate:
+            if stop.is_set():
+                return
             if conn.in_transaction:
                 raise RuntimeError("a page check never runs inside a store write")
             try:
@@ -173,6 +210,8 @@ async def run(
             except Exception as e:  # the page could not be checked: that is its result
                 outcome = PageOutcome(result=PrepassResult.ERROR, error=f"{type(e).__name__}: {e}"[:500])
             record(conn, run_id, task.page_id, outcome, facts=facts)
+            if outcome.auth_expired:
+                stop.set()
 
     await asyncio.gather(*(one(t) for t in pending(conn, run_id)))
     if _run(conn, run_id).status is S.PREPASS_RUNNING and not pending(conn, run_id):
