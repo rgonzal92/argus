@@ -46,7 +46,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
             grafana.put_sources(ctx.db(), found)
         return setup.grafana_stored(found)
     path = ctx.argus_dir / "guard_policy.json"
-    settings = ctx.workspace / LOCAL_SETTINGS
+    settings = (ctx.workspace / LOCAL_SETTINGS).resolve()  # a symlink is written through, and stays a link
     try:
         previous = parse_policy(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

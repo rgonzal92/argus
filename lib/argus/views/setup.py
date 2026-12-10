@@ -83,10 +83,11 @@ def guard_policy(
 
 
 def settings_rules(cfg: WorkspaceConfig) -> dict[str, list[str]]:
-    """Commands of argus and the read-only Grafana tools run without a prompt; minting a Jira approval always asks."""
+    """Commands of argus and the read-only Grafana tools run without a prompt; minting a Jira approval and
+    rewriting the guard policy (`admin setup`) always ask."""
     g = cfg.grafana
     allow = ["Bash(argus:*)", g.mcp_name(g.tools.list_datasources), g.mcp_name(g.tools.query_loki)]
-    return {"allow": allow, "ask": ["Bash(argus bug publish --mint:*)"]}
+    return {"allow": allow, "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"]}
 
 
 def merge_settings(existing: object, rules: Mapping[str, list[str]]) -> dict[str, Any]:

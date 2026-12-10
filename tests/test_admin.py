@@ -104,6 +104,7 @@ def test_setup_writes_a_private_policy_the_network_layer_parses(ctx: Ctx) -> Non
 def test_setup_prints_the_settings_rules_and_the_datasource_call_without_writing_settings(ctx: Ctx) -> None:
     r = call(ctx)
     assert "Bash(argus:*)" in r.out and "Bash(argus bug publish --mint:*)" in r.out
+    assert "Bash(argus admin setup:*)" in r.out  # it rewrites the guard policy: the human approves each run
     assert "mcp__grafana__query_loki_logs" in r.out
     assert "mcp__grafana__list_datasources" in r.out and "admin setup --grafana -" in r.out
     assert "--write-settings" in r.out
@@ -147,10 +148,24 @@ def test_write_settings_merges_and_never_removes(ctx: Ctx) -> None:
     doc = json.loads(path.read_text())
     assert doc["x"] == 1 and doc["permissions"]["deny"] == ["Read(./secret)"]
     assert doc["permissions"]["allow"][0] == "Bash(ls:*)" and "Bash(argus:*)" in doc["permissions"]["allow"]
-    assert doc["permissions"]["ask"] == ["Bash(argus bug publish --mint:*)"]
+    assert doc["permissions"]["ask"] == ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"]
     call(ctx, "--write-settings")
     again = json.loads(path.read_text())
     assert again == doc
+
+
+def test_write_settings_writes_through_a_symlinked_settings_file(ctx: Ctx, tmp_path: Path) -> None:
+    target = tmp_path / "dotfiles" / "settings.local.json"
+    target.parent.mkdir()
+    target.write_text('{"x": 1}')
+    path = _settings(ctx)
+    path.parent.mkdir()
+    path.symlink_to(target)
+    r = call(ctx, "--write-settings")
+    assert r.exit == 0, r.err
+    assert path.is_symlink() and path.readlink() == target, "the link stays a link"
+    doc = json.loads(target.read_text())
+    assert doc["x"] == 1 and "Bash(argus:*)" in doc["permissions"]["allow"]
 
 
 def test_write_settings_refuses_a_malformed_settings_file(ctx: Ctx) -> None:
