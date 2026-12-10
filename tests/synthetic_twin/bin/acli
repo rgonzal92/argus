@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Fake `acli` for tests: put this directory first on PATH and set ACLI_FAKE_DIR.
 
-Reads answer from $ACLI_FAKE_DIR/issues/<KEY>.json. Like the real tool in some versions, a failed view prints an
-error and still exits 0.
+Reads answer from $ACLI_FAKE_DIR/issues/<KEY>.json, as the real tool does (spec section 7):
+- `workitem search --jql "key in (A, B)"`: the issues that exist, a missing key dropped silently (exit 0). When
+  none exists, exit 1 and `✗ Error: failed to parse JQL query: issue does not exist or you do not have permission
+  to see it` (verified for a single missing key; assumed for a list of only missing keys). Other JQL: every issue.
+- `workitem view KEY --json`: the issue; a missing key exits 1 with Jira's not-found message (wording unverified).
 
 The writes `workitem create --from-json F` and `workitem comment create --key K --body-file F` are recorded, with
 their argv and payload (--from-json's JSON as "payload", the body file's text as "body"), as one line of
@@ -15,6 +18,8 @@ import os
 import sys
 from pathlib import Path
 
+SEARCH_NOT_FOUND = "✗ Error: failed to parse JQL query: issue does not exist or you do not have permission to see it"
+VIEW_NOT_FOUND = "✗ Error: Issue does not exist or you do not have permission to see it."  # unverified wording
 HELP = Path(__file__).resolve().parents[2] / "fixtures" / "acli"
 WRITES = {  # the write commands and the flags each takes (a value follows every one)
     ("create",): {"--from-json"},
@@ -35,19 +40,17 @@ def issue(key: str) -> dict[str, object] | None:
 
 
 def view(key: str) -> None:
-    found = issue(key)
-    if found is None:
-        print(f"Error: work item {key} was not found")
-        return
+    if (found := issue(key)) is None:
+        fail(VIEW_NOT_FOUND)
     print(json.dumps(found))
 
 
 def search(jql: str) -> None:
-    if jql.startswith("key in (") and jql.endswith(")"):  # as Jira: those issues; a missing key fails the query
-        keys = [k.strip() for k in jql[len("key in (") : -1].split(",")]
-        gone = [k for k in keys if issue(k) is None]
-        found = [issue(k) for k in keys if k not in gone]
-        print(f"Error: an issue with key '{gone[0]}' does not exist for field 'key'" if gone else json.dumps(found))
+    if jql.startswith("key in (") and jql.endswith(")"):
+        found = [i for k in jql[len("key in (") : -1].split(",") if (i := issue(k.strip())) is not None]
+        if not found:
+            fail(SEARCH_NOT_FOUND)
+        print(json.dumps(found))
     else:
         print(json.dumps([json.loads(p.read_text()) for p in sorted((base / "issues").glob("*.json"))]))
 

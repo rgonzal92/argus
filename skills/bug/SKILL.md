@@ -7,7 +7,7 @@ argument-hint: "[<bug id> | <search words>]"
 Bug: $ARGUMENTS
 
 1. **Find.** `argus bug search "<words>"`, or by status: `argus bug search --status CONFIRMED`. Signals (things worth a look, not bugs): `argus bug search --signals`.
-2. **De-duplicate.** Before staging, `argus bug search --jira "<words>"` (a read-only Jira search). A match: show it to the human and stage nothing unless they say it is a different bug.
+2. **De-duplicate.** Before staging, `argus bug search --jira "<words>"` (a read-only Jira search; given only ticket keys, it looks those up and names any Jira does not have under `[WARN] not found in Jira:`). A match: show it to the human and stage nothing unless they say it is a different bug.
 3. **Confirm first.** Only a CONFIRMED or REGRESSED bug can be staged. A SUSPECTED one: `/argus:reverify <bug>`.
 4. **Logs (optional).** If the bug's details include a Grafana query, make that one MCP call as printed and pipe its reply to `argus bug attach-logs <bug> -` (heredoc).
 5. **Stage.** `argus bug update <bug> --stage`. It prints the draft id. Tell the human `/argus:publish <draft>` previews it and files it after their approval.

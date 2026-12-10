@@ -169,6 +169,13 @@ def test_mode_a_degrades_to_git_and_search_when_acli_fails(
     assert any(r.startswith("/dashboard ") for r in section(out, "pages"))
 
 
+def test_mode_a_names_a_ticket_jira_does_not_have(ctx: Ctx, acli: Path) -> None:
+    (acli / f"{KEY}.json").unlink()
+    out = run(ctx, KEY)
+    assert out.splitlines()[:2] == [f"[WARN] not found in Jira: {KEY}", f"explain {KEY} (ticket)"]
+    assert "web:src/dashboard/DashboardPage.tsx" in section(out, "changed files")[0]  # the local packet all the same
+
+
 def test_mode_b_a_url_less_iframe_section_with_its_verified_macro(ctx: Ctx) -> None:
     seed_section(ctx.db())
     out = run(ctx, SECTION)

@@ -83,19 +83,54 @@ def test_search_pages_through_every_result(tmp_path: Path, monkeypatch: pytest.M
     assert argv == ["jira", "workitem", "search", "--jql", "project = DEMO", "--paginate", "--json"]
 
 
-def test_a_key_search_returns_only_those_keys_and_fails_on_a_missing_one(fake_dir: Path) -> None:
-    """The fake acli answers `key in (...)` as Jira does: those issues, or an error when one does not exist."""
+def test_a_key_search_drops_a_missing_key_and_fails_on_a_missing_key_alone(fake_dir: Path) -> None:
+    """The fake acli answers `key in (...)` as the real one does: a missing key among others is dropped silently
+    (exit 0); a missing key alone fails the query (exit 1) with Jira's not-found message."""
     one, two, gone = (f"DEMO-{n}" for n in (1, 2, 404))
     for key in (one, two):
         (fake_dir / "issues" / f"{key}.json").write_text(json.dumps({"key": key}))
-    assert jira.search(f"key in ({one})") == [{"key": one}]
-    with pytest.raises(JiraError, match=gone):
-        jira.search(f"key in ({one}, {gone})")
+    assert jira.search(f"key in ({one}, {gone}, {two})") == [{"key": one}, {"key": two}]
+    with pytest.raises(JiraError, match="failed to parse JQL query: issue does not exist") as raised:
+        jira.search(f"key in ({gone})")
+    assert jira.not_found(raised.value)
 
 
-def test_view_of_a_missing_key_is_an_error_even_though_acli_exits_zero(fake_dir: Path) -> None:
-    with pytest.raises(JiraError, match="DEMO-404"):
+def test_search_keys_reports_the_keys_jira_did_not_return(fake_dir: Path) -> None:
+    one, two, gone, lost = (f"DEMO-{n}" for n in (1, 2, 404, 405))
+    for key in (one, two):
+        (fake_dir / "issues" / f"{key}.json").write_text(json.dumps({"key": key}))
+    assert jira.search_keys([one, gone, two]) == ([{"key": one}, {"key": two}], [gone])
+    assert jira.search_keys([gone]) == ([], [gone])  # exit 1 for a missing key alone: not found, not an error
+    assert jira.search_keys([gone, lost]) == ([], [gone, lost])  # a list of only missing keys fails as one does
+    assert jira.search_keys([]) == ([], [])
+    with pytest.raises(JiraError, match="ticket key"):
+        jira.search_keys([one, "DEMO-1) OR (project = X"])
+
+
+def test_search_keys_reads_an_issues_object_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, 'import json; print(json.dumps({"issues": [{"key": "DEMO-1"}]}))')
+    assert jira.search_keys(["DEMO-1", "DEMO-2"]) == ([{"key": "DEMO-1"}], ["DEMO-2"])
+
+
+def test_search_keys_raises_any_other_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, "import sys; print('✗ Error: unauthorized', file=sys.stderr); sys.exit(1)")
+    with pytest.raises(JiraError, match="unauthorized") as raised:
+        jira.search_keys(["DEMO-1"])
+    assert not jira.not_found(raised.value)
+
+
+def test_view_of_a_missing_key_says_it_was_not_found(fake_dir: Path) -> None:
+    with pytest.raises(JiraError, match="DEMO-404 was not found in Jira") as raised:
         jira.view("DEMO-404")
+    assert jira.not_found(raised.value)
+
+
+def test_an_error_body_with_exit_zero_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some acli versions print an error and exit 0; newer ones mark it with a cross."""
+    for body in ("Error: work item DEMO-404 was not found", "✗ Error: something failed"):
+        _stub(tmp_path, monkeypatch, f"print({body!r})", name=f"stub{len(body)}")
+        with pytest.raises(JiraError, match="reported an error"):
+            jira.view("DEMO-404")
 
 
 def test_view_rejects_a_malformed_key(fake_dir: Path) -> None:

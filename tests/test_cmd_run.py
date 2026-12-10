@@ -345,7 +345,8 @@ def test_a_jira_failure_is_refused_with_the_next_step(ctx: Ctx, acli: Path) -> N
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     (acli / f"{KEY}.json").unlink()
     err = call(ctx, cmd_run.plan_hydrate, run_id, exit=1).err
-    assert "was not found" in err and err.endswith(f"next: argus plan hydrate {run_id}\n")
+    assert err.startswith(f"argus: {KEY} was not found in Jira (or you may not see it)\n"), err
+    assert err.endswith(f"next: argus plan hydrate {run_id}\n") and "Traceback" not in err
 
 
 # ---------------------------------------------------------------- claim and record
@@ -654,18 +655,19 @@ def test_inbox_skips_fixed_marking_when_the_filed_keys_cannot_be_read(
     assert bug and bug.status is BugStatus.FILED
 
 
-def test_inbox_checks_filed_keys_in_batches_and_a_failing_batch_spares_the_others(
+def test_inbox_reports_filed_keys_missing_from_jira_and_still_marks_the_others(
     ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A FILED key deleted in Jira fails its batch's `key in (...)` query, not every FILED bug's."""
-    monkeypatch.setattr(cmd_run, "KEY_BATCH", 2)
+    """acli drops a missing key from a `key in (...)` list silently and fails a batch of one missing key with
+    'issue does not exist': either way the key is named as not found, and every other FILED key is still checked."""
+    monkeypatch.setattr(cmd_run, "KEY_BATCH", 3)
     run_id, first, _, _ = _inbox_work(ctx, acli)  # FILED_KEY, done in Jira
-    gone, later = (f"DEMO-{n}" for n in (101, 102))  # sorted after FILED_KEY: batches [FILED_KEY, gone], [later]
+    gone, later, lost = (f"DEMO-{n}" for n in (101, 102, 103))  # batches [FILED_KEY, gone, later], [lost]
     conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
     assert page is not None
     filed = {}
     with db.write(conn):
-        for key, http in ((gone, 502), (later, 503)):  # a status of its own: a bug of its own (tier 1)
+        for key, http in ((gone, 502), (later, 503), (lost, 504)):  # a status of its own: a bug of its own (tier 1)
             obs = BugObservation(
                 route_pattern="/dashboard", title=key, symptom="x", severity=Severity.LOW, http_status=http
             )
@@ -675,12 +677,43 @@ def test_inbox_checks_filed_keys_in_batches_and_a_failing_batch_spares_the_other
     done = {"key": later, "fields": {"summary": "s", "status": {"name": "Done", "statusCategory": {"key": "done"}}}}
     (acli / f"{later}.json").write_text(json.dumps(done))
     out = ok(ctx, cmd_run.inbox)
-    assert out.startswith(f"[WARN] Jira sync skipped: FILED bugs not checked for FIXED: 2 key(s) from {FILED_KEY}: ")
-    assert f"'{gone}' does not exist" in out.splitlines()[0] and "1 bug FIXED" in out
+    assert out.startswith(f"[WARN] not found in Jira: {gone}, {lost} (their FILED bugs are left as they are)\n")
+    assert "Jira sync skipped" not in out and "2 bugs FIXED" in out
     status = {k: getattr(bugs.get(conn, b), "status", None) for k, b in {FILED_KEY: first, **filed}.items()}
-    assert status == {FILED_KEY: BugStatus.FILED, gone: BugStatus.FILED, later: BugStatus.FIXED}
+    assert status == {FILED_KEY: BugStatus.FIXED, gone: BugStatus.FILED, later: BugStatus.FIXED, lost: BugStatus.FILED}
     text = (ctx.views_dir / "INBOX.md").read_text()
-    assert f"{filed[later]} FILED -> FIXED ({later})" in text and "Not checked: FILED bugs not checked" in text
+    assert f"{filed[later]} FILED -> FIXED ({later})" in text
+    assert f"Not found in Jira (left FILED): {gone}, {lost}" in text
+
+
+def test_inbox_a_failing_batch_spares_the_others(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A batch whose search fails for another reason leaves only its own keys unchecked."""
+    monkeypatch.setattr(cmd_run, "KEY_BATCH", 1)
+    run_id, first, _, _ = _inbox_work(ctx, acli)
+    later = "DEMO-102"
+    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
+    assert page is not None
+    with db.write(conn):
+        obs = BugObservation(
+            route_pattern="/dashboard", title=later, symptom="x", severity=Severity.LOW, http_status=503
+        )
+        bug = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
+        bugs.set_status(conn, bug, BugStatus.CONFIRMED)
+        drafts.mark_published(conn, triage.stage(conn, bug, project_key="DEMO"), later)
+    done = {"key": later, "fields": {"summary": "s", "status": {"name": "Done", "statusCategory": {"key": "done"}}}}
+    (acli / f"{later}.json").write_text(json.dumps(done))
+    search = jira.search
+
+    def flaky(jql: str, **kw: Any) -> JsonValue:
+        if jql == f"key in ({FILED_KEY})":
+            raise jira.JiraError("acli timed out after 60s")
+        return search(jql, **kw)
+
+    monkeypatch.setattr(jira, "search", flaky)
+    out = ok(ctx, cmd_run.inbox)
+    why = f"FILED bugs not checked for FIXED: 1 key(s) from {FILED_KEY}: acli timed out after 60s"
+    assert out.startswith(f"[WARN] Jira sync skipped: {why}\n") and "1 bug FIXED" in out
+    assert [getattr(bugs.get(conn, b), "status", None) for b in (first, bug)] == [BugStatus.FILED, BugStatus.FIXED]
 
 
 # ---------------------------------------------------------------- views on their own

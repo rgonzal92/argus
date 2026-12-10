@@ -133,7 +133,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.env_seed`: Environment seeding (spec section 8.6): records argus creates in the app, and their removal.
   - public: `GONE`, `JSON_HEADERS`, `WARM_QUIET_MS`, `SeedError`, `call_matches`, `value_at`, `enter`, `parse_json`, `accepted`, `send`, `seed`, `CreateWatch`, `watch_creates`, `teardown`
 - `argus.integrations.jira`: Jira through the `acli` binary (spec section 7): synchronous subprocess calls, no shell, no stored credential.
-  - public: `TIMEOUT_S`, `JiraError`, `view`, `search`, `publish`
+  - public: `TIMEOUT_S`, `JiraError`, `not_found`, `view`, `search`, `search_keys`, `publish`
 - `argus.integrations.locators`: Locators (spec section 8.5): an intent ('reserve button') is found through its anchors in the order test id, role and accessible name, stable selector, source component, inside the frame its frame chain names.
   - public: `TEST_ID`, `ROLE`, `SELECTOR`, `COMPONENT`, `SETTLE_MS`, `INTENT_CAP`, `REF`, `Root`, `LocatorMiss`, `Resolved`, `frame_root`, `resolve`, `claim`, `ref_role_name`, `anchors_from_ref`
 - `argus.integrations.macros`: Navigation macros (spec section 8.5): replay a stored list of `{op, target, value}` steps, and harvest the steps a session took since its last goto into a new, unverified macro.
@@ -179,7 +179,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.explain`: `map explain`'s text (docs/EXPLAIN_SKILL_SPEC.md): the packet as compact sections with file:line anchors, in at most 1,000 estimated tokens.
   - public: `MAX_TOKENS`, `LINE`, `PART`, `TEXT`, `ROWS`, `SCALES`, `FENCE_TOKENS`, `render`
 - `argus.views.inbox`: INBOX.md (`inbox`, spec 4.1): the tickets assigned in Jira, the open Runs with their next step, STAGED Drafts, open blocking questions, and the bug status changes this read of Jira made.
-  - public: `Ticket`, `tickets`, `warning`, `inbox`
+  - public: `Ticket`, `tickets`, `not_found`, `warning`, `inbox`
 - `argus.views.run`: What the run ops print, and the REPORT file (spec 6.7, 7, 10.3).
   - public: `ROWS`, `EVENTS`, `ended`, `run_of`, `gate`, `status`, `env`, `reverified`, `paused`, `drift`, `recorded`, `claimed`, `sweep`, `sweep_calls`, `sweep_results`, `report_md`, `reported`, `written`
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: guard_policy.json (spec section 11.3), the Claude Code permission rules, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
