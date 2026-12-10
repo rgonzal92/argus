@@ -420,7 +420,8 @@ def next_step(conn: Conn, run_id: str) -> str:
         return f"argus bug reverify {unchecked[0]}"
     if closing and any(o.page_id is not None for o in opened):
         return f"argus run close --requeue {r}"
-    if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened):
+    swept = events.of_type(conn, triage.SWEEP_RECORDED, run_id=r)  # an OPEN outcome: no log source, so waive it
+    if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened) and not swept:
         return f"argus run close --sweep {r}"
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"

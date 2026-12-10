@@ -939,3 +939,11 @@ def test_next_step_at_the_close_gate_sweeps_before_a_waiver(conn: sqlite3.Connec
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
     _ob(conn, run_id)
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
+
+
+def test_next_step_offers_a_waiver_once_a_sweep_found_no_log_source(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    with db.write(conn):
+        triage.record_sweep(conn, run_id, None, findings=[])
+    assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
