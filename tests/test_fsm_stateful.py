@@ -338,7 +338,7 @@ class RunMachine(RuleBasedStateMachine):
 
     def _drift(self, run: RunRecord, data: st.DataObject) -> None:
         """The ticket changes before the Run closes; at a Gate the human may re-plan."""
-        if run.mode is RunMode.EXPLORE or run.status in (S.CREATED, S.CLOSED, *fsm.TERMINAL):
+        if run.mode is RunMode.EXPLORE or run.status is S.CREATED:
             return
         ticket = hydrator.ticket_from_paste(CHANGED, KEY)
         hydrator.check_drift(self.conn, run.run_id, ticket)

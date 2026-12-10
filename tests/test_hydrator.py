@@ -354,3 +354,19 @@ def test_a_changed_ticket_opens_one_drift_obligation_without_a_transition(conn: 
     assert _get(conn, run.run_id).status is RunStatus.HYDRATED
     with db.write(conn):  # inside a caller's write it joins that write
         assert hydrator.check_drift(conn, run.run_id, changed)
+
+
+def test_a_closed_run_takes_no_drift(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        run = _verify_run(conn)
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=FakeFacts(),
+        ticket=hydrator.ticket_from_paste("B\nAC1: x", KEY),
+        personas=["admin"],
+    )
+    conn.execute("UPDATE runs SET status = 'CLOSED' WHERE run_id = ?", (run.run_id,))
+    assert not hydrator.check_drift(conn, run.run_id, hydrator.ticket_from_paste("B\nAC1: y", KEY))
+    assert coverage.for_run(conn, run.run_id) == []

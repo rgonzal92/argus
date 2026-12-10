@@ -25,6 +25,7 @@ RENDER_CAP = 800
 DRIFT_REF = "ticket"
 _FENCE_TOKENS = est_tokens(fence("")) + 1
 _LIVE_BUGS = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
+_CLOSED = (RunStatus.CLOSED, RunStatus.REPORTED, RunStatus.ABORTED)  # QA Status is fixed: drift no longer matters
 _AC_DEF = re.compile(r"^\s*(?:[-*]\s*)?(?:AC|acceptance\s+criteri(?:on|a))\s*[-#]?\s*(\d+)\s*[:.)-]\s*(\S.*)$", re.I)
 _AC_HEADING = re.compile(r"^\s*#*\s*acceptance\s+criteri(?:a|on)s?\b\W*$", re.I)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(\S.*)$")
@@ -255,11 +256,12 @@ def render(dossier: Dossier) -> str:
 
 def check_drift(conn: sqlite3.Connection, run_id: str, ticket: Ticket) -> bool:
     """True when a fresh read of the ticket no longer matches runs.ticket_hash; then a 'drift' obligation is
-    opened (once per changed text). Joins the caller's write if one is open. Never transitions."""
+    opened (once per changed text); False for a CLOSED, REPORTED or ABORTED Run. Joins the caller's write if one
+    is open. Never transitions."""
     run = runs.get(conn, run_id)
     if run is None:
         raise HydrateError(f"no run {run_id}")
-    if run.ticket_hash in (None, now := ticket_hash(ticket)):
+    if run.status in _CLOSED or run.ticket_hash in (None, now := ticket_hash(ticket)):
         return False
     with nullcontext(conn) if conn.in_transaction else db.write(conn):
         coverage.add(conn, run_id, ObligationKind.DRIFT, DRIFT_REF, f"{ticket.key} changed since planned ({now[:12]})")
