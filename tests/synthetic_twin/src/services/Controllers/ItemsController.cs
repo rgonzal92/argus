@@ -14,6 +14,14 @@ public class ItemsController : ControllerBase
     [HttpGet("{id}")]
     public IActionResult Get(string id) => Ok();
 
+    [HttpPost]
+    [Authorize(Roles = "admin")]
+    public IActionResult Create(string branch, ItemBody body) => Ok();
+
+    [HttpDelete("{id}")]
+    [Authorize(Roles = "admin")]
+    public IActionResult Delete(string id, string branch) => NoContent();
+
     [HttpPost("{id}/reservations")]
     public async Task<IActionResult> Reserve(string id, ReserveBody body)
         => Ok(await _mediator.Send(new CreateReservationCommand(id, body.MemberId, body.Days)));

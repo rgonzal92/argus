@@ -178,6 +178,17 @@ def test_defect_boundary_value_accepted(twin: Twin, admin: Browser, readonly: Br
     assert readonly.gql(twin, "UpdateLoanLimits", {"input": {"itemId": "1", "maxLoans": 3}})[0] == 403
 
 
+def test_only_admin_creates_and_deletes_items(twin: Twin, admin: Browser, readonly: Browser) -> None:
+    status, body = admin.gql(twin, "CreateItem", {"branch": "south", "input": {"name": "Seeded drill"}})
+    item = body["data"]["createItem"]
+    assert status == 200 and item["name"] == "Seeded drill" and item["maxLoans"] == 5
+    assert admin.gql(twin, "CatalogItem", {"branch": "south", "id": item["id"]})[1]["data"]["item"] == item
+    assert readonly.gql(twin, "CreateItem", {"input": {"name": "x"}})[0] == 403
+    assert readonly.gql(twin, "DeleteItem", {"branch": "south", "id": item["id"]})[0] == 403
+    assert admin.gql(twin, "DeleteItem", {"branch": "south", "id": item["id"]})[1]["data"]["deleteItem"] is True
+    assert admin.gql(twin, "DeleteItem", {"branch": "south", "id": item["id"]})[1]["data"]["deleteItem"] is False
+
+
 def test_defect_readonly_can_delete_a_member(twin: Twin, readonly: Browser) -> None:
     assert readonly.rest(twin, "POST", "/api/members") == 403  # creating is guarded...
     assert readonly.rest(twin, "DELETE", "/api/members/3") == 204  # ...deleting is not

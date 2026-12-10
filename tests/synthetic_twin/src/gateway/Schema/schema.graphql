@@ -10,6 +10,8 @@ type Mutation {
   updateLoanLimits(input: UpdateLoanLimitsInput!): LoanLimits!
   requestRepair(input: RequestRepairInput!): RepairTicket!
   deleteReservation(id: ID!): Boolean!
+  createItem(branch: ID!, input: CreateItemInput!): Item!
+  deleteItem(branch: ID!, id: ID!): Boolean!
 }
 
 input ReserveItemInput {
@@ -25,6 +27,10 @@ input UpdateLoanLimitsInput {
   visibility: Visibility
 }
 
+input CreateItemInput {
+  name: String!
+}
+
 input RequestRepairInput {
   itemId: ID
   note: String!
@@ -35,7 +41,7 @@ enum Visibility {
   STAFF
 }
 
-type Item { id: ID! name: String! available: Int description: String }
+type Item { id: ID! name: String! available: Int maxLoans: Int loanDays: Int description: String }
 type Reservation { id: ID! itemId: ID! memberId: ID }
 type LoanLimits { itemId: ID! maxLoans: Int! loanDays: Int! }
 type RepairTicket { ticketId: ID! accepted: Boolean! }

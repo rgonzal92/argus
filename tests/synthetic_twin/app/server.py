@@ -14,6 +14,8 @@ Planted defects, one per capability that must find it (spec section 14):
   build b renames the reserve button's test id            -> locator heal
   UpdateLoanLimits accepts maxLoans 11..99 the validator forbids -> probe_boundary_inputs
   the dashboard report table overflows at 390 px          -> pre-pass layout check
+
+CreateItem and DeleteItem (admin only, no page calls them) give the write probes a seed recipe.
 """
 
 import argparse
@@ -48,6 +50,8 @@ GRAPHQL_OPERATIONS = (
     "RequestRepair",
     "DeleteReservation",
     "DashboardStats",
+    "CreateItem",
+    "DeleteItem",
 )
 REST_ENDPOINTS = ("GET /api/members", "GET /api/members/:p", "POST /api/members", "DELETE /api/members/:p")
 PERSONAS = ("admin", "readonly")
@@ -266,6 +270,15 @@ class Twin:
             data = {"reserveItem": self.reservations[rid]}
         elif op == "DeleteReservation":
             data = {"deleteReservation": self.reservations.pop(str(v.get("id")), None) is not None}
+        elif op in ("CreateItem", "DeleteItem") and persona != "admin":
+            return Response.json({"errors": [{"message": "forbidden", "extensions": {"code": "FORBIDDEN"}}]}, 403)
+        elif op == "CreateItem":
+            new_id = str(max((int(k) for k in items), default=0) + 1)
+            name = str(inp.get("name") or "New tool")
+            items[new_id] = {"id": new_id, "name": name, "available": 1, "maxLoans": 5, "loanDays": 14}
+            data = {"createItem": items[new_id]}
+        elif op == "DeleteItem":
+            data = {"deleteItem": items.pop(str(v.get("id")), None) is not None}
         elif op == "UpdateLoanLimits":
             if persona != "admin":
                 return Response.json({"errors": [{"message": "forbidden", "extensions": {"code": "FORBIDDEN"}}]}, 403)

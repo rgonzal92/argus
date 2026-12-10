@@ -19,6 +19,14 @@ mutation DeleteReservation($id: ID!) {
   deleteReservation(id: $id)
 }
 
+mutation CreateItem($branch: ID!, $input: CreateItemInput!) {
+  createItem(branch: $branch, input: $input) { id name available maxLoans loanDays }
+}
+
+mutation DeleteItem($branch: ID!, $id: ID!) {
+  deleteItem(branch: $branch, id: $id)
+}
+
 query DashboardStats($branch: ID!) {
   stats: dashboardStats(branch: $branch) { onLoan overdue members }
 }

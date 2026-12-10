@@ -31,6 +31,15 @@ public class LendingClient
         return await response.Content.ReadFromJsonAsync<RepairTicket>();
     }
 
+    public async Task<Item> CreateItemAsync(string branch, string name)
+    {
+        var response = await _http.PostAsJsonAsync($"/api/items?branch={branch}", new { name });
+        return await response.Content.ReadFromJsonAsync<Item>();
+    }
+
+    public async Task<bool> DeleteItemAsync(string branch, string id)
+        => (await _http.DeleteAsync($"/api/items/{id}?branch={branch}")).IsSuccessStatusCode;
+
     public async Task<bool> DeleteReservationAsync(string id)
         => (await _http.DeleteAsync($"/api/reservations/{id}")).IsSuccessStatusCode;
 }
