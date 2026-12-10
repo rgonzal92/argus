@@ -157,6 +157,8 @@ async def _heal(
         "matched": matched,
         "missed": list(missed),
         "a11y_regressed": regressed,
+        "old_test_id": loc.test_id,  # ci triage maps a failing getByTestId to the healed one
+        "new_test_id": test_id,
     }
     with db.write(conn):
         record_heal(conn, healed, build, a11y_regressed=regressed)

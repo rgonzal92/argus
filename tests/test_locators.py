@@ -208,6 +208,8 @@ async def test_a_renamed_test_id_heals_through_role_and_name_across_builds(
     assert (row["heal_count"], row["a11y_regressed"], row["test_id"]) == (1, 0, "reserve-button")
     healed = [e for e in events.for_run(twin_store.conn, twin_store.run_id) if e.event_type == "locator.healed"]
     assert any(e.page_id == pid and e.payload["intent"] == "reserve button" for e in healed)
+    pairs = {(e.payload["old_test_id"], e.payload["new_test_id"]) for e in healed if e.page_id == pid}
+    assert pairs == {("reserve-btn", "reserve-button")}
 
 
 # ---------------------------------------------------------------- refs
