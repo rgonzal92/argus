@@ -1,0 +1,113 @@
+"""Short tables for the code-map, bug, CI, navigation and store commands. The first line is the result; text that
+came from a page, a log or Jira is fenced (sanitize.for_model). Read-only: the store is only read."""
+
+import sqlite3
+from collections.abc import Sequence
+from pathlib import Path
+
+import msgspec
+
+from argus.codemap.impact import ImpactHit
+from argus.codemap.sync import SyncReport
+from argus.core.models import Bug, BugHit, Draft, TokenTotals, encode_json
+from argus.core.sanitize import fence, for_model
+from argus.engine.ci_triage import CiFailure
+from argus.store import events, navigation, pages
+from argus.store.approvals import TTL_MS
+from argus.store.signals import Signal
+
+BODY_TOKENS = 1_500
+MAPPER_SHARE = 0.05  # spec 9.4: the mapper only runs below this share of unresolved edges
+
+
+def _n(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _fenced(head: str, rows: Sequence[str]) -> str:
+    return "\n".join([head, for_model("\n".join(rows), BODY_TOKENS)] if rows else [head])
+
+
+def counts(head: str, result: msgspec.Struct) -> str:
+    """'gc: 3 kept, 1 removed, 512 bytes freed' from a result struct of integer fields."""
+    return f"{head}: " + ", ".join(f"{getattr(result, f)} {f.replace('_', ' ')}" for f in result.__struct_fields__)
+
+
+def sync_report(r: SyncReport) -> str:
+    head = f"map synced: {_n(r.parsed, 'file')} parsed, {r.removed} removed"
+    return f"{head}; {r.nodes} nodes, {r.edges} edges, {r.unresolved} unresolved ({r.elapsed_ms:.0f} ms)"
+
+
+def map_status(totals: dict[str, int], unresolved: Sequence[tuple[int, str, str, str, str]]) -> str:
+    """Totals, whether the mapper may run, and the unresolved rows it answers: id, source, kind, text, reason."""
+    share = totals["unresolved_edges"] / max(totals["edges"], 1)
+    verdict = "nothing to resolve" if not share else "for the mapper" if share < MAPPER_SHARE else "fix the rules"
+    head = f"map: {', '.join(f'{v} {k}' for k, v in totals.items())} ({share:.1%} unresolved: {verdict})"
+    rows = [f"{i} {src} {kind} {text!r} {why}" for i, src, kind, text, why in unresolved]
+    tail = ['next: pipe [{"id": ROW, "file": "REPO:PATH", "name": ""}] to argus map sync --resolve -'] if rows else []
+    return "\n".join([_fenced(head, rows), *tail])
+
+
+def resolved(added: int, refused: Sequence[int]) -> str:
+    return f"resolved: {_n(added, 'edge')} added" + (f"; refused ids {', '.join(map(str, refused))}" if refused else "")
+
+
+def impact_hits(key: str, files: Sequence[str], hits: Sequence[ImpactHit]) -> str:
+    rows = [f"  {h.route}  score {h.score:.3f}  depth {h.depth}" for h in hits]
+    return "\n".join([f"impact of {key}: {_n(len(files), 'file')} touched, {_n(len(hits), 'page')} reached", *rows])
+
+
+def top_pages(listing: Sequence[tuple[int, str, str, float]], n: int) -> str:
+    best = sorted(listing, key=lambda p: (-p[3], p[1]))[:n]
+    return "\n".join([f"top {len(best)} pages by risk", *(f"  {route}  risk {risk:.3f}" for _, route, _, risk in best)])
+
+
+def bug_hits(text: str, hits: Sequence[BugHit]) -> str:
+    rows = [f"{h.bug_id} {h.status} score {h.score:.2f} tier {h.tier}: {h.title}" for h in hits]
+    return _fenced(f"{_n(len(hits), 'bug')} match {text!r}", rows)
+
+
+def bug_list(conn: sqlite3.Connection, status: str, found: Sequence[Bug]) -> str:
+    rows = [f"{b.bug_id} {b.severity} {pages.route(conn, b.page_id)}: {b.title}" for b in found]
+    return _fenced(f"{_n(len(found), 'bug')} {status}", rows)
+
+
+def signal_rows(found: Sequence[Signal]) -> str:
+    rows = [f"{s.signal_id} {s.kind} {s.route} seen in {s.seen_runs} runs: {s.sig_key} {s.sample or ''}" for s in found]
+    return _fenced(f"{_n(len(found), 'active signal')}", rows)
+
+
+def preview(draft: Draft) -> str:
+    """The exact payload a publish sends and its hash: what the human approves."""
+    body = msgspec.json.format(encode_json(draft.payload), indent=2).decode()
+    head = f"draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})"
+    nxt = f"next: show this to the human; only on their go: argus bug publish --mint {draft.draft_id}"
+    return "\n".join([head, f"payload sha256 {draft.payload_sha256}", fence(body), nxt])
+
+
+def minted(draft_id: str, path: Path, token_id: str) -> str:
+    head = f"approval minted for {draft_id}: single use, valid {TTL_MS // 1000} s, file {path}"
+    return f"{head}\nnext: argus bug publish {draft_id} --approve-token {token_id}"
+
+
+def ci_failures(found: Sequence[CiFailure]) -> str:
+    rows = [line for f in found for line in (f"{f.kind} {f.test} ({f.file}:{f.line or '?'})", f.evidence, f.patch)]
+    return _fenced(_n(len(found), "failure"), [r for r in rows if r])
+
+
+def nav_stats(conn: sqlite3.Connection, page_ids: Sequence[int]) -> str:
+    rows, total = [], 0
+    for p in page_ids:
+        n, macro = len(navigation.locators_for_page(conn, p)), navigation.macro_for_page(conn, p)
+        heals = len(events.of_type(conn, "locator.healed", page_id=p))
+        total += n
+        rows.append(
+            f"  {pages.route(conn, p)}  {_n(n, 'locator')}, {heals} heals, macro {macro.name if macro else '-'}"
+        )
+    return "\n".join([f"{_n(total, 'locator')} cached on {_n(len(page_ids), 'page')}", *rows])
+
+
+def quota(days: int, totals: Sequence[TokenTotals], disk_bytes: int) -> str:
+    rows = [f"  {t.kind}  {t.est_tokens:,} tokens in {t.entries} entries" for t in totals]
+    head = f"tokens in the last {days} days: {sum(t.est_tokens for t in totals):,} (estimated)"
+    return "\n".join([head, *rows, f"store on disk (.argus): {disk_bytes / 1_048_576:.1f} MiB"])
