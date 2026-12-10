@@ -1077,13 +1077,13 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | `lib/argus/store/` | 2,050* |
 | `lib/argus/codemap/` | 1,800 |
 | `lib/argus/integrations/` | 3,300 |
-| `lib/argus/engine/` | 2,600* |
+| `lib/argus/engine/` | 2,500* |
 | `lib/argus/views/` | 800 |
-| `lib/argus/surface/` | 1,650* |
+| `lib/argus/surface/` | 1,750* |
 | **Total** | **13,500** |
 | `hooks/` (separate) | 500 |
 
-\* Shifted in Phase 5 with the user's sign-off: surface took 350 lines from store (2,400 → 2,050) and 100 from engine (2,700 → 2,600); the total is unchanged.
+\* Shifted in Phase 5 with the user's sign-off: surface 1,750 = 1,200 + 350 from store (2,400 → 2,050) + 200 from engine (2,700 → 2,500); the total, 13,500, is unchanged.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 
