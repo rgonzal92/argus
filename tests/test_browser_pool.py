@@ -13,10 +13,11 @@ from pathlib import Path, PurePosixPath
 import pytest
 from playwright.async_api import StorageState
 
-from argus.core.config import GuardPolicy, WorkspaceConfig
+from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
 from argus.integrations import browser_pool
 from argus.integrations.browser_pool import Pool, auth_status, find_channel, launch_args, sign_in
 from argus.integrations.netlayer import NetConfig
+from redirect_server import serving
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, click_sign_in, members_frame
@@ -38,11 +39,14 @@ def test_find_channel_prefers_the_asked_channel(monkeypatch: pytest.MonkeyPatch,
 
 
 def test_launch_args_isolate_origins() -> None:
-    assert launch_args() == []
+    lna = "--disable-features=LocalNetworkAccessChecks"
+    assert launch_args() == [lna]
     assert launch_args(["https://members.staging.example.com"]) == [
-        "--isolate-origins=https://members.staging.example.com"
+        lna,
+        "--isolate-origins=https://members.staging.example.com",
     ]
     assert launch_args(["http://127.0.0.1:4100", "https://a.example.com"]) == [
+        lna,
         "--isolate-origins=http://127.0.0.1:4100,https://a.example.com",
         "--enable-features=StrictOriginIsolation",
     ]
@@ -172,3 +176,14 @@ async def test_auth_status(pool: Pool, personas: dict[str, StorageState], twin_w
     assert all(c.signed_in for c in signed), signed
     anon = await auth_status(pool, None, twin_ws.auth)
     assert [(c.status, c.signed_in) for c in anon] == [(302, False), (302, False)]
+
+
+@BROWSER
+async def test_auth_status_reads_a_same_origin_redirect_to_sign_in_as_signed_out(pool: Pool) -> None:
+    with serving("127.0.0.1") as app:
+        (login,) = await auth_status(
+            pool, None, AuthConfig(origins=(app.origin,), check_path="/r302?to=/Account/Login?ReturnUrl=%2F")
+        )
+        (home,) = await auth_status(pool, None, AuthConfig(origins=(app.origin,), check_path="/r302?to=/home"))
+    assert (login.status, login.signed_in) == (302, False)
+    assert (home.status, home.signed_in) == (302, True)

@@ -3,18 +3,22 @@ the overflow check at 390x844 and 1440x900 (the twin's report table overflows at
 perceptual diff against a stored visual baseline."""
 
 import io
+import sqlite3
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageDraw
 
 from argus.core.enums import SignalKind
+from argus.core.models import Viewport
+from argus.integrations import audits
 from argus.integrations.audits import DRIFT_RATIO, layout, perceptual_diff, wcag
 from argus.integrations.browser_pool import Lease
 from argus.integrations.netlayer import Net
 from argus.store import db
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
-from argus.store.signals import get_baseline
+from argus.store.signals import get_baseline, put_baseline
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, members_frame
@@ -54,6 +58,28 @@ def test_perceptual_diff_stores_a_baseline_then_measures_drift(tmp_path: Path) -
     assert taller.drifted  # a different size is compared after scaling, not refused
     assert get_baseline(conn, page_id, "390x844") is None
     conn.close()
+
+
+def test_a_baseline_another_process_stores_first_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, other = db.connect(tmp_path / "store.db"), db.connect(tmp_path / "store.db")
+    cas = CAS(tmp_path / "cas")
+    with db.write(conn):
+        page_id = ensure_page(conn, "/dashboard")
+    theirs = cas.put(_png(boxes=3))
+    read = get_baseline  # the function audits imported
+
+    def racing(c: sqlite3.Connection, pid: int, viewport: Viewport, *, tenant: str = "") -> str | None:
+        found = read(c, pid, viewport, tenant=tenant)
+        with db.write(other):  # another process stores its first screenshot right after this read
+            put_baseline(other, pid, viewport, theirs, tenant=tenant)
+        return found
+
+    monkeypatch.setattr(audits, "get_baseline", racing)
+    result = perceptual_diff(conn, cas, page_id, "1440x900", _png())
+    assert not result.baseline_created and result.drifted  # compared with the baseline that won
+    assert get_baseline(conn, page_id, "1440x900") == theirs
+    conn.close()
+    other.close()
 
 
 # ---------------------------------------------------------------- WCAG

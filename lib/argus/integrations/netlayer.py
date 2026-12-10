@@ -1,12 +1,15 @@
 """The network layer (spec section 8.4), applied to every browser context by route interception.
 
-`check` is pure and is shared by the route handler and by direct requests: the deny list (routes, GraphQL
-operations, HTTP method and path globs), then staging-only writes, with the sign-in hosts taking writes only while
-signing in. On first-party API origins (`app.api_origins`) the layer also adds a `traceparent` when a request has
-none (an existing one is never replaced), records the trace id with the response's correlation headers, classifies
-each call and upserts its shape into `api_calls`, keeps the last bearer header per origin in memory only, and can
-fail an armed call with a 500, a 429 or a timeout, marking it `faulted` so monitors do not take it for the app's
-error. Nothing else rewrites a request or a response. WebSocket traffic is not covered."""
+`check` is pure and is shared by the route handler and by direct requests: a URL the browser could read differently
+is refused, then the deny list (routes, GraphQL operation names anywhere in the request, HTTP method and path globs),
+then staging-only writes, with the sign-in hosts taking writes only while signing in. A write, or a call given a
+traceparent, is sent by the layer without following redirects; a redirect's target must pass `check` before the
+browser may follow it (one hop: the browser follows any further redirect unchecked). On first-party API origins
+(`app.api_origins`) the layer also adds a `traceparent` when a request has none (an existing one is never replaced),
+records the trace id with the response's correlation headers, classifies each call and upserts its shape into
+`api_calls`, keeps the last bearer header per origin in memory only, and can fail an armed call with a 500, a 429 or
+a timeout, marking it `faulted` so monitors do not take it for the app's error. Nothing else rewrites a request or a
+response. WebSocket traffic is not covered."""
 
 import asyncio
 import contextlib
@@ -20,39 +23,42 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal, Protocol
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote_plus, urljoin, urlsplit
 
 import msgspec
 from playwright.async_api import APIResponse, BrowserContext, Error, Request, Response, Route
 
 from argus.core import traceparent
-from argus.core.config import GuardPolicy, WorkspaceConfig, host_allowed
+from argus.core.config import GuardPolicy, WorkspaceConfig, ambiguous_url, host_allowed
 from argus.core.fingerprint import normalize_route
 from argus.core.models import ApiCall, encode_json
-from argus.core.sanitize import mask
+from argus.core.sanitize import mask, mask_json
 from argus.store import db, events
 from argus.store.cas import CAS
 from argus.store.pages import page_for_path
 from argus.store.signals import upsert_api_call
+from argus.store.write_queue import WriteQueue
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CORRELATION_HEADERS = ("traceparent", "x-request-id", "x-correlation-id")
 API_RESOURCE_TYPES = frozenset({"fetch", "xhr"})  # what counts as an API call on a first-party API origin
 FaultKind = Literal[500, 429, "timeout"]
 _FAULT_BODY = '{"errors":[{"message":"argus: injected fault"}]}'
-_OP_DEF = re.compile(r"\b(query|mutation|subscription)\s+([_A-Za-z]\w*)")
+_OP_DEF = re.compile(r"\b(query|mutation|subscription)[\s,]+([_A-Za-z]\w*)")
 _GQL_TEXT = re.compile(r"\s*(?:query|mutation|subscription|\{)")
 _COMMENT = re.compile(r"#[^\n\r]*")
 _AUTH_SEGMENT = re.compile(
-    r"(?i)log-?in|log-?out|sign-?in|sign-?out|authori[sz]e|oauth2?|auth|sso|saml2?|sessions?|[\w-]*tokens?"
+    r"(?i)(?:log|sign)-?(?:in|out)(?:-oidc)?|authori[sz]e|authenticate|oauth2?|auth|sso|saml2?|sessions?|mfa|otp|2fa"
+    r"|[\w-]*(?:tokens?|passwords?|credentials?)"
 )
-_AUTH_OPERATION = re.compile(r"(?i)(?:log|sign)-?(?:in|out)\w*|authenticate\w*|\w*token\w*|\w*session\w*")
+_AUTH_OPERATION = re.compile(r"(?i)(?:log|sign)-?(?:in|out)\w*|authenticate\w*|\w*(?:token|session|password)\w*")
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 class Block(msgspec.Struct, frozen=True, kw_only=True):
     """Why a request was refused. `rule` is the policy section, `entry` the deny entry or host that matched."""
 
-    rule: str  # deny.routes, deny.graphql_operations, deny.http, staging_hosts, auth_hosts or netlayer.error
+    rule: str  # url, deny.routes, deny.graphql_operations, deny.http, staging_hosts, auth_hosts or netlayer.error
     entry: str
     method: str
     url: str  # masked
@@ -143,13 +149,16 @@ def check(policy: GuardPolicy, method: str, url: str, body: bytes | None, *, sig
     def block(rule: str, entry: str) -> Block:
         return Block(rule=rule, entry=entry, method=m, url=mask(url))
 
+    if ambiguous_url(url):
+        return block("url", "ambiguous")
     for pattern in policy.deny.routes:
         if _glob(pattern).fullmatch(path):
             return block("deny.routes", pattern)
-    if policy.deny.graphql_operations:
-        names = {n for n, _ in graphql_ops(path, body, parts.query)}
+    if policy.deny.graphql_operations:  # fail closed: the name as a token anywhere, whatever the encoding
+        text = unquote_plus((body or b"").decode(errors="replace") + "\n" + parts.query)
+        text = _JSON_ESCAPE.sub(lambda e: chr(int(e[1], 16)), text)
         for op in policy.deny.graphql_operations:
-            if op in names:
+            if re.search(rf"(?<![_0-9A-Za-z]){re.escape(op)}(?![_0-9A-Za-z])", text):
                 return block("deny.graphql_operations", op)
     for h in policy.deny.http:
         if h.method in ("*", m) and _glob(h.path).fullmatch(path):
@@ -218,10 +227,13 @@ class Sink(Protocol):
 
     def record_block(self, block: Block, page_id: int | None) -> None: ...
 
+    async def flush(self) -> None: ...
+
 
 class StoreSink:
     """Upserts `api_calls` (with a masked request sample in the CAS for sensitive calls, when a CAS is given) and
-    appends a `net.blocked` run event for each refusal when a run is set."""
+    appends a `net.blocked` run event for each refusal when a run is set. The writes are queued (WriteQueue), so a
+    store another process holds never stalls a page; `flush` waits for them."""
 
     def __init__(
         self,
@@ -233,28 +245,29 @@ class StoreSink:
         build: str | None = None,
     ) -> None:
         self.conn, self.cas, self.run_id, self.actor, self.build = conn, cas, run_id, actor, build
-        self._pages: dict[str, int] = {}
+        self._pages: dict[str, int | None] = {}  # normalized route -> page, misses included
+        self.writes = WriteQueue(conn)
 
     def page_id(self, page_url: str) -> int | None:
         path = urlsplit(page_url).path or "/"
-        if path not in self._pages:
-            found = page_for_path(self.conn, path)
-            if found is None:
-                return None
-            self._pages[path] = found
-        return self._pages[path]
+        if (route := normalize_route(path)) not in self._pages:
+            self._pages[route] = page_for_path(self.conn, path)
+        return self._pages[route]
 
     def record_call(self, call: ApiCall, sample: bytes | None) -> None:
         request_cas = self.cas.put(sample) if self.cas is not None and sample is not None else None
-        with db.write(self.conn):
-            upsert_api_call(self.conn, msgspec.structs.replace(call, request_cas=request_cas, last_build=self.build))
+        call = msgspec.structs.replace(call, request_cas=request_cas, last_build=self.build)
+        self.writes.put(lambda conn: upsert_api_call(conn, call))
 
     def record_block(self, block: Block, page_id: int | None) -> None:
-        if self.run_id is None:
+        run_id = self.run_id
+        if run_id is None:
             return
         payload = {"rule": block.rule, "entry": block.entry, "method": block.method, "url": block.url}
-        with db.write(self.conn):
-            events.append(self.conn, self.run_id, self.actor, "net.blocked", dict(payload), page_id=page_id)
+        self.writes.put(lambda c: events.append(c, run_id, self.actor, "net.blocked", dict(payload), page_id=page_id))
+
+    async def flush(self) -> None:
+        await self.writes.flush()
 
 
 # ---------------------------------------------------------------- the per-context layer
@@ -324,67 +337,80 @@ class Net:
     async def _route(self, route: Route, request: Request) -> None:
         try:
             await self._handle(route, request)
-        except Error:  # the page or context went away while the request was held
-            return
-        except Exception as e:  # fail closed: a request the layer could not judge does not go out
-            self._record_block(
-                Block(rule="netlayer.error", entry=type(e).__name__, method=request.method, url=mask(request.url)),
-                request,
-            )
+        except Exception as e:  # sending failed, or the page went away; fail closed when the layer itself did
+            if not isinstance(e, Error):
+                block = Block(
+                    rule="netlayer.error", entry=type(e).__name__, method=request.method, url=mask(request.url)
+                )
+                self._record_block(block, request)
             with contextlib.suppress(Error):
                 await route.abort("failed")
 
     async def _handle(self, route: Route, request: Request) -> None:
-        method, url, body = request.method, request.url, request.post_data_buffer
+        method, url, body = request.method.upper(), request.url, request.post_data_buffer
         block = check(self.cfg.policy, method, url, body, signing_in=self.cfg.signing_in)
         if block is not None:
             self._record_block(block, request)
             await route.abort("blockedbyclient")
             return
         origin = origin_of(url)
-        if origin not in self.cfg.api_origins or request.resource_type not in API_RESOURCE_TYPES:
-            await route.continue_()
-            return
-        shape = classify(self.cfg, method, url, body)
-        headers = request.headers
-        if auth := headers.get("authorization"):
-            self._bearer[origin] = auth
-        own = headers.get("traceparent")
-        tp = traceparent.parse(own) if own is not None else traceparent.new()
-        sample = (
-            encode_json(
-                {
-                    "method": shape.method,
-                    "url": mask(url),
-                    "body": mask(body.decode(errors="replace")) if body else None,
-                }
-            )
-            if shape.sensitive
-            else None
-        )
-        pending = _Pending(
-            time.monotonic(), shape, tp.trace_id if tp else None, own is None, _page_url(request), sample
-        )
-        self._pending[request] = pending
-        fault = next((f for f in self._faults if f.hits < f.times and f.matches(shape, urlsplit(url).path)), None)
-        if fault is not None:
-            fault.hits += 1
-            pending.faulted = True
-            self._faulted.add(request)
-            if fault.kind == "timeout":
-                await route.abort("timedout")
-            else:
-                await route.fulfill(
-                    status=fault.kind,
-                    content_type="application/json",
-                    body=_FAULT_BODY,
-                    headers={"retry-after": "1"} if fault.kind == 429 else None,
+        headers = None  # set when a traceparent is added
+        if origin in self.cfg.api_origins and request.resource_type in API_RESOURCE_TYPES:
+            shape = classify(self.cfg, method, url, body)
+            if auth := request.headers.get("authorization"):
+                self._bearer[origin] = auth
+            own = request.headers.get("traceparent")
+            tp = traceparent.parse(own) if own is not None else traceparent.new()
+            sample = (
+                encode_json(
+                    {
+                        "method": shape.method,
+                        "url": mask(url),
+                        "body": mask_json(body.decode(errors="replace")) if body else None,
+                    }
                 )
-            return
-        if own is None and tp is not None:
-            await route.continue_(headers={**headers, "traceparent": tp.header()})
-        else:
+                if shape.sensitive
+                else None
+            )
+            pending = _Pending(
+                time.monotonic(), shape, tp.trace_id if tp else None, own is None, _page_url(request), sample
+            )
+            self._pending[request] = pending
+            fault = next((f for f in self._faults if f.hits < f.times and f.matches(shape, urlsplit(url).path)), None)
+            if fault is not None:
+                fault.hits += 1
+                pending.faulted = True
+                self._faulted.add(request)
+                if fault.kind == "timeout":
+                    await route.abort("timedout")
+                else:
+                    await route.fulfill(
+                        status=fault.kind,
+                        content_type="application/json",
+                        body=_FAULT_BODY,
+                        headers={"retry-after": "1"} if fault.kind == 429 else None,
+                    )
+                return
+            if own is None and tp is not None:
+                headers = {**request.headers, "traceparent": tp.header()}
+        if headers is None and method in READ_METHODS:
             await route.continue_()
+            return
+        # Sent from here, without following redirects: the browser would send headers set by continue_() on to any
+        # redirect target, and only the first URL of a request reaches this handler. The browser follows the
+        # redirect itself, so its target is checked first, with the method and body it would carry.
+        resp = await route.fetch(headers=headers, max_redirects=0, timeout=0)
+        location = resp.headers.get("location")
+        if 300 <= resp.status < 400 and location:
+            to_get = (resp.status == 303 and method != "HEAD") or (resp.status in (301, 302) and method == "POST")
+            target, how = urljoin(url, location), "GET" if to_get else method
+            block = check(self.cfg.policy, how, target, None if to_get else body, signing_in=self.cfg.signing_in)
+            if block is not None:
+                self._record_block(block, request)
+                await resp.dispose()
+                await route.abort("blockedbyclient")
+                return
+        await route.fulfill(response=resp)
 
     def _record_block(self, block: Block, request: Request | None) -> None:
         self.blocks.append(block)
@@ -393,7 +419,7 @@ class Net:
             self._to_sink(lambda: sink.record_block(block, sink.page_id(_page_url(request)) if request else None))
 
     def _to_sink(self, write: Callable[[], None]) -> None:
-        """A store that cannot be written must not stall the page: the error is kept for the caller instead."""
+        """A sink that fails (a page lookup, the CAS) must not reach the page: the error is kept for the caller."""
         try:
             write()
         except (sqlite3.Error, OSError) as e:
@@ -448,16 +474,14 @@ class Net:
         self.blocks.clear()
         return out
 
-    def trace_ids(self) -> list[str]:
-        """Trace ids of the calls seen so far, oldest first, without repeats."""
-        return list(dict.fromkeys(c.trace_id for c in self.calls if c.trace_id))
-
     def faulted(self, request: Request) -> bool:
         """Whether argus failed this request on purpose (an armed fault), so its error is not the app's."""
         return request in self._faulted
 
-    def has_bearer(self, origin: str) -> bool:
-        return origin_of(origin) in self._bearer
+    async def flush(self) -> None:
+        """Wait for the sink's queued writes."""
+        if self.sink is not None:
+            await self.sink.flush()
 
     def arm_fault(self, match: str, kind: FaultKind, *, times: int = 1) -> Fault:
         """Fail the next `times` matching calls on a first-party API origin; no other request is ever touched."""

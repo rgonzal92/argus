@@ -3,22 +3,42 @@ the twin: deny-list aborts that name their rule, staging-only writes, sign-in on
 added when missing and never replaced, fault injection on first-party API origins, and a flight recorder that
 keeps no credential."""
 
+import asyncio
 import contextlib
 import json
 import re
+import sqlite3
+import time
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import StorageState
+from playwright.async_api import Page, Request, StorageState
 
 from argus.core.config import DenyPolicy, GuardPolicy, HttpDeny
-from argus.core.models import encode_json
+from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import MASK
+from argus.integrations import netlayer
 from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.netlayer import Blocked, Net, NetConfig, StoreSink, check, classify, graphql_ops, origin_of
+from argus.integrations.netlayer import (
+    Block,
+    Blocked,
+    Net,
+    NetConfig,
+    StoreSink,
+    check,
+    classify,
+    graphql_ops,
+    install,
+    is_auth_call,
+    origin_of,
+)
 from argus.integrations.recorder import Recorder
 from argus.store import db
+from argus.store.pages import ensure_page, page_for_path
+from redirect_server import Server, serving
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_HTTP, DENY_OPERATION, DENY_ROUTE, TwinStore, app_url, members_frame
@@ -156,6 +176,126 @@ def test_policy_json_round_trip() -> None:
     assert json.loads(encode_json(POLICY))["deny"]["http"][0] == {"method": "POST", "path": "/api/commands/*"}
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://elsewhere.example.org:9\\@app.staging.example.com/x",  # WHATWG reads '\' as '/'
+        f"{API}/a/../api/commands/run",
+        f"{API}/a/%2e%2e/api/commands/run",
+        f"{API}/a/%2E./api/commands/run",
+        f"{API}/a/..%2fapi/commands/run",
+        f"{API}/./api/commands/run",
+        f"{API}/api/com\tmands/run",
+        f"{API}/api/commands/run\x00",
+    ],
+)
+def test_a_url_the_browser_would_read_differently_is_blocked(url: str) -> None:
+    for method in ("GET", "POST"):
+        block = check(POLICY, method, url, b"{}", signing_in=False)
+        assert block is not None and block.rule == "url", (method, url)
+
+
+def test_a_backslash_in_the_query_string_is_not_ambiguous() -> None:
+    assert check(POLICY, "POST", f"{APP}/search?q=C:\\temp", b"{}", signing_in=False) is None
+
+
+@pytest.mark.parametrize(
+    ("body", "query"),
+    [
+        (encode_json({"query": "mutation,PurgeAllRecords{purge}"}), ""),  # commas are ignored tokens
+        (b"mutation PurgeAllRecords { purge }", ""),  # application/graphql
+        (
+            b'--b\r\nContent-Disposition: form-data; name="operations"\r\n\r\n'
+            b'{"query":"mutation PurgeAllRecords($f: Upload) { purge(file: $f) }"}\r\n--b--\r\n',
+            "",
+        ),  # a multipart upload
+        (b'{"query":"mutation \\u0050urgeAllRecords { purge }"}', ""),  # a JSON escape
+        (b"query=mutation+PurgeAllRecords+%7B+purge+%7D", ""),  # a form body
+        (None, "query=mutation%2CPurgeAllRecords%7Bpurge%7D"),
+        (None, "operationName=PurgeAllRecords"),
+    ],
+)
+def test_a_denied_operation_name_anywhere_in_the_request_is_blocked(body: bytes | None, query: str) -> None:
+    url = f"{APP}/graphql" + (f"?{query}" if query else "")
+    block = check(POLICY, "POST" if body else "GET", url, body, signing_in=False)
+    assert block is not None and (block.rule, block.entry) == ("deny.graphql_operations", "PurgeAllRecords")
+
+
+def test_a_longer_name_holding_a_denied_one_is_not_blocked() -> None:
+    for text in ("mutation PurgeAllRecordsPreview { a }", "mutation XPurgeAllRecords { a }"):
+        assert check(POLICY, "POST", f"{APP}/graphql", _gql(None, text), signing_in=False) is None
+
+
+def test_a_comma_between_keyword_and_name_still_names_the_operation() -> None:
+    assert graphql_ops("/graphql", _gql(None, "mutation,Make{make}"), "") == [("Make", True)]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/authenticate",
+        "/signin-oidc",
+        "/signout-oidc",
+        "/api/mfa/verify",
+        "/api/otp",
+        "/account/2fa",
+        "/api/users/me/password",
+        "/account/change-password",
+        "/api/credentials",
+    ],
+)
+def test_more_sign_in_paths_are_auth_calls(path: str) -> None:
+    assert is_auth_call(POLICY, f"{API}{path}")
+    shape = classify(CFG, "POST", f"{API}{path}", b'{"password": "x"}')
+    assert shape.auth and not shape.sensitive  # so no request sample is kept and the auth matrix skips it
+
+
+@pytest.mark.parametrize("path", ["/api/members", "/api/compass", "/api/authors", "/api/otp-free-items"])
+def test_other_paths_are_not_auth_calls(path: str) -> None:
+    assert not is_auth_call(POLICY, f"{API}{path}")
+
+
+@pytest.mark.asyncio
+async def test_sink_writes_never_wait_on_a_held_write_lock(tmp_path: Path) -> None:
+    conn, other = db.connect(tmp_path / "store.db"), db.connect(tmp_path / "store.db")
+    with db.write(conn):
+        page_id = ensure_page(conn, "/catalog")
+    sink = StoreSink(conn, run_id="run_x")
+    other.execute("BEGIN IMMEDIATE")  # another process holds the write lock
+    start = time.monotonic()
+    sink.record_call(ApiCall(page_id=page_id, method="GET", path_pattern="/api/items", is_write=False), None)
+    sink.record_block(Block(rule="staging_hosts", entry="x.example.org", method="POST", url="u"), page_id)
+    assert time.monotonic() - start < 0.5
+    await asyncio.sleep(0.3)
+    count = "SELECT (SELECT count(*) FROM api_calls) + (SELECT count(*) FROM run_events WHERE run_id = 'run_x')"
+    assert conn.execute(count).fetchone()[0] == 0
+    other.execute("COMMIT")
+    await sink.flush()
+    assert conn.execute(count).fetchone()[0] == 2
+    conn.close()
+    other.close()
+
+
+def test_the_sink_looks_a_page_up_once_per_route_misses_included(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = db.connect(tmp_path / "store.db")
+    with db.write(conn):
+        ensure_page(conn, "/items/:itemId")
+    lookups: list[str] = []
+
+    def counted(c: sqlite3.Connection, path: str) -> int | None:
+        lookups.append(path)
+        return page_for_path(c, path)
+
+    monkeypatch.setattr(netlayer, "page_for_path", counted)
+    sink = StoreSink(conn)
+    ids = [sink.page_id(f"{APP}{p}") for p in ("/items/1", "/items/2?x=1", "/nowhere/1", "/nowhere/2", "/items/3")]
+    assert ids[0] is not None and ids == [ids[0], ids[0], None, None, ids[0]]
+    assert lookups == ["/items/1", "/nowhere/1"]
+    conn.close()
+
+
 @pytest.mark.parametrize("method", ["post", "Post"])
 def test_check_is_case_insensitive_on_method(method: str) -> None:
     block = check(POLICY, method, f"{API}/api/commands/x", None, signing_in=False)
@@ -249,7 +389,6 @@ async def test_traceparent_is_added_on_rest_and_never_replaced_on_graphql(admin:
     assert gql and not gql[-1].injected and gql[-1].trace_id
     lines = [str(r["line"]) for r in twin.logs]
     assert f"INFO graphql CatalogItems persona=admin trace_id={gql[-1].trace_id}" in lines  # the page's own id
-    assert gql[-1].trace_id in admin.network.trace_ids()
 
 
 @BROWSER
@@ -258,7 +397,8 @@ async def test_direct_requests_reuse_the_bearer_and_capture_correlation_headers(
     await page.goto(app_url(twin, "/members"))
     await members_frame(page).get_by_role("link", name="Member 1").wait_for()
     await _settle(admin.network)
-    assert admin.network.has_bearer(twin.origin("members"))
+    page_calls = [c for c in admin.network.calls if c.url == twin.origin("members") + "/api/members"]
+    assert page_calls and page_calls[-1].status == 200  # the page sent its bearer header
     resp = await admin.network.request(
         "GET", twin.origin("members") + "/api/members", headers={"X-Request-Id": "argus-check-1"}
     )
@@ -351,6 +491,64 @@ async def test_the_recorder_keeps_no_credential(pool: Pool, twin: Twin, twin_sto
 
 
 @BROWSER
+async def test_credential_fields_are_masked_in_the_request_sample_and_the_recorder(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    secrets = {"currentPassword": "cur-pw-1", "newPassword": "new-pw-2", "clientSecret": "cs-3"}
+    secrets |= {"sessionToken": "st-4", "otp": "123456", "pin": "9876"}
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog"))
+    await _settle(admin.network)
+    await page.evaluate(
+        """vars => fetch('/graphql', {method: 'POST', headers: {'content-type': 'application/json'},
+             body: JSON.stringify({operationName: 'UpdateLoanLimits', variables: vars})}).then(r => r.text())""",
+        {**secrets, "itemId": "1"},
+    )  # the body is read: a fetch whose body is never read does not finish, so the page would not go quiet
+    await _settle(admin.network)
+    await admin.network.flush()
+    (cas_hash,) = twin_store.conn.execute(
+        "SELECT a.request_cas FROM api_calls a JOIN pages p USING (page_id)"
+        " WHERE p.route_pattern = '/catalog' AND a.operation = 'UpdateLoanLimits'"
+    ).fetchone()
+    sample = twin_store.cas.get(cas_hash).decode()
+    recorded = json.dumps(admin.recorder.entries())
+    assert '"itemId' in sample and "UpdateLoanLimits" in recorded
+    for value in secrets.values():
+        assert value not in sample and value not in recorded, value
+
+
+class _Response:
+    def __init__(self, body: bytes, length: int) -> None:
+        self.status, self.reads, self._body = 200, 0, body
+        self.headers = {"content-type": "application/json", "content-length": str(length)}
+
+    async def body(self) -> bytes:
+        self.reads += 1
+        return self._body
+
+
+class _Request:
+    method, resource_type, post_data_buffer = "GET", "fetch", None
+    headers: dict[str, str] = {}  # noqa: RUF012 (read only)
+
+    def __init__(self, url: str, response: _Response) -> None:
+        self.url, self._response = url, response
+
+    async def response(self) -> _Response:
+        return self._response
+
+
+@pytest.mark.asyncio
+async def test_the_recorder_does_not_read_a_body_its_length_says_is_too_big() -> None:
+    rec = Recorder(CFG)
+    big, small = _Response(b"[" + b"1," * 2000 + b"1]", 4003), _Response(b'{"a": 1}', 8)
+    for resp in (big, small):
+        await rec._on_finished(cast(Request, _Request(f"{API}/api/members", resp)))
+    assert (big.reads, small.reads) == (0, 1)
+    assert [e.get("body") for e in rec.entries()] == [None, '{"a": 1}']
+
+
+@BROWSER
 async def test_a_failing_store_does_not_stall_the_page(
     pool: Pool, personas: dict[str, StorageState], twin: Twin, tmp_path: Path
 ) -> None:
@@ -372,3 +570,109 @@ async def test_a_failing_store_does_not_stall_the_page(
 async def test_a_direct_write_never_follows_a_redirect(anon: Lease, twin: Twin) -> None:
     resp = await anon.network.request("POST", app_url(twin, "/catalog"), body=b"{}")  # signed out: sent to sign in
     assert resp.status == 302 and "/authorize" in resp.headers["location"]
+
+
+# ---------------------------------------------------------------- redirects, against two local origins
+
+
+@pytest.fixture(scope="module")
+def origins() -> Iterator[tuple[Server, Server]]:
+    """A staging origin on 127.0.0.1 and an origin that is not staging named localhost (both listen on 127.0.0.1)."""
+    with serving("127.0.0.1") as staging, serving("localhost") as other:
+        yield staging, other
+
+
+@contextlib.asynccontextmanager
+async def _guarded(pool: Pool, staging: Server) -> AsyncIterator[tuple[Page, Net]]:
+    """A page on the staging origin, in a context guarded with that origin as the only staging host and API origin
+    and DENY_HTTP on the deny list."""
+    policy = GuardPolicy(
+        version=1, staging_hosts=(staging.origin.removeprefix("http://"),), deny=DenyPolicy(http=(DENY_HTTP,))
+    )
+    ctx = await pool.browser.new_context(service_workers="block")
+    try:
+        net = await install(ctx, NetConfig(policy=policy, api_origins=frozenset({origin_of(staging.origin)})))
+        page = await ctx.new_page()
+        await page.goto(staging.url("/"))
+        yield page, net
+    finally:
+        await ctx.close()
+
+
+@BROWSER
+async def test_an_added_traceparent_and_the_bearer_do_not_follow_a_cross_origin_redirect(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    staging, other = origins
+    async with _guarded(pool, staging) as (page, net):
+        status = await page.evaluate(
+            "u => fetch(u, {headers: {authorization: 'Bearer page-secret-123456'}}).then(r => r.status)",
+            staging.url(f"/r302?to={other.url('/landing-1')}"),
+        )
+        await _settle(net)
+    sent = [h for h in staging.hits if h.path.startswith("/r302?to=") and h.path.endswith("/landing-1")]
+    assert status == 200 and sent and sent[-1].headers["authorization"] == "Bearer page-secret-123456"
+    assert sent[-1].headers.get("traceparent")  # argus added one on the way out
+    (landed,) = [h for h in other.hits if h.path == "/landing-1"]
+    assert "authorization" not in landed.headers and "traceparent" not in landed.headers
+
+
+@BROWSER
+async def test_a_page_write_redirected_off_staging_or_onto_the_deny_list_is_aborted(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    staging, other = origins
+    attempts = [
+        staging.url(f"/r307?to={other.url('/collect-2')}"),  # the POST would be repeated off staging
+        staging.url(f"/r308?to={staging.url('/api/commands/run')}"),  # onto the deny list
+        staging.url(f"/r303?to={other.url('/thanks-2')}"),  # becomes a GET, and a read may go anywhere
+        staging.url(f"/r307?to={staging.url('/saved-2')}"),  # stays on staging
+    ]
+    async with _guarded(pool, staging) as (page, net):
+        outcomes = await page.evaluate(
+            """us => Promise.all(us.map(u =>
+                 fetch(u, {method: 'POST', body: 'x'}).then(r => r.status, () => 'failed')))""",
+            attempts,
+        )
+        await _settle(net)
+        blocks = net.drain_blocks()
+    assert outcomes == ["failed", "failed", 200, 200]
+    assert not [h for h in other.hits if h.path == "/collect-2"]
+    assert not [h for h in staging.hits if h.path == "/api/commands/run"]
+    assert [h.method for h in other.hits if h.path == "/thanks-2"] == ["GET"]
+    assert [(h.method, h.body) for h in staging.hits if h.path == "/saved-2"] == [("POST", b"x")]
+    assert sorted((b.rule, b.method) for b in blocks) == [("deny.http", "POST"), ("staging_hosts", "POST")]
+
+
+@BROWSER
+async def test_a_direct_request_the_browser_would_send_elsewhere_is_refused(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    staging, other = origins
+    async with _guarded(pool, staging) as (_, net):
+        sneaky = f"{other.origin}\\@{staging.origin.removeprefix('http://')}/x-3"  # WHATWG: the host is localhost
+        with pytest.raises(Blocked, match="blocked by url"):
+            await net.request("POST", sneaky, body=b"{}")
+        with pytest.raises(Blocked, match="blocked by url"):
+            await net.request("POST", staging.url("/a/../api/commands/run-3"), body=b"{}")
+    assert not [h for h in other.hits if h.path.endswith("/x-3")]
+    assert not [h for h in staging.hits if h.path.endswith("run-3")]
+
+
+@BROWSER
+async def test_a_page_a_write_returned_may_still_call_a_loopback_origin(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    """A write is answered with route.fulfill. Chrome's Local Network Access check would take a page answered that
+    way for a public one and refuse its calls to loopback or private addresses; the pool turns that check off."""
+    staging, other = origins
+    async with _guarded(pool, staging) as (page, net):
+        await page.evaluate(
+            """u => { const f = document.createElement('form'); f.method = 'POST'; f.action = u;
+                      document.body.append(f); f.submit(); }""",
+            staging.url(f"/html?fetch={other.url('/after-4')}"),
+        )
+        await page.wait_for_url(re.compile(r"/html\?fetch="))
+        await _settle(net)
+    assert [h.method for h in staging.hits if h.path.startswith("/html?fetch=") and "after-4" in h.path] == ["POST"]
+    assert [h.method for h in other.hits if h.path == "/after-4"] == ["GET"]

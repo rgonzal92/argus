@@ -24,8 +24,8 @@ from playwright.async_api import (
     async_playwright,
 )
 
-from argus.core.config import ANON, AuthConfig, host_allowed
-from argus.integrations.netlayer import Net, NetConfig, Sink, install, origin_of
+from argus.core.config import ANON, AuthConfig, GuardPolicy
+from argus.integrations.netlayer import Net, NetConfig, Sink, install, is_auth_call, origin_of
 from argus.integrations.recorder import Recorder
 
 Channel = Literal["chrome", "msedge"]
@@ -53,12 +53,14 @@ def find_channel(preferred: Channel = "chrome") -> Channel | None:
 
 
 def launch_args(isolate_origins: Sequence[str] = ()) -> list[str]:
-    """Chromium flags that give each listed origin its own renderer process, so a cross-origin iframe is out of
-    process. Chromium ignores the port of an isolated origin (measured: an origin that differed only by port shared
-    the page's process), so a port-bearing origin also turns on per-origin process isolation."""
-    if not isolate_origins:
-        return []
-    args = [f"--isolate-origins={','.join(isolate_origins)}"]
+    """Chromium flags. Local Network Access checks are off: the network layer answers writes with route.fulfill,
+    and Chrome takes a page answered that way for a public one, refusing its calls to a private or loopback staging
+    host (measured). Each listed origin gets its own renderer process, so a cross-origin iframe is out of process.
+    Chromium ignores the port of an isolated origin (measured: an origin that differed only by port shared the
+    page's process), so a port-bearing origin also turns on per-origin process isolation."""
+    args = ["--disable-features=LocalNetworkAccessChecks"]
+    if isolate_origins:
+        args.append(f"--isolate-origins={','.join(isolate_origins)}")
     if any(urlsplit(o).port for o in isolate_origins):
         args.append("--enable-features=StrictOriginIsolation")
     return args
@@ -148,10 +150,12 @@ class Pool:
         return list(self._leases)
 
     async def release(self, lease_id: str) -> None:
-        """Close the lease's context. Releasing an unknown or released lease does nothing."""
+        """Close the lease's context and wait for its queued store writes. Releasing an unknown or released lease
+        does nothing."""
         lease = self._leases.pop(lease_id, None)
         if lease is not None:
             await lease.context.close()
+            await lease.network.flush()
 
     async def stop(self) -> None:
         for lease_id in list(self._leases):
@@ -195,14 +199,14 @@ class AuthCheck(msgspec.Struct, frozen=True, kw_only=True):
     signed_in: bool
 
 
-def _signed_in(auth_hosts: Sequence[str], origin: str, resp: APIResponse) -> bool:
-    """401, 403, a server error, or a redirect to a sign-in host or to another origin mean not signed in."""
+def _signed_in(policy: GuardPolicy, origin: str, resp: APIResponse) -> bool:
+    """401, 403, a server error, or a redirect to another origin or to a sign-in call (a sign-in host, or a path
+    such as '/Account/Login': is_auth_call) mean not signed in."""
     if resp.status in (401, 403, 407) or resp.status >= 500:
         return False
     if 300 <= resp.status < 400:
         target = urljoin(origin.rstrip("/") + "/", resp.headers.get("location", ""))
-        netloc = urlsplit(target).netloc
-        return origin_of(target) == origin_of(origin) and not any(host_allowed(e, netloc) for e in auth_hosts)
+        return origin_of(target) == origin_of(origin) and not is_auth_call(policy, target)
     return True
 
 
@@ -217,7 +221,7 @@ async def auth_status(pool: Pool, state: StorageState | None, auth: AuthConfig) 
                 AuthCheck(
                     origin=origin,
                     status=resp.status,
-                    signed_in=_signed_in(pool.net_cfg.policy.auth_hosts, origin, resp),
+                    signed_in=_signed_in(pool.net_cfg.policy, origin, resp),
                 )
             )
             await resp.dispose()

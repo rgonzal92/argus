@@ -3,9 +3,14 @@ signal and not also a console error, its NaN badge is found by scanning the modu
 is a GraphQL error, deny-list aborts are not request failures, and every hit is deduplicated, carries recorder
 evidence and has a signals row."""
 
+import asyncio
 import json
+import sqlite3
+import time
 from collections.abc import Callable
+from pathlib import Path
 
+import pytest
 from playwright.async_api import Page
 
 from argus.core.enums import SignalKind
@@ -14,6 +19,8 @@ from argus.integrations import monitors
 from argus.integrations.browser_pool import Lease
 from argus.integrations.monitors import Monitor, attach, normalize_message
 from argus.integrations.netlayer import Net
+from argus.store import db
+from argus.store.pages import page_for_path
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_ROUTE, TwinStore, app_url, members_frame
@@ -215,3 +222,49 @@ async def test_faults_argus_injected_are_not_the_apps_errors(admin: Lease, twin:
     hits = mon.drain()
     assert not _of(hits, SignalKind.HTTP_ERROR) and not _of(hits, SignalKind.GRAPHQL_ERROR), hits
     assert _of(hits, SignalKind.JS_ERROR), "the page's own reaction to the fault is still the app's error"
+
+
+@BROWSER
+async def test_a_write_lock_held_elsewhere_never_stalls_the_page(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    other = db.connect(Path(twin_store.conn.execute("PRAGMA database_list").fetchone()["file"]))
+    since = db.now_ms()
+    fresh = (
+        "SELECT (SELECT count(*) FROM signals WHERE last_seen_ms >= :t)"
+        " + (SELECT count(*) FROM api_calls WHERE last_seen_ms >= :t)"
+    )
+    other.execute("BEGIN IMMEDIATE")  # another process holds the write lock for longer than the busy timeout
+    try:
+        start = time.monotonic()
+        await _open_dashboard(page, twin, admin.network)
+        took = time.monotonic() - start
+        await asyncio.sleep(0.5)
+        assert twin_store.conn.execute(fresh, {"t": since}).fetchone()[0] == 0  # queued, not written
+    finally:
+        other.execute("COMMIT")
+        other.close()
+    assert took < 4, f"the page stalled for {took:.1f} s"  # a blocked write would wait 5 s, once per call or hit
+    await mon.settle()
+    await admin.network.flush()
+    assert _of(mon.drain(), SignalKind.HYDRATION)
+    assert twin_store.conn.execute(fresh, {"t": since}).fetchone()[0] >= 2  # the hit and the page's calls landed
+
+
+@BROWSER
+async def test_the_monitor_looks_a_page_up_once_per_route_misses_included(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mon = _monitor(admin, twin_store)
+    lookups: list[str] = []
+
+    def counted(conn: sqlite3.Connection, path: str) -> int | None:
+        lookups.append(path)
+        return page_for_path(conn, path)
+
+    monkeypatch.setattr(monitors, "page_for_path", counted)
+    for path in ("/catalog/items/1", "/catalog/items/2", "/nowhere/1", "/nowhere/2"):
+        mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
+    assert lookups == ["/catalog/items/1", "/nowhere/1"]
