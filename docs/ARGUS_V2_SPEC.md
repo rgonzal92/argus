@@ -1029,7 +1029,7 @@ All values below are fictional.
 - Each connection's peer uid is checked with `SO_PEERCRED` and must equal the daemon's.
 - Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd, stdin}`: `cwd` is the client's working folder, which relative path arguments (`admin migrate-v1 <path>`, `ci triage --tests-root`) are read from, never the daemon's; `stdin` is the piped standard input as latin-1 text (JSON has no bytes), or null when the op reads none. Reply: `{ok, out, err, exit}`.
 - `v` is the code version: a hash of the argus checkout's current commit id and of `schema.sql`. The client computes it by reading two files under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
-- The daemon holds the browser. It exits after 15 minutes idle.
+- The daemon holds the browser. It exits after 15 minutes idle. A `browser` or `probe` command that runs past 120 seconds is cancelled and counts as a failure toward the lease's circuit breaker. When the daemon stops it closes the explorers' browser sessions first, which ends any command still running on them, then finishes the other requests in flight.
 - Its stdout and stderr go to `.argus/daemon.log`, which the client moves to `daemon.log.1` before starting a daemon once it is over 1 MiB. A failed browser chore is logged masked (`core/sanitize.py`).
 
 ### 12.2 `argus`

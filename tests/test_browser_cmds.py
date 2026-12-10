@@ -241,6 +241,89 @@ async def test_abort_lists_the_fixtures_it_could_not_remove(ctx: Ctx, twin: Twin
     assert run is not None and run.status is RunStatus.ABORTED
 
 
+NEVER = "new Promise(() => {})"  # a script that never settles
+
+
+@BROWSER
+async def test_a_command_that_never_settles_times_out_and_frees_the_lease(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(browser, "COMMAND_S", 1.0)
+    _, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    async with asyncio.timeout(10):
+        r = await _call(browser.browser_eval, ctx, lease, NEVER)
+        assert r.exit == EXIT_FAILED and "did not finish within 1 s" in r.err, r.err
+        assert browser.hub_for(ctx).fails[lease] == 1  # counts towards the breaker
+        assert "42" in await _ok(browser.browser_eval, ctx, lease, "6 * 7")  # the lease's lock is free again
+
+
+@BROWSER
+async def test_stopping_the_sessions_ends_a_command_in_flight_and_refuses_new_ones(ctx: Ctx) -> None:
+    _, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    hung = asyncio.ensure_future(_call(browser.browser_eval, ctx, lease, NEVER))
+    await asyncio.sleep(0.3)
+    async with asyncio.timeout(10):
+        await browser.stop_sessions()
+        assert (await hung).exit == EXIT_FAILED
+    hub = browser.hub_for(ctx)
+    assert not hub.sessions and lease not in (await hub.pool()).leases()
+    r = await _call(browser.browser_goto, ctx, lease, "/catalog")
+    assert r.exit == EXIT_FAILED and "stopping" in r.err and not hub.sessions
+
+
+@BROWSER
+async def test_a_session_that_fails_to_open_leaks_no_context_and_its_lock_is_reaped(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    hub = browser.hub_for(ctx)
+
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("monitors failed to attach")
+
+    monkeypatch.setattr(browser.monitors, "attach", boom)
+    with pytest.raises(RuntimeError, match="attach"):
+        await hub.run(lease, "snapshot", [], lambda s: s.snapshot())
+    assert lease not in hub.sessions and lease not in (await hub.pool()).leases()
+    leases.release(ctx.db(), lease, reason="test")
+    await hub.drop_dead(now_ms())
+    assert lease not in hub._locks
+
+
+@BROWSER
+async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
+    ctx: Ctx, twin_policy: GuardPolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reviewed = msgspec.structs.replace(twin_policy, deny=msgspec.structs.replace(twin_policy.deny, reviewed_ms=1))
+    (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(reviewed))
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    pool = await browser.hub_for(ctx).pool()
+    assert pool.net_cfg.policy.deny.reviewed_ms
+    real, made = pool.lease, [0]
+
+    async def second_extra_fails(lease_id: str, *a: object, **kw: object) -> object:
+        made[0] += 1
+        if made[0] == 3:  # the page's own lease, one extra persona, then this one
+            raise RuntimeError("no context for you")
+        return await real(lease_id, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pool, "lease", second_extra_fails)
+    states = {"admin": browser.hub_for(ctx).state("admin"), "readonly": None, ANON: None}
+    check = browser.page_check(pool, states, ctx.config.app.base_url, conn, ctx.cas)
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
+    with pytest.raises(RuntimeError, match="no context"):
+        await check(task)
+    assert made[0] == 3 and not [lease for lease in pool.leases() if lease.startswith("prepass-")]
+
+
 @BROWSER
 async def test_drop_dead_closes_the_sessions_of_dead_leases(ctx: Ctx) -> None:
     _, claims = await _dispatched(ctx)

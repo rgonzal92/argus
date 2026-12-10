@@ -40,6 +40,7 @@ from argus.views import run as view
 from argus.views import setup
 
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
+COMMAND_S = 120.0  # one browser command's time limit, under the lease's 180 s TTL that its heartbeat renews
 STEP_OPS = frozenset(op.value for op in MacroOp)
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
@@ -69,8 +70,10 @@ def page_check(
     async def matrix(task: PageTask, lease: Lease) -> ProbeResult:
         w = probes.Writes(conn, cas, pool.net_cfg.policy, recipes, base, task.run_id)
         others = {ANON, *states} - {task.persona} if w.policy.deny.reviewed_ms else set()
-        extra = {p: await lease_as(p) for p in others}
+        extra: dict[str, Lease] = {}
         try:
+            for p in others:  # one by one inside the try: a lease that fails to open leaves none behind
+                extra[p] = await lease_as(p)
             mine = {task.persona: lease, **extra}
             return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles={}, page_id=task.page_id)
         finally:
@@ -136,6 +139,7 @@ class BrowserHub:
         self._locks: dict[str, asyncio.Lock] = {}
         self._pool: Pool | None = None
         self._starting = asyncio.Lock()
+        self.stopping = False  # the daemon is stopping: no session opens any more
 
     async def start_pool(self, *, headless: bool = True) -> Pool:
         """A new pool on the configured system channel, or the other one; the caller stops it."""
@@ -192,19 +196,27 @@ class BrowserHub:
         """The lease's session, opened on its first command as the Run's persona, monitors attached."""
         if (s := self.sessions.get(lease_id)) is not None:
             return s
+        if self.stopping:
+            raise Refused("the argus daemon is stopping; run the command again")
         conn, cas = self.ctx.db(), self.ctx.cas
         page = next((p for p in run_pages.live_leases(conn, now_ms()) if p.lease_id == lease_id), None)
         if page is None or (run := runs.get(conn, page.run_id)) is None:
             raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
-        actor, base = f"explorer:{lease_id}", self.ctx.config.app.base_url
+        actor, base, pool = f"explorer:{lease_id}", self.ctx.config.app.base_url, await self.pool()
         sink = StoreSink(conn, cas=cas, run_id=run.run_id, actor=actor, build=run.build)
-        lease = await (await self.pool()).lease(lease_id, self.state(run.persona), persona=run.persona, sink=sink)
-        mon = monitors.attach(lease, conn, cas, run_id=run.run_id, build=run.build)
-        s = Session(lease, conn, cas, base_url=base, run_id=run.run_id, build=run.build, actor=actor, drain=mon.drain)
+        lease = await pool.lease(lease_id, self.state(run.persona), persona=run.persona, sink=sink)
+        try:
+            mon = monitors.attach(lease, conn, cas, run_id=run.run_id, build=run.build)
+            drain = mon.drain
+            s = Session(lease, conn, cas, base_url=base, run_id=run.run_id, build=run.build, actor=actor, drain=drain)
+        except BaseException:
+            await pool.release(lease_id)
+            raise
         return self.sessions.setdefault(lease_id, s)
 
     async def run(self, lease_id: str, op: str, argv: list[str], call: Callable[[Session], Awaitable[str]]) -> str:
-        """One command on the lease's session, under its lock and breaker; a macro step is logged as browser.step."""
+        """One command on the lease's session, under its lock and breaker, within COMMAND_S (a command still running
+        then is cancelled and counts as a failure); a macro step is logged as browser.step."""
         conn = self.ctx.db()
         if self.fails.get(lease_id, 0) >= BREAKER:
             why = f"{BREAKER} browser commands in a row failed on lease {lease_id}"
@@ -213,12 +225,14 @@ class BrowserHub:
             raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
             s = await self.session(lease_id)
-            before = len(s.steps)
+            before, limit = len(s.steps), asyncio.timeout(COMMAND_S)
             try:
-                out = await call(s)
-            except (SessionError, Error) as e:
+                async with limit:
+                    out = await call(s)
+            except (SessionError, Error, TimeoutError) as e:
                 self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
-                raise Refused(f"{op}: {macros.first_line(e)}", next_step=f"argus browser snapshot {lease_id}") from None
+                why = f"did not finish within {COMMAND_S:g} s" if limit.expired() else macros.first_line(e)
+                raise Refused(f"{op}: {why}", next_step=f"argus browser snapshot {lease_id}") from None
             self.fails[lease_id] = 0
             if op in STEP_OPS:
                 taken = s.steps[-1] if len(s.steps) > before and op != MacroOp.GOTO else None
@@ -283,12 +297,20 @@ class BrowserHub:
             await self._pool.release(lease_id)
 
     async def drop_dead(self, now: int) -> list[str]:
-        """The watchdog's reaper: drop each session whose lease is not live at `now`; returns their lease ids."""
+        """The watchdog's reaper: drop each session, or lock of a session that never opened, whose lease is not live
+        at `now`; returns their lease ids."""
         live = {p.lease_id for p in run_pages.live_leases(self.ctx.db(), now)}
-        dead = [lease_id for lease_id in self.sessions if lease_id not in live]
+        dead = [lease_id for lease_id in dict.fromkeys([*self.sessions, *self._locks]) if lease_id not in live]
         for lease_id in dead:
             await self.drop(lease_id)
         return dead
+
+    async def stop_sessions(self) -> None:
+        """The daemon is stopping: close every session, failing the commands in flight on it, and open none more.
+        The pool stays up for the other requests in flight; close() stops it."""
+        self.stopping = True
+        for lease_id in list(self.sessions):
+            await self.drop(lease_id)
 
     async def close(self) -> None:
         for lease_id in list(self.sessions):
@@ -306,6 +328,12 @@ def hub_for(ctx: Ctx) -> BrowserHub:
     global _HUB
     _HUB = _HUB or BrowserHub(ctx)
     return _HUB
+
+
+async def stop_sessions() -> None:
+    """The daemon stops: close the hub's sessions, when a hub was made, before it waits for the requests in flight."""
+    if _HUB is not None:
+        await _HUB.stop_sessions()
 
 
 async def shutdown() -> None:

@@ -115,6 +115,8 @@ class Daemon:
                     await _tend("drop dead sessions", browser.hub_for(self.ctx).drop_dead(now_ms()))
                 if not self.busy and time.monotonic() - self.last > self.idle_s:
                     self.stop()
+            if (browser := _browser()) is not None:  # a browser command in flight may never end on its own
+                await _tend("stop sessions", browser.stop_sessions())
             while self.busy:
                 await asyncio.sleep(0.02)
             if (browser := _browser()) is not None:
