@@ -1,0 +1,109 @@
+"""Jira Drafts: the staged payload of a Jira write and its hash (spec section 7). Only a STAGED Draft moves on,
+to PUBLISHED or FAILED; a failed publish needs a new Draft and a new approval."""
+
+import hashlib
+import sqlite3
+
+import msgspec
+
+from argus.core.enums import DraftAction, DraftStatus
+from argus.core.ids import new_id
+from argus.core.models import Draft, JsonValue, decode_json_object
+from argus.store.db import now_ms
+
+_encode_sorted = msgspec.json.Encoder(order="sorted").encode
+_COLS = (
+    "draft_id, action, target_key, run_id, bug_id, payload, payload_sha256, status, result_key, created_ms,"
+    " published_ms"
+)
+
+
+def payload_sha256(payload: dict[str, JsonValue]) -> str:
+    """SHA-256 hex of the compact JSON with keys sorted at every level: the hash an approval token carries."""
+    return hashlib.sha256(_encode_sorted(payload)).hexdigest()
+
+
+def stage(
+    conn: sqlite3.Connection,
+    action: DraftAction,
+    target_key: str,
+    payload: dict[str, JsonValue],
+    *,
+    run_id: str | None = None,
+    bug_id: str | None = None,
+    ts_ms: int | None = None,
+) -> Draft:
+    """A new STAGED Draft. A create_bug Draft names its bug, which publishing files."""
+    if not target_key:
+        raise ValueError("a draft needs a target_key: the project key or ticket key")
+    if action is DraftAction.CREATE_BUG and not bug_id:
+        raise ValueError("a create_bug draft needs the bug_id it files")
+    ts = ts_ms or now_ms()
+    draft = Draft(
+        draft_id=new_id("draft", ts),
+        action=action,
+        target_key=target_key,
+        payload=payload,
+        payload_sha256=payload_sha256(payload),
+        created_ms=ts,
+        run_id=run_id,
+        bug_id=bug_id,
+    )
+    conn.execute(
+        "INSERT INTO jira_drafts(draft_id, action, target_key, run_id, bug_id, payload, payload_sha256, created_ms)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (
+            draft.draft_id,
+            action.value,
+            target_key,
+            run_id,
+            bug_id,
+            _encode_sorted(payload).decode(),
+            draft.payload_sha256,
+            ts,
+        ),
+    )
+    return draft
+
+
+def get(conn: sqlite3.Connection, draft_id: str) -> Draft | None:
+    r = conn.execute(f"SELECT {_COLS} FROM jira_drafts WHERE draft_id = ?", (draft_id,)).fetchone()
+    if not r:
+        return None
+    return Draft(
+        draft_id=r["draft_id"],
+        action=DraftAction(r["action"]),
+        target_key=r["target_key"],
+        run_id=r["run_id"],
+        bug_id=r["bug_id"],
+        payload=decode_json_object(r["payload"]),
+        payload_sha256=r["payload_sha256"],
+        status=DraftStatus(r["status"]),
+        result_key=r["result_key"],
+        created_ms=r["created_ms"],
+        published_ms=r["published_ms"],
+    )
+
+
+def mark_published(conn: sqlite3.Connection, draft_id: str, result_key: str, *, ts_ms: int | None = None) -> None:
+    """Record the key Jira returned. For create_bug the bug also takes the key and becomes FILED.
+    Must run inside a write transaction, so the Draft and the bug change together."""
+    if not conn.in_transaction:
+        raise RuntimeError("mark_published changes the draft and its bug inside one write transaction")
+    row = conn.execute(
+        "UPDATE jira_drafts SET status = 'PUBLISHED', result_key = ?, published_ms = ?"
+        " WHERE draft_id = ? AND status = 'STAGED' RETURNING action, bug_id",
+        (result_key, ts_ms or now_ms(), draft_id),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"draft {draft_id} is not STAGED")
+    if row["action"] == DraftAction.CREATE_BUG.value and row["bug_id"]:
+        conn.execute("UPDATE bugs SET jira_key = ?, status = 'FILED' WHERE bug_id = ?", (result_key, row["bug_id"]))
+
+
+def mark_failed(conn: sqlite3.Connection, draft_id: str) -> None:
+    if not conn.execute(
+        "UPDATE jira_drafts SET status = 'FAILED' WHERE draft_id = ? AND status = 'STAGED' RETURNING draft_id",
+        (draft_id,),
+    ).fetchone():
+        raise ValueError(f"draft {draft_id} is not STAGED")

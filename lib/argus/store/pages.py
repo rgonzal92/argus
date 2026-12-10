@@ -1,6 +1,9 @@
 """Pages and Sections. A Section's route is '<host route>#<section path>'."""
 
 import sqlite3
+from urllib.parse import urlsplit
+
+from argus.core.fingerprint import normalize_route
 
 
 def section_route(host_route: str, section_path: str) -> str:
@@ -17,3 +20,32 @@ def ensure_page(conn: sqlite3.Connection, route_pattern: str) -> int:
     )
     row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (route_pattern,)).fetchone()
     return int(row[0])
+
+
+def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
+    """The page a URL or path is on. Stored route patterns are matched segment by segment, a ':param' segment
+    taking any one segment ('/items/42' is on '/items/:itemId', the code map's name for it); the most specific
+    pattern wins: most literal segments, then the earliest literal. A URL fragment is ignored, since a Section's
+    path is a click path, not a URL. Failing that, the normalized route is looked up exactly."""
+    segs = [s for s in urlsplit(path).path.split("/") if s]
+    best: tuple[tuple[int, tuple[bool, ...]], int] | None = None
+    for page_id, pattern in conn.execute("SELECT page_id, route_pattern FROM pages WHERE host_route IS NULL"):
+        pat = [s for s in pattern.split("/") if s]
+        if len(pat) != len(segs) or any(p != s and not p.startswith(":") for p, s in zip(pat, segs, strict=True)):
+            continue
+        literal = tuple(not p.startswith(":") for p in pat)
+        rank = (sum(literal), literal)
+        if best is None or rank > best[0]:
+            best = (rank, page_id)
+    if best:
+        return best[1]
+    row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (normalize_route(path),)).fetchone()
+    return int(row[0]) if row else None
+
+
+def mutation_names(conn: sqlite3.Connection) -> set[str]:
+    """Names of the GraphQL mutations the code map found (code_nodes of kind 'operation', op_type 'mutation')."""
+    rows = conn.execute(
+        "SELECT name FROM code_nodes WHERE kind = 'operation' AND json_extract(attrs, '$.op_type') = 'mutation'"
+    )
+    return {r[0] for r in rows}
