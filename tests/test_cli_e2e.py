@@ -1,0 +1,274 @@
+"""A whole VERIFY Run driven only through the real CLI: every step is `python -m argus.surface.cli ...` in a
+subprocess, on a temp workspace over the synthetic twin, as the verify skill and an explorer would type it.
+
+The workspace holds the twin's config (its ports filled in) and git copies of its sources with a commit naming the
+ticket; `admin setup` writes the guard policy, `admin setup --grafana -` stores the Loki source and `map sync` builds
+the code map. The runtime folder (the daemon's socket) is short and private; XDG_DATA_HOME and HOME are temp
+folders; the personas' sign-in states go into the vault through the Vault API; the fake acli serves the ticket and
+records every Jira write in writes.jsonl. The first command starts the real daemon, which serves the rest; the
+test stops it with `admin daemon-stop` and checks that no daemon process is left.
+
+The Run: start, hydrate, plan, pre-pass, then each page claimed and explored with browser goto, snapshot and click
+under the lease; the dashboard's NaN badge is recorded as a failed check with a bug, `bug reverify` confirms it,
+the sweep's MCP calls are answered by grafana_stub over the twin's logs, the Run closes FAILED, the report stages
+the verification comment, and preview, mint and publish post it: the one Jira write. Skips without Chrome or Edge,
+and fails instead under ARGUS_REQUIRE_BROWSER=1. A browser-free variant runs the store ops with --no-daemon."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import msgspec
+import pytest
+from playwright.async_api import StorageState
+
+import twin_workspace as tw
+from argus.core.config import AppConfig, AuthConfig, GrafanaConfig, Persona, WorkspaceConfig, parse_config
+from argus.engine.ports import ac_macro_name
+from argus.integrations.vault import Vault
+from argus.store import db, navigation
+from argus.surface import cli
+from synthetic_twin.app.server import Twin
+from synthetic_twin.grafana_stub import query_loki
+from twin_browser import *  # noqa: F403
+from twin_browser import BROWSER
+
+mapped, acli = tw.mapped, tw.acli  # the twin's sources in git with a commit naming KEY; the fake acli
+KEY = tw.KEY
+LOKI_UID = "loki-e2e"
+DATASOURCES = [{"uid": LOKI_UID, "type": "loki", "name": "Loki"}, {"uid": "prom", "type": "prometheus"}]
+RUN_OPS = ("run ", "plan ")  # every op of these families ends its output with `next: <step>`
+
+
+class Workspace:
+    """A workspace and the environment its CLI runs in; `argus(...)` runs one command there."""
+
+    def __init__(self, root: Path, env: dict[str, str], writes: Path) -> None:
+        self.root, self.env, self.writes = root, env, writes
+        self.outputs: list[tuple[str, str]] = []  # (command, stdout) of every command that succeeded
+
+    def argus(self, *argv: str, stdin: str | None = None, exit: int = 0) -> subprocess.CompletedProcess[str]:
+        done = subprocess.run(
+            [sys.executable, "-m", "argus.surface.cli", *argv],
+            cwd=self.root,
+            env=self.env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=240,
+            check=False,
+        )
+        assert done.returncode == exit, f"argus {' '.join(argv)}: exit {done.returncode}\n{done.stdout}\n{done.stderr}"
+        if exit == 0:
+            self.outputs.append((" ".join(a for a in argv if a != "--no-daemon"), done.stdout))
+        return done
+
+    def out(self, *argv: str, stdin: str | None = None) -> str:
+        return self.argus(*argv, stdin=stdin).stdout
+
+    def jira_writes(self) -> list[dict[str, object]]:
+        lines = self.writes.read_text(encoding="utf-8").splitlines() if self.writes.exists() else []
+        return [json.loads(line) for line in lines]
+
+
+def next_step(text: str) -> str:
+    """The command on the output's last line, `next: <command>`."""
+    last = text.rstrip("\n").splitlines()[-1]
+    assert last.startswith("next: "), text
+    return last.removeprefix("next: ")
+
+
+def daemons(root: Path) -> list[int]:
+    """Pids of argus daemons serving `root`."""
+    found = []
+    for proc in Path("/proc").iterdir():
+        try:
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if proc.name.isdigit() and b"argus.surface.daemon" in argv and str(root).encode() in argv:
+            found.append(int(proc.name))
+    return found
+
+
+@pytest.fixture
+def runtime() -> Iterator[Path]:
+    """A short XDG_RUNTIME_DIR: a Unix socket path must fit in 108 bytes."""
+    path = Path(tempfile.mkdtemp(prefix="ar-"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _workspace(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, cfg: WorkspaceConfig) -> Workspace:
+    root = tmp_path / "ws"
+    (root / ".argus").mkdir(parents=True)
+    shutil.copytree(mapped.base / "src", root / "src")  # the git repos, with the commit naming KEY
+    (root / ".argus" / "config.toml").write_text(tw.config_toml(cfg), encoding="utf-8")
+    (tmp_path / "home").mkdir()
+    env = {k: v for k, v in os.environ.items() if k != "ARGUS_NO_DAEMON"}
+    env |= {"XDG_RUNTIME_DIR": str(runtime), "XDG_DATA_HOME": str(tmp_path / "data"), "HOME": str(tmp_path / "home")}
+    assert len(cli.socket_path(str(root)).encode()) < 108
+    return Workspace(root, env, acli.parent / "writes.jsonl")
+
+
+@pytest.fixture
+def ws(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, twin_ws: WorkspaceConfig) -> Iterator[Workspace]:
+    w = _workspace(tmp_path, mapped, acli, runtime, twin_ws)
+    try:
+        yield w
+    finally:
+        w.argus("admin", "daemon-stop")
+        deadline = time.monotonic() + 15
+        while daemons(w.root) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not daemons(w.root), "an argus daemon is still running after admin daemon-stop"
+        log = w.root / ".argus" / "daemon.log"
+        assert not [ln for ln in (log.read_text().splitlines() if log.exists() else []) if ln.startswith("argusd:")]
+
+
+def _ms(rfc3339: str) -> int:
+    return int(datetime.fromisoformat(rfc3339.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def sweep_replies(out: str, logs: list[dict[str, object]], grafana: GrafanaConfig) -> str:
+    """Make each printed query_loki_logs call against grafana_stub and return the raw replies, in order, as the
+    MCP tool gives them back: text holding a JSON list of {timestamp, line, labels} entries."""
+    t, tool = grafana.tools, grafana.mcp_name(grafana.tools.query_loki)
+    replies = []
+    for line in out.splitlines():
+        if not line.startswith(tool + " "):
+            continue
+        a = json.loads(line.removeprefix(tool + " "))
+        assert a[t.datasource] == LOKI_UID and a[t.direction] == "backward"
+        found = query_loki(logs, str(a[t.logql]), _ms(a[t.start]), _ms(a[t.end]), int(a[t.limit]))
+        replies.append(json.dumps([{"timestamp": a[t.end], "line": text, "labels": {}} for text in found]))
+    return json.dumps(replies)
+
+
+@BROWSER
+async def test_a_verify_run_through_the_cli_and_the_daemon(
+    ws: Workspace, twin: Twin, twin_ws: WorkspaceConfig, personas: dict[str, StorageState]
+) -> None:
+    vault = Vault(ws.root / ".argus" / "vault", Path(ws.env["XDG_DATA_HOME"]) / "argus")
+    for name, state in personas.items():
+        vault.put(name, json.dumps(state).encode())
+
+    assert "wrote " in ws.out("admin", "setup")  # guard_policy.json from config.toml; starts the daemon
+    assert daemons(ws.root), "the first command did not start a daemon"
+    assert f"loki {LOKI_UID}" in ws.out("admin", "setup", "--grafana", "-", stdin=json.dumps(DATASOURCES))
+    ws.out("map", "sync")
+
+    out = ws.out("run", "start", KEY, "--persona", "admin")
+    run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
+    assert next_step(out) == f"argus plan hydrate {run_id}"
+    assert next_step(ws.out("plan", "hydrate", run_id)) == f"argus run plan {run_id}"
+    assert next_step(ws.out("run", "plan", run_id)) == f"argus run prepass {run_id}"
+    out = ws.out("run", "prepass", run_id)
+    assert f"run {run_id} DISPATCHED" in out and "/dashboard QUEUED prepass anomaly" in out, out
+    step = next_step(out)
+
+    bug_id = ""
+    while step == f"argus run claim-page {run_id}":
+        out = ws.out("run", "claim-page", run_id)
+        lease, route = re.search(r"claimed lease (\S+): page (\S+)", out).groups()  # type: ignore[union-attr]
+        ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
+        assert ids, out
+        assert next_step(out) in (f"argus run claim-page {run_id}", f"argus run record-page {lease}")
+        ws.out("browser", "goto", route, "--lease", lease)
+        snap = ws.out("browser", "snapshot", "--lease", lease)
+        if route == "/dashboard":
+            assert "Overdue NaN" in snap, snap
+            ws.out("browser", "click", tw.ref(snap, r'heading "Dashboard"'), "--lease", lease)
+            fail = ["--failed", ids, "--bug", "Overdue badge shows NaN", "--severity", "high"]
+            fail += ["--symptom", "The overdue badge shows NaN, expected a number", "--expect-text", "NaN"]
+            out = ws.out("run", "record-page", "--lease", lease, "--done", *fail)
+            bug_id = re.search(r"bug (\S+) SUSPECTED", out)[1]  # type: ignore[index]
+        else:
+            ws.out("browser", "click", tw.ref(snap, r'textbox "Search"'), "--lease", lease)
+            out = ws.out("run", "record-page", "--lease", lease, "--done", "--verified", ids)
+        step = next_step(out)
+
+    assert bug_id and step == f"argus bug reverify {bug_id}"
+    with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:  # the daemon kept the verified lease's steps
+        macro = navigation.macro_by_name(conn, ac_macro_name(KEY, f"AC-{2}"))
+        assert macro is not None and [s.target for s in macro.steps][:1] == ["/catalog"]
+    out = ws.out("bug", "reverify", bug_id)
+    assert f"bug {bug_id}: CONFIRMED (reproduced: True)" in out, out
+    assert next_step(out) == f"argus run close --sweep {run_id}"
+
+    calls = ws.out("run", "close", "--sweep", run_id)
+    assert next_step(calls) == f"argus run close --sweep {run_id} --results -"
+    replies = sweep_replies(calls, twin.logs, twin_ws.grafana)
+    assert len(json.loads(replies)) >= 1, calls
+    out = ws.out("run", "close", "--sweep", "--results", "-", run_id, stdin=replies)
+    assert "sweep VERIFIED" in out and f"run {run_id} CLOSED" in out and "QA Status: FAILED" in out, out
+    assert next_step(out) == f"argus run report {run_id}"
+    again = ws.argus("run", "close", run_id, exit=1)  # closed already: refused, with the step that is left
+    assert again.stderr.startswith("argus: ") and next_step(again.stderr) == f"argus run report {run_id}"
+
+    out = ws.out("run", "report", run_id)
+    report = ws.root / ".argus" / "views" / f"REPORT-{run_id}.md"
+    assert out.splitlines()[0] == f"report: {report}" and "QA Status: FAILED" in report.read_text(encoding="utf-8")
+    draft = re.search(r"draft (draft_\w+)", out)[1]  # type: ignore[index]
+    assert next_step(out) == f"nothing: {run_id} is REPORTED"
+
+    preview = ws.out("bug", "publish", "--preview", draft)
+    assert "payload sha256 " in preview and "QA Status: FAILED" in preview
+    assert next_step(preview).endswith(f"argus bug publish --mint {draft}")
+    publish = next_step(ws.out("bug", "publish", "--mint", draft))
+    assert publish.startswith(f"argus bug publish {draft} --approve-token ")
+    assert ws.jira_writes() == [], "argus wrote to Jira before the publish"
+    out = ws.out(*publish.split()[1:])
+    assert out.strip() == f"published {draft}: {KEY}"
+    (write,) = ws.jira_writes()
+    assert write["argv"][:3] == ["jira", "workitem", "comment"]  # type: ignore[index]
+    assert "QA Status: FAILED" in json.dumps(write["payload"])
+
+    for command, text in ws.outputs:
+        if command.startswith(RUN_OPS) or command.startswith("bug reverify"):
+            next_step(text)  # asserts the last line is `next: ...`
+
+
+# ---------------------------------------------------------------- without a browser or a daemon
+
+
+def test_store_ops_run_without_a_daemon(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path) -> None:
+    base = parse_config((tw.TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
+    cfg = msgspec.structs.replace(
+        base,
+        app=AppConfig(staging_hosts=("127.0.0.1:1",), base_url="http://127.0.0.1:1"),
+        auth=AuthConfig(personas=(Persona(name="admin"),)),
+    )
+    ws = _workspace(tmp_path, mapped, acli, runtime, cfg)
+    Vault(ws.root / ".argus" / "vault", tmp_path / "data" / "argus").put("admin", b'{"cookies": [], "origins": []}')
+
+    ws.out("--no-daemon", "admin", "setup")
+    assert ws.out("--no-daemon", "map", "sync").startswith("map synced: ")
+    out = ws.out("--no-daemon", "run", "start", KEY)
+    run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
+    ws.out("--no-daemon", "plan", "hydrate", run_id)
+    out = ws.out("run", "plan", run_id, "--no-daemon")  # the flag may come anywhere before `--`
+    assert f"run {run_id} PREPASS_RUNNING" in out and next_step(out) == f"argus run prepass {run_id}"
+    status = ws.out("--no-daemon", "run", "status")  # no run named: the newest open one
+    assert status.splitlines()[0].startswith(f"run {run_id} PREPASS_RUNNING") and next_step(status) == next_step(out)
+
+    refused = ws.argus("--no-daemon", "run", "prepass", run_id, exit=3)
+    assert "runs on the daemon only" in refused.stderr and refused.stderr.rstrip().splitlines()[-1].startswith("next:")
+    refused = ws.argus("--no-daemon", "run", "report", run_id, exit=1)
+    assert refused.stderr.startswith("argus: ") and next_step(refused.stderr) == f"argus run prepass {run_id}"
+    assert not (ws.root / ".argus" / "views").exists(), "a refused report wrote a file"
+
+    for command, text in ws.outputs:
+        if command.startswith(RUN_OPS):
+            next_step(text)
+    assert not daemons(ws.root) and not os.path.exists(cli.socket_path(str(ws.root)))
+    assert ws.jira_writes() == []

@@ -310,8 +310,13 @@ async def shutdown() -> None:
 
 def _verb(op: str) -> AsyncHandler:
     async def verb(ctx: Ctx, args: Args) -> str:
+        """`browser <op> <args> --lease L` (the lease may also come first); snapshot and screenshot take an optional
+        scope, positional or --scope, and snapshot --depth N."""
+        scoped = op in ("snapshot", "screenshot")
+        lease, scope = args.opt("--lease"), args.opt("--scope") if scoped else None
         kw = {"depth": d} if op == "snapshot" and (d := args.int_opt("--depth", 0)) else {}
-        lease_id, *rest = args.finish(1 + _ARGC[op], 2 if op in ("snapshot", "screenshot") else 1 + _ARGC[op])
+        rest = args.finish(n := _ARGC[op] + (lease is None), n + (scoped and scope is None))
+        lease_id, rest = lease or rest.pop(0), [*rest, *([scope] if scope else [])]
         return await hub_for(ctx).run(lease_id, op, rest, lambda s: cast(Awaitable[str], getattr(s, op)(*rest, **kw)))
 
     return verb
@@ -322,8 +327,10 @@ browser_press, browser_wait, browser_eval, browser_screenshot = map(_verb, list(
 
 
 async def probe(ctx: Ctx, args: Args) -> str:
-    """`probe <lease> <name> [form]`."""
-    lease_id, *rest = args.finish(2, 3)
+    """`probe <name> --lease L [--form F]`, or `probe <lease> <name> [form]`."""
+    lease, form = args.opt("--lease"), args.opt("--form")
+    rest = args.finish(n := 1 + (lease is None), n + (form is None))
+    lease_id, rest = lease or rest.pop(0), [*rest, *([form] if form else [])]
     return await hub_for(ctx).run(lease_id, "probe", rest, lambda s: s.probe(*rest))
 
 
