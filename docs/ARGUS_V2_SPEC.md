@@ -963,15 +963,15 @@ The tool names and argument keys come from `[grafana.tools]` in configuration. T
 
 | # | Fence | `PreToolUse` behaviour |
 |---|---|---|
-| 1 | Jira writes | `bug publish --approve-token`: allow only with a valid token (section 7). `bug publish --mint`: always ask the human. Raw `acli` write verbs and Jira MCP write tools: deny. Explorers and mappers: deny all three. |
-| 2 | Staging only | A shell command that sends a mutating HTTP request to a host outside `staging_hosts`: deny. |
+| 1 | Jira writes | `bug publish --approve-token`: allow only with a valid token (section 7). `bug publish --preview` with neither `--mint` nor a token: no decision. Every other `bug publish`, `--mint` included and any whose flags a shell word (`$M`, `$'--mint'`, `$(...)`) may hide: always ask the human, deny in a subagent. `admin setup`, which rewrites `guard_policy.json`: ask, deny in a subagent; with a malformed policy it still asks, since it is the fix. Raw `acli` write verbs and Jira MCP write tools: deny. Explorers and mappers: deny all three. |
+| 2 | Staging only | A shell command that sends a mutating HTTP request to a host outside `staging_hosts`: deny. An httpie or xh method counts in any case (`http post host`). |
 | 3 | Grafana | A Grafana MCP tool outside `read_tools`: deny. A query with no limit, a limit above 50, or a range above 1 hour: deny, and say which bound was broken. |
-| 4 | Secrets | Any tool call that reads the vault, the approvals directory or the keyfile: deny. Everything the guard itself logs is masked with `mask_patterns`. |
+| 4 | Secrets | Any tool call that reads the vault, the approvals directory or the keyfile, or that names `guard_policy.json` at all (read, edit, write, or a shell word): deny. Everything the guard itself logs is masked with `mask_patterns`; its denial log moves to `denials.log.1` above 1 MiB. |
 | 5 | Circuit breaker | A call under a lease whose failure count has reached the limit: deny, and tell the explorer to record the page as blocked. Counters are files on tmpfs, created with exclusive open and replaced by rename. |
 
 A guard error on a fenced call denies it. A guard error on any other call steps aside.
 
-The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts.
+The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts, and ask rules for `bug publish --mint` and `admin setup`. `--write-settings` writes through a symlinked `settings.local.json`, leaving the link in place.
 
 Output scrubbing happens where output is produced, in `core/sanitize.py`. A PostToolUse hook can now replace a tool's output (`updatedToolOutput`, section 16), but argus does not rely on it: scrubbing at the source also covers the files argus writes and any run without the plugin's hooks, and keeps the guard a decision only.
 

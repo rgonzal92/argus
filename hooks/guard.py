@@ -199,6 +199,7 @@ _VALUED += "--output-document --output-file --auth --auth-type --session --timeo
 _VALUED += "-a -t -T -w -U -e -P -i -B -A -p -s "  # options of curl (long), wget, httpie and xh that take a value
 _DATA = " --json --form --form-string --upload-file --post-data --post-file --body-data --body-file --raw "
 _LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report")} | {("bug", "update")}
+_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
 
 
@@ -253,7 +254,9 @@ class Call:
             publish = ("bug", "publish") in ops
             if lane and ({"admin", "auth", "seed"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
                 return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is for the coordinator, not this agent"
-            if not publish or (token is None and "--mint" not in a):
+            if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
+                return "deny" if self.agent else "ask", "policy.setup", "`argus admin setup` rewrites the guard policy"
+            if not publish or ("--preview" in a and "--mint" not in a and token is None):  # a shell word may hide one
                 continue
             if self.agent:
                 return "deny", "jira.subagent", "only the coordinator may mint or publish"
@@ -322,7 +325,7 @@ class Call:
                 data = data or name.startswith("--data") or in_data
             elif w[:1] == "-":
                 get = get or w == "--get"
-            elif httpie and method is None and not urls and (w.isupper() or "$" in w):
+            elif httpie and method is None and not urls and (w.isupper() or "$" in w or w.upper() in _METHODS):
                 method = w
             elif httpie and urls:  # a request item: field=value, field:=json and field@file send a body
                 data = data or ("=" in w and "==" not in w) or ("@" in w and ":" not in w)
@@ -332,20 +335,20 @@ class Call:
         return method or ("POST" if data and not get else None), urls
 
     def fence_secrets(self) -> Hit | None:
-        """Fence 4: no tool reads the vault, the approval tokens or the keyfile."""
+        """Fence 4: no tool reaches the vault, the approval tokens, the keyfile or the guard's own policy."""
         deny, inp = self.pol.lists["secrets.deny_paths"], self.inp
         dirs = [os.path.normpath(os.path.join(self.ws, os.path.expanduser(p))) for p in deny]
         dirs, marks = [*dirs, *map(os.path.realpath, dirs)], [m for p in deny if "/" in (m := p.strip("~/"))]
         words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
         words += [os.path.join(field(inp, "path") or self.cwd, field(inp, "pattern"))] if self.tool == "Glob" else []
         if any(self.is_secret(w, dirs, marks) for c in [*self.cmds, words] for w in c):
-            return "deny", "secrets.path", "the vault, approval tokens and keyfile are off limits"
+            return "deny", "secrets.path", "the vault, approval tokens, keyfile and guard policy are off limits"
         return None
 
     def is_secret(self, word: str, dirs: list[str], marks: list[str]) -> bool:
         """Does a path, or a word that may be one (a glob, --opt=path, @path), name a secret directory or the key?"""
         for w in {word, word.partition("=")[2]} - {""}:
-            if "vault.key" in w or any(m in w for m in marks):
+            if "vault.key" in w or "guard_policy.json" in w or any(m in w for m in marks):
                 return True
             w = "/".join("*" if "{" in x or "[" in x else x for x in w.split("/"))  # braces, classes: any name
             p = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(w.lstrip("@"))))
@@ -402,7 +405,10 @@ class Call:
         line = json.dumps({"ts": int(time.time() * 1000), "event": event, "tool": self.tool, "rule": rule}) + "\n"
         try:
             os.makedirs(d := os.path.join(self.ws, ".argus", "guard"), mode=0o700, exist_ok=True)
-            with open(os.path.join(d, "denials.log"), "a", encoding="utf-8") as f:
+            path = os.path.join(d, "denials.log")
+            if os.path.isfile(path) and os.path.getsize(path) > 1 << 20:  # 1 MiB: the older lines go to .1, once
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
             return
@@ -413,7 +419,7 @@ class Call:
         except Exception:  # an error denies a call that looks fenced, and steps aside otherwise
             fenced = any(m in self.tool + json.dumps(self.raw) for m in _MARKERS)
             hits = [("deny", "guard.error", "the guard could not check this call")] if fenced else []
-        if hits and malformed:
+        if hits and malformed and any(h[1] != "policy.setup" for h in hits):  # setup is how a policy is fixed
             hits = [("deny", "policy", ".argus/guard_policy.json is missing or malformed; run `argus admin setup`")]
         if verdict := max((h for h in hits if h[0] != "pass"), default=None):  # a deny outranks an ask
             if verdict[0] == "deny":

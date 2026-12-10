@@ -130,7 +130,15 @@ def test_mint_asks_the_human_and_is_denied_in_a_subagent(ws: Ws) -> None:
     assert ws.bash("uv run --project /opt/argus argus bug publish --mint draft_1") == "ask"
     assert ws.bash(f"{sys.executable} -m argus.surface.cli bug publish --mint draft_1") == "ask"
     assert ws.bash("argus --no-daemon bug publish --mint draft_1") == "ask"  # options before the op
+    assert ws.bash("argus bug publish $'--mint' draft_1") == "ask"  # --mint hidden from a literal match
+    assert ws.bash("M=--mint; argus bug publish $M draft_1") == "ask"
+    assert ws.bash("argus bug publish $(printf -- --mint) draft_1") == "ask"
+    assert ws.bash("argus bug publish $'--approve-token' f00 draft_1") == "ask"  # a hidden token: not checked
+    assert ws.bash("argus bug publish draft_1") == "ask"  # no literal --preview: it may publish
+    assert ws.bash("argus bug publish --preview draft_1") is None
+    assert ws.bash("argus bug publish --preview draft_1", agent_id="a1", agent_type="general-purpose") is None
     assert ws.bash("argus bug publish --mint draft_1", agent_id="a1", agent_type="general-purpose") == "deny"
+    assert ws.bash("argus bug publish $M draft_1", agent_id="a1", agent_type="general-purpose") == "deny"
     assert ws.denials() == [] or ws.denials()[-1]["rule"] == "jira.subagent"
 
 
@@ -230,6 +238,8 @@ def test_reads_anywhere_and_writes_to_staging_pass(ws: Ws, command: str) -> None
         "wget --post-data=a=1 https://elsewhere.example.com/x",
         "wget --method DELETE https://elsewhere.example.com/x",
         "http POST https://elsewhere.example.com/x a=1",
+        "http post elsewhere.example.com/x",  # a lowercase method, no body
+        "xh delete https://elsewhere.example.com/x",
         "xh https://elsewhere.example.com/x name=value",
         "bash -c 'curl -X POST https://elsewhere.example.com/x'",
     ],
@@ -305,6 +315,29 @@ def test_vault_reads_are_denied_through_any_tool(ws: Ws) -> None:
     assert ws.bash("cat link/persona.bin") == "deny"
     assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
     assert all(set(d) == {"ts", "event", "tool", "rule"} for d in ws.denials())
+
+
+def test_the_guard_policy_is_off_limits_and_admin_setup_asks(ws: Ws) -> None:
+    policy = str(ws.root / ".argus" / "guard_policy.json")
+    for tool, key in (("Edit", "file_path"), ("Write", "file_path"), ("Read", "file_path"), ("Grep", "path")):
+        assert ws.pre(tool, {key: policy, "content": "{}"}) == "deny", tool
+    assert ws.bash("echo '{}' > .argus/guard_policy.json") == "deny"
+    assert ws.bash("cp /tmp/x .argus/guard_policy.json") == "deny"
+    assert ws.bash("sed -i s/a/b/ $PWD/.argus/guard_policy.json") == "deny"
+    assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
+    assert ws.bash("argus admin setup --deny-reviewed") == "ask"
+    assert ws.bash("argus --no-daemon admin setup --write-settings") == "ask"
+    assert ws.bash("argus admin setup", agent_id="a1", agent_type="general-purpose") == "deny"
+    assert ws.bash("argus admin doctor") is None
+
+
+def test_the_denial_log_rotates_above_one_mib(ws: Ws) -> None:
+    log = ws.root / ".argus" / "guard" / "denials.log"
+    log.parent.mkdir()
+    log.write_text("x" * (1 << 20) + "\n")
+    assert ws.bash("acli jira workitem create") == "deny"
+    assert log.with_name("denials.log.1").stat().st_size > 1 << 20
+    assert [d["rule"] for d in ws.denials()] == ["jira.acli_write"]
 
 
 def test_other_reads_pass(ws: Ws) -> None:
@@ -385,7 +418,7 @@ def test_malformed_policy_denies_fenced_calls_and_steps_aside_on_others(ws: Ws, 
     assert ws.pre("Read", {"file_path": str(ws.root / ".argus" / "vault" / "x")}) == "deny"
     assert {d["rule"] for d in ws.denials()} == {"policy"}
     assert ws.bash("curl https://elsewhere.example.com/x") is None
-    assert ws.bash("argus admin setup") is None
+    assert ws.bash("argus admin setup") == "ask"  # the fix the denials name, still the human's to approve
     assert ws.pre("Read", {"file_path": str(ws.root / "README.md")}) is None
 
 
