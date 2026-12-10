@@ -860,8 +860,9 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 |---|---|---|---|
 | **Dimension 1: routes, components, prop variants** | | | |
 | `route-jsx` | TSX | `<Route path=… element={<C …/>}>`, nested | `route` node; `renders` edge to the component |
-| `route-object` | TS, TSX | Objects with `path` and `element` inside the array given to `useRoutes` or a router factory | Same |
+| `route-object` | TS, TSX | Any object literal with a `path` and an `element` or `Component` (the arrays given to `useRoutes` or a router factory); nested `children` join their parent's path | Same |
 | `route-lazy` | TS, TSX | `lazy(() => import('…'))` bound to a name used as a route element | `imports` edge through the lazy boundary |
+| `route-nesting` | TS, TSX | A route nested in a layout route, or matched by a splat route (`/x/*`) | `renders` edge from the child route to the parent or splat route, so a layout change reaches every page inside it. Splat routes are containers, not pages. |
 | `component-def` | TSX | An exported function or constant that returns JSX, including one wrapped by `observer(…)`, `memo(…)` or `forwardRef(…)` | `component` node |
 | `component-use` | TSX | A JSX element whose tag resolves to a component | `renders` edge; `variant` is the sorted prop names plus any literal values |
 | `import` | TS, TSX | Static imports, re-exports and literal dynamic imports, resolved through `tsconfig` `paths` and `baseUrl` | `imports` edge; an unresolvable target becomes an `unresolved_edges` row |
@@ -888,6 +889,8 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 | `guard-branch` | TS, C# | `if (…) throw …` inside a handler, validator or submit function | `schema_constraints` row of rule `guard_branch` with the condition text |
 | **Inactive unless detected** | | | |
 | `store-zustand`, `store-redux`, `schema-zod`, `schema-openapi` | TS, JSON | Specified in the roadmap; not in the target stack | Built only if `admin clean-diag` reports the package |
+
+Edges point from the dependent node to what it depends on; impact walks them backwards and a page's dependencies forwards. A dynamic import in a file that declares no node has nowhere to record its unresolved edge and is not counted.
 
 `admin clean-diag` reports, per rule, the integer number of matches and of files where a rule was expected and did not match. Those counts are how rules are tuned from the build PC without reading work source.
 
@@ -1119,14 +1122,14 @@ A fictional tool-lending library, "Toolshed". The domain is unrelated to the wor
 | A field that accepts a value the validator forbids | `probe_boundary_inputs` |
 | A layout that overflows at 390 px | Pre-pass layout check |
 
-**Parse-only source** (`tests/synthetic_twin/src/`): a fictional source tree that is parsed and never built. `web/` holds TSX with both route styles, MobX stores, `.graphql` documents and their hooks, flag reads, a permission wrapper, query parameters, storage keys and overlays. `gateway/` holds C# resolver classes and typed REST clients. `services/` holds C# controllers, mediator commands and FluentValidation validators. `repos.toml` presents them as three repos, so cross-repo edges are tested.
+**Parse-only source** (`tests/synthetic_twin/src/`): a fictional source tree that is parsed and never built. `web/` holds TSX with both route styles, MobX stores, `.graphql` documents and their hooks, flag reads, a permission wrapper, query parameters, storage keys and overlays. `gateway/` holds C# resolver classes and typed REST clients. `services/` holds C# controllers, mediator commands and FluentValidation validators. `tests/synthetic_twin/config.toml` presents them as three repos in the shape of a real workspace config, so cross-repo edges are tested.
 
 A test pins the two halves together: every route in the parsed source exists in the served app and the reverse, and every operation the pages call exists in the source.
 
 **Stand-ins for outside systems:**
 
 - **Jira:** a fake `acli` executable placed first on `PATH` in tests. It answers `workitem view`, `search`, `create` and `comment` from JSON files and records the writes it receives.
-- **Grafana:** canned Loki and Tempo results keyed by trace id, and a function that answers a synthesized query from them. No MCP server is built, because argus never speaks MCP (section 10); the guard's Grafana fence is tested with recorded hook inputs.
+- **Grafana:** the twin keeps its log lines in memory, and a small evaluator answers the LogQL subset argus generates (one stream selector, `|=` and `|~` filters) from them, so the query builders are tested end to end. Tempo is not stood in until a phase uses it. No MCP server is built, because argus never speaks MCP (section 10); the guard's Grafana fence is tested with recorded hook inputs.
 
 ## 15. Gap Cards
 

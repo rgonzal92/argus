@@ -31,10 +31,23 @@ class BrowserConfig(_Cfg, frozen=True):
     max_explorers: int = 3
 
 
+class CodemapNames(_Cfg, frozen=True):
+    """App-specific identifiers the public rule catalog takes as parameters (spec section 9.2)."""
+
+    flag_accessors: tuple[str, ...] = ()  # e.g. the object or hook capability booleans are read from
+    guard_components: tuple[str, ...] = ()  # permission wrapper components
+    guard_hooks: tuple[str, ...] = ()  # permission hooks
+
+
+class CodemapConfig(_Cfg, frozen=True):
+    names: CodemapNames = CodemapNames()
+
+
 class WorkspaceConfig(_Cfg, frozen=True):
     app: AppConfig
     source_repos: tuple[RepoConfig, ...] = ()
     browser: BrowserConfig = BrowserConfig()
+    codemap: CodemapConfig = CodemapConfig()
     budget: BudgetMode = BudgetMode.STANDARD
     retention_days: int = 14
 

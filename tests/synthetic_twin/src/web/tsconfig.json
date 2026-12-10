@@ -1,0 +1,8 @@
+{
+  // Path aliases, as in an Nx workspace.
+  "compilerOptions": {
+    "baseUrl": ".",
+    "jsx": "react-jsx",
+    "paths": { "@toolshed/*": ["src/*"] }
+  }
+}

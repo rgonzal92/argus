@@ -1,0 +1,25 @@
+# Workspace config for the synthetic twin, in the same shape as an untracked .argus/config.toml.
+[app]
+staging_hosts = ["127.0.0.1"]
+
+[[source_repos]]
+id = "web"
+root = "src/web"
+role = "frontend"
+
+[[source_repos]]
+id = "gateway"
+root = "src/gateway"
+role = "backend"
+service_name = "toolshed-gateway"
+
+[[source_repos]]
+id = "services"
+root = "src/services"
+role = "backend"
+service_name = "toolshed-lending"
+
+[codemap.names]
+flag_accessors = ["capabilities"]
+guard_components = ["RequirePermission"]
+guard_hooks = ["usePermission"]

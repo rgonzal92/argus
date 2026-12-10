@@ -1,0 +1,64 @@
+"""What an extractor returns for one file. Refs are resolved later, across all files and repos.
+
+A ref is (edge kind, target, variant). Edges point from the dependent node to what it depends on, so
+impact walks them backwards. A target that starts with '?' is a guess: when it resolves to nothing it
+is dropped instead of being recorded as an unresolved edge.
+"""
+
+import re
+from typing import Any
+
+import msgspec
+
+Ref = tuple[str, str, str]
+Constraint = tuple[str, str, str]  # field, rule, value
+
+
+class NodeFact(msgspec.Struct):
+    kind: str
+    name: str
+    line: int
+    attrs: dict[str, Any] = {}
+    refs: list[Ref] = []
+    constraints: list[Constraint] = []
+
+
+class FileFacts(msgspec.Struct):
+    nodes: list[NodeFact] = []
+    unresolved: list[tuple[str, str]] = []  # (what the source wrote, reason)
+
+    def node(self, kind: str, name: str, line: int, **attrs: Any) -> NodeFact:
+        """The node of this kind and name, created on first use, so repeated hits merge."""
+        for n in self.nodes:
+            if n.kind == kind and n.name == name:
+                n.attrs.update(attrs)
+                return n
+        n = NodeFact(kind=kind, name=name, line=line, attrs=dict(attrs), refs=[], constraints=[])
+        self.nodes.append(n)
+        return n
+
+
+def file_key(repo_id: str, rel_path: str) -> str:
+    return f"{repo_id}:{rel_path}"
+
+
+_PARAM = re.compile(r"^(?::\w+|\{[^}]*\}|\$\{[^}]*\})$")
+
+
+def rest_key(method: str, path: str) -> str:
+    """'DELETE /api/members/:p' for '/api/members/${id}', 'api/members/{id:int}' and the like."""
+    p = re.sub(r"^\w+://[^/]+", "", path.strip()).split("?", 1)[0]
+    segs = [":p" if _PARAM.match(s) else s.lower() for s in p.strip("/").split("/") if s]
+    return f"{method.upper()} /{'/'.join(segs)}"
+
+
+def graphql_field(method_name: str) -> str:
+    """The schema field a C# resolver method serves, by the usual convention: drop 'Get' and 'Async'."""
+    name = re.sub(r"Async$", "", method_name)
+    name = re.sub(r"^Get(?=[A-Z])", "", name)
+    return name[:1].lower() + name[1:]
+
+
+def route_join(*parts: str) -> str:
+    segs = [s for p in parts for s in p.split("/") if s]
+    return "/" + "/".join(segs)

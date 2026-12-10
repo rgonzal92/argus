@@ -1,0 +1,181 @@
+"""map impact: which pages a change can reach, ranked, plus what a page depends on.
+
+Edges point from the dependent node to its dependency, so impact walks them backwards from the seeds to
+route nodes, and a page's dependencies are found by walking forwards from its route nodes.
+"""
+
+import math
+import re
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import msgspec
+
+MAX_DEPTH = 12
+DECAY = 0.7
+COVER_ABOVE = 8  # a seed reaching more routes than this is reduced to a covering set
+COVER_GROUPS = 3
+DARK_KINDS = ("flag", "query_param", "guard", "storage_key", "overlay")
+
+_BACKWARD = f"""
+WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
+  SELECT value, value, 0, '' FROM json_each(:seeds)
+  UNION
+  SELECT e.src, r.seed, r.depth + 1, CASE WHEN r.depth = 0 THEN e.variant ELSE r.variant END
+    FROM code_edges e JOIN reach r ON e.dst = r.node_id WHERE r.depth < {MAX_DEPTH}
+)
+SELECT r.seed, pn.page_id, p.route_pattern, min(r.depth), r.variant, p.risk
+  FROM reach r JOIN page_nodes pn ON pn.node_id = r.node_id JOIN pages p ON p.page_id = pn.page_id
+ GROUP BY r.seed, pn.page_id, r.variant
+"""
+_FORWARD = f"""
+WITH RECURSIVE reach(node_id, depth) AS (
+  SELECT node_id, 0 FROM page_nodes WHERE page_id = :page
+  UNION
+  SELECT e.dst, r.depth + 1 FROM code_edges e JOIN reach r ON e.src = r.node_id WHERE r.depth < {MAX_DEPTH}
+)
+SELECT DISTINCT n.node_id, n.repo_id, n.rel_path, n.kind, n.name FROM reach r JOIN code_nodes n USING (node_id)
+"""
+
+
+class ImpactHit(msgspec.Struct, frozen=True):
+    page_id: int
+    route: str
+    score: float
+    depth: int
+
+
+class Constraint(msgspec.Struct, frozen=True):
+    node: str
+    field: str
+    rule: str
+    value: str
+
+
+def seeds_for_files(conn: sqlite3.Connection, repo_id: str, rel_paths: set[str]) -> list[int]:
+    return [
+        r[0]
+        for r in conn.execute("SELECT node_id, rel_path FROM code_nodes WHERE repo_id = ?", (repo_id,))
+        if r[1] in rel_paths
+    ]
+
+
+def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
+    """Files changed by commits whose message names the ticket key as a whole word."""
+    try:
+        log = subprocess.run(
+            ["git", "-C", str(root), "log", "--format=%H%x00%B%x01"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    word = re.compile(rf"(?<![\w-]){re.escape(ticket_key)}(?![\w-])", re.I)
+    files: set[str] = set()
+    for entry in log.split("\x01"):
+        sha, _, msg = entry.strip().partition("\x00")
+        if sha and word.search(msg):
+            out = subprocess.run(
+                ["git", "-C", str(root), "show", "--name-only", "--relative", "--format=", sha],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout
+            files |= {f for f in out.splitlines() if f}
+    return files
+
+
+def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) -> list[ImpactHit]:
+    """Pages reached from the seed nodes, best first.
+
+    score = max over seeds of irf(seed) * 0.7^depth * (1 + page risk), where irf = ln(1 + R / r(seed)):
+    R routes in all, r of them reached by the seed. A widely shared primitive therefore scores low, and
+    when it reaches more than 8 pages only the riskiest page per call-site variant is kept (at most 3).
+    """
+    if not seeds:
+        return []
+    total = conn.execute("SELECT count(*) FROM page_nodes").fetchone()[0] or 1
+    per_seed: dict[int, list[tuple[int, str, int, str, float]]] = {}
+    for seed, page_id, route, depth, variant, risk in conn.execute(
+        _BACKWARD, {"seeds": msgspec.json.encode(seeds).decode()}
+    ):
+        per_seed.setdefault(seed, []).append((page_id, route, depth, variant, risk))
+    best: dict[int, ImpactHit] = {}
+    for hits in per_seed.values():
+        pages = {h[0] for h in hits}
+        irf = math.log(1 + total / len(pages))
+        if cover and len(pages) > COVER_ABOVE:
+            hits = _covering_set(hits)
+        for page_id, route, depth, _, risk in hits:
+            hit = ImpactHit(page_id=page_id, route=route, score=round(irf * DECAY**depth * (1 + risk), 4), depth=depth)
+            if page_id not in best or hit.score > best[page_id].score:
+                best[page_id] = hit
+    return sorted(best.values(), key=lambda h: (-h.score, h.route))
+
+
+def _covering_set(hits: list[tuple[int, str, int, str, float]]) -> list[tuple[int, str, int, str, float]]:
+    groups: dict[str, tuple[int, str, int, str, float]] = {}
+    for h in sorted(hits, key=lambda h: (-h[4], h[2], h[1])):
+        groups.setdefault(h[3], h)
+    return sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1]))[:COVER_GROUPS]
+
+
+def dependencies(conn: sqlite3.Connection, page_id: int) -> list[tuple[int, str, str, str, str]]:
+    """(node_id, repo_id, rel_path, kind, name) of everything the page depends on, across repos."""
+    return [tuple(r) for r in conn.execute(_FORWARD, {"page": page_id})]
+
+
+def dark_features(conn: sqlite3.Connection, page_id: int) -> dict[str, list[str]]:
+    """Flags, query parameters, guards, storage keys and overlays in the files the page is built from."""
+    files = {(r[1], r[2]) for r in dependencies(conn, page_id) if r[3] in ("component", "route")}
+    out: dict[str, list[str]] = {}
+    for repo_id, rel, kind, name in conn.execute(
+        f"SELECT repo_id, rel_path, kind, name FROM code_nodes WHERE kind IN {DARK_KINDS} ORDER BY kind, name"
+    ):
+        if (repo_id, rel) in files:
+            out.setdefault(kind, []).append(name)
+    return out
+
+
+def constraints(conn: sqlite3.Connection, page_id: int) -> list[Constraint]:
+    ids = [r[0] for r in dependencies(conn, page_id)]
+    rows = conn.execute(
+        "SELECT n.name, c.field, c.rule, c.value FROM schema_constraints c JOIN code_nodes n USING (node_id)"
+        " WHERE c.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.name, c.field, c.rule",
+        (msgspec.json.encode(ids).decode(),),
+    )
+    return [Constraint(node=r[0], field=r[1], rule=r[2], value=r[3]) for r in rows]
+
+
+def services(conn: sqlite3.Connection, page_id: int) -> list[str]:
+    """Service names of the backend repos whose handlers the page reaches: the log-query selectors."""
+    repos = {r[1] for r in dependencies(conn, page_id) if r[3] == "handler"}
+    return sorted(
+        r[0]
+        for r in conn.execute(
+            "SELECT service_name FROM repos WHERE service_name IS NOT NULL AND repo_id IN "
+            "(SELECT value FROM json_each(?))",
+            (msgspec.json.encode(sorted(repos)).decode(),),
+        )
+    )
+
+
+def recompute_risk(conn: sqlite3.Connection, churn_by_file: dict[tuple[str, str], int]) -> None:
+    """risk = 0.5 bug density + 0.3 churn + 0.2 heal rate, each scaled to 0..1 across pages."""
+    pages = conn.execute("SELECT page_id, bug_ewma, heal_ewma FROM pages").fetchall()
+    churn = {}
+    for page_id, _, _ in pages:
+        files = {(r[1], r[2]) for r in dependencies(conn, page_id)}
+        churn[page_id] = sum(churn_by_file.get(f, 0) for f in files)
+    top = (
+        max((p[1] for p in pages), default=0) or 1,
+        max(churn.values(), default=0) or 1,
+        max((p[2] for p in pages), default=0) or 1,
+    )
+    conn.executemany(
+        "UPDATE pages SET churn_30d = ?, risk = ? WHERE page_id = ?",
+        [(churn[p], round(0.5 * b / top[0] + 0.3 * churn[p] / top[1] + 0.2 * h / top[2], 4), p) for p, b, h in pages],
+    )

@@ -1,0 +1,42 @@
+# Gateway schema (SDL). Input types carry the constraints the gateway enforces.
+type Query {
+  items(branch: ID!, filter: String): [Item!]!
+  item(id: ID!): Item
+  dashboardStats(branch: ID!): DashboardStats!
+}
+
+type Mutation {
+  reserveItem(input: ReserveItemInput!): Reservation!
+  updateLoanLimits(input: UpdateLoanLimitsInput!): LoanLimits!
+  requestRepair(input: RequestRepairInput!): RepairTicket!
+  deleteReservation(id: ID!): Boolean!
+}
+
+input ReserveItemInput {
+  itemId: ID!
+  memberId: ID
+  days: Int!
+}
+
+input UpdateLoanLimitsInput {
+  itemId: ID
+  maxLoans: Int!
+  loanDays: Int!
+  visibility: Visibility
+}
+
+input RequestRepairInput {
+  itemId: ID
+  note: String!
+}
+
+enum Visibility {
+  PUBLIC
+  STAFF
+}
+
+type Item { id: ID! name: String! available: Int description: String }
+type Reservation { id: ID! itemId: ID! memberId: ID }
+type LoanLimits { itemId: ID! maxLoans: Int! loanDays: Int! }
+type RepairTicket { ticketId: ID! accepted: Boolean! }
+type DashboardStats { onLoan: Int! overdue: Int members: Int! }

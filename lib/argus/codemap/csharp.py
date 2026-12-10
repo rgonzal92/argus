@@ -1,0 +1,213 @@
+"""C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients, mediator handlers,
+FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2)."""
+
+import re
+
+from ast_grep_py import SgNode, SgRoot
+
+from argus.codemap.facts import FileFacts, NodeFact, graphql_field, rest_key, route_join
+
+RESOLVER_ATTRS = {"ExtendObjectType", "ObjectType", "QueryType", "MutationType", "SubscriptionType"}
+RESOLVER_SUFFIXES = ("Queries", "Mutations", "Subscriptions", "Resolver", "Resolvers")
+HTTP_ATTRS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpDelete": "DELETE", "HttpPatch": "PATCH"}
+CLIENT_CALL = re.compile(r"^(Get|Post|Put|Delete|Patch)(?:AsJson|FromJson)?Async$")
+SEND = re.compile(r"\bSend\(\s*new\s+(\w+)")
+RULE_FOR = re.compile(r"^RuleFor\(\s*\w+\s*=>\s*\w+\.(\w+)\s*\)")
+RULE_CALL = re.compile(r"\.(\w+)\(([^()]*)\)")
+_STRING = re.compile(r'^\$?@?"(.*)"$', re.S)
+
+
+def _attrs(node: SgNode) -> list[tuple[str, str]]:
+    """(name, first string argument) of each attribute directly on a declaration."""
+    out = []
+    for lst in (c for c in node.children() if c.kind() == "attribute_list"):
+        for a in (c for c in lst.children() if c.kind() == "attribute"):
+            name = a.find(kind="identifier")
+            lit = a.find(kind="string_literal_content")
+            args = a.find(kind="attribute_argument_list")
+            out.append((name.text() if name else "", lit.text() if lit else (args.text().strip("()") if args else "")))
+    return out
+
+
+def _string(node: SgNode | None) -> str | None:
+    """A string or interpolated string; interpolations become ':p'."""
+    if node is None:
+        return None
+    m = _STRING.match(node.text().strip())
+    return re.sub(r"\{[^}]*\}", ":p", m.group(1)) if m else None
+
+
+def _bases(cls: SgNode) -> list[tuple[str, list[str]]]:
+    bl = next((c for c in cls.children() if c.kind() == "base_list"), None)
+    out = []
+    for b in bl.children() if bl else []:
+        if b.kind() == "generic_name":
+            ident = b.find(kind="identifier")
+            targs = b.find(kind="type_argument_list")
+            out.append(
+                (ident.text() if ident else "", [t.text() for t in (targs.children() if targs else []) if t.is_named()])
+            )
+        elif b.is_named():
+            out.append((b.text(), []))
+    return out
+
+
+def _guard_branches(node: NodeFact, body: SgNode) -> None:
+    for branch in body.find_all(kind="if_statement"):
+        named = [c for c in branch.children() if c.is_named()]
+        if len(named) >= 2 and (named[1].kind() == "throw_statement" or named[1].find(kind="throw_statement")):
+            node.constraints.append(("", "guard_branch", named[0].text()))
+
+
+def _authorize(facts: FileFacts, node: NodeFact, attrs: list[tuple[str, str]], line: int, key: str) -> None:
+    for name, arg in attrs:
+        if name == "Authorize":
+            guard = facts.node("guard", f"Authorize:{arg}" if arg else "Authorize", line)
+            node.refs.append(("guards", f"node:{key}#guard#{guard.name}", ""))
+
+
+def _sends(node: NodeFact, body: SgNode) -> None:
+    node.refs += [("invokes", f"cmd:{m}", "") for m in SEND.findall(body.text())]
+
+
+def _client_vars(cls: SgNode) -> dict[str, str]:
+    """Variable name -> type for fields and parameters whose type is a typed HTTP client."""
+    out = {}
+    for decl in cls.find_all(kind="variable_declaration"):
+        kids = [c for c in decl.children() if c.is_named()]
+        if kids and kids[0].text().endswith("Client"):
+            for d in (c for c in kids[1:] if c.kind() == "variable_declarator"):
+                ident = d.find(kind="identifier")
+                if ident:
+                    out[ident.text()] = kids[0].text()
+    for p in cls.find_all(kind="parameter"):
+        ids = [c for c in p.children() if c.kind() in ("identifier", "generic_name", "qualified_name")]
+        if len(ids) >= 2 and ids[-2].text().endswith("Client"):
+            out[ids[-1].text()] = ids[-2].text()
+    return out
+
+
+def _methods(cls: SgNode) -> list[tuple[SgNode, str, bool]]:
+    body = cls.field("body") or next((c for c in cls.children() if c.kind() == "declaration_list"), None)
+    out = []
+    for m in (c for c in (body.children() if body else []) if c.kind() == "method_declaration"):
+        name = m.field("name")
+        public = any(c.kind() == "modifier" and c.text() == "public" for c in m.children())
+        if name:
+            out.append((m, name.text(), public))
+    return out
+
+
+def extract(text: str, rel_path: str, key: str) -> FileFacts:
+    facts = FileFacts(nodes=[], unresolved=[])
+    root = SgRoot(text, "csharp").root()
+    for cls in root.find_all(kind="class_declaration"):
+        name_node = cls.field("name")
+        if name_node is None:
+            continue
+        cname, line = name_node.text(), cls.range().start.line + 1
+        attrs, bases = _attrs(cls), _bases(cls)
+        base_map = dict(bases)
+        if "AbstractValidator" in base_map:
+            v = facts.node("validator", cname, line, target=(base_map["AbstractValidator"] or [""])[0])
+            _rules(v, cls)
+            _guard_branches(v, cls)
+        elif "IRequestHandler" in base_map:
+            h = facts.node("handler", cname, line, command=(base_map["IRequestHandler"] or [""])[0])
+            h.refs.append(("validates", f"?validatorfor:{h.attrs['command']}", ""))
+            _guard_branches(h, cls)
+            _authorize(facts, h, attrs, line, key)
+        elif any(a == "Route" for a, _ in attrs) or cname.endswith("Controller"):
+            prefix = next((arg for a, arg in attrs if a == "Route"), "")
+            prefix = prefix.replace("[controller]", cname.removesuffix("Controller").lower())
+            for m, mname, _ in _methods(cls):
+                mattrs = _attrs(m)
+                verbs = [(HTTP_ATTRS[a], arg) for a, arg in mattrs if a in HTTP_ATTRS]
+                if not verbs:
+                    continue
+                verb, template = verbs[0]
+                h = facts.node(
+                    "handler",
+                    f"{cname}.{mname}",
+                    m.range().start.line + 1,
+                    rest=rest_key(verb, route_join(prefix, template)),
+                )
+                _sends(h, m)
+                _guard_branches(h, m)
+                _authorize(facts, h, attrs + mattrs, h.line, key)
+        elif any(a in RESOLVER_ATTRS for a, _ in attrs) or cname.endswith(RESOLVER_SUFFIXES):
+            clients = _client_vars(cls)
+            for m, mname, public in _methods(cls):
+                if not public:
+                    continue
+                h = facts.node(
+                    "handler", f"{cname}.{mname}", m.range().start.line + 1, graphql_field=graphql_field(mname)
+                )
+                for call in m.find_all(kind="invocation_expression"):
+                    fn = call.field("function")
+                    if fn is not None and fn.kind() == "member_access_expression":
+                        target = fn.field("expression")
+                        method = fn.field("name")
+                        if target and method and target.text() in clients:
+                            h.refs.append(
+                                (
+                                    "invokes",
+                                    f"csclient:{clients[target.text()]}.{method.text().removesuffix('Async')}",
+                                    "",
+                                )
+                            )
+                _sends(h, m)
+                _guard_branches(h, m)
+                _authorize(facts, h, attrs + _attrs(m), h.line, key)
+        elif cname.endswith("Client"):
+            for m, mname, _ in _methods(cls):
+                for call in m.find_all(kind="invocation_expression"):
+                    fn = call.field("function")
+                    called = fn.field("name") if fn is not None and fn.kind() == "member_access_expression" else None
+                    match = CLIENT_CALL.match(re.sub(r"<.*>$", "", called.text())) if called else None
+                    arg_list = call.field("arguments")
+                    first = next((a for a in arg_list.children() if a.kind() == "argument"), None) if arg_list else None
+                    path = _string(first)
+                    if match and path is not None:
+                        rk = rest_key(match.group(1), path)
+                        node = facts.node(
+                            "api_client",
+                            rk,
+                            call.range().start.line + 1,
+                            cs_method=f"{cname}.{mname.removesuffix('Async')}",
+                        )
+                        node.refs.append(("served_by", f"rest:{rk}", ""))
+    return facts
+
+
+_RULES: dict[str, list[tuple[str, int | None]]] = {
+    "NotEmpty": [("required", None)],
+    "NotNull": [("required", None)],
+    "IsInEnum": [("enum", None)],
+    "Length": [("min_length", 0), ("max_length", 1)],
+    "MinimumLength": [("min_length", 0)],
+    "MaximumLength": [("max_length", 0)],
+    "InclusiveBetween": [("min", 0), ("max", 1)],
+    "GreaterThanOrEqualTo": [("min", 0)],
+    "LessThanOrEqualTo": [("max", 0)],
+    "Matches": [("regex", 0)],
+}
+_EXCLUSIVE = {"GreaterThan": ("min", ">"), "LessThan": ("max", "<"), "ExclusiveBetween": ("min", ">")}
+
+
+def _rules(v: NodeFact, cls: SgNode) -> None:
+    """RuleFor(x => x.Field).Rule(args)... chains, one constraint per rule."""
+    for stmt in cls.find_all(kind="expression_statement"):
+        text = re.sub(r"\s+", " ", stmt.text().strip().rstrip(";"))
+        m = RULE_FOR.match(text)
+        if not m:
+            continue
+        for rule, raw in RULE_CALL.findall(text[m.end() :]):
+            args = [a.strip().strip('"') for a in raw.split(",")] if raw.strip() else []
+            if rule in _EXCLUSIVE:
+                kind, sign = _EXCLUSIVE[rule]
+                v.constraints.append((m.group(1), kind, sign + (args[0] if args else "")))
+                if rule == "ExclusiveBetween" and len(args) > 1:
+                    v.constraints.append((m.group(1), "max", "<" + args[1]))
+            for kind, idx in _RULES.get(rule, []):
+                v.constraints.append((m.group(1), kind, args[idx] if idx is not None and idx < len(args) else ""))
