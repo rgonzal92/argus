@@ -304,13 +304,15 @@ def test_reopen_verified_and_delete_open(conn: sqlite3.Connection, run_id: str) 
     a, b, c = (coverage.add(conn, run_id, kind, f"AC-{n}", f"text {n}") for n in (1, 2, 3))
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
     coverage.resolve(conn, b, ObligationStatus.FAILED, ResolvedBy.EXPLORER, bug_id="bug_1")
+    drift = coverage.add(conn, run_id, ObligationKind.DRIFT, "ticket", "changed")
+    coverage.resolve(conn, drift, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)  # re-planned: stays so
     assert coverage.reopen_verified(conn, run_id) == 1
     by_id = {o.obligation_id: o for o in coverage.for_run(conn, run_id)}
     assert (by_id[a].status, by_id[a].resolved_by) == (ObligationStatus.OPEN, None)
     assert by_id[b].status is ObligationStatus.FAILED
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
     assert coverage.delete_open(conn, run_id, kind, keep={AC1}) == [f"AC-{3}"]  # a is VERIFIED, b FAILED
-    assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, b}
+    assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, b, drift}
     assert c not in {o.obligation_id for o in coverage.for_run(conn, run_id)}
 
 
@@ -327,6 +329,8 @@ def test_ask_is_idempotent_and_keeps_an_answer(conn: sqlite3.Connection) -> None
     assert decisions.ask(conn, "Which badge?", ticket_key="DEMO-7", page_id=p) == d
     (got,) = [x for x in decisions.answered_for(conn, ticket_key="DEMO-7") if x.decision_id == d]
     assert (got.answer, got.answered_ms, got.blocking, got.asked_ms) == ("the overdue one", 5, True, 1)
+    assert decisions.get(conn, d) == got
+    assert decisions.get(conn, 9999) is None
     assert not decisions.answer(conn, 9999, "x")
     with pytest.raises(ValueError):
         decisions.answer(conn, d, "  ")

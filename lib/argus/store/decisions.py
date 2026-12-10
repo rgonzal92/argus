@@ -46,6 +46,11 @@ def ask(
     return int(row[0])
 
 
+def get(conn: sqlite3.Connection, decision_id: int) -> Decision | None:
+    row = conn.execute(f"SELECT {_COLS} FROM decisions WHERE decision_id = ?", (decision_id,)).fetchone()
+    return _decision(row) if row else None
+
+
 def answer(conn: sqlite3.Connection, decision_id: int, text: str, *, ts_ms: int | None = None) -> bool:
     """Answer (or re-answer) a question. False when there is no such decision."""
     if not text.strip():

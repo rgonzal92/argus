@@ -90,9 +90,11 @@ def resolve(
 
 
 def reopen_verified(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
-    """Every VERIFIED obligation of the Run back to OPEN (the Build changed). Returns how many."""
+    """Every VERIFIED obligation of the Run back to OPEN (the Build changed), except a drift one: that records a
+    re-plan, which a new Build does not undo. Returns how many."""
     cur = conn.execute(
-        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND status = 'VERIFIED'",
+        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND status = 'VERIFIED'"
+        " AND kind != 'drift'",
         (ts_ms or now_ms(), run_id),
     )
     return cur.rowcount

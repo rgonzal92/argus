@@ -1,0 +1,325 @@
+"""engine/prepass.py: the env check (T7, a Build change), the resumable page list, recording one page's outcome,
+T6 with the dispatch policy, and the async run that checks pages outside any write (spec 6.2, 6.7)."""
+
+import asyncio
+import sqlite3
+from collections.abc import Collection, Sequence
+
+import pytest
+
+from argus.core.enums import (
+    BudgetMode,
+    BugStatus,
+    MacroOp,
+    ObligationKind,
+    ObligationStatus,
+    PageQueueStatus,
+    PageReason,
+    PrepassResult,
+    ResolvedBy,
+    RunMode,
+    RunStatus,
+    Severity,
+    SignalKind,
+)
+from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, RunRecord
+from argus.engine import fsm, prepass
+from argus.engine.ports import NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
+from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
+from argus.store.pages import ensure_page
+
+S, K, OB = RunStatus, ObligationKind, ObligationStatus
+KEY = "DEMO-7"
+AC1, AC2 = (f"AC-{n}" for n in (1, 2))
+TRACE = f"{0xA1:032x}"
+CLEAN = PageOutcome(result=PrepassResult.CLEAN)
+OBS = BugObservation(
+    route_pattern="/dashboard",
+    title="Badge shows NaN",
+    symptom="The loans badge renders NaN",
+    severity=Severity.HIGH,
+    http_status=500,
+    error_class="TypeError",
+)
+
+
+class Facts:
+    """A CodeFacts double: every page reaches the 'stats' service; bugs are placed on an untouched file."""
+
+    def touched_files(self, ticket_key: str) -> set[str]:
+        return {"web:src/dashboard/DashboardPage.tsx"}
+
+    def impact_of_files(self, files: Collection[str]) -> Sequence[Hit]:
+        return []
+
+    def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[Hit]:
+        return []
+
+    def dark_features(self, page_id: int) -> dict[str, list[str]]:
+        return {}
+
+    def services(self, page_id: int) -> list[str]:
+        return ["stats"]
+
+    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+        return {"web:src/shared/Badge.tsx"}
+
+
+FACTS = Facts()
+
+
+def _run(
+    conn: sqlite3.Connection,
+    routes: dict[str, float],
+    *,
+    status: RunStatus = S.PREPASS_RUNNING,
+    build: str | None = None,
+    budget: BudgetMode = BudgetMode.STANDARD,
+) -> tuple[str, dict[str, int]]:
+    """A VERIFY Run with its pages, one impacted_page obligation each, a criterion on the first route, the sweep."""
+    with db.write(conn):
+        run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, ts_ms=1)
+        conn.execute("UPDATE runs SET status = ?, build = ? WHERE run_id = ?", (status.value, build, run.run_id))
+        ids = {}
+        for route, priority in routes.items():
+            ids[route] = ensure_page(conn, route)
+            run_pages.add(conn, run.run_id, ids[route], PageReason.IMPACT, priority)
+            coverage.add(conn, run.run_id, K.IMPACTED_PAGE, route, f"{route} works", page_id=ids[route])
+        first = next(iter(ids.values()))
+        coverage.add(conn, run.run_id, K.ACCEPTANCE_CRITERION, AC1, "the badge shows a number", page_id=first)
+        coverage.add(conn, run.run_id, K.BACKEND_SWEEP, "backend", "no backend errors")
+    return run.run_id, ids
+
+
+def _get(conn: sqlite3.Connection, run_id: str) -> RunRecord:
+    run = runs.get(conn, run_id)
+    assert run
+    return run
+
+
+def _log(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    return [
+        str(e.payload["transition"]) if e.event_type == fsm.TRANSITION_EVENT else e.event_type
+        for e in events.for_run(conn, run_id)
+    ]
+
+
+def _obligations(conn: sqlite3.Connection, run_id: str) -> dict[tuple[ObligationKind, str], ObligationStatus]:
+    return {(o.kind, o.ref): o.status for o in coverage.for_run(conn, run_id)}
+
+
+def _record(conn: sqlite3.Connection, run_id: str, page_id: int, outcome: PageOutcome = CLEAN) -> bool:
+    return prepass.record(conn, run_id, page_id, outcome, facts=FACTS)
+
+
+# ---------------------------------------------------------------- apply_env
+
+
+def test_a_healthy_env_sets_the_build_and_the_start_once(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0})
+    assert prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=True), now=1_000)
+    assert prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=True), now=2_000)
+    run = _get(conn, run_id)
+    assert (run.status, run.build, run.prepass_started_ms) == (S.PREPASS_RUNNING, "a", 1_000)
+    assert _log(conn, run_id) == []
+
+
+def test_an_unhealthy_env_takes_t7_with_a_blocking_question_each_time(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0})
+    down = EnvReport(build="a", healthy=False, detail="stats is down")
+    assert not prepass.apply_env(conn, run_id, down)
+    assert _get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    assert asked.question.startswith(f"[{run_id}] ") and "stats is down" in asked.question
+    assert fsm.answer(conn, run_id, asked.decision_id, "redeployed").status is S.PREPASS_RUNNING
+    assert not prepass.apply_env(conn, run_id, down)  # still down: a new question, T7 again
+    assert _log(conn, run_id) == ["T7", "gate.auto_pass", "T5", "T7"]
+    assert len(decisions.open_blocking(conn, KEY, run_id)) == 1
+
+
+def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
+    _record(conn, run_id, ids["/dashboard"])
+    assert _obligations(conn, run_id)[(K.IMPACTED_PAGE, "/dashboard")] is OB.VERIFIED
+    b = EnvReport(build="b", healthy=True)
+    assert not prepass.apply_env(conn, run_id, b)
+    assert (_get(conn, run_id).status, _get(conn, run_id).build) == (S.AWAITING_PLAN_APPROVAL, "a")
+    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.CLEAN, None]  # kept until a yes
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    assert "from a to b" in asked.question
+    fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
+    assert prepass.apply_env(conn, run_id, b)
+    run = _get(conn, run_id)
+    assert (run.status, run.build) == (S.PREPASS_RUNNING, "b")
+    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [None, None]
+    assert set(_obligations(conn, run_id).values()) == {OB.OPEN}
+    (changed,) = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
+    assert changed.payload == {"from": "a", "to": "b", "continued": True}
+    assert [t.page_id for t in prepass.pending(conn, run_id)] == [ids["/dashboard"], ids["/items"]]
+
+
+def test_a_declined_build_change_changes_nothing(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    _record(conn, run_id, ids["/dashboard"])
+    b = EnvReport(build="b", healthy=True)
+    prepass.apply_env(conn, run_id, b)
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    fsm.answer(conn, run_id, asked.decision_id, "no")
+    before = _log(conn, run_id)
+    with pytest.raises(prepass.PrepassError, match="abort"):
+        prepass.apply_env(conn, run_id, b)
+    assert (_get(conn, run_id).build, _log(conn, run_id)) == ("a", before)
+    assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
+
+
+def test_a_build_change_outside_the_prepass_is_logged_only(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0}, status=S.EXPLORING, build="a")
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
+    assert (_get(conn, run_id).status, _get(conn, run_id).build) == (S.EXPLORING, "a")
+    (changed,) = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
+    assert changed.payload == {"from": "a", "to": "b", "continued": False}
+    assert decisions.open_blocking(conn, KEY, run_id) == []
+
+
+# ---------------------------------------------------------------- pending
+
+
+def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/items": 1.0, "/dashboard": 3.0, "/members": 2.0}, build="a")
+    step = MacroStep(op=MacroOp.GOTO, target="/items")
+    with db.write(conn):
+        navigation.save_macro(conn, NavMacro(name="to-items", target_page_id=ids["/items"], steps=(step,)))
+        for ac in (AC1, AC2):  # the second has a macro but no obligation in this Run
+            navigation.save_macro(
+                conn, NavMacro(name=ac_macro_name(KEY, ac), target_page_id=ids["/items"], steps=(step,))
+            )
+    _record(conn, run_id, ids["/members"])
+    tasks = prepass.pending(conn, run_id)
+    assert [t.route for t in tasks] == ["/dashboard", "/items"]
+    dash, items = tasks
+    assert dash == PageTask(run_id=run_id, page_id=ids["/dashboard"], route="/dashboard", build="a", persona="admin")
+    assert (items.macro, items.ac_macros) == ("to-items", (ac_macro_name(KEY, AC1),))  # the criterion is on /items
+
+
+# ---------------------------------------------------------------- record
+
+
+def test_a_clean_page_verifies_its_page_and_passed_criteria(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    outcome = PageOutcome(result=PrepassResult.CLEAN, ac_passed=(AC1,), trace_ids=(TRACE, TRACE), evidence_cas=("c1",))
+    assert _record(conn, run_id, ids["/dashboard"], outcome)
+    assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
+    obligations = {o.ref: o for o in coverage.for_run(conn, run_id)}
+    assert (obligations["/dashboard"].status, obligations["/dashboard"].resolved_by) == (
+        OB.VERIFIED,
+        ResolvedBy.PREPASS,
+    )
+    assert (obligations[AC1].status, obligations[AC1].evidence_cas) == (OB.VERIFIED, "c1")
+    assert obligations["backend"].status is OB.OPEN
+    (trace,) = events.of_type(conn, NET_TRACE, run_id=run_id)
+    assert (trace.trace_id, trace.page_id, trace.actor) == (TRACE, ids["/dashboard"], "prepass")
+    assert trace.payload == {"trace_id": TRACE, "page_id": ids["/dashboard"], "service": "stats"}
+    (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
+    assert (page.page_id, page.payload["result"], page.payload["cas"]) == (ids["/dashboard"], "clean", ["c1"])
+
+
+def test_findings_become_suspected_bugs_and_hits_make_an_anomaly(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    hit = MonitorHit(kind=SignalKind.JS_ERROR, sig_key="k", message="boom", url="http://localhost/dashboard", ts_ms=1)
+    outcome = PageOutcome(result=PrepassResult.CLEAN, hits=(hit,), findings=(OBS,), trace_ids=(TRACE,))
+    _record(conn, run_id, ids["/dashboard"], outcome)
+    assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.ANOMALY
+    assert _obligations(conn, run_id)[(K.IMPACTED_PAGE, "/dashboard")] is OB.OPEN
+    (sighting,) = bugs.run_sightings(conn, run_id)
+    assert (sighting.bug_status, sighting.trace_id, sighting.own_change) == (BugStatus.SUSPECTED, TRACE, False)
+    assert _log(conn, run_id) == ["bug.observed", NET_TRACE, prepass.PREPASS_PAGE]
+    (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
+    assert page.payload["bugs"] == [sighting.bug_id]
+
+
+def test_a_page_is_recorded_once_and_only_during_the_prepass(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    assert _record(conn, run_id, ids["/dashboard"])
+    assert not _record(conn, run_id, ids["/dashboard"], PageOutcome(result=PrepassResult.ERROR))
+    other, other_ids = _run(conn, {"/items": 1.0}, status=S.AWAITING_PLAN_APPROVAL)
+    assert not _record(conn, other, other_ids["/items"])
+    assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
+    assert run_pages.for_run(conn, other)[0].prepass is None
+    assert len(events.of_type(conn, prepass.PREPASS_PAGE)) == 1
+
+
+# ---------------------------------------------------------------- finish
+
+
+def test_finish_dispatches_and_advances_in_one_write(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
+    with pytest.raises(fsm.GuardRefused, match="T6"):
+        prepass.finish(conn, run_id)
+    step = MacroStep(op=MacroOp.GOTO, target="/dashboard")
+    with db.write(conn):  # cached navigation, so a clean page with no open criterion is cleared
+        navigation.save_macro(conn, NavMacro(name="to-dash", target_page_id=ids["/dashboard"], steps=(step,)))
+    _record(conn, run_id, ids["/dashboard"], PageOutcome(result=PrepassResult.CLEAN, ac_passed=(AC1,)))
+    _record(conn, run_id, ids["/items"], PageOutcome(result=PrepassResult.ANOMALY))
+    run = prepass.finish(conn, run_id)
+    assert run.status is S.DISPATCHED
+    status = {p.page_id: p.status for p in run_pages.for_run(conn, run_id)}
+    assert status == {ids["/dashboard"]: PageQueueStatus.CLEARED, ids["/items"]: PageQueueStatus.QUEUED}
+    assert _log(conn, run_id)[-1] == "T6"
+
+
+# ---------------------------------------------------------------- run
+
+
+@pytest.mark.asyncio
+async def test_run_checks_pending_pages_outside_any_write_then_dispatches(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0, "/b": 3.0, "/c": 2.0}, build=None)
+    seen: list[str] = []
+    live, peak = 0, 0
+
+    async def check(task: PageTask) -> PageOutcome:
+        nonlocal live, peak
+        assert not conn.in_transaction
+        assert task.build == "a"
+        seen.append(task.route)
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01)
+        live -= 1
+        if task.route == "/c":
+            raise TimeoutError("page did not load")
+        return CLEAN
+
+    run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=FACTS, concurrency=2)
+    assert sorted(seen) == ["/a", "/b", "/c"] and seen[0] == "/b"
+    assert peak == 2
+    assert run.status is S.DISPATCHED  # /c errored and a criterion is open on /a, so both stay QUEUED
+    by_page = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
+    assert by_page == {"/a": PrepassResult.CLEAN, "/b": PrepassResult.CLEAN, "/c": PrepassResult.ERROR}
+    errored = [e for e in events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id) if e.page_id == ids["/c"]]
+    assert "TimeoutError" in str(errored[0].payload["error"])
+
+
+@pytest.mark.asyncio
+async def test_run_resumes_with_only_the_unchecked_pages(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0, "/b": 2.0}, build="a")
+    _record(conn, run_id, ids["/b"])
+    seen: list[str] = []
+
+    async def check(task: PageTask) -> PageOutcome:
+        seen.append(task.route)
+        return CLEAN
+
+    run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=FACTS)
+    assert seen == ["/a"]
+    assert run.status is S.DISPATCHED
+
+
+@pytest.mark.asyncio
+async def test_run_checks_nothing_when_the_env_fails(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0})
+
+    async def check(task: PageTask) -> PageOutcome:
+        raise AssertionError("no page is checked on a failed env")
+
+    run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=False), check, facts=FACTS)
+    assert run.status is S.AWAITING_PLAN_APPROVAL

@@ -24,7 +24,7 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import fsm
+from argus.engine import fsm, triage
 from argus.engine.fsm import TRANSITIONS, FsmError, GuardRefused, IllegalTransition, StaleStatus
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
@@ -652,6 +652,32 @@ def test_approve_outside_the_plan_gate_is_illegal(conn: sqlite3.Connection) -> N
     with pytest.raises(IllegalTransition):
         fsm.approve(conn, run_id, "human")
     assert _log(conn, run_id) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "own"), [("yes, it is", True), ("Own change", True), ("no", False), ("not ours", False)]
+)
+def test_answering_an_unplaced_bug_sets_its_own_change(conn: sqlite3.Connection, text: str, own: bool) -> None:
+    run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    bug_id, other = _bug(conn, run_id, own=not own), _bug(conn, run_id, own=False, title="Other")
+    bugs.add_sighting(conn, bug_id, run_id, strike=2, own_change=not own, ts_ms=11)
+    asked = decisions.ask(conn, triage.unplaced_question(run_id, bug_id), blocking=True)
+    fsm.answer(conn, run_id, asked, text)
+    sightings = bugs.run_sightings(conn, run_id)
+    assert [s.own_change for s in sightings if s.bug_id == bug_id] == [own, own]
+    assert [s.own_change for s in sightings if s.bug_id == other] == [False]
+
+
+def test_answering_another_question_leaves_own_change_alone(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.AWAITING_PLAN_APPROVAL, review=True)
+    bug_id = _bug(conn, run_id, own=True)
+    fsm.answer(conn, run_id, _ask(conn, run_id), "no")
+    assert [s.own_change for s in bugs.run_sightings(conn, run_id) if s.bug_id == bug_id] == [True]
+
+
+def test_affirmative_reads_the_first_word() -> None:
+    assert [fsm.affirmative(t) for t in ("Yes.", "y", "own", "OK go", "continue on b")] == [True] * 5
+    assert [fsm.affirmative(t) for t in ("no", "not own", "", "maybe yes", "nope")] == [False] * 5
 
 
 def test_answer_an_unknown_decision(conn: sqlite3.Connection) -> None:

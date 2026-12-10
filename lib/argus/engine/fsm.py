@@ -3,6 +3,7 @@ Run's status changes after it is created: table check, guard (by name in GUARDS;
 UPDATE guarded by the status read, and the run.transition event, all in the caller's write. A Gate (6.4) is its
 list of reasons to wait; advance() takes the automatic steps. Each command opens its own write."""
 
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
@@ -12,6 +13,7 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
+from argus.engine import triage
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 
@@ -25,6 +27,13 @@ CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED})  # a FILED bug was
 NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
 TERMINAL = frozenset({S.REPORTED, S.ABORTED})
 BEFORE_CLOSED = tuple(s for s in S if s not in (S.CLOSED, *TERMINAL))  # in declaration order
+_YES = frozenset({"yes", "y", "own", "ok", "continue", "proceed"})
+
+
+def affirmative(text: str) -> bool:
+    """A human's answer read as a yes: its first word is yes, y, own, ok, continue or proceed."""
+    words = re.findall(r"[a-z]+", text.lower())
+    return bool(words) and words[0] in _YES
 
 
 class Transition(Struct, frozen=True):
@@ -290,11 +299,15 @@ def approve(conn: Conn, run_id: str, actor: str) -> RunRecord:
 
 
 def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
-    """Store a Decision's answer, then advance: a Gate with nothing left to decide passes on its own."""
+    """Store a Decision's answer, then advance: a Gate with nothing left to decide passes on its own. The answer to
+    an unplaced bug's question (triage) sets its sightings' own_change here: a yes makes it the ticket's own."""
     with db.write(conn):
         _get(conn, run_id, live=True)
-        if not decisions.answer(conn, decision_id, text):
+        if not decisions.answer(conn, decision_id, text) or (asked := decisions.get(conn, decision_id)) is None:
             raise FsmError(f"no decision {decision_id}")
+        for bug_id in dict.fromkeys(s.bug_id for s in bugs.run_sightings(conn, run_id)):
+            if asked.question == triage.unplaced_question(run_id, bug_id):
+                bugs.set_own_change(conn, bug_id, run_id, affirmative(text))
         return advance(conn, run_id)
 
 
