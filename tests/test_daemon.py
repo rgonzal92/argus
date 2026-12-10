@@ -167,7 +167,7 @@ def test_stdin_bytes_survive_the_frame(ws: Path) -> None:
     raw = bytes(range(256))
     with running(ws) as (d, _):
         reply = ask(d.path, request("test stdin", "-", stdin=raw.decode("latin-1")))
-    assert reply and reply["out"] == raw.hex()
+    assert reply and reply["out"] == raw.hex() + "\n"
 
 
 @pytest.mark.parametrize(

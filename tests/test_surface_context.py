@@ -146,6 +146,8 @@ def test_a_handler_result_becomes_a_reply(ws: Path) -> None:
         return Reply(out="done\n", meta={"lease": "L1"})
 
     assert context.invoke(text, ctx, ["x"]) == Reply(out="ok x\n")
+    assert context.invoke(lambda c, a: "no newline", ctx, []) == Reply(out="no newline\n")  # the shell prompt
+    assert context.invoke(lambda c, a: "", ctx, []) == Reply()
     assert context.invoke(full, ctx, []) == Reply(out="done\n", meta={"lease": "L1"})
 
 
@@ -191,5 +193,5 @@ def test_ainvoke_awaits_a_coroutine_handler(ws: Path) -> None:
     async def bad(c: Ctx, a: Args) -> str:
         raise Usage("no")
 
-    assert asyncio.run(context.ainvoke(handler, Ctx(ws), ["--lease", "L1"])) == Reply(out="L1")
+    assert asyncio.run(context.ainvoke(handler, Ctx(ws), ["--lease", "L1"])) == Reply(out="L1\n")
     assert asyncio.run(context.ainvoke(bad, Ctx(ws), [])).exit == 2

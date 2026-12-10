@@ -193,7 +193,8 @@ def reply_for(e: Failure) -> Reply:
 
 def _done(result: Reply | str) -> Reply:
     r = Reply(out=result) if isinstance(result, str) else result
-    return msgspec.structs.replace(r, out=mask(r.out), err=mask(r.err))
+    out = r.out if not r.out or r.out.endswith("\n") else r.out + "\n"  # the next shell prompt starts on its own line
+    return msgspec.structs.replace(r, out=mask(out), err=mask(r.err))
 
 
 def _crashed(e: Exception) -> Reply:
