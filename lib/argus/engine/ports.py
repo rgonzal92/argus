@@ -46,6 +46,11 @@ class CodeFacts(Protocol):
         """Pages reached from the code these pages are built from (an EXPLORE Run's targets), best first."""
         ...
 
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[Hit]:
+        """Pages reached from the code nodes whose names match the text (any text: it is never read as a query
+        language), at most `limit`, best first."""
+        ...
+
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         """Flags, query parameters, guards, storage keys and overlays of the page, by kind."""
         ...

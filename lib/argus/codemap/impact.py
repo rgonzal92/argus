@@ -21,6 +21,9 @@ DECAY = 0.7
 COVER_ABOVE = 8  # a seed reaching more routes than this is reduced to a covering set
 COVER_GROUPS = 3
 DARK_KINDS = ("flag", "query_param", "guard", "storage_key", "overlay")
+RRF_K = 60  # reciprocal rank fusion of the two code FTS rankings
+SEARCH_CANDIDATES = 50  # nodes taken from each FTS ranking
+_WORD = re.compile(r"\w+")
 
 _BACKWARD = f"""
 WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
@@ -185,6 +188,26 @@ def recompute_risk(conn: sqlite3.Connection, churn_by_file: dict[tuple[str, str]
     )
 
 
+def _fts(conn: sqlite3.Connection, table: str, terms: list[str]) -> list[int]:
+    """Node ids whose column matches any term, best BM25 first. Every term is a quoted string, so no ticket text is
+    read as FTS5 syntax."""
+    query = " OR ".join('"' + t.replace('"', '""') + '"' for t in dict.fromkeys(terms))
+    sql = f"SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY bm25({table}) LIMIT {SEARCH_CANDIDATES}"
+    return [r[0] for r in conn.execute(sql, (query,))] if query else []
+
+
+def search_nodes(conn: sqlite3.Connection, text: str, *, limit: int = 20) -> list[tuple[int, float]]:
+    """(node id, score 0..1) of the code nodes the text names, best first: the stemmed name terms and the trigram
+    names (words of 4 letters or more, so a fragment finds 'DashboardStats'), each ranked by BM25, fused by RRF."""
+    words = [w.lower() for w in _WORD.findall(text)]
+    fused: dict[int, float] = {}
+    for ranking in (_fts(conn, "code_fts_stem", words), _fts(conn, "code_fts_tri", [w for w in words if len(w) > 3])):
+        for rank, node in enumerate(ranking, 1):
+            fused[node] = fused.get(node, 0.0) + 1.0 / (RRF_K + rank)
+    best = max(fused.values(), default=1.0)
+    return sorted(((n, f / best) for n, f in fused.items()), key=lambda x: (-x[1], x[0]))[:limit]
+
+
 class MapFacts:
     """engine.ports.CodeFacts over the code map and git; a file is '<repo_id>:<rel_path>'. Read-only: it opens no
     write, and the engine asks it before opening its own. Repo roots are the ones the last `map sync` recorded."""
@@ -205,6 +228,17 @@ class MapFacts:
 
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
         return impact(self.conn, [d[0] for p in page_ids for d in dependencies(self.conn, p)])
+
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[ImpactHit]:
+        """Pages reached from the `limit` best nodes the text names. A page scores the sum, over those nodes, of its
+        impact score times the node's, so a page that many matching nodes reach ranks first."""
+        found: dict[int, ImpactHit] = {}
+        for node, weight in search_nodes(self.conn, text, limit=limit):
+            for h in impact(self.conn, [node]):
+                old = found.get(h.page_id, msgspec.structs.replace(h, score=0.0))
+                found[h.page_id] = ImpactHit(h.page_id, h.route, old.score + h.score * weight, min(h.depth, old.depth))
+        hits = [msgspec.structs.replace(h, score=round(h.score, 4)) for h in found.values()]
+        return sorted(hits, key=lambda h: (-h.score, h.route))[:limit]
 
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return dark_features(self.conn, page_id)

@@ -55,6 +55,9 @@ class Facts:
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[Hit]:
         return []
 
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[Hit]:
+        return []
+
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return {}
 

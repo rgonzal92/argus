@@ -166,7 +166,7 @@ async def test_run_prepass_reaches_dispatched_and_resumes_after_its_time_bound(c
     assert f"next: argus run claim-page {run_id}" in out
     checked = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
     assert {e.payload["result"] for e in checked} <= {"clean", "anomaly"}, [e.payload for e in checked]
-    assert len(checked) == 2
+    assert len(checked) == 3  # /dashboard and /catalog from the ticket, the item page from the code search
 
 
 @BROWSER

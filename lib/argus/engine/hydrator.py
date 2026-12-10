@@ -22,6 +22,7 @@ from argus.store.cas import CAS
 ACTOR = "coordinator"
 RENDER_CAP = 800
 DRIFT_REF = "ticket"
+SEARCH_ALONE, SEARCH_SUPPLEMENT = 10, 3  # code-search pages: without a commit's impact, and added to one
 _FENCE_TOKENS = est_tokens(fence("")) + 1
 _LIVE_BUGS = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
 _CLOSED = (RunStatus.CLOSED, RunStatus.REPORTED, RunStatus.ABORTED)  # QA Status is fixed: drift no longer matters
@@ -75,7 +76,7 @@ class Dossier(Struct, frozen=True):
     ticket: Ticket | None = None
     targets: tuple[PageRef, ...] = ()
     touched_files: tuple[str, ...] = ()
-    impact: tuple[PageRef, ...] = ()  # best first
+    impact: tuple[PageRef, ...] = ()  # best first: the commits' impact, then what the code search adds
     known_bugs: tuple[Bug, ...] = ()
     decisions: tuple[Decision, ...] = ()  # answered ones
     ambiguities: tuple[Ambiguity, ...] = ()
@@ -200,6 +201,19 @@ def _answered(conn: sqlite3.Connection, run: RunRecord, t: Ticket | None, ids: C
     ]
 
 
+def _impact(facts: CodeFacts, ticket: Ticket, touched: Sequence[str]) -> list[PageRef]:
+    """The pages the ticket's commits reach, then the code search over its summary and criteria: alone when the
+    commits reach none, else up to SEARCH_SUPPLEMENT more pages scaled to score no higher than the weakest one."""
+    refs = [PageRef(page_id=h.page_id, route=h.route, score=h.score) for h in facts.impact_of_files(touched)]
+    text, seen = " ".join([ticket.summary, *(a.text for a in ticket.acs)]), {r.page_id for r in refs}
+    found = [
+        h for h in facts.search_code(text, limit=SEARCH_SUPPLEMENT if refs else SEARCH_ALONE) if h.page_id not in seen
+    ]
+    top = max((h.score for h in found), default=0.0) or 1.0
+    scale = min(1.0, min(r.score for r in refs) / top) if refs else 1.0
+    return refs + [PageRef(page_id=h.page_id, route=h.route, score=round(h.score * scale, 4)) for h in found]
+
+
 def hydrate(
     conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
 ) -> RunRecord:
@@ -213,11 +227,11 @@ def hydrate(
         if ticket is None or ticket.key != run.ticket_key:
             raise HydrateError(f"{run_id} needs ticket {run.ticket_key}, read through acli or pasted")
         touched = tuple(sorted(facts.touched_files(ticket.key)))
-        hits, amb = facts.impact_of_files(touched), tuple(ambiguities(ticket, personas))
+        impact, amb = tuple(_impact(facts, ticket, touched)), tuple(ambiguities(ticket, personas))
     else:
         targets, touched, amb, ticket = _targets(conn, run_id), (), (), None
         hits = facts.impact_of_pages([t.page_id for t in targets])
-    impact = tuple(PageRef(page_id=h.page_id, route=h.route, score=h.score) for h in hits)
+        impact = tuple(PageRef(page_id=h.page_id, route=h.route, score=h.score) for h in hits)
     page_ids = {p.page_id for p in (*targets, *impact)}
     known = tuple(bugs.for_pages(conn, page_ids, statuses=_LIVE_BUGS)[:20])
     d = Dossier(run_id=run_id, mode=run.mode, ticket=ticket, targets=targets, touched_files=touched, impact=impact)

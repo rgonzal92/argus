@@ -425,7 +425,7 @@ def test_status_lists_pages_obligations_and_events(ctx: Ctx) -> None:
     out = ok(ctx, cmd_run.run_status, run_id, "--events")
     lines = out.splitlines()
     assert lines[0] == f"run {run_id} PREPASS_RUNNING (VERIFY {KEY}, standard, persona admin, build -)"
-    assert "pages (2):" in lines and any(
+    assert "pages (3):" in lines and any(
         line.startswith("- #") and f"acceptance_criterion {AC1}" in line for line in lines
     )
     assert any("run.transition" in line and "T3" in line for line in lines)

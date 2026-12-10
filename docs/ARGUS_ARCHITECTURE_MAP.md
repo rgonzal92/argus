@@ -89,7 +89,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.graphql`: A small GraphQL reader (ast-grep has no GraphQL grammar): operations from documents, and input and enum types from SDL.
   - public: `Operation`, `InputType`, `GraphQLFile`, `parse`
 - `argus.codemap.impact`: map impact: which pages a change can reach, ranked, plus what a page depends on.
-  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `MapFacts`, `unresolved_rows`, `ResolvePair`, `resolve_pairs`
+  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `unresolved_rows`, `ResolvePair`, `resolve_pairs`
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
   - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `SyncReport`, `ts_context`, `sync`, `resolve_all`, `sync_pages`, `churn`
 - `argus.codemap.typescript`: TypeScript and TSX extraction (spec 9.2, dimensions 1-4).
@@ -106,7 +106,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.fsm`: The Run FSM (spec section 6; plus T15: re-plan from a Gate back to PLANNED).
   - public: `Conn`, `Payload`, `TRANSITION_EVENT`, `AUTO_PASS_EVENT`, `APPROVED_EVENT`, `STARTED_EVENT`, `WAIVED_EVENT`, `RELEASED_EVENT`, `AUTO`, `COORDINATOR`, `HUMAN`, `CONFIRMED`, `NO_REASON`, `REVIEW`, `TERMINAL`, `BEFORE_CLOSED`, `affirmative`, `Transition`, `Guard`, `T`, `TRANSITIONS`, `FsmError`, `IllegalTransition`, `StaleStatus`, `GuardRefused`, `transition`, `GUARDS`, `plan_gate`, `close_gate`, `qa_status`, `advance`, `start`, `approve`, `answer`, `waive`, `requeue`, `close`, `abort`, `abort_with_teardown`, `report`, `next_step`
 - `argus.engine.hydrator`: T2: read the ticket (acli JSON or pasted text), find its acceptance criteria and ambiguities, and store the Ticket dossier in the CAS.
-  - public: `ACTOR`, `RENDER_CAP`, `DRIFT_REF`, `HydrateError`, `AcceptanceCriterion`, `Ticket`, `Ambiguity`, `PageRef`, `Dossier`, `flatten_adf`, `extract_acs`, `ticket_from_json`, `ticket_from_paste`, `ticket_hash`, `ambiguities`, `ask`, `hydrate`, `load`, `render`, `check_drift`
+  - public: `ACTOR`, `RENDER_CAP`, `DRIFT_REF`, `SEARCH_ALONE`, `SEARCH_SUPPLEMENT`, `HydrateError`, `AcceptanceCriterion`, `Ticket`, `Ambiguity`, `PageRef`, `Dossier`, `flatten_adf`, `extract_acs`, `ticket_from_json`, `ticket_from_paste`, `ticket_hash`, `ambiguities`, `ask`, `hydrate`, `load`, `render`, `check_drift`
 - `argus.engine.leases`: Explorer leases on the run-page queue (spec 6.6).
   - public: `LEASE_TTL_MS`, `MAX_EXPLORERS`, `MAX_ATTEMPTS`, `CLAIMED`, `EXPIRED`, `RECORDED`, `RELEASED`, `Q`, `BLOCKED`, `Resolutions`, `Claim`, `Finding`, `Recorded`, `StaleLease`, `claim`, `heartbeat`, `release`, `record_page`
 - `argus.engine.planner`: T3: turn the Ticket dossier into run pages and coverage obligations; T15: re-plan after drift.

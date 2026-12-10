@@ -79,6 +79,9 @@ class Facts:
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[PageRef]:
         return [PageRef(page_id=self.ids["/items"], route="/items", score=1.0)]
 
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[PageRef]:
+        return []
+
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return {"flag": ["beta"]} if self.route[page_id] == "/dashboard" else {}
 

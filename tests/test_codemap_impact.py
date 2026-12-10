@@ -564,6 +564,33 @@ def test_map_facts_answer_from_the_map(twin: sqlite3.Connection) -> None:
     assert facts.place(9999, obs) is None
 
 
+def test_code_search_reaches_the_pages_built_from_the_matching_code(twin: sqlite3.Connection) -> None:
+    facts = impact.MapFacts(twin)
+    hits = facts.search_code("Staff can update the loan limits of an item")
+    assert hits and hits[0].route == "/catalog/items/:itemId/settings"
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+    assert len({h.page_id for h in hits}) == len(hits)
+    assert len(facts.search_code("Staff can update the loan limits of an item", limit=1)) == 1
+    by_fragment = facts.search_code("the overdue count from DashboardStat is wrong")  # a trigram: part of a name
+    assert by_fragment and by_fragment[0].route == "/dashboard"
+    assert facts.search_code("") == [] and facts.search_code("zzqx wvvy") == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'AND OR NOT NEAR(loan limits, 2) "unbalanced',
+        "terms: col:value ^start * -minus +plus {a b} (x OR",
+        "\"\" '' ` ;-- DROP TABLE code_nodes; \\ \x00 é ü 漢字 🙂",
+        "a b c _ __ snake_case_name",
+    ],
+)
+def test_code_search_takes_any_ticket_text(twin: sqlite3.Connection, text: str) -> None:
+    hits = impact.MapFacts(twin).search_code(text)
+    assert all(isinstance(h, impact.ImpactHit) for h in hits)
+    assert twin.execute("SELECT count(*) FROM code_nodes").fetchone()[0] > 0
+
+
 def test_map_facts_touched_files_come_from_commits_naming_the_ticket(tmp_path: Path) -> None:
     repo = tmp_path / "web"
     (repo / "src").mkdir(parents=True)

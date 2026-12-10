@@ -907,6 +907,7 @@ Edges point from the dependent node to what it depends on; impact walks them bac
 4. **Score.** For each reached route: the maximum over seeds of `irf(seed) × 0.7^depth`, multiplied by `1 + risk` of its page.
 5. **Covering set.** When a seed reaches more than 8 routes, its routes are grouped by the prop-variant signature of the last `renders` edge on the path, and the highest-risk route of each group is kept, at most 3. A change to a shared button yields 2 or 3 pages, not all of them.
 6. **Backend.** A seed in a backend repo walks `validates`, `invokes` and `served_by` backwards to operations, then to the frontend. The handler's repo gives the service name used for log queries.
+7. **Code search.** `plan hydrate` also matches the ticket's summary and criteria against code node names: `code_fts_stem` (stemmed terms) and `code_fts_tri` (words of 4 letters or more, so a fragment finds a longer name), each ranked by BM25 and fused by reciprocal rank (k = 60). Each of the best nodes reaches pages as above; a page scores the sum, over those nodes, of its score times the node's fused score. When the commits reach no page, the best 10 pages are the impact; otherwise up to 3 more pages are added after the commits' pages, scaled to score no higher than the weakest of them. Every word is quoted, so no ticket text is read as FTS5 syntax.
 
 `risk = 0.5 × bug_ewma + 0.3 × churn + 0.2 × heal_ewma`, each term scaled to 0–1 across pages. The two moving averages use a weight of 0.3 for the newest Run.
 

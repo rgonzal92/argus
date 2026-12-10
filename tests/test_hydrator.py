@@ -22,10 +22,14 @@ AC1, AC2, AC3 = (f"AC-{n}" for n in (1, 2, 3))
 
 
 class FakeFacts:
-    def __init__(self, touched: set[str] | None = None, hits: Sequence[ImpactHit] = ()) -> None:
+    def __init__(
+        self, touched: set[str] | None = None, hits: Sequence[ImpactHit] = (), found: Sequence[ImpactHit] = ()
+    ) -> None:
         self.touched = touched or set()
         self.hits = list(hits)
+        self.found = list(found)
         self.page_calls: list[set[int]] = []
+        self.searches: list[tuple[str, int]] = []
 
     def touched_files(self, ticket_key: str) -> set[str]:
         return set(self.touched)
@@ -36,6 +40,10 @@ class FakeFacts:
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
         self.page_calls.append(set(page_ids))
         return self.hits
+
+    def search_code(self, text: str, *, limit: int = 20) -> Sequence[ImpactHit]:
+        self.searches.append((text, limit))
+        return self.found[:limit]
 
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return {}
@@ -253,6 +261,36 @@ def test_hydrate_stores_the_dossier_and_moves_to_hydrated(conn: sqlite3.Connecti
     assert AC1 in open_q[0].question
     (ev,) = events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run.run_id)
     assert ev.payload["transition"] == "T2"
+
+
+def test_without_a_commit_naming_the_ticket_the_code_search_finds_the_pages(conn: sqlite3.Connection, cas: CAS) -> None:
+    dash, inbox = _seed(conn)
+    with db.write(conn):
+        run = _verify_run(conn)
+    found = [ImpactHit(page_id=inbox, route="/inbox", score=4.0, depth=1)]
+    facts = FakeFacts(set(), [ImpactHit(page_id=dash, route="/dashboard", score=3.0, depth=0)], found)
+    t = hydrator.ticket_from_paste("Badge count\nAC1: the inbox badge shows the unread count", KEY)
+    d = _dossier(cas, hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"]))
+    assert d.touched_files == ()
+    assert [(p.page_id, p.score) for p in d.impact] == [(inbox, 4.0)]
+    assert facts.searches == [("Badge count the inbox badge shows the unread count", hydrator.SEARCH_ALONE)]
+
+
+def test_the_code_search_supplements_the_commits_impact_below_it(conn: sqlite3.Connection, cas: CAS) -> None:
+    dash, inbox = _seed(conn)
+    with db.write(conn):
+        run = _verify_run(conn)
+        other = ensure_page(conn, "/reports")
+    hits = [ImpactHit(page_id=dash, route="/dashboard", score=3.0, depth=0)]
+    hits.append(ImpactHit(page_id=inbox, route="/inbox", score=1.0, depth=1))
+    found = [
+        ImpactHit(page_id=p, route=r, score=s, depth=1) for p, r, s in [(inbox, "/inbox", 9.0), (other, "/r", 6.0)]
+    ]
+    facts = FakeFacts({"web:src/Dashboard.tsx"}, hits, found)
+    t = hydrator.ticket_from_paste("Badge count\nAC1: the badge shows the count", KEY)
+    d = _dossier(cas, hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"]))
+    assert [(p.page_id, p.score) for p in d.impact] == [(dash, 3.0), (inbox, 1.0), (other, 1.0)]
+    assert facts.searches == [("Badge count the badge shows the count", hydrator.SEARCH_SUPPLEMENT)]
 
 
 def test_hydrate_recalls_no_other_runs_own_questions(conn: sqlite3.Connection, cas: CAS) -> None:
