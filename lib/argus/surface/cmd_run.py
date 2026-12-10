@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, host_allowed
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
+from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
@@ -22,7 +23,7 @@ from argus.surface.envcheck import env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 
-_RUN_ID, _TICKET = re.compile(r"run_[0-9a-z]+"), re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
+_RUN_ID = re.compile(r"run_[0-9a-z]+")
 REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
 _drift_checked: set[str] = set()  # Runs whose ticket this process re-read at claim-page
 
@@ -95,7 +96,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
 def _park(ctx: Ctx, args: Args, question: str) -> str:
     page, key, tenant, assumed = (args.opt(f"--{o}") for o in ("page", "ticket", "tenant", "assumption"))
     args.finish(0, 0)
-    if not question or (key is not None and not _TICKET.fullmatch(key)):
+    if not question or (key is not None and not TICKET_KEY_RE.fullmatch(key)):
         raise Usage("--ask takes a question; --ticket takes a ticket key")
     with _engine(ctx) as conn, db.write(conn):
         page_id = None if page is None else pages.page_id(conn, page)

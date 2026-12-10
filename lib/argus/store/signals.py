@@ -1,6 +1,7 @@
 """Signals (deduplicated monitor and audit hits), the API call shapes the recorder saw, and visual baselines."""
 
 import sqlite3
+from collections.abc import Collection
 from typing import Literal
 
 import msgspec
@@ -66,17 +67,35 @@ class Signal(msgspec.Struct, frozen=True, kw_only=True):
     last_seen_ms: int
 
 
+_SIGNAL_FROM = (
+    "SELECT s.signal_id, s.page_id, p.route_pattern, s.kind, s.sig_key, s.sample, s.status, s.bug_id,"
+    " s.seen_runs, s.first_build, s.last_build, s.first_seen_ms, s.last_seen_ms"
+    " FROM signals s JOIN pages p USING (page_id)"
+)
+
+
+def _signals(rows: sqlite3.Cursor) -> list[Signal]:
+    return [msgspec.convert(dict(zip(Signal.__struct_fields__, r, strict=True)), Signal) for r in rows]
+
+
 def active(conn: sqlite3.Connection, page_id: int | None = None, *, limit: int = 50) -> list[Signal]:
     """ACTIVE signals, of one page or all: seen in the most Runs first, then the latest."""
     rows = conn.execute(
-        "SELECT s.signal_id, s.page_id, p.route_pattern, s.kind, s.sig_key, s.sample, s.status, s.bug_id,"
-        " s.seen_runs, s.first_build, s.last_build, s.first_seen_ms, s.last_seen_ms"
-        " FROM signals s JOIN pages p USING (page_id)"
-        " WHERE s.status = 'ACTIVE' AND (:page IS NULL OR s.page_id = :page)"
+        f"{_SIGNAL_FROM} WHERE s.status = 'ACTIVE' AND (:page IS NULL OR s.page_id = :page)"
         " ORDER BY s.seen_runs DESC, s.last_seen_ms DESC, s.signal_id LIMIT :limit",
         {"page": page_id, "limit": limit},
     )
-    return [msgspec.convert(dict(zip(Signal.__struct_fields__, r, strict=True)), Signal) for r in rows]
+    return _signals(rows)
+
+
+def for_pages(conn: sqlite3.Connection, page_ids: Collection[int], *, limit: int = 50) -> list[Signal]:
+    """The pages' ACTIVE, then IGNORED signals (a PROMOTED one is a bug now), seen in the most Runs first."""
+    rows = conn.execute(
+        f"{_SIGNAL_FROM} WHERE s.status IN ('ACTIVE', 'IGNORED') AND s.page_id IN (SELECT value FROM json_each(?))"
+        " ORDER BY s.status, s.seen_runs DESC, s.last_seen_ms DESC, s.signal_id LIMIT ?",
+        (msgspec.json.encode(list(page_ids)).decode(), limit),
+    )
+    return _signals(rows)
 
 
 def set_status(conn: sqlite3.Connection, signal_id: int, status: SignalStatus, *, bug_id: str | None = None) -> bool:

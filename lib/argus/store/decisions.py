@@ -4,6 +4,7 @@ the Run by starting with '[<run_id>] '; see run_question."""
 
 import re
 import sqlite3
+from collections.abc import Collection
 
 import msgspec
 
@@ -96,3 +97,21 @@ def answered_for(
         {"key": ticket_key, "page": page_id, "tenant": tenant},
     )
     return [_decision(r) for r in rows]
+
+
+def about(
+    conn: sqlite3.Connection,
+    *,
+    page_ids: Collection[int] = (),
+    ticket_key: str | None = None,
+    tenant: str | None = None,
+    limit: int = 50,
+) -> list[Decision]:
+    """Answered and open decisions about any of the pages or about the ticket, never a Run's own (run_question);
+    with a tenant, those for that tenant or for none. Newest first."""
+    rows = conn.execute(
+        f"SELECT {_COLS} FROM decisions WHERE (page_id IN (SELECT value FROM json_each(:pages)) OR ticket_key = :key)"
+        " AND (:tenant IS NULL OR tenant IS NULL OR tenant = :tenant) ORDER BY decision_id DESC",
+        {"pages": msgspec.json.encode(list(page_ids)).decode(), "key": ticket_key, "tenant": tenant},
+    )
+    return [d for d in map(_decision, rows) if not is_run_scoped(d.question)][:limit]

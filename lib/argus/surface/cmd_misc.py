@@ -7,16 +7,18 @@ from contextlib import contextmanager
 
 import msgspec
 
-from argus.codemap import sync
+from argus.codemap import explain, sync
 from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs, unresolved_rows
-from argus.core.enums import BugStatus, DraftStatus
-from argus.core.sanitize import clean, mask_json
+from argus.core.enums import BugStatus, DraftStatus, TokenKind
+from argus.core.ids import TICKET_KEY_RE
+from argus.core.sanitize import clean, est_tokens, mask_json
 from argus.engine import ci_triage as ci
-from argus.engine import feedback, triage
+from argus.engine import feedback, hydrator, triage
 from argus.integrations import jira
 from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
 from argus.surface.context import Args, Ctx, Refused, Usage, write_file
 from argus.views import dossier, tables
+from argus.views import explain as explain_view
 from argus.views.inbox import tickets
 from argus.views.setup import clean_diag_text
 
@@ -41,6 +43,12 @@ def _status(value: str) -> BugStatus:
     if value.upper() not in BugStatus.__members__:
         raise Usage(f"{value!r} is not one of {', '.join(BugStatus)}")
     return BugStatus(value.upper())
+
+
+def _text_jql(ctx: Ctx, words: str) -> str:
+    """A read-only JQL text search of the configured project, newest first; the words are one quoted string."""
+    key, text = ctx.config.jira.project_key, words.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{f"project = {key} AND " if key else ""}text ~ "{text}" ORDER BY updated DESC'
 
 
 def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
@@ -80,6 +88,31 @@ def map_dossier(ctx: Ctx, args: Args) -> str:
     return _view_file(ctx, "APP_DOSSIER.md", *dossier.app_dossier(ctx.db()))
 
 
+def map_explain(ctx: Ctx, args: Args) -> str:
+    """`map explain <target> [--jira] [--tenant <t>]`: one read of a ticket, a page or Section, or a code symbol
+    (docs/EXPLAIN_SKILL_SPEC.md). Jira is read only; when it fails, a [WARN] line and the local packet. Its one
+    write is the token_ledger row of its output: no Run, no browser."""
+    in_jira, tenant = args.flag("--jira"), args.opt("--tenant")
+    (target,) = args.finish(1, 1)
+    conn, warnings, ticket, history = ctx.db(), [], None, []
+    if TICKET_KEY_RE.fullmatch(target):
+        try:
+            t = hydrator.ticket_from_json(jira.view(target))
+            ticket = (t.summary, t.description)
+        except (jira.JiraError, hydrator.HydrateError) as e:
+            warnings.append(f"Jira ticket read skipped: {e}")
+    if in_jira:
+        try:
+            history = [(t.key, t.summary, t.status) for t in tickets(jira.search(_text_jql(ctx, target)))][:5]
+        except jira.JiraError as e:
+            warnings.append(f"Jira history skipped: {e}")
+    packet = explain.build(conn, target, tenant=tenant, ticket=ticket, history=history, warnings=warnings)
+    out = explain_view.render(packet, ctx.workspace)
+    with db.write(conn):
+        events.record_tokens(conn, TokenKind.CLI_OUTPUT, est_tokens(out))
+    return out
+
+
 def bug_search(ctx: Ctx, args: Args) -> str:
     """Bugs by words (three tiers), --status or active --signals; `--jira <words>`: a read-only Jira text search."""
     status, route = args.opt("--status"), args.opt("--route")
@@ -87,10 +120,8 @@ def bug_search(ctx: Ctx, args: Args) -> str:
     words = " ".join(args.finish())
     conn = ctx.db()
     if in_jira and words:
-        key, text = ctx.config.jira.project_key, words.replace("\\", "\\\\").replace('"', '\\"')
         with _refused():
-            project = f"project = {key} AND " if key else ""
-            found = jira.search(f'{project}text ~ "{text}" ORDER BY updated DESC')
+            found = jira.search(_text_jql(ctx, words))
         return tables.jira_hits(words, tickets(found))
     if words and not (status or sigs or in_jira):
         return tables.bug_hits(words, bugs.search(conn, words))

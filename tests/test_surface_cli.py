@@ -43,6 +43,7 @@ EVERY_OP = DAEMON_ONLY | {
     "map sync",
     "map impact",
     "map dossier",
+    "map explain",
     "bug search",
     "bug attach-logs",
     "bug update",

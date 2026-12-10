@@ -1,6 +1,7 @@
 """Locator cache and navigation macros."""
 
 import sqlite3
+from collections.abc import Collection
 
 import msgspec
 
@@ -35,6 +36,18 @@ def locators_for_page(conn: sqlite3.Connection, page_id: int) -> list[Locator]:
         f"SELECT intent, {', '.join(_ANCHORS)} FROM locator_cache WHERE page_id = ? ORDER BY intent", (page_id,)
     )
     return [Locator(page_id=page_id, **dict(r)) for r in rows]
+
+
+def key_locators(conn: sqlite3.Connection, page_ids: Collection[int], *, limit: int = 50) -> list[tuple[Locator, bool]]:
+    """The pages' cached locators with their a11y_regressed flag: the regressed ones first, then the most used."""
+    rows = conn.execute(
+        f"SELECT page_id, intent, {', '.join(_ANCHORS)}, a11y_regressed FROM locator_cache"
+        " WHERE page_id IN (SELECT value FROM json_each(?))"
+        " ORDER BY a11y_regressed DESC, hit_count DESC, intent, page_id LIMIT ?",
+        (msgspec.json.encode(list(page_ids)).decode(), limit),
+    )
+    cols = ("page_id", "intent", *_ANCHORS)
+    return [(Locator(**{c: r[c] for c in cols}), bool(r["a11y_regressed"])) for r in rows]
 
 
 def has_navigation(conn: sqlite3.Connection, page_id: int) -> bool:
