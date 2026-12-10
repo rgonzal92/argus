@@ -1,0 +1,538 @@
+"""surface/cmd_run.py and the views it renders (views/run.py, views/inbox.py), on a temp workspace: the twin's
+config with its personas, a copy of the twin's code map store (test_engine_e2e's `mapped`), the fake acli, a vault
+holding the admin persona, and the twin's /version and /health for `env check`. The pre-pass (daemon only) is
+stood in for by prepass.run with a fake page check; everything else goes through the handlers, as `--no-daemon`."""
+
+import asyncio
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import test_engine_e2e as e2e
+from argus.codemap.impact import MapFacts
+from argus.core.config import GrafanaConfig, GrafanaTools
+from argus.core.enums import (
+    BudgetMode,
+    BugStatus,
+    DraftAction,
+    MacroOp,
+    ObligationKind,
+    ObligationStatus,
+    PageQueueStatus,
+    PrepassResult,
+    QAStatus,
+    RunStatus,
+    Severity,
+)
+from argus.core.models import BugObservation, Draft, JsonValue
+from argus.core.observability import LogQuery
+from argus.engine import prepass, triage
+from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
+from argus.integrations import jira
+from argus.store import bugs, coverage, db, decisions, drafts, events, grafana, pages, run_pages, runs
+from argus.store.grafana import GrafanaSource
+from argus.surface import cmd_run
+from argus.surface.context import Ctx, Handler, Reply, invoke
+from argus.views import run as view
+from conftest import ROOT
+from synthetic_twin.app.server import Twin, running
+
+mapped = e2e.mapped  # the twin's code map over git copies with a commit naming KEY (module scope)
+KEY, TICKET = e2e.KEY, e2e.TICKET
+FILED_KEY = "DEMO-100"
+UID = "loki-uid-1"
+AC1, AC9 = f"AC-{1}", f"AC-{9}"  # spelled so no ticket-key-shaped literal sits in the source
+
+
+# ---------------------------------------------------------------- the workspace
+
+
+@pytest.fixture(scope="module")
+def twin() -> Iterator[Twin]:
+    with running("a") as t:
+        yield t
+
+
+def _config(base_url: str, **env: str) -> str:
+    text = (ROOT / "tests" / "synthetic_twin" / "config.toml").read_text(encoding="utf-8")
+    text = text.replace("[app]\n", f'[app]\nbase_url = "{base_url}"\n', 1)
+    text += "".join(f'\n[[auth.personas]]\nname = "{p}"\n' for p in ("admin", "readonly"))
+    return text + ("\n[env]\n" + "".join(f'{k} = "{v}"\n' for k, v in env.items()) if env else "")
+
+
+def _policy(*hosts: str) -> str:
+    return json.dumps({"version": 1, "staging_hosts": list(hosts or ("127.0.0.1",))})
+
+
+@pytest.fixture
+def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The fake acli on PATH; returns its issues folder, serving the ticket."""
+    issues = tmp_path / "acli" / "issues"
+    issues.mkdir(parents=True)
+    (issues / f"{KEY}.json").write_text(json.dumps(TICKET), encoding="utf-8")
+    monkeypatch.setenv("ACLI_FAKE_DIR", str(issues.parent))
+    monkeypatch.setenv("PATH", f"{e2e.FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
+    return issues
+
+
+@pytest.fixture
+def ctx(mapped: e2e.Mapped, twin: Twin, acli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ctx]:
+    root = tmp_path / "app"
+    (root / ".argus").mkdir(parents=True)
+    (root / ".argus" / "config.toml").write_text(_config(twin.origin("app")), encoding="utf-8")
+    (root / ".argus" / "guard_policy.json").write_text(_policy(), encoding="utf-8")
+    shutil.copy(mapped.store, root / ".argus" / "argus.db")
+    monkeypatch.setattr(cmd_run, "_drift_checked", set())
+    c = Ctx(root, data_dir=tmp_path / "data")
+    c.vault.put("admin", b'{"cookies": [], "origins": []}')
+    yield c
+    c.close()
+
+
+def call(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None, exit: int = 0) -> Reply:
+    r = invoke(handler, ctx, list(argv), stdin=stdin)
+    assert r.exit == exit, f"exit {r.exit}\n{r.out}\n{r.err}"
+    return r
+
+
+def ok(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None) -> str:
+    return call(ctx, handler, *argv, stdin=stdin).out
+
+
+def last(text: str) -> str:
+    return text.rstrip("\n").splitlines()[-1]
+
+
+def _ticket(summary: str) -> dict[str, Any]:
+    changed: dict[str, Any] = json.loads(json.dumps(TICKET))
+    changed["fields"]["summary"] = summary
+    return changed
+
+
+def _run_id(out: str) -> str:
+    return next(w for w in out.split() if w.startswith("run_"))
+
+
+def planned(ctx: Ctx) -> str:
+    """run start, plan hydrate (the ticket through acli), run plan: the plan Gate has nothing to decide."""
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
+    ok(ctx, cmd_run.plan_hydrate, run_id)
+    assert last(ok(ctx, cmd_run.run_plan, run_id)) == f"next: argus run prepass {run_id}"
+    return run_id
+
+
+def dispatched(ctx: Ctx) -> str:
+    """planned, then the daemon's pre-pass stood in for: every page CLEAN with one trace id."""
+    run_id, conn = planned(ctx), ctx.db()
+    n = iter(range(1, 100))
+
+    async def check(task: PageTask) -> PageOutcome:
+        return PageOutcome(result=PrepassResult.CLEAN, trace_ids=(f"{next(n):032x}",))
+
+    env = EnvReport(build="a", healthy=True)
+    assert asyncio.run(prepass.run(conn, run_id, env, check, facts=MapFacts(conn))).status is RunStatus.DISPATCHED
+    return run_id
+
+
+def claim(ctx: Ctx, run_id: str) -> tuple[str, int]:
+    out = ok(ctx, cmd_run.run_claim_page, run_id)
+    lease = next(w.rstrip(":,") for w in out.split() if w.startswith("lease_"))
+    page = next(p for p in run_pages.for_run(ctx.db(), run_id) if p.lease_id == lease)
+    return lease, page.page_id
+
+
+def mine(conn: sqlite3.Connection, run_id: str, page_id: int) -> list[int]:
+    return [
+        o.obligation_id for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == page_id
+    ]
+
+
+# ---------------------------------------------------------------- import hygiene
+
+
+def test_run_ops_and_views_load_neither_asyncio_nor_playwright() -> None:
+    code = (
+        "import sys\nimport argus.surface.cmd_run, argus.views.run, argus.views.inbox\n"
+        "print(sorted(m for m in sys.modules if m.split('.')[0] in ('asyncio', 'playwright')))"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ROOT)
+    assert done.stdout.strip() == "[]"
+
+
+# ---------------------------------------------------------------- env check
+
+
+def test_env_check_reads_the_build_and_health_of_the_app(ctx: Ctx) -> None:
+    out = ok(ctx, cmd_run.env_check)
+    assert out.splitlines()[0] == "env: build a, healthy"
+
+
+def test_env_check_fails_when_the_app_does_not_answer(ctx: Ctx) -> None:
+    (ctx.argus_dir / "config.toml").write_text(_config("http://127.0.0.1:1"))  # nothing listens on port 1
+    r = call(ctx, cmd_run.env_check, exit=1)
+    assert r.out.startswith("env: build unknown, unhealthy\n") and "127.0.0.1:1/version" in r.out
+
+
+def test_env_check_refuses_an_app_outside_the_policy_hosts(ctx: Ctx) -> None:
+    (ctx.argus_dir / "guard_policy.json").write_text(_policy("127.0.0.1:1"))
+    assert "not in guard_policy.json staging_hosts" in call(ctx, cmd_run.env_check, exit=1).err
+
+
+# ---------------------------------------------------------------- start, hydrate, plan
+
+
+def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
+    out = ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--budget", "lean")
+    run_id = _run_id(out)
+    assert last(out) == f"next: argus plan hydrate {run_id}"
+    run = runs.get(ctx.db(), run_id)
+    assert run and (run.status, run.budget, run.persona) == (RunStatus.CREATED, BudgetMode.LEAN, "admin")
+
+    out = ok(ctx, cmd_run.plan_hydrate, run_id)
+    assert "<untrusted_evidence" in out and f"{AC1}: the overdue badge on /dashboard" in out
+    assert last(out) == f"next: argus run plan {run_id}"
+
+    out = ok(ctx, cmd_run.run_plan, run_id)
+    assert f"run {run_id} PREPASS_RUNNING" in out and "/dashboard QUEUED" in out
+    assert f"acceptance_criterion {AC1}" in out and "backend_sweep backend" in out
+
+
+def test_a_persona_without_a_vault_entry_is_sent_to_sign_in(ctx: Ctx) -> None:
+    r = call(ctx, cmd_run.run_start, KEY, "--persona", "readonly", exit=1)
+    assert r.err == "argus: persona readonly is not signed in\nnext: argus auth login --persona readonly\n"
+    assert "not in auth.personas" in call(ctx, cmd_run.run_start, KEY, "--persona", "nobody", exit=2).err
+    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started run_")  # built in, no state
+
+
+def test_an_explore_run_takes_targets_and_no_ticket(ctx: Ctx) -> None:
+    run_id = _run_id(ok(ctx, cmd_run.run_start, "--explore", "--target", "/catalog,/dashboard"))
+    run = runs.get(ctx.db(), run_id)
+    assert run and run.ticket_key is None and run.persona == "admin"  # the first configured persona
+    assert "/catalog" in ok(ctx, cmd_run.plan_hydrate, run_id)
+    assert call(ctx, cmd_run.run_start, "--explore", exit=1).err.startswith("argus: an EXPLORE run needs")
+    assert "expected 1 arguments" in call(ctx, cmd_run.run_start, exit=2).err
+
+
+def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    (acli / f"{KEY}.json").unlink()
+    paste = b"Show the overdue count\nAC1: the overdue badge on /dashboard shows a number TBD\n"
+    out = ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
+    assert "Show the overdue count" in out
+    assert "--paste takes '-'" in call(ctx, cmd_run.plan_hydrate, run_id, "--paste", "x", exit=2).err
+
+    out = ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
+    asked = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
+    assert f"run {run_id} AWAITING_PLAN_APPROVAL" in out and "is not settled" in out
+    assert last(out) == f"next: argus run plan {run_id} --answer {asked} <answer>"
+    out = ok(ctx, cmd_run.run_plan, run_id, "--answer", str(asked), "a", "number", "or", "a", "dash")
+    assert f"run {run_id} PREPASS_RUNNING" in out
+    answered = decisions.get(ctx.db(), asked)
+    assert answered and answered.answer == "a number or a dash"
+    assert "--answer" in call(ctx, cmd_run.run_plan, run_id, "stray", exit=2).err
+
+
+def test_a_jira_failure_is_refused_with_the_next_step(ctx: Ctx, acli: Path) -> None:
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    (acli / f"{KEY}.json").unlink()
+    err = call(ctx, cmd_run.plan_hydrate, run_id, exit=1).err
+    assert "was not found" in err and err.endswith(f"next: argus plan hydrate {run_id}\n")
+
+
+# ---------------------------------------------------------------- claim and record
+
+
+def test_claim_page_checks_drift_once_per_process(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_id = dispatched(ctx)
+    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Show the overdue count, in red")))
+    reads: list[str] = []
+    real = jira.view
+
+    def counted(key: str) -> JsonValue:
+        reads.append(key)
+        return real(key)
+
+    monkeypatch.setattr(jira, "view", counted)
+
+    out = ok(ctx, cmd_run.run_claim_page, run_id)
+    assert "drift:" in out and "Explorer brief" in out and out.count("<untrusted_evidence") == 1
+    (drift,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.DRIFT)
+    assert drift.status is ObligationStatus.OPEN
+    ok(ctx, cmd_run.run_claim_page, run_id)
+    assert reads == [KEY]
+
+
+def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, page_id = claim(ctx, run_id)
+    ids = ",".join(f"#{i}" for i in mine(conn, run_id, page_id))
+    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--verified", ids)
+    assert out.startswith(f"lease {lease}: ") and " DONE" in out.splitlines()[0]
+    assert {o.status for o in coverage.for_run(conn, run_id) if o.page_id == page_id} == {ObligationStatus.VERIFIED}
+    assert last(out) == f"next: argus run claim-page {run_id}"
+
+
+def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, page_id = claim(ctx, run_id)
+    with db.write(conn):  # the explorer's browser goto, as the browser commands log it
+        step: dict[str, JsonValue] = {"lease_id": lease, "op": MacroOp.GOTO.value, "target": "/dashboard", "value": ""}
+        events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
+    first, *rest = mine(conn, run_id, page_id)
+    argv = [lease, "--blocked", "--failed", str(first), "--bug", "Overdue badge shows NaN", "--severity", "high"]
+    out = ok(ctx, cmd_run.run_record_page, *argv, "--symptom", "The badge renders NaN", "--expect-text", "NaN")
+    (seen,) = bugs.run_sightings(conn, run_id)
+    bug = bugs.get(conn, seen.bug_id)
+    assert bug and (bug.status, bug.severity, bug.title) == (
+        BugStatus.SUSPECTED,
+        Severity.HIGH,
+        "Overdue badge shows NaN",
+    )
+    assert f"bug {bug.bug_id} SUSPECTED" in out
+    failed = next(o for o in coverage.for_run(conn, run_id) if o.obligation_id == first)
+    assert (failed.status, failed.bug_id) == (ObligationStatus.FAILED, bug.bug_id)
+    assert all(o.status is ObligationStatus.OPEN for o in coverage.for_run(conn, run_id) if o.obligation_id in rest)
+    page = next(p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id)
+    assert page.status is PageQueueStatus.BLOCKED
+    steps = triage.steps_for(conn, run_id, bug.bug_id)  # bug reverify replays these: reach the page, wait for NaN
+    assert [(s["op"], s["value"]) for s in steps] == [("goto", ""), ("expect", "NaN")]
+
+
+def test_record_page_refuses_bad_input_before_writing(ctx: Ctx) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, page_id = claim(ctx, run_id)
+    other = next(o.obligation_id for o in coverage.for_run(conn, run_id) if o.page_id not in (page_id, None))
+    assert "one of --done, --blocked, --release" in call(ctx, cmd_run.run_record_page, lease, exit=2).err
+    assert "--bug" in call(ctx, cmd_run.run_record_page, lease, "--done", "--failed", "1", exit=2).err
+    argv = (lease, "--done", "--failed", str(other), "--bug", "t", "--symptom", "s")
+    assert f"not an obligation of lease {lease}" in call(ctx, cmd_run.run_record_page, *argv, exit=1).err
+    assert bugs.run_sightings(conn, run_id) == []
+    assert "--severity" in call(ctx, cmd_run.run_record_page, lease, "--done", "--severity", "odd", exit=2).err
+    assert "not live" in call(ctx, cmd_run.run_record_page, "lease_nope", "--done", exit=1).err
+
+
+def test_release_puts_the_page_back(ctx: Ctx) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, page_id = claim(ctx, run_id)
+    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--release")
+    assert out.startswith(f"lease {lease}: released, page QUEUED")
+    assert next(p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id).status is PageQueueStatus.QUEUED
+    assert "is not held" in call(ctx, cmd_run.run_record_page, lease, "--release", exit=1).err
+
+
+# ---------------------------------------------------------------- close, sweep, report
+
+
+def explored(ctx: Ctx) -> str:
+    """dispatched, then every page claimed and verified: only the backend sweep is left."""
+    run_id, conn = dispatched(ctx), ctx.db()
+    while run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED):
+        lease, page_id = claim(ctx, run_id)
+        ok(ctx, cmd_run.run_record_page, lease, "--done", "--verified", ",".join(map(str, mine(conn, run_id, page_id))))
+    return run_id
+
+
+def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ctx) -> None:
+    run_id, conn = explored(ctx), ctx.db()
+    status = ok(ctx, cmd_run.run_status, run_id)
+    assert last(status) == f"next: argus run close --sweep {run_id}"
+    out = ok(ctx, cmd_run.run_close, "--sweep", run_id)
+    assert "no Loki datasource" in out and "argus admin setup --grafana -" in out
+
+    with db.write(conn):
+        grafana.put_sources(conn, [GrafanaSource(kind="loki", datasource_uid=UID, service_label="service_name")])
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep")
+    calls = [line for line in out.splitlines() if line.startswith("mcp__grafana__query_loki_logs ")]
+    assert calls, out
+    first = json.loads(calls[0].split(" ", 1)[1])
+    assert first["datasourceUid"] == UID and first["limit"] == 40 and "toolshed" in first["logql"]
+    assert f"argus run close --sweep {run_id} --results -" in out
+
+    bad = call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b'{"lines": 1}', exit=2)
+    assert "null or a JSON list" in bad.err
+    results = json.dumps([[] for _ in calls]).encode()
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
+    run = runs.get(conn, run_id)
+    assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.PASSED)
+    assert "sweep VERIFIED" in out and last(out) == f"next: argus run report {run_id}"
+
+    out = ok(ctx, cmd_run.run_report, run_id)
+    path = ctx.views_dir / f"REPORT-{run_id}.md"
+    draft = next(w for w in out.split() if w.startswith("draft_"))
+    assert out.splitlines()[0] == f"report: {path}" and f"argus bug publish --preview {draft}" in out
+    text = path.read_text()
+    assert text.startswith(f"# Run report: {run_id}\n") and "QA Status: PASSED" in text
+    assert "VERIFIED backend_sweep backend" in text and "by hand" in text
+    assert last(out) == f"next: nothing: {run_id} is REPORTED"
+
+
+def test_sweep_lines_fail_the_sweep_with_a_bug(ctx: Ctx) -> None:
+    run_id, conn = explored(ctx), ctx.db()
+    trace = events.trace_ids(conn, run_id)[0]
+    results = json.dumps([[{"line": f"ERROR boom trace_id={trace}"}], "fatal: disk full\n"]).encode()
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
+    assert "sweep FAILED" in out
+    (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert sweep.status is ObligationStatus.FAILED and sweep.bug_id
+    assert sweep.bug_id in {s.bug_id for s in bugs.run_sightings(conn, run_id)}
+    assert last(out) == f"next: argus bug reverify {sweep.bug_id}"
+
+
+def test_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, _ = claim(ctx, run_id)
+    ok(ctx, cmd_run.run_record_page, lease, "--blocked")  # nothing resolved: its obligations stay OPEN
+    while (more := run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED)) and more:
+        lease, page_id = claim(ctx, run_id)
+        ok(ctx, cmd_run.run_record_page, lease, "--done", "--verified", ",".join(map(str, mine(conn, run_id, page_id))))
+    ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
+    out = ok(ctx, cmd_run.run_status, run_id)
+    assert f"run {run_id} AWAITING_CLOSE_DECISION" in out and "is OPEN" in out
+    assert last(out) == f"next: argus run close --requeue {run_id}"
+
+    assert "is OPEN" in call(ctx, cmd_run.run_close, run_id, exit=1).err
+    assert "needs a reason" in call(ctx, cmd_run.run_close, run_id, "--waive", "1", exit=2).err
+    out = ok(ctx, cmd_run.run_close, "--requeue", run_id)
+    assert f"run {run_id} EXPLORING" in out
+    lease, _ = claim(ctx, run_id)
+    ok(ctx, cmd_run.run_record_page, lease, "--blocked")
+    opened = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)
+    for o in opened:
+        ok(ctx, cmd_run.run_close, run_id, "--waive", str(o.obligation_id), "covered", "by", "hand")
+    run = runs.get(conn, run_id)
+    assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
+
+
+def test_close_checks_drift(ctx: Ctx, acli: Path) -> None:
+    run_id = explored(ctx)
+    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else")))
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
+    assert "drift:" in out and f"run {run_id} AWAITING_CLOSE_DECISION" in out
+
+
+# ---------------------------------------------------------------- status, compile-spec, inbox
+
+
+def test_status_lists_pages_obligations_and_events(ctx: Ctx) -> None:
+    run_id = planned(ctx)
+    out = ok(ctx, cmd_run.run_status, run_id, "--events")
+    lines = out.splitlines()
+    assert lines[0] == f"run {run_id} PREPASS_RUNNING (VERIFY {KEY}, standard, persona admin, build -)"
+    assert "pages (2):" in lines and any(
+        line.startswith("- #") and f"acceptance_criterion {AC1}" in line for line in lines
+    )
+    assert any("run.transition" in line and "T3" in line for line in lines)
+    assert ok(ctx, cmd_run.run_status) == ok(ctx, cmd_run.run_status, run_id)  # the newest open Run
+    assert "no run run_nope" in call(ctx, cmd_run.run_status, "run_nope", exit=1).err
+
+
+def test_compile_spec_writes_the_bundle_under_views(ctx: Ctx) -> None:
+    run_id = planned(ctx)
+    out = ok(ctx, cmd_run.run_compile_spec, run_id)
+    specs = ctx.views_dir / "specs"
+    assert sorted(p.name for p in specs.iterdir()) == [f"{run_id}.curl.sh", f"{run_id}.har", f"{run_id}.spec.ts"]
+    assert str(specs / f"{run_id}.spec.ts") in out and last(out) == f"next: argus run prepass {run_id}"
+    assert json.loads((specs / f"{run_id}.har").read_text())["log"]["version"] == "1.2"
+    assert "no macro named 'nope'" in call(ctx, cmd_run.run_compile_spec, "--macro", "nope", exit=1).err
+
+
+def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path) -> None:
+    conn = ctx.db()
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    page = pages.page_for_path(conn, "/dashboard")
+    assert page is not None
+    obs = BugObservation(route_pattern="/dashboard", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
+    with db.write(conn):
+        bug_id = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
+        bugs.set_status(conn, bug_id, BugStatus.CONFIRMED)
+        filed = triage.stage(conn, bug_id, project_key="DEMO")
+        drafts.mark_published(conn, filed, FILED_KEY)
+        decisions.ask(conn, f"{KEY} {AC9} is not settled: TBD", ticket_key=KEY, blocking=True)
+        staged = drafts.stage(conn, DraftAction.COMMENT, KEY, {"body": "QA Status: PASSED"}, run_id=run_id)
+        events.append(conn, run_id, "human", "run.transition", {"transition": "T13", "draft_id": staged.draft_id})
+    done = {
+        "key": FILED_KEY,
+        "fields": {"summary": "Badge NaN", "status": {"name": "Closed", "statusCategory": {"key": "done"}}},
+    }
+    (acli / f"{FILED_KEY}.json").write_text(json.dumps(done))
+
+    out = ok(ctx, cmd_run.inbox)
+    path = ctx.views_dir / "INBOX.md"
+    assert out.splitlines()[0] == f"inbox: {path}"
+    assert "1 bug FIXED" in out
+    bug = bugs.get(conn, bug_id)
+    assert bug and bug.status is BugStatus.FIXED
+    text = path.read_text()
+    assert text.startswith("# Inbox\n")
+    assert f"{KEY}: Show the overdue count on the dashboard" in text
+    assert f"{run_id} CREATED: argus plan hydrate {run_id}" in text
+    assert f"{staged.draft_id} comment on {KEY}" in text and f"{AC9} is not settled" in text
+    assert f"{bug_id} FILED -> FIXED ({FILED_KEY})" in text
+    assert "1 bug FIXED" not in ok(ctx, cmd_run.inbox)  # already FIXED: nothing changes the second time
+
+
+# ---------------------------------------------------------------- views on their own
+
+
+def test_sweep_calls_bind_the_configured_tool_names() -> None:
+    q = LogQuery('{service_name="svc"} |= "x"', 0, 1000, 40)
+    binding = GrafanaConfig(server="logs", tools=GrafanaTools(query_loki="loki_query", logql="query"))
+    out = view.sweep_calls("run_1", [q], GrafanaSource(kind="loki", datasource_uid="u", service_label="s"), binding)
+    line = next(x for x in out.splitlines() if x.startswith("mcp__logs__loki_query "))
+    assert json.loads(line.split(" ", 1)[1]) == {
+        "datasourceUid": "u",
+        "query": '{service_name="svc"} |= "x"',
+        "startRfc3339": "1970-01-01T00:00:00.000Z",
+        "endRfc3339": "1970-01-01T00:00:01.000Z",
+        "limit": 40,
+        "direction": "backward",
+    }
+    loki = GrafanaSource(kind="loki", datasource_uid="u", service_label="s")
+    assert "echo '[]' | argus run close --sweep run_1 --results -" in view.sweep_calls("run_1", [], loki, binding)
+    assert "no Loki datasource" in view.sweep_calls("run_1", [q], None, binding)
+
+
+def test_sweep_results_read_raw_mcp_replies() -> None:
+    def mcp(text: str) -> dict[str, object]:
+        return {"content": [{"type": "text", "text": text}], "isError": False}
+
+    entries = json.dumps([{"line": "a", "timestamp": "t", "labels": {"x": "y"}}, {"line": "b"}])
+    loki = {"status": "success", "data": {"result": [{"stream": {"s": "1"}, "values": [["17", "c"], ["18", "d"]]}]}}
+    replies = [mcp("[]"), mcp(entries), mcp("error one\n\nerror two"), loki, [], None, "e"]
+    assert view.sweep_results(json.dumps(replies).encode()) == [
+        [],
+        ["a", "b"],
+        ["error one", "error two"],
+        ["c", "d"],
+        [],
+        [],
+        ["e"],
+    ]
+    assert view.sweep_results(b"null") is None
+    for bad in (b'{"lines": 1}', b'[{"status": "success"}]', b"not json"):
+        with pytest.raises(ValueError):
+            view.sweep_results(bad)
+
+
+def test_preview_shows_the_exact_payload_and_its_hash() -> None:
+    payload: dict[str, JsonValue] = {"body": "QA Status: PASSED", "n": 1}
+    sha = drafts.payload_sha256(payload)
+    d = Draft(
+        draft_id="draft_1",
+        action=DraftAction.COMMENT,
+        target_key=KEY,
+        payload=payload,
+        payload_sha256=sha,
+        created_ms=1,
+    )
+    out = view.preview(d)
+    assert out.splitlines()[0] == f"draft draft_1 STAGED: comment on {KEY}"
+    assert f"payload_sha256: {d.payload_sha256}" in out and '"body": "QA Status: PASSED"' in out
