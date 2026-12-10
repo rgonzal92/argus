@@ -832,8 +832,8 @@ Monitors (passive, always on): uncaught script and promise errors; hydration mis
 |---|---|---|
 | `probe_nav_resilience` | No | Back, forward and reload in the middle of a flow. |
 | `probe_network_fault` | No | Fails a first-party API call and checks the page handles it. |
-| `probe_auth_matrix` | Only when replaying a write | Replays each `sensitive` request as every other persona and as `anon`; a success where a 401 or 403 was due is a bug. |
-| `probe_boundary_inputs` | Yes | Submits a cached form with values just outside each schema constraint. |
+| `probe_auth_matrix` | Only when replaying a write | Replays each `sensitive` request as every other persona and as `anon`; a success where a 401 or 403 was due is a bug. A refusal is due for `anon` always, and for a persona with `roles` set when the call reaches, in the code map, an `[Authorize]` guard that names none of them. |
+| `probe_boundary_inputs` | Yes | Submits a cached form with values just outside each schema constraint of the page (the code map's constraints). |
 | `probe_double_submit` | Yes | Submits a cached form twice in quick succession. |
 
 Rules for a probe that can write:

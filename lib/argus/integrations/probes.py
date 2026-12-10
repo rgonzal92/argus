@@ -7,11 +7,12 @@ create is in the fixtures ledger for `env_seed.teardown`.
 
 A write probe replays a captured call: the masked request sample the network layer keeps in the CAS for each
 `sensitive` call shape, aimed at the seeded record. Constraints and the expected-denied oracles are passed in,
-because integrations cannot import the code map. `register` puts each probe into `session.PROBES` with a renderer."""
+because integrations cannot import the code map: surface/browser.py reads both from it per page. `register` puts
+each probe into `session.PROBES` with a renderer."""
 
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
@@ -435,11 +436,11 @@ def render(result: ProbeResult) -> str:
 
 @dataclass(frozen=True)
 class ProbeEnv:
-    """What the `probe` command needs beyond its session: the recipes, the oracles, a page's constraints, the
+    """What the `probe` command needs beyond its session: the recipes, a page's oracles and constraints, the
     personas to replay as (anon included), a lease for each, and how to give that lease back after the probe."""
 
     recipes: Sequence[SeedRecipe] = ()
-    oracles: Oracles = field(default_factory=dict)
+    oracles: Callable[[int], Oracles] = lambda _page_id: {}
     constraints: Callable[[int], Sequence[Bound]] = lambda _page_id: ()
     personas: Sequence[str] = (ANON,)
     lease_for: Callable[[str], Awaitable[Lease]] | None = None
@@ -471,7 +472,8 @@ def register(env: ProbeEnv) -> None:
             for p in env.personas:
                 if p not in leases and env.lease_for is not None:
                     leases[p] = await env.lease_for(p)
-            result = await auth_matrix(writes(s), leases, captured_as=me, oracles=env.oracles, page_id=s.page_id)
+            due = env.oracles(s.page_id) if s.page_id is not None else {}
+            result = await auth_matrix(writes(s), leases, captured_as=me, oracles=due, page_id=s.page_id)
         finally:
             for p, lease in leases.items():
                 if p != me and env.release is not None:

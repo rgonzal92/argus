@@ -18,8 +18,9 @@ from urllib.parse import urljoin
 
 from playwright.async_api import Error, Page, StorageState, ViewportSize
 
+from argus.codemap import impact
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, GuardPolicy, SeedRecipe
+from argus.core.config import ANON, GuardPolicy, Persona, SeedRecipe
 from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
 from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, ProbeResult
 from argus.core.sanitize import MASK
@@ -42,6 +43,7 @@ from argus.views import setup
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
 COMMAND_S = 120.0  # one browser command's time limit, under the lease's 180 s TTL that its heartbeat renews
 STEP_OPS = frozenset(op.value for op in MacroOp)
+AUTHORIZE = "Authorize"  # the code map's guard for a C# [Authorize] attribute: 'Authorize' or 'Authorize:<roles>'
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
 LOGIN_TIMEOUT_S = 600.0  # how long `auth login` waits for the person to sign in and close the window
@@ -52,6 +54,22 @@ def _path(route: str) -> str:
     return re.sub(r":\w+", "1", route)
 
 
+def oracles(conn: Connection, page_id: int, personas: Sequence[Persona]) -> probes.Oracles:
+    """Who must be refused each operation and REST call the page reaches (probes.Oracles; anon is always due a
+    refusal and is not listed). A persona is due one when it lists `roles` and holds none of the comma-separated
+    roles of an `[Authorize]` guard the call reaches ('Authorize:admin,staff'). A persona without roles and a guard
+    without any ('Authorize') set no expectation."""
+    known, out = [p for p in personas if p.roles], dict[str, frozenset[str]]()
+    for node_id, _, _, kind, name in impact.dependencies(conn, page_id) if known else []:
+        if kind not in ("operation", "api_client"):
+            continue
+        guards = [d[4].partition(":") for d in impact.dependencies(conn, None, [node_id]) if d[3] == "guard"]
+        needs = [{r.strip() for r in roles.split(",")} - {""} for head, _, roles in guards if head == AUTHORIZE]
+        if refused := frozenset(p.name for p in known for need in needs if need and not need & set(p.roles)):
+            out[name] = refused
+    return out
+
+
 def look_key(task: PageTask) -> str:
     """The visual_baselines.tenant a page's look is kept under: '<tenant>|<persona>', since what a page shows
     depends on who looks (no schema change: the column was the tenant alone)."""
@@ -59,10 +77,17 @@ def look_key(task: PageTask) -> str:
 
 
 def page_check(
-    pool: Pool, states: States, base: str, conn: Connection, cas: CAS, recipes: Sequence[SeedRecipe] = ()
+    pool: Pool,
+    states: States,
+    base: str,
+    conn: Connection,
+    cas: CAS,
+    recipes: Sequence[SeedRecipe] = (),
+    personas: Sequence[Persona] = (),
 ) -> PageCheck:
     """The pre-pass check of one page: reach it (its macro, or its route), compare it with its visual baseline (the
-    first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES, with
+    first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES (the
+    auth matrix with the page's oracles for `personas`), with
     the monitors attached; report the hits, the findings and the trace ids the page sent. A Section skips
     nav_resilience: it has no URL of its own. A signed-in persona whose page ends on a sign-in URL (is_auth_call, the
     rule `auth status` reads redirects with; no extra request) has an expired sign-in: auth_expired, nothing else."""
@@ -80,8 +105,8 @@ def page_check(
         try:
             for p in others:  # one by one inside the try: a lease that fails to open leaves none behind
                 extra[p] = await lease_as(p)
-            mine = {task.persona: lease, **extra}
-            return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles={}, page_id=task.page_id)
+            mine, due = {task.persona: lease, **extra}, oracles(conn, task.page_id, personas)
+            return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles=due, page_id=task.page_id)
         finally:
             for other in extra.values():
                 await pool.release(other.lease_id)
@@ -162,9 +187,13 @@ class BrowserHub:
             if self._pool is None:
                 self._pool = await self.start_pool()
                 cfg = self.ctx.config
-                personas = (ANON, *(p.name for p in cfg.auth.personas))
                 env = probes.ProbeEnv(
-                    cfg.seed.recipes, personas=personas, lease_for=self.lease_for, release=self.release
+                    cfg.seed.recipes,
+                    oracles=lambda page_id: oracles(self.ctx.db(), page_id, self.ctx.config.auth.personas),
+                    constraints=lambda page_id: impact.constraints(self.ctx.db(), page_id),
+                    personas=(ANON, *(p.name for p in cfg.auth.personas)),
+                    lease_for=self.lease_for,
+                    release=self.release,
                 )
                 probes.register(env)
             return self._pool
@@ -195,7 +224,8 @@ class BrowserHub:
         """engine.ports.PageCheck for `run prepass`, as every signed-in persona and anon."""
         cfg, saved = self.ctx.config, {ANON, *self.ctx.vault.names()}
         states = {p: self.state(p) for p in (ANON, *(p.name for p in cfg.auth.personas)) if p in saved}
-        check = page_check(await self.pool(), states, cfg.app.base_url, self.ctx.db(), self.ctx.cas, cfg.seed.recipes)
+        pool, conn, base = await self.pool(), self.ctx.db(), cfg.app.base_url
+        check = page_check(pool, states, base, conn, self.ctx.cas, cfg.seed.recipes, cfg.auth.personas)
         return await check(task)
 
     async def session(self, lease_id: str) -> Session:

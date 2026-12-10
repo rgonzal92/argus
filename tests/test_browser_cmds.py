@@ -23,17 +23,17 @@ from playwright.async_api import Page, StorageState
 import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, EnvConfig, GuardPolicy, SeedCall, SeedConfig, WorkspaceConfig
+from argus.core.config import ANON, EnvConfig, GuardPolicy, Persona, SeedCall, SeedConfig, WorkspaceConfig
 from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus, SignalKind
 from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
-from argus.integrations import audits, env_seed, probes
+from argus.integrations import audits, env_seed, monitors, probes
 from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
-from argus.store.signals import get_baseline
 from argus.store.db import now_ms
+from argus.store.signals import get_baseline
 from argus.surface import browser
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
@@ -242,6 +242,68 @@ async def test_abort_lists_the_fixtures_it_could_not_remove(ctx: Ctx, twin: Twin
     assert run is not None and run.status is RunStatus.ABORTED
 
 
+ROLES = (Persona(name="admin", roles=("admin",)), Persona(name="readonly", roles=("viewer",)))
+
+
+def test_oracles_name_the_personas_an_authorize_guard_refuses(ctx: Ctx) -> None:
+    conn = ctx.db()
+    members, settings = (pages.page_for_path(conn, r) for r in ("/members", "/catalog/items/1/settings"))
+    assert members is not None and settings is not None
+    found = browser.oracles(conn, members, (*ROLES, Persona(name="nobody-knows")))
+    assert found["DELETE /api/members/:p"] == {"readonly"}  # [Authorize(Roles = "admin")], readonly is a viewer
+    assert "GET /api/members" not in found and "POST /api/members" not in found  # no guard
+    staff = browser.oracles(conn, settings, (*ROLES, Persona(name="fixer", roles=("staff",))))
+    assert staff == {  # [Authorize(Roles = "staff")] on the resolver and on the REST action it calls
+        "RequestRepair": {"admin", "readonly"},
+        "POST /api/items/:p/repairs": {"admin", "readonly"},
+    }
+    assert browser.oracles(conn, members, (Persona(name="admin"), Persona(name="readonly"))) == {}  # no roles
+
+
+async def _with_roles_and_reviewed_deny_list(ctx: Ctx, twin_policy: GuardPolicy) -> None:
+    _reconfigure(ctx, auth=msgspec.structs.replace(ctx.config.auth, personas=ROLES))
+    reviewed = msgspec.structs.replace(twin_policy, deny=msgspec.structs.replace(twin_policy.deny, reviewed_ms=1))
+    (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(reviewed))
+
+
+@BROWSER
+async def test_the_probe_command_finds_readonly_deleting_a_member_from_the_roles(
+    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
+) -> None:
+    await _with_roles_and_reviewed_deny_list(ctx, twin_policy)
+    run_id, claims = await _dispatched(ctx)
+    await _ok(browser.seed_setup, ctx, run_id, "member")
+    doomed = fixtures.live(ctx.db(), run_id)[0].remote_id
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/members")
+    frame = (await browser.hub_for(ctx).sessions[lease].lease.page()).frame_locator("#module")
+    await frame.locator(f"[data-testid=delete-member][data-id='{doomed}']").click()  # the admin deletes one
+    await frame.locator("#del").click()
+    await frame.locator(f"[data-id='{doomed}']").wait_for(state="detached")
+    out = await _ok(browser.probe, ctx, lease, "auth_matrix")
+    assert "finding: readonly can DELETE /api/members/:id" in out, out
+    assert "finding: anon" not in out and "anon 401" in out
+    await _ok(browser.seed_teardown, ctx, run_id)
+    assert not fixtures.live(ctx.db(), run_id)
+
+
+@BROWSER
+async def test_the_probe_command_aims_boundary_inputs_at_the_pages_constraints(
+    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
+) -> None:
+    await _with_roles_and_reviewed_deny_list(ctx, twin_policy)
+    run_id, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/catalog/items/1/settings")
+    frame = (await browser.hub_for(ctx).sessions[lease].lease.page()).frame_locator("#module")
+    await frame.get_by_test_id("save-limits").click()  # captures the UpdateLoanLimits call
+    await frame.get_by_role("status").filter(has_text="Saved").wait_for()
+    out = await _ok(browser.probe, ctx, lease, "boundary_inputs", "UpdateLoanLimits")
+    assert "probe boundary_inputs: ran" in out and "MaxLoans = 11 (max 10) was accepted" in out, out
+    await _ok(browser.seed_teardown, ctx, run_id)
+    assert twin.items["north"]["1"]["maxLoans"] == 5
+
+
 NEVER = "new Promise(() => {})"  # a script that never settles
 
 
@@ -287,7 +349,7 @@ async def test_a_session_that_fails_to_open_leaks_no_context_and_its_lock_is_rea
     def boom(*_: object, **__: object) -> None:
         raise RuntimeError("monitors failed to attach")
 
-    monkeypatch.setattr(browser.monitors, "attach", boom)
+    monkeypatch.setattr(monitors, "attach", boom)
     with pytest.raises(RuntimeError, match="attach"):
         await hub.run(lease, "snapshot", [], lambda s: s.snapshot())
     assert lease not in hub.sessions and lease not in (await hub.pool()).leases()
