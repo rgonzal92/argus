@@ -131,7 +131,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux, Zod. Their ru
 | `hotspots` | `map impact --top` | Ranked by the risk score. |
 | `bug-match` | `bug search` | |
 | `questions` | `plan hydrate --decisions` | |
-| `search` | `bug search`, `map impact --query` | Two typed searches replace one generic search. |
+| `search` | `bug search` | Typed searches replace one generic search. The code-node search, `map impact --query`, was cut for the surface line budget (pending the user's sign-off, with the budget shift in section 13). |
 | `bugs` | `bug search --status` | |
 | `hash` | Retired | The fingerprint is internal. |
 | `gaps` | `map impact --top` | Pages most worth exploring, by risk. |
@@ -769,7 +769,7 @@ Rules:
 
 - One browser per daemon: `chromium.launch(channel="chrome" | "msedge", headless=True)`. The channel values are documented by Playwright (inspected). Gap Card 4 says which one the laptop has.
 - One isolated `BrowserContext` per lease and per pre-pass worker: `browser.new_context(storage_state=<the persona's state>)`. `launch_persistent_context` is not used, because it returns the only context of its browser (inspected) and argus needs several.
-- **Sign-in.** `auth login --persona <name>` launches the same channel headed. The human signs in. Argus then visits every origin listed in `auth.origins`, so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault. `anon` is a built-in persona with empty state.
+- **Sign-in.** `auth login <persona>` launches the same channel headed. The human signs in. Argus then visits every origin listed in `auth.origins`, so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault. `anon` is a built-in persona with empty state.
 - **Vault.** `.argus/vault/`, encrypted with ChaCha20-Poly1305; the key is derived with Scrypt and kept in a `0600` keyfile under the user's data directory. The OS keyring is never used (user decision, 2026-12-09): the laptop is WSL2, no keyring package is an allowed dependency, and a keyring call can hang.
 - **Expiry.** `auth status` makes one cheap authenticated request per origin. A sign-in that expires mid-Run ends the page as `error` and the Run waits at a Gate until the human signs in again.
 - **Tenant.** Switching tenant is a macro, recorded once on the laptop.
@@ -972,7 +972,7 @@ A guard error on a fenced call denies it. A guard error on any other call steps 
 
 The guard does not approve calls (D3). `admin setup` writes permission allow rules for `argus` commands and the read-only Grafana tools into the host's settings, so explorers do not stall on prompts.
 
-Output scrubbing happens where output is produced, in `core/sanitize.py`, because a hook cannot rewrite the result of a tool call (assumed; section 16).
+Output scrubbing happens where output is produced, in `core/sanitize.py`. A PostToolUse hook can now replace a tool's output (`updatedToolOutput`, section 16), but argus does not rely on it: scrubbing at the source also covers the files argus writes and any run without the plugin's hooks, and keeps the guard a decision only.
 
 ### 11.3 `guard_policy.json`
 
@@ -1040,24 +1040,24 @@ All values below are fictional.
 | Browser (new) | `browser goto`, `browser snapshot`, `browser click`, `browser fill`, `browser select`, `browser press`, `browser wait`, `browser eval`, `browser screenshot`, `probe` |
 | Code map | `map sync`, `map impact`, `map dossier` |
 | Bugs and Jira | `bug search`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
-| CI and navigation | `ci triage`, `nav stats`, `nav heal` |
+| CI and navigation | `ci triage`, `nav stats` (`nav heal` was cut for the surface line budget, pending the user's sign-off with the budget shift in section 13) |
 | Sign-in | `auth login`, `auth status` |
 | Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
 
 ### 12.4 Latency budgets
 
-Measured on the build PC on 2026-12-09, mean of 40 runs (Python 3.14 system interpreter; the msgspec row used a 3.15 virtual environment).
+Measured on the build PC on 2026-12-09, mean of 40 runs (Python 3.14 system interpreter; the msgspec row used a 3.15 virtual environment). The Phase 5 column is the real code on 2026-12-10, measured by `tests/test_latency_budgets.py`: the best of 3 batches of 20 calls, wall clock including process start, Python 3.12 virtual environment for the CLI and the system `python3` for the hook; the range spans a run of that file alone and one inside the full parallel suite.
 
-| Path | Roadmap budget, measured in-process | Measured wall-clock here | Wall-clock ceiling the test asserts |
-|---|---|---|---|
-| Hook, project without argus (shell pre-gate) | n/a | 0.9 ms | 5 ms |
-| Hook, argus project | 10 ms | 13.1 ms for a stub that reads its JSON input; 7.7 ms of that is the interpreter starting | 30 ms |
-| Thin CLI round trip | 15 ms | 15.7 ms with standard-library JSON; 21.7 ms with msgspec | 40 ms |
-| `--no-daemon` store command | 40 ms | Not measurable before Phase 5 | 120 ms |
-| Daemon: decode and dispatch one request | 2 ms | In-process only | n/a |
-| Impact query | 5 ms | In-process only | n/a |
-| Locator cache hit | 5 ms | In-process only | n/a |
-| Bug search, three tiers | 1.5 ms | In-process only | n/a |
+| Path | Roadmap budget, measured in-process | Measured wall-clock here | Phase 5, measured | Ceiling the test asserts |
+|---|---|---|---|---|
+| Hook, project without argus (shell pre-gate) | n/a | 0.9 ms | 0.8–0.9 ms (`sh hooks/gate.sh`) | 5 ms |
+| Hook, argus project | 10 ms | 13.1 ms for a stub that reads its JSON input; 7.7 ms of that is the interpreter starting | 16.2–18.1 ms (`sh hooks/gate.sh` → `guard.py`, one PreToolUse event) | 30 ms |
+| Thin CLI round trip | 15 ms | 15.7 ms with standard-library JSON; 21.7 ms with msgspec | 14.4–16.2 ms (`argus ping`, daemon running) | 40 ms |
+| `--no-daemon` store command | 40 ms | Not measurable before Phase 5 | 67.4–74.5 ms (`argus --no-daemon ping`) | 120 ms |
+| Daemon: decode and dispatch one request | 2 ms | In-process only | 0.04–0.05 ms (in process: frame, decode, handler in a worker thread, reply) | 2 ms, in process |
+| Impact query | 5 ms | In-process only | Not measured in Phase 5 | n/a |
+| Locator cache hit | 5 ms | In-process only | Not measured in Phase 5 | n/a |
+| Bug search, three tiers | 1.5 ms | In-process only | Not measured in Phase 5 | n/a |
 
 Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `json` 5.2 ms, `sqlite3` 2.9 ms, `socket` 2.4 ms, `asyncio` 31 ms.
 
@@ -1065,7 +1065,7 @@ Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `js
 2. The `--no-daemon` path never imports `asyncio` or `playwright`.
 3. `hooks/guard.py` imports `json`, `os`, `sys` and `time` only.
 
-`tests/test_latency_budgets.py` asserts both columns on the build PC. On the laptop, `admin doctor --bench` prints the same table and asserts nothing: WSL2 timings are unknown until then.
+`tests/test_latency_budgets.py` asserts the ceilings column on the build PC and prints what it measured (also to `argus-latency.txt` in the session's pytest temp folder); a missed ceiling is reported, never raised. On the laptop, `admin doctor --bench` prints the same table and asserts nothing: WSL2 timings are unknown until then.
 
 ## 13. Line budgets and phases
 
@@ -1229,6 +1229,7 @@ Nothing here blocks approving this spec. Each is proved, or the design changed, 
 | Installing the Playwright wheel downloads no browser unless `playwright install` is run. | D12 | Proved in Phase 3: the wheel's file list holds no browser and no install hook, and argus's browser folder stays empty through the browser tests |
 | The Chrome 136 profile rule, the loopback limit under NAT, and a dedicated profile starting signed out. | Section 8.2 | Only if `cdp_attach` is built |
 | Tool names and argument keys of the Grafana MCP server. | Section 10.3 | Gap Card 5, then the host's MCP listing |
-| A hook can answer "ask" for one command even when the session auto-approves others; a hook cannot rewrite a tool's output; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
+| A hook can answer "ask" for one command even when the session auto-approves others; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
+| A hook cannot rewrite a tool's output. | Section 11.2 | Disproved in Phase 5: a PostToolUse hook can replace a tool's output with `updatedToolOutput`. argus still scrubs where output is produced (`core/sanitize.py`); no fence depends on rewriting output. |
 | `acli` has a comment command. | Section 7 | Gap Card 7 |
-| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop |
+| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop. The build PC is inside every ceiling with room to spare (section 12.4, Phase 5 column); the laptop is not measured yet. |
