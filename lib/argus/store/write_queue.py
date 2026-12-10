@@ -1,0 +1,64 @@
+"""Store writes made from browser event handlers. A handler runs on the event loop, and a write that waits for
+SQLite's write lock (another process may hold it for up to the busy timeout) would freeze every page meanwhile. So
+a handler queues its write and returns; one task per queue applies the queue in batches, each in one transaction
+that never waits for the lock: while the lock is taken, the task sleeps and tries again."""
+
+import asyncio
+import sqlite3
+from collections.abc import Callable
+
+from argus.store import db
+
+RETRY_S = 0.05
+Write = Callable[[sqlite3.Connection], object]  # runs inside the batch's write transaction
+
+
+class WriteQueue:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.error = ""  # the last error that made a batch be dropped
+        self._writes: list[Write] = []
+        self._task: asyncio.Task[None] | None = None
+
+    def put(self, write: Write) -> None:
+        """Queue a write; returns at once. Call it on the event loop."""
+        self._writes.append(write)
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def flush(self, timeout_s: float = 30.0) -> None:
+        """Wait until the queue is applied, or the timeout passes (the lock is still taken); the queue is kept."""
+        if self._task is not None and not self._task.done():
+            await asyncio.wait({self._task}, timeout=timeout_s)
+
+    async def _run(self) -> None:
+        alone = 0  # after a batch fails, its writes are retried one at a time, so only the bad one is dropped
+        while self._writes:
+            batch = self._writes[:1] if alone else self._writes[:]
+            done = self._apply(batch)
+            if done is None:
+                await asyncio.sleep(RETRY_S)
+                continue
+            if not done and len(batch) > 1:
+                alone = len(batch)
+                continue
+            alone = max(0, alone - 1)
+            del self._writes[: len(batch)]
+
+    def _apply(self, batch: list[Write]) -> bool | None:
+        """None when the lock is taken; False when the batch failed otherwise (rolled back, its error kept)."""
+        try:
+            if self.conn.in_transaction:  # this connection's owner holds a transaction across an await
+                return None
+            with db.write(self.conn, wait=False):
+                for write in batch:
+                    write(self.conn)
+        except sqlite3.OperationalError as e:
+            if e.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return None
+            self.error = f"{type(e).__name__}: {e}"
+            return False
+        except Exception as e:  # a closed store, a bad row: never raised into the event loop
+            self.error = f"{type(e).__name__}: {e}"
+            return False
+        return True

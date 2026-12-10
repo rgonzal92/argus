@@ -12,6 +12,7 @@ from argus.core.enums import DraftAction, DraftStatus, Severity, SignalKind
 from argus.core.models import ApiCall, BugObservation, JsonValue
 from argus.store import approvals, bugs, db, drafts, signals
 from argus.store.pages import ensure_page, mutation_names, page_for_path
+from argus.store.write_queue import WriteQueue
 
 # ---------------------------------------------------------------- signals
 
@@ -85,6 +86,22 @@ def test_api_calls_upsert_and_sensitive_ones_are_listed(conn: sqlite3.Connection
     assert only.call_id == first and only.sensitive  # once sensitive, a later classification never clears it
     assert (only.last_status, only.request_cas, only.last_seen_ms) == (204, "ab" * 32, 20)
     assert [c.operation for c in signals.sensitive_calls(conn)] == ["", "UpdateLoanLimits"]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_write_that_fails_is_dropped_alone(conn: sqlite3.Connection) -> None:
+    pid = ensure_page(conn, "/reports")
+    queue = WriteQueue(conn)
+
+    def bad(c: sqlite3.Connection) -> None:
+        raise ValueError("bad row")
+
+    queue.put(lambda c: signals.record_signal(c, pid, SignalKind.JS_ERROR, "a"))  # one batch: the task has not run
+    queue.put(bad)
+    queue.put(lambda c: signals.record_signal(c, pid, SignalKind.JS_ERROR, "b"))
+    await queue.flush()
+    assert {r[0] for r in conn.execute("SELECT sig_key FROM signals")} == {"a", "b"}
+    assert queue.error == "ValueError: bad row"
 
 
 def test_visual_baselines(conn: sqlite3.Connection) -> None:
@@ -168,6 +185,30 @@ def test_a_comment_publish_leaves_bugs_alone_and_failure_is_final(conn: sqlite3.
         drafts.mark_published(conn, f.draft_id, "10002")
     with pytest.raises(ValueError, match="STAGED"):
         drafts.mark_failed(conn, f.draft_id)
+
+
+def test_a_draft_is_claimed_once_and_a_claimed_draft_still_finishes(conn: sqlite3.Connection) -> None:
+    def got(draft_id: str) -> tuple[DraftStatus, int | None]:
+        d = drafts.get(conn, draft_id)
+        assert d is not None
+        return d.status, d.published_ms
+
+    a = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"body": "a"})
+    with db.write(conn):
+        assert drafts.claim(conn, a.draft_id, ts_ms=5) and not drafts.claim(conn, a.draft_id)
+    assert got(a.draft_id) == (DraftStatus.STAGED, 5)
+    with db.write(conn):
+        drafts.release(conn, a.draft_id)
+        assert got(a.draft_id) == (DraftStatus.STAGED, None)
+        assert drafts.claim(conn, a.draft_id)
+        drafts.mark_failed(conn, a.draft_id)
+        assert not drafts.claim(conn, a.draft_id)
+    assert got(a.draft_id) == (DraftStatus.FAILED, None)
+    b = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"body": "b"})
+    with db.write(conn):
+        assert drafts.claim(conn, b.draft_id, ts_ms=5)
+        drafts.mark_published(conn, b.draft_id, "10003", ts_ms=9)
+    assert got(b.draft_id) == (DraftStatus.PUBLISHED, 9)
 
 
 # ---------------------------------------------------------------- pages

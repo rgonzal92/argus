@@ -114,6 +114,26 @@ def get_baseline(conn: sqlite3.Connection, page_id: int, viewport: Viewport, *, 
     return str(row[0]) if row else None
 
 
+def add_baseline(
+    conn: sqlite3.Connection,
+    page_id: int,
+    viewport: Viewport,
+    image_cas: str,
+    *,
+    tenant: str = "",
+    build: str | None = None,
+    ts_ms: int | None = None,
+) -> str | None:
+    """Make the image the baseline unless there is one already: None when it became the baseline, else the existing
+    baseline. The insert decides, so two first screenshots cannot both win; run it inside a write transaction."""
+    cur = conn.execute(
+        "INSERT INTO visual_baselines(page_id, viewport, tenant, image_cas, build, ts_ms) VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(page_id, viewport, tenant) DO NOTHING",
+        (page_id, viewport, tenant, image_cas, build, ts_ms or now_ms()),
+    )
+    return None if cur.rowcount == 1 else get_baseline(conn, page_id, viewport, tenant=tenant)
+
+
 def put_baseline(
     conn: sqlite3.Connection,
     page_id: int,

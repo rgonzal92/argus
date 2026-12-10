@@ -1,5 +1,6 @@
 """Jira Drafts: the staged payload of a Jira write and its hash (spec section 7). Only a STAGED Draft moves on,
-to PUBLISHED or FAILED; a failed publish needs a new Draft and a new approval."""
+to PUBLISHED or FAILED; a failed publish needs a new Draft and a new approval. A publish first claims the Draft
+(`claim`), so it is published once however many approvals name it."""
 
 import hashlib
 import sqlite3
@@ -85,6 +86,21 @@ def get(conn: sqlite3.Connection, draft_id: str) -> Draft | None:
     )
 
 
+def claim(conn: sqlite3.Connection, draft_id: str, *, ts_ms: int | None = None) -> bool:
+    """Take a STAGED Draft for publishing: published_ms is set while the status stays STAGED, so a second publish
+    of it (with another approval) stops before it writes. False when it is not STAGED or already claimed."""
+    cur = conn.execute(
+        "UPDATE jira_drafts SET published_ms = ? WHERE draft_id = ? AND status = 'STAGED' AND published_ms IS NULL",
+        (ts_ms or now_ms(), draft_id),
+    )
+    return cur.rowcount == 1
+
+
+def release(conn: sqlite3.Connection, draft_id: str) -> None:
+    """Give back a claim whose approval was refused, so the Draft can be published with a good one."""
+    conn.execute("UPDATE jira_drafts SET published_ms = NULL WHERE draft_id = ? AND status = 'STAGED'", (draft_id,))
+
+
 def mark_published(conn: sqlite3.Connection, draft_id: str, result_key: str, *, ts_ms: int | None = None) -> None:
     """Record the key Jira returned. For create_bug the bug also takes the key and becomes FILED.
     Must run inside a write transaction, so the Draft and the bug change together."""
@@ -102,8 +118,10 @@ def mark_published(conn: sqlite3.Connection, draft_id: str, result_key: str, *, 
 
 
 def mark_failed(conn: sqlite3.Connection, draft_id: str) -> None:
+    """A failed Draft (claimed or not) keeps no published_ms."""
     if not conn.execute(
-        "UPDATE jira_drafts SET status = 'FAILED' WHERE draft_id = ? AND status = 'STAGED' RETURNING draft_id",
+        "UPDATE jira_drafts SET status = 'FAILED', published_ms = NULL WHERE draft_id = ? AND status = 'STAGED'"
+        " RETURNING draft_id",
         (draft_id,),
     ).fetchone():
         raise ValueError(f"draft {draft_id} is not STAGED")
