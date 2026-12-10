@@ -170,6 +170,13 @@ def test_env_check_fails_when_the_app_does_not_answer(ctx: Ctx) -> None:
     assert r.out.startswith("env: build unknown, unhealthy\n") and "127.0.0.1:1/version" in r.out
 
 
+def test_env_check_without_a_session_warns_on_a_redirect_and_passes(ctx: Ctx, twin: Twin) -> None:
+    """The --no-daemon form has no session: an SSO edge's redirect to sign-in is not checked, not a failure."""
+    (ctx.argus_dir / "config.toml").write_text(_config(twin.origin("app"), version_path="/no-such-version"))
+    out = ok(ctx, cmd_run.env_check)
+    assert out.startswith("env: build unknown, healthy\nwarning: ") and "no session" in out
+
+
 def test_env_check_refuses_an_app_outside_the_policy_hosts(ctx: Ctx) -> None:
     (ctx.argus_dir / "guard_policy.json").write_text(_policy("127.0.0.1:1"))
     assert "not in guard_policy.json staging_hosts" in call(ctx, cmd_run.env_check, exit=1).err

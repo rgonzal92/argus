@@ -36,7 +36,7 @@ from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
-from argus.surface import browser
+from argus.surface import browser, cli
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
@@ -102,10 +102,10 @@ async def _dispatched(ctx: Ctx) -> tuple[str, dict[str, Claim]]:
 def test_env_report_reads_the_build_and_health_and_reports_a_failure(twin: Twin) -> None:
     assert env_report(twin.origin("app"), EnvConfig()) == EnvReport(build="a", healthy=True)
     down = env_report(twin.origin("members"), EnvConfig(health_path="/api/no-such-path"))
-    assert (down.build, down.healthy) == ("a", False) and "HTTP Error 401" in down.detail
+    assert (down.build, down.healthy) == ("a", False) and "HTTP 401" in down.detail
     html = env_report(twin.origin("app"), EnvConfig(build_key="build.id", health_path="/catalog"))
-    assert (html.build, html.healthy) == (None, False)  # build.id is not in the version JSON: no Build, unhealthy
-    assert "no 'build.id' in" in html.detail
+    assert (html.build, html.healthy) == (None, True)  # build.id is not in the version JSON: unknown, a warning
+    assert "no 'build.id' in" in html.warning and "/catalog: HTTP 302" in html.warning  # no session: not judged
 
 
 @BROWSER
@@ -192,6 +192,38 @@ async def test_run_prepass_reads_the_ticket_with_the_mapped_jira_fields(ctx: Ctx
     await _ok(browser.run_prepass, ctx, run_id, "--max-s", "0")
     drift = conn.execute("SELECT COUNT(*) FROM coverage_obligations WHERE run_id = ? AND kind = 'drift'", (run_id,))
     assert drift.fetchone()[0] == 0
+
+
+@BROWSER
+async def test_the_prepass_env_check_goes_through_the_run_personas_session(
+    ctx: Ctx, twin: Twin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A work PC's SSO app: /version without cookies redirected to sign-in, which held every Run."""
+    monkeypatch.setattr(twin, "env_gated", True)
+    bare = env_report(twin.origin("app"), EnvConfig())  # the cookie-less check: the redirect, not judged
+    assert (bare.build, bare.healthy) == (None, True) and "no session" in bare.warning
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    out = await _ok(browser.run_prepass, ctx, run_id, "--max-s", "0")
+    run = runs.get(conn, run_id)
+    assert run is not None and (run.status, run.build) == (RunStatus.PREPASS_RUNNING, "a"), out
+    assert (await _ok(browser.env_check, ctx)).startswith("env: build a, healthy\n")  # `env check` on the daemon
+    assert cli.resolve("env check", daemon=True) is browser.env_check and cli.resolve("env check") is not None
+
+
+@BROWSER
+@pytest.mark.parametrize("version_path", ["/no-such-version", "/"])  # signed in: a 404 page, a 302 to /catalog
+async def test_a_version_path_that_holds_no_build_lets_the_run_go_on_with_build_unknown(
+    ctx: Ctx, version_path: str
+) -> None:
+    _reconfigure(ctx, env=EnvConfig(version_path=version_path))
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    out = await _ok(browser.run_prepass, ctx, run_id)
+    run = runs.get(conn, run_id)
+    assert run is not None and (run.status, run.build) == (RunStatus.DISPATCHED, None), out
+    assert "build tracking (Build-change drift) is off for this Run" in out
+    assert "build tracking" in await _ok(browser.run_prepass, ctx, run_id)  # still said, in the Run's status
 
 
 @BROWSER

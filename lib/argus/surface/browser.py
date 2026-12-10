@@ -22,12 +22,12 @@ from playwright.async_api import Error, Page, StorageState, ViewportSize
 
 from argus.codemap import impact
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, GuardPolicy, Persona, SeedRecipe
+from argus.core.config import ANON, EnvConfig, GuardPolicy, Persona, SeedRecipe
 from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
 from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, ProbeResult
 from argus.core.sanitize import MASK, mask
 from argus.engine import fsm, hydrator, leases, prepass, triage
-from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PageCheck, PageOutcome, PageTask
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, EnvReport, PageCheck, PageOutcome, PageTask
 from argus.integrations import audits, env_seed, jira, locators, macros, monitors, probes
 from argus.integrations.browser_pool import (
     SIGNED_IN,
@@ -42,14 +42,14 @@ from argus.integrations.browser_pool import (
     suggest_check,
     summarize,
 )
-from argus.integrations.netlayer import Block, StoreSink, is_auth_call, net_config
+from argus.integrations.netlayer import Block, Blocked, StoreSink, is_auth_call, net_config
 from argus.integrations.session import Session, SessionError
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, events, fixtures, navigation, pages, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, AsyncHandler, Ctx, Failure, Refused, Reply, Unavailable
-from argus.surface.envcheck import env_report
+from argus.surface.envcheck import Answer, assess, checked_base
 from argus.views import run as view
 from argus.views import setup
 
@@ -470,15 +470,50 @@ async def probe(ctx: Ctx, args: Args) -> str:
     return await hub_for(ctx).run(lease_id, "probe", rest, lambda s: s.probe(*rest))
 
 
+async def env_via(lease: Lease, base: str, env: EnvConfig) -> EnvReport:
+    """`env check` through the lease's session and network layer, redirects not followed: a single sign-on app
+    redirects a cookie-less request to sign-in, and only a session's redirect there means signed out."""
+
+    async def get(path: str) -> Answer | None:
+        if not path:
+            return None
+        url = urljoin(base, path)
+        try:
+            resp = await lease.network.request("GET", url, max_redirects=0, timeout_ms=5_000)
+        except (Blocked, Error) as e:
+            return Answer(url=url, error=macros.first_line(e)[:200])
+        try:
+            to = urljoin(url, where) if (where := resp.headers.get("location", "")) else ""
+            body = await resp.body() if 200 <= resp.status < 300 else b""
+            sign_in = bool(to) and is_auth_call(lease.network.cfg.policy, to)
+            return Answer(url=url, status=resp.status, body=body, location=to, sign_in=sign_in)
+        finally:
+            await resp.dispose()
+
+    return assess(env, await get(env.version_path), await get(env.health_path), session=True)
+
+
+async def env_check(ctx: Ctx, args: Args) -> Reply:
+    """`env check` on the daemon: through the session of the first [auth] persona that is signed in (anon, with no
+    cookies, when none is). The `--no-daemon` form is cmd_run.env_check, with no session."""
+    args.finish(0, 0)
+    base, saved = checked_base(ctx), ctx.vault.names()
+    persona = next((p.name for p in ctx.config.auth.personas if p.name in saved), ANON)
+    async with hub_for(ctx).fresh(persona) as lease:
+        report = await env_via(lease, base, ctx.config.env)
+    return Reply(out=view.env(report), exit=0 if report.healthy else EXIT_FAILED)
+
+
 async def run_prepass(ctx: Ctx, args: Args) -> str:
-    """`run prepass <run> [--max-s 100]`: env check, ticket drift, then page checks until done or out of time;
-    rerun to resume with the pages still without a result."""
+    """`run prepass <run> [--max-s 100]`: env check through the Run persona's session, ticket drift, then page
+    checks until done or out of time; rerun to resume with the pages still without a result."""
     max_s = args.int_opt("--max-s", 100)
     (run_id,) = args.finish(1, 1)
     conn, cfg = ctx.db(), ctx.config
     if (run := runs.get(conn, run_id)) is None:
         raise Refused(f"no run {run_id}", next_step="argus run status")
-    env = await asyncio.to_thread(env_report, cfg.app.base_url, cfg.env)
+    async with hub_for(ctx).fresh(run.persona) as lease:
+        env = await env_via(lease, checked_base(ctx), cfg.env)
     if run.ticket_key:  # read as plan hydrate read it, with the [jira.fields] ids, or the hash differs
         mapped = cfg.jira.fields.mapped()
         raw = await asyncio.to_thread(jira.view, run.ticket_key, list(mapped.values()))
@@ -489,7 +524,8 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
             run = await prepass.run(conn, run_id, env, hub_for(ctx).page_check, facts=MapFacts(conn), concurrency=n)
     except TimeoutError:
         return view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
-    return view.status(conn, run_id, head=f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
+    head = f"run {run_id}: {run.status}, build {run.build or 'unknown'}, {env.detail or 'healthy'}"
+    return view.status(conn, run_id, head=head)
 
 
 _Torn = list[tuple[Fixture, FixtureStatus]]

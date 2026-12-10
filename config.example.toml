@@ -61,10 +61,14 @@ roles = ["admin"]
 name = "readonly"
 roles = ["viewer"]
 
-[env]                                # read by `env check` before a pre-pass
-version_path = "/version"
+# Read by `env check` before a pre-pass, through the Run persona's session (a single sign-on edge redirects a
+# request without one). Only an unhealthy app holds a Run: no reply, a redirect to sign-in with the session, or a
+# health path that fails. A version path with no Build in its JSON (a 404 page, say) is a warning: the Run goes on
+# with the Build unknown, and build tracking (Build-change drift) is off for it. "" skips that request.
+[env]
+version_path = "/version"            # "" when the app publishes no Build
 build_key = "build"                  # dotted path to the Build id in the version JSON
-health_path = "/health"
+health_path = "/health"              # "" when the app has no health path
 
 [jira]                               # argus only reads Jira; `bug publish` is the one approved write
 project_key = "PROJ"                 # where `bug update --stage` files new bugs

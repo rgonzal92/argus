@@ -124,6 +124,7 @@ class Twin:
         self.members = {str(i): {"id": str(i), "name": f"Member {i}"} for i in range(1, 4)}
         self.last_id = 100  # created items and members take the next id: never reused, unique across branches
         self.cookie_max_age: int | None = None  # None: session cookies; else cookies kept that long, on disk
+        self.env_gated = False  # True: /version and /health redirect to sign-in without a session, as an SSO edge does
         self._servers: list[asyncio.Server] = []
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -176,9 +177,10 @@ class Twin:
 
     # ---------------------------------------------------------------- routing
     async def handle(self, role: str, req: Request) -> Response:
-        if req.path == "/version":
+        gated = self.env_gated and role != "login" and self._persona(role, req) is None
+        if req.path == "/version" and not gated:
             return Response.json({"build": self.build})
-        if req.path == "/health":
+        if req.path == "/health" and not gated:
             return Response.json({"ok": True})
         if role == "login":
             return self._login(req)

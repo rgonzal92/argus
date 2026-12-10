@@ -2,14 +2,14 @@
 
 from conftest import ROOT
 
-BUDGETS = {  # total 18,000: the 13,500 split scaled by 4/3, then 100 moved from integrations to views (spec 13)
+BUDGETS = {  # total 18,000: the 13,500 split scaled by 4/3, then 130 moved from integrations (spec 13)
     "core": 1615,
     "store": 2735,
     "codemap": 2665,
-    "integrations": 4300,
+    "integrations": 4270,
     "engine": 3215,
-    "views": 1060,
-    "surface": 2410,
+    "views": 1040,
+    "surface": 2460,
 }
 HOOKS_BUDGET = 580
 

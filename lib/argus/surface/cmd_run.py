@@ -6,10 +6,9 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from urllib.parse import urlsplit
 
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, host_allowed
+from argus.core.config import ANON
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
@@ -19,7 +18,7 @@ from argus.integrations.vault import VaultError
 from argus.store import bugs, db, decisions, pages, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
-from argus.surface.envcheck import env_report
+from argus.surface.envcheck import checked_base, env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 
@@ -46,12 +45,10 @@ def _most(ctx: Ctx) -> int:
 
 
 def env_check(ctx: Ctx, args: Args) -> Reply:
-    """GET the version and health paths on app.base_url, a guard_policy.json staging host: the Build and health."""
+    """GET the version and health paths on app.base_url, a guard_policy.json staging host: the Build and health. This
+    is the `--no-daemon` form, with no session; the daemon runs browser.env_check, through a persona's session."""
     args.finish(0, 0)
-    base = ctx.config.app.base_url
-    if not base or not any(host_allowed(h, urlsplit(base).netloc) for h in ctx.policy.staging_hosts):
-        raise Refused(f"app.base_url {base!r} is not in guard_policy.json staging_hosts", next_step="argus admin setup")
-    report = env_report(base, ctx.config.env)
+    report = env_report(checked_base(ctx), ctx.config.env)
     return Reply(out=view.env(report), exit=0 if report.healthy else EXIT_FAILED)
 
 

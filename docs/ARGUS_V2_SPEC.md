@@ -660,7 +660,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 | T4 | `PLANNED` | `AWAITING_PLAN_APPROVAL` | automatic | None. |
 | T5 | `AWAITING_PLAN_APPROVAL` | `PREPASS_RUNNING` | automatic, or `run plan --approve` | Automatic when the plan Gate has nothing to decide (6.4). Otherwise a human approves. |
 | T6 | `PREPASS_RUNNING` | `DISPATCHED` | `run prepass` completes | Every run page holds a pre-pass result for the Run's Build. |
-| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails, or the persona's sign-in expires on a page | Records a blocking ambiguity naming the failure; for a sign-in, the persona and `argus auth login <persona>`. |
+| T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` finds the app unhealthy (no reply, a redirect to sign-in with the Run persona's session, or a health path that fails), or the persona's sign-in expires on a page | Records a blocking ambiguity naming the failure; for a sign-in, the persona and `argus auth login <persona>`. An unknown Build is a warning, never a T7. A yes to an env hold lets the next check with the same failure on the same Build go on instead of holding again. |
 | T8 | `DISPATCHED` | `EXPLORING` | first `run claim-page` that returns a lease | A page is `QUEUED`. |
 | T9 | `DISPATCHED` | `AWAITING_CLOSE_DECISION` | automatic | The dispatch policy left no page `QUEUED`. |
 | T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved, or the Run's last recorded sweep found no log source (no Loki datasource), which leaves it `OPEN` for the human to waive at the close Gate. |
@@ -675,7 +675,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 
 Zero LLM tokens. It runs in every budget.
 
-1. `env check`: the deployed Build identifier and service health. Sets `runs.build`.
+1. `env check`: the deployed Build identifier and service health, read through the Run persona's warm session (its context's request API, through the network layer, redirects not followed), since a single sign-on edge redirects every cookie-less request to sign-in. It GETs `app.base_url` + `env.version_path` and + `env.health_path`; an empty path (`""`) is not requested. Sets `runs.build`. Only an unhealthy app holds the Run (T7): a request with no reply, a redirect to a sign-in URL with the session, or a health path that does not answer 2xx or whose JSON says `"ok": false`. A version path that does not answer a JSON holding `env.build_key` (a 404 page, a redirect elsewhere, no such key) is a warning: the Run goes on with its Build unknown (`runs.build` stays as it was, null at first), an `env.warning` event records why, and `run status` and the report say that build tracking (Build-change drift) is off for this Run. A T7 env question answered with a yes (then approved, under `--review`) does not hold again on the same failure for the same Build: the pre-pass goes on and logs the failure as an `env.warning`.
 2. For each run page, in priority order, on the browser pool:
    1. Reach the page: replay its macro, or go to its route.
    2. Resolve its cached locators and check each one is present; heal once on a miss.
@@ -711,7 +711,7 @@ A Gate waits for a human only when one of its conditions holds. Otherwise it pas
 
 | Gate | Waits when |
 |---|---|
-| Plan approval | A blocking ambiguity is open. Drift is detected. `env check` failed. The Build changed since the Run was planned. The Run was started with `--review`. |
+| Plan approval | A blocking ambiguity is open. Drift is detected. `env check` found the app unhealthy. The Build changed since the Run was planned. The Run was started with `--review`. |
 | Close decision | An obligation is `OPEN`. Drift is detected. A bug's cause cannot be placed (6.5). The Run was started with `--review`. |
 
 At the plan Gate the human answers ambiguities (`run plan --answer`, which stores a Decision) and approves. At the close Gate the human waives an obligation with a reason, re-queues its page, or aborts.
@@ -1062,6 +1062,8 @@ All values below are fictional.
 | Sign-in | `auth login`, `auth status` |
 | Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
 
+`env check` runs through a persona's session on the daemon (the first `[auth]` persona that is signed in, else `anon`): `cli.DAEMON_FORMS` names the handler the daemon runs instead of the `OPS` one. On the `--no-daemon` path it has no session and uses plain HTTP(S) with no cookies: any redirect there is reported as not checked (a warning), not as a failure. Both print `env: build <id or unknown>, healthy|unhealthy`, then a `warning:` line and the failure, when there are any, and exit 1 only when unhealthy.
+
 `run plan` has two forms, told apart by its first positional. A run id (`run_` followed by lowercase letters and digits) names the Run whose plan Gate it is: `run plan <run> [--page <route>...]` plans, and `--approve`, `--replan` and `--answer <decision_id> <text>` (which advances the Run) are as in 6.4. Anything else is standalone and involves no Run, so it creates no `runs` row and is a coordinator operation (the guard's subagent fence denies `run plan` to `argus-explorer` and `argus-mapper`):
 
 - `run plan --ask "<question>" [--page <route_pattern>] [--ticket <key>] [--tenant <t>] [--assumption "<text>"]` parks a non-blocking Decision with no `[<run_id>]` prefix and prints `decision <id> parked` and the command that answers it. `--page` must equal the `route_pattern` of an existing `pages` row (a Section's is `<host route>#<section path>`); an unknown route is refused with `argus map sync` as the next step, and no page is created from free text. `--ticket` must be a ticket key. Asking the same question again (same page, question and tenant) returns the existing id and leaves its answer alone.
@@ -1105,16 +1107,16 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | `lib/argus/core/` | 1,615 |
 | `lib/argus/store/` | 2,735 |
 | `lib/argus/codemap/` | 2,665 |
-| `lib/argus/integrations/` | 4,300¹ |
+| `lib/argus/integrations/` | 4,270¹ |
 | `lib/argus/engine/` | 3,215 |
-| `lib/argus/views/` | 1,060¹ |
-| `lib/argus/surface/` | 2,410 |
+| `lib/argus/views/` | 1,040¹ |
+| `lib/argus/surface/` | 2,460¹ |
 | **Total** | **18,000** |
 | `hooks/` (separate) | 580 |
 
 History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface (core 1,210, store 2,050, codemap 2,000, integrations 3,300, engine 2,410, views 720, surface 1,810), each with the user's sign-off. The user then raised the total to 18,000; every layer's budget was scaled by the same factor, 4/3, and rounded to a multiple of 5.
 
-¹ (user-approved rebalance rule) The work-PC fixes (sign-in check and suggestion, per-host cookies, refused-write triage, session env check) moved 100 lines from integrations (4,400 to 4,300) to views (960 to 1,060); the total is unchanged at 18,000.
+¹ (user-approved rebalance rule) The work-PC fixes (sign-in check and suggestion, per-host cookies, refused-write triage, session env check) moved 130 lines from integrations (4,400 to 4,270) to views (960 to 1,040, +80) and surface (2,410 to 2,460, +50); the total is unchanged at 18,000.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 

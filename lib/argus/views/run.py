@@ -15,7 +15,7 @@ from argus.core.observability import LogQuery
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm, triage
 from argus.engine.leases import Claim
-from argus.engine.ports import EnvReport
+from argus.engine.ports import ENV_WARNING, EnvReport
 from argus.store import bugs, coverage, events, grafana, run_pages, runs, signals
 from argus.store.grafana import GrafanaSource
 
@@ -54,6 +54,7 @@ def status(
     what = f"{run.mode} {run.ticket_key or 'explore'}, {run.budget}, persona {run.persona}, build {run.build or '-'}"
     lines = [*([head] if head else []), f"run {run_id} {run.status} ({what})"]
     lines += [f"QA Status: {run.qa_status}"] if run.qa_status else []
+    lines += [f"env warning: {w}"] if (w := env_warning(conn, run_id)) else []
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := gate(conn, run)) else []
     lines.append(f"pages ({len(pages)}):")
     lines += _rows([f"- {p.route} {p.status} prepass {p.prepass or '-'} tries {p.attempts}" for p in pages])
@@ -67,9 +68,16 @@ def status(
     return ended(mask(clean("\n".join(lines))), fsm.next_step(conn, run_id, max_explorers=most))
 
 
+def env_warning(conn: sqlite3.Connection, run_id: str) -> str:
+    """The last env check warning the Run's pre-pass went on despite (an unknown Build: build tracking is off)."""
+    said = events.of_type(conn, ENV_WARNING, run_id=run_id)
+    return str(said[-1].payload.get("warning") or "") if said else ""
+
+
 def env(report: EnvReport) -> str:
     state, detail = "healthy" if report.healthy else "unhealthy", mask(clean(report.detail))
-    return f"env: build {report.build or 'unknown'}, {state}\n" + f"{detail}\n" * bool(detail)
+    said = f"warning: {mask(clean(report.warning))}\n" * bool(report.warning)
+    return f"env: build {report.build or 'unknown'}, {state}\n" + said + f"{detail}\n" * bool(detail)
 
 
 def reverified(conn: sqlite3.Connection, run_id: str, bug_id: str, state: str, again: bool | None) -> str:
@@ -171,6 +179,7 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     lines = [f"# Run report: {run.run_id}", ""]
     lines.append(f"- {run.mode} {run.ticket_key or '(explore)'}, budget {run.budget}, persona {run.persona}")
     lines.append(f"- Build: {run.build or 'unknown'}; QA Status: {run.qa_status or 'none (explore)'}")
+    lines += [f"- Env warning: {w}"] if (w := env_warning(conn, run.run_id)) else []
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
     lines += ["", "## Coverage", ""]

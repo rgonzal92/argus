@@ -34,6 +34,8 @@ OPS: dict[str, tuple[str, int]] = {
     for module, flags, ops in _GROUPS
     for op in ops.split(",")
 }
+# op -> the handler the daemon runs instead of OPS's: it has a browser, so the check goes through a persona's session.
+DAEMON_FORMS = {"env check": "argus.surface.browser:env_check"}
 # `auth login` answers once its window is closed, so what to do in the window is printed before the request.
 LOGIN_HINT = "a browser window opens: sign in, wait for the app to load, then close the window\n"
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; the checkout is two folders up
@@ -133,11 +135,13 @@ def split(argv: list[str]) -> tuple[str, list[str]]:
     return op, rest
 
 
-def resolve(op: str) -> object:
-    """The op's handler, imported now. KeyError for an unknown op; callers narrow the result with callable()."""
-    module, _, name = OPS[op][0].partition(":")
+def resolve(op: str, *, daemon: bool = False) -> object:
+    """The op's handler (the daemon's form, from DAEMON_FORMS, when there is one and `daemon`), imported now.
+    KeyError for an unknown op; callers narrow the result with callable()."""
+    where = DAEMON_FORMS.get(op, OPS[op][0]) if daemon else OPS[op][0]
+    module, _, name = where.partition(":")
     if not callable(fn := getattr(importlib.import_module(module), name)):
-        raise TypeError(f"{OPS[op][0]} is not callable")
+        raise TypeError(f"{where} is not callable")
     return fn
 
 
