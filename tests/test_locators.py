@@ -1,0 +1,266 @@
+"""Locators (spec section 8.5): resolution in the order test id, role and name, stable selector, component
+reference, across the frame chain; a cache hit within 5 ms; one heal on a miss, which marks an accessibility
+regression when the role and name anchor is the one that stopped matching; refs that become intents; and no
+internal aria snapshot, so the refs the model holds keep working."""
+
+import re
+import statistics
+import time
+
+import msgspec
+import pytest
+
+from argus.core.enums import SignalKind
+from argus.core.models import FRAME_SEP, Locator
+from argus.integrations.browser_pool import Lease
+from argus.integrations.locators import (
+    LocatorMiss,
+    anchors_from_ref,
+    frame_root,
+    ref_role_name,
+    resolve,
+)
+from argus.integrations.session import Session
+from argus.integrations.snapshot import snapshot
+from argus.store import db, events
+from argus.store.navigation import get_locator, save_locator
+from argus.store.pages import ensure_page, page_for_path
+from synthetic_twin.app.server import Twin
+from twin_browser import *  # noqa: F403
+from twin_browser import BROWSER, TwinStore, app_url, members_frame
+
+V1 = '<main><h1>Form</h1><button data-testid="save-v1" id="save" data-component="SaveButton">Save</button></main>'
+V2 = '<main><h1>Form</h1><div data-testid="save-v2" id="save" onclick="1">Save</div></main>'
+
+
+def _page_id(store: TwinStore, route: str) -> int:
+    with db.write(store.conn):
+        return ensure_page(store.conn, route)
+
+
+def _row(store: TwinStore, page_id: int, intent: str) -> dict[str, object]:
+    row = store.conn.execute(
+        "SELECT * FROM locator_cache WHERE page_id = ? AND intent = ?", (page_id, intent)
+    ).fetchone()
+    return dict(row)
+
+
+def test_ref_role_name_reads_the_snapshot_line() -> None:
+    text = (
+        '- generic [ref=e1]:\n  - button "Say \\"hi\\"" [ref=e2]\n  - link "Member 2" [ref=f1e3]:\n  - textbox [ref=e4]'
+    )
+    assert ref_role_name(text, "e2") == ("button", 'Say "hi"')
+    assert ref_role_name(text, "f1e3") == ("link", "Member 2")
+    assert ref_role_name(text, "e4") is None  # no name, no role-and-name anchor
+    assert ref_role_name(text, "e9") is None
+
+
+# ---------------------------------------------------------------- resolution order and the 5 ms budget
+
+
+@BROWSER
+async def test_resolution_follows_the_anchor_order(admin: Lease, twin_store: TwinStore) -> None:
+    page = await admin.page()
+    await page.set_content(V1)
+    pid = _page_id(twin_store, "/locator-order")
+    full = Locator(
+        page_id=pid,
+        intent="save button",
+        test_id="save-v1",
+        aria_role="button",
+        aria_name="Save",
+        stable_selector="#save",
+        component_ref="SaveButton",
+    )
+    cases = {
+        "save button": (full, "test_id"),
+        "save by role": (Locator(page_id=pid, intent="", aria_role="button", aria_name="Save"), "role"),
+        "save by selector": (Locator(page_id=pid, intent="", stable_selector="#save"), "stable_selector"),
+        "save by component": (Locator(page_id=pid, intent="", component_ref="SaveButton"), "component_ref"),
+    }
+    with db.write(twin_store.conn):
+        for intent, (loc, _) in cases.items():
+            save_locator(twin_store.conn, msgspec.structs.replace(loc, intent=intent), "a")
+    for intent, (_, anchor) in cases.items():
+        r = await resolve(twin_store.conn, page, pid, intent)
+        assert (r.anchor, r.healed) == (anchor, False), intent
+        assert await r.target.text_content() == "Save"
+    assert _row(twin_store, pid, "save button")["hit_count"] == 1
+
+    timings = []
+    for _ in range(30):
+        t = time.perf_counter()
+        await resolve(twin_store.conn, page, pid, "save button")
+        timings.append((time.perf_counter() - t) * 1000)
+    report = f"cached locator resolution, median of 30: {statistics.median(timings):.2f} ms"
+    print(report)
+    assert statistics.median(timings) <= 5, report
+
+
+@BROWSER
+async def test_an_unknown_intent_or_a_miss_on_every_anchor_raises(admin: Lease, twin_store: TwinStore) -> None:
+    page = await admin.page()
+    await page.set_content(V1)
+    pid = _page_id(twin_store, "/locator-miss")
+    with pytest.raises(LocatorMiss, match="no locator"):
+        await resolve(twin_store.conn, page, pid, "nothing here")
+    with db.write(twin_store.conn):
+        save_locator(twin_store.conn, Locator(page_id=pid, intent="gone", test_id="gone", stable_selector="#gone"), "a")
+    with pytest.raises(LocatorMiss, match="gone"):
+        await resolve(twin_store.conn, page, pid, "gone", settle_ms=50)
+
+
+# ---------------------------------------------------------------- heal
+
+
+@BROWSER
+async def test_a_lost_role_and_name_heals_once_and_marks_an_a11y_regression(
+    admin: Lease, twin_store: TwinStore
+) -> None:
+    page = await admin.page()
+    await page.set_content(V1)
+    pid = _page_id(twin_store, "/locator-a11y")
+    loc = Locator(
+        page_id=pid,
+        intent="save button",
+        test_id="save-v1",
+        aria_role="button",
+        aria_name="Save",
+        stable_selector="#save",
+    )
+    with db.write(twin_store.conn):
+        save_locator(twin_store.conn, loc, "a")
+    await page.set_content(V2)  # the test id changed and the button lost its role
+    r = await resolve(twin_store.conn, page, pid, "save button", build="b", run_id=twin_store.run_id)
+    assert (r.anchor, r.healed, r.a11y_regressed) == ("stable_selector", True, True)
+    row = _row(twin_store, pid, "save button")
+    assert (row["heal_count"], row["a11y_regressed"], row["test_id"]) == (1, 1, "save-v2")
+    assert (row["aria_role"], row["aria_name"]) == (None, None)  # the anchor that no longer matches is dropped
+    signal = twin_store.conn.execute(
+        "SELECT kind, sig_key, sample FROM signals WHERE page_id = ? AND kind = ?", (pid, SignalKind.WCAG.value)
+    ).fetchone()
+    assert signal is not None and "save button" in signal["sig_key"]
+    healed = [e for e in events.for_run(twin_store.conn, twin_store.run_id) if e.event_type == "locator.healed"]
+    assert any(e.page_id == pid and e.payload["a11y_regressed"] is True for e in healed)
+
+    again = await resolve(twin_store.conn, page, pid, "save button")  # healed anchors now hit
+    assert (again.anchor, again.healed) == ("test_id", False)
+    assert _row(twin_store, pid, "save button")["heal_count"] == 1
+
+
+@BROWSER
+async def test_a_renamed_test_id_heals_through_role_and_name_across_builds(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    """Build a has data-testid reserve-btn, build b reserve-button. The intent is confirmed on build a from a
+    ref, then a click by intent on build b heals through role and name: no accessibility regression."""
+    session = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id)
+    pid = page_for_path(twin_store.conn, "/catalog/items/1")
+    assert pid is not None
+    await session.goto("/catalog/items/1")
+    page = await admin.page()
+    await members_frame(page).get_by_role("button", name="Reserve").wait_for()
+    snap = await session.snapshot()
+    ref = re.search(r'button "Reserve" \[ref=(f\d+e\d+)\]', snap)
+    assert ref, snap
+    out = await session.click(ref.group(1))
+    assert 'intent "reserve button"' in out
+    saved = get_locator(twin_store.conn, pid, "reserve button")
+    assert saved is not None and (saved.test_id, saved.aria_role, saved.aria_name) == (
+        "reserve-btn",
+        "button",
+        "Reserve",
+    )
+    assert saved.frame_chain == "#module"
+
+    twin.build = "b"
+    try:
+        await session.goto("/catalog/items/1")
+        out = await session.click("reserve button")
+        assert "healed" in out and "Confirm" in out
+    finally:
+        twin.build = "a"
+    row = _row(twin_store, pid, "reserve button")
+    assert (row["heal_count"], row["a11y_regressed"], row["test_id"]) == (1, 0, "reserve-button")
+    healed = [e for e in events.for_run(twin_store.conn, twin_store.run_id) if e.event_type == "locator.healed"]
+    assert any(e.page_id == pid and e.payload["intent"] == "reserve button" for e in healed)
+
+
+# ---------------------------------------------------------------- refs
+
+
+@BROWSER
+async def test_resolving_an_intent_keeps_the_models_refs(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    """The refs of the last user snapshot still resolve after argus resolves (and heals) an intent and turns a
+    ref into anchors, in the shell and in the cross-origin iframe."""
+    page = await admin.page()
+    await page.goto(app_url(twin, "/members"))
+    await members_frame(page).get_by_role("link", name="Member 3").wait_for()
+    pid = page_for_path(twin_store.conn, "/members")
+    assert pid is not None
+    with db.write(twin_store.conn):
+        save_locator(  # its test id is stale, so resolving it heals through role and name
+            twin_store.conn,
+            Locator(
+                page_id=pid,
+                intent="member 1 link",
+                frame_chain="#module",
+                test_id="old",
+                aria_role="link",
+                aria_name="Member 1",
+            ),
+            "a",
+        )
+    snap = await snapshot(page)
+    member = re.search(r'link "Member 3" \[ref=(f\d+e\d+)\]', snap)
+    shell = re.search(r'link "Catalog" \[ref=(e\d+)\]', snap)
+    assert member and shell, snap
+
+    r = await resolve(twin_store.conn, page, pid, "member 1 link", settle_ms=200)
+    assert r.healed and r.anchor == "role"
+    assert await anchors_from_ref(page, pid, member.group(1), snap) is not None
+
+    assert await page.get_by_ref(shell.group(1)).count() == 1
+    assert await page.get_by_ref(member.group(1)).count() == 1
+    await page.get_by_ref(member.group(1)).click()
+    await members_frame(page).get_by_role("heading", name="Member 3").wait_for()
+
+
+@BROWSER
+async def test_any_internal_aria_snapshot_would_reset_the_refs(admin: Lease) -> None:
+    """Why internal code takes no aria snapshot at all: even a default-mode one replaces the snapshot the
+    frame's refs resolve against (Playwright 1.65)."""
+    page = await admin.page()
+    await page.set_content(V1 + "<button>Other</button>")
+    snap = await snapshot(page)
+    ref = re.search(r'button "Other" \[ref=(e\d+)\]', snap)
+    assert ref, snap
+    assert await page.get_by_ref(ref.group(1)).count() == 1
+    await page.get_by_test_id("save-v1").aria_snapshot()  # default mode
+    assert await page.get_by_ref(ref.group(1)).count() == 0
+
+
+@BROWSER
+async def test_a_ref_in_the_iframe_becomes_an_intent_with_its_frame_chain(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    page = await admin.page()
+    await page.goto(app_url(twin, "/members"))
+    await members_frame(page).get_by_role("link", name="Member 2").wait_for()
+    pid = page_for_path(twin_store.conn, "/members")
+    assert pid is not None
+    snap = await snapshot(page)
+    link = re.search(r'link "Member 2" \[ref=(f\d+e\d+)\]', snap)
+    assert link, snap
+    loc = await anchors_from_ref(page, pid, link.group(1), snap)
+    assert loc is not None
+    assert (loc.intent, loc.frame_chain, loc.aria_role, loc.aria_name) == (
+        "member 2 link",
+        "#module",
+        "link",
+        "Member 2",
+    )
+    assert loc.test_id is None  # no data-testid on the link
+    root = frame_root(page, loc.frame_chain)
+    assert await root.get_by_role("link", name="Member 2", exact=True).count() == 1
+    assert FRAME_SEP not in loc.frame_chain  # one level deep

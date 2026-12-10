@@ -1,0 +1,174 @@
+"""Navigation macros (spec section 8.5): replay a stored list of `{op, target, value}` steps, and harvest the
+steps a session took since its last goto into a new, unverified macro.
+
+Replay waits after each step on the network layer's own idle signal (`Net.idle`), never Playwright's
+`networkidle`, finds each intent through `locators.resolve` (healing as needed), and books the outcome with
+`record_replay`: a clean replay verifies the macro for the build, a failed one unverifies it. Harvest never keeps
+a password field's value or any step the masker would change, and sets `writes` when a write call went out."""
+
+import asyncio
+import contextlib
+import sqlite3
+import time
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from urllib.parse import urljoin
+
+from playwright.async_api import Error, Page
+from playwright.async_api import Locator as Target
+
+from argus.core.enums import MacroOp
+from argus.core.models import JsonValue, MacroStep, NavMacro
+from argus.core.sanitize import mask
+from argus.integrations.browser_pool import Lease
+from argus.integrations.locators import LocatorMiss, resolve
+from argus.integrations.netlayer import CallRecord
+from argus.store import db, events
+from argus.store.navigation import record_replay, save_macro
+from argus.store.pages import page_for_path
+
+REPLAY_QUIET_MS = 50  # a replay step counts as settled after this long without a request in flight
+STEP_TIMEOUT_MS = 5_000
+_POLL_S = 0.05
+
+
+@dataclass(frozen=True)
+class Taken:
+    """A step a session took. `secret` marks a fill of a password field."""
+
+    step: MacroStep
+    ts_ms: int
+    secret: bool = False
+
+
+@dataclass(frozen=True)
+class Replay:
+    ok: bool
+    steps_done: int
+    error: str = ""
+
+
+async def act(target: Target, op: MacroOp, value: str, timeout_ms: float = STEP_TIMEOUT_MS) -> None:
+    """Perform a click, fill or select on one element."""
+    if op is MacroOp.CLICK:
+        await target.click(timeout=timeout_ms)
+    elif op is MacroOp.FILL:
+        await target.fill(value, timeout=timeout_ms)
+    elif op is MacroOp.SELECT:
+        await target.select_option(value, timeout=timeout_ms)
+    else:
+        raise ValueError(f"{op} does not act on an element")
+
+
+async def wait_for_text(page: Page, text: str, timeout_ms: float = STEP_TIMEOUT_MS) -> None:
+    """Wait until visible text appears in any frame of the page. Raises TimeoutError."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        for frame in page.frames:
+            with contextlib.suppress(Error):  # a frame detached meanwhile
+                if await frame.get_by_text(text).filter(visible=True).count():
+                    return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"text {text!r} did not appear within {timeout_ms:.0f} ms")
+        await asyncio.sleep(_POLL_S)
+
+
+def page_id_of(conn: sqlite3.Connection, page: Page) -> int | None:
+    """The stored page the browser is on, by its URL path; None off the app (about:blank, data: URLs)."""
+    return page_for_path(conn, page.url) if page.url.startswith(("http://", "https://")) else None
+
+
+async def run_step(
+    conn: sqlite3.Connection,
+    lease: Lease,
+    step: MacroStep,
+    *,
+    base_url: str,
+    fallback_page_id: int,
+    build: str | None = None,
+    run_id: str | None = None,
+    actor: str = "daemon",
+    timeout_ms: float = STEP_TIMEOUT_MS,
+) -> None:
+    page = await lease.page()
+    if step.op is MacroOp.GOTO:
+        await page.goto(urljoin(base_url, step.target), timeout=timeout_ms)
+    elif step.op is MacroOp.PRESS:
+        await page.keyboard.press(step.value)
+    elif step.op is MacroOp.WAIT:
+        if step.value == "idle":
+            await lease.network.idle(timeout_ms=int(timeout_ms))
+        else:
+            await wait_for_text(page, step.value, timeout_ms)
+    else:
+        page_id = page_id_of(conn, page) or fallback_page_id
+        found = await resolve(conn, page, page_id, step.target, build=build, run_id=run_id, actor=actor)
+        await act(found.target, step.op, step.value, timeout_ms)
+
+
+async def replay(
+    conn: sqlite3.Connection,
+    lease: Lease,
+    macro: NavMacro,
+    *,
+    base_url: str,
+    build: str | None = None,
+    run_id: str | None = None,
+    actor: str = "daemon",
+    quiet_ms: int = REPLAY_QUIET_MS,
+    timeout_ms: float = STEP_TIMEOUT_MS,
+) -> Replay:
+    """Run the macro's steps in the lease's page, stopping at the first that fails, and book the outcome."""
+    done, error = 0, ""
+    try:
+        for step in macro.steps:
+            await run_step(
+                conn,
+                lease,
+                step,
+                base_url=base_url,
+                fallback_page_id=macro.target_page_id,
+                build=build,
+                run_id=run_id,
+                actor=actor,
+                timeout_ms=timeout_ms,
+            )
+            await lease.network.idle(quiet_ms=quiet_ms, timeout_ms=int(timeout_ms))
+            done += 1
+    except (LocatorMiss, Error, TimeoutError) as e:
+        error = mask(str(e).splitlines()[0] if str(e) else type(e).__name__)
+    ok = done == len(macro.steps)
+    with db.write(conn):
+        record_replay(conn, macro.name, ok, build)
+        if run_id is not None:
+            payload: dict[str, JsonValue] = {"name": macro.name, "ok": ok, "steps_done": done, "error": error}
+            events.append(conn, run_id, actor, "macro.replayed", payload, page_id=macro.target_page_id)
+    return Replay(ok, done, error)
+
+
+def harvest(
+    conn: sqlite3.Connection,
+    taken: Sequence[Taken],
+    calls: Iterable[CallRecord],
+    *,
+    name: str,
+    target_page_id: int,
+    source_run: str | None = None,
+) -> NavMacro | None:
+    """Store the steps since the last goto as an unverified macro; None when there are none. A password fill or
+    a step the masker would change is left out. `writes` is set when a write call finished after the first kept
+    step began."""
+    start = max((i for i, t in enumerate(taken) if t.step.op is MacroOp.GOTO), default=0)
+    since = taken[start:]
+    if not since:
+        return None
+    steps = tuple(
+        t.step
+        for t in since
+        if not t.secret and mask(t.step.value) == t.step.value and mask(t.step.target) == t.step.target
+    )
+    writes = any(c.is_write for c in calls if c.ts_ms >= since[0].ts_ms)
+    macro = NavMacro(name=name, target_page_id=target_page_id, steps=steps, writes=writes)
+    with db.write(conn):
+        save_macro(conn, macro, source_run=source_run)
+    return macro
