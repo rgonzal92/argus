@@ -1,0 +1,489 @@
+"""The argus guard (spec 11): every Claude Code hook event, through hooks/gate.sh. Only json, os, sys and time (spec
+12.4): a hand shell lexer, glob and host matcher replace shlex, fnmatch and urllib. A malformed policy denies every
+fenced call, a guard error denies calls that look fenced, all else steps aside. It never approves; logs no input."""
+
+import json
+import os
+import sys
+import time
+
+Hit = tuple[str, str, str]  # (pass | deny | ask, rule, reason)
+PASS: Hit = ("pass", "", "")
+
+
+# ----------------------------------------------- hook I/O: the only code that knows Claude Code's JSON shapes
+def field(d: object, key: str) -> str:
+    v = d.get(key) if isinstance(d, dict) else None
+    return v if isinstance(v, str) else ""
+
+
+def emit(decision: str, reason: str) -> None:
+    out = {"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason}
+    sys.stdout.write(json.dumps({"hookSpecificOutput": out}))
+
+
+_ACLI = ["create", "edit", "delete", "transition", "assign", "comment", "link", "attachment", "clone"]
+_LISTS = {
+    "jira.acli_write_verbs": _ACLI,
+    "jira.mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
+    "jira.mcp_read_tools": [],
+    "grafana.mcp_tool_patterns": ["mcp__*grafana*"],
+    "grafana.read_tools": ["list_datasources", "query_loki_logs"],
+    "grafana.bounded_tools": ["query_loki_logs"],  # tools whose calls need a limit and a time range
+    "grafana.range_keys": ["startRfc3339", "endRfc3339"],
+    "secrets.deny_paths": [".argus/vault/", ".argus/approvals/", "~/.local/share/argus/"],
+}
+_INTS = {"grafana.max_limit": 50, "grafana.max_range_s": 3600, "breaker.max_consecutive_failures": 5}
+_TEXTS = {"grafana.limit_key": "limit", "approvals.dir": ".argus/approvals"}
+
+
+class Policy:
+    """guard_policy.json over the defaults; Policy(None) is the defaults with no staging host at all."""
+
+    def __init__(self, raw: object) -> None:
+        self.lists, self.ints, self.texts = dict(_LISTS), dict(_INTS), dict(_TEXTS)
+        self.staging: list[str] = []
+        if raw is None:
+            return
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            raise ValueError("version: expected 1")
+        hosts = raw.get("staging_hosts")
+        self.staging = [h for h in hosts if isinstance(h, str) and split_host(h) and "@" not in h] if hosts else []
+        if not self.staging or self.staging != hosts:
+            raise ValueError("staging_hosts")
+        for name in [*self.lists, *self.ints, *self.texts]:
+            sec, key = name.split(".")
+            if not isinstance(s := raw.get(sec, {}), dict):
+                raise ValueError(sec)
+            v = s.get(key)
+            if name in self.lists and isinstance(v, list) and all(isinstance(x, str) for x in v):
+                self.lists[name] = v
+            elif name in self.ints and isinstance(v, int) and not isinstance(v, bool):
+                self.ints[name] = v
+            elif name in self.texts and isinstance(v, str) and v:
+                self.texts[name] = v
+            elif v is not None:
+                raise ValueError(name)
+        if len(self.lists["grafana.range_keys"]) != 2:
+            raise ValueError("grafana.range_keys")
+
+
+def glob(pat: str, s: str) -> bool:  # '*' any run, '?' one character; ok[j]: the pattern so far matches s[:j]
+    ok = [True] + [False] * len(s)
+    for ch in pat:
+        if ch == "*":
+            ok = [True in ok[: j + 1] for j in range(len(s) + 1)]
+        else:
+            ok = [False] + [ok[j] and ch in ("?", s[j]) for j in range(len(s))]
+    return ok[-1]
+
+
+def split_host(text: str) -> tuple[str, int | None] | None:
+    """(host, port) as urlsplit('//' + text) reads it in core.config._split_host; None when malformed."""
+    hp = text.rpartition("@")[2]
+    v6 = hp[:1] == "["
+    host, br, port = hp[1:].partition("]") if v6 else hp.partition(":")
+    port = (port[1:] if port[:1] == ":" else "x" if port or not br else "") if v6 else port
+    host = host.lower().rstrip(".")
+    if not host or any(c in text for c in "/?#") or (not v6 and ("[" in hp or "]" in hp)):
+        return None
+    if port and not (port.isdigit() and port.isascii() and int(port) <= 65535):
+        return None
+    return host, int(port) if port else None
+
+
+def host_allowed(entry: str, netloc: str) -> bool:
+    """core.config.host_allowed: same host, case-insensitive; an entry without a port admits any port."""
+    want, got = split_host(entry), split_host(netloc)
+    return bool(want and got and "@" not in entry and want[0] == got[0] and want[1] in (None, got[1]))
+
+
+def rfc3339(v: object) -> float | None:
+    """'2026-12-10T10:00:00.5+02:00' -> epoch seconds; None unless it is a full RFC 3339 date-time."""
+    if not isinstance(v, str) or len(v) < 20 or v[4] + v[7] + v[13] + v[16] != "--::" or v[10] not in "Tt ":
+        return None
+    nums, rest = [v[0:4], v[5:7], v[8:10], v[11:13], v[14:16], v[17:19]], v[19:]
+    frac = rest[1:].rstrip("Zz").partition("+")[0].partition("-")[0] if rest[:1] == "." else "0"
+    rest = rest[1 + len(frac) :] if rest[:1] == "." else rest
+    off = "0000" if rest in ("Z", "z") else rest[1:3] + rest[4:] if len(rest) == 6 and rest[3] == ":" else "x"
+    if rest[:1] not in "+-Zz" or not all(n.isdigit() and n.isascii() for n in [*nums, frac, off]):
+        return None
+    y, mo, d, h, mi, s = map(int, nums)
+    if not (1 <= mo <= 12 and 1 <= d <= 31 and h < 24 and mi < 60 and s < 61):
+        return None
+    era, yoe = divmod(y - (mo <= 2), 400)  # days from civil (H. Hinnant)
+    days = era * 146097 + yoe * 365 + yoe // 4 - yoe // 100 + (153 * (mo + (-3 if mo > 2 else 9)) + 2) // 5 + d - 1
+    off_s = (int(off[:2]) * 3600 + int(off[2:]) * 60) * (-1 if rest[:1] == "-" else 1)
+    return (days - 719468) * 86400 + h * 3600 + mi * 60 + s + float("0." + frac) - off_s
+
+
+def lex(text: str) -> tuple[list[list[str]], list[str], list[str]]:
+    """(simple commands, redirection targets, $(...) and `...` bodies). '$' and '`' stay in a word: dynamic."""
+    segs, redirs, subs, words, cur = list[list[str]](), list[str](), list[str](), list[str](), list[str]()
+    started = redir = False
+    i, n = 0, len(text)
+    while i <= n:
+        c = text[i] if i < n else "\n"
+        if c in " \t<>;&|()\n":
+            if started and not (c in "<>" and "".join(cur).isdigit()):  # not the 2 of 2>&1
+                (redirs if redir else words).append("".join(cur))
+            cur, started, redir = [], False, redir and not started
+            if c in "<>":
+                while i + 1 < n and text[i + 1] in "<>&|":
+                    i += 1
+                redir = True
+            elif c not in " \t":
+                segs += [words] if words else []
+                words, redir = [], False
+            i += 1
+        elif c == "#" and not started:
+            i = n if (j := text.find("\n", i)) < 0 else j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            body = text[i + 1 : j]
+            cur.append(body.replace('\\"', '"'))
+            subs += [body] if "$(" in body or "`" in body else []
+            started, i = True, min(j + 1, n)
+        elif c in "'`":
+            j = n if (j := text.find(c, i + 1)) < 0 else j
+            cur.append(text[i + 1 : j] if c == "'" else text[i : j + 1])
+            subs += [text[i + 1 : j]] if c == "`" else []
+            started, i = True, min(j + 1, n)
+        elif c == "\\":
+            cur.append(text[i + 1 : i + 2].strip("\n"))
+            started, i = started or text[i + 1 : i + 2] != "\n", min(i + 2, n)
+        else:
+            cur.append(c)
+            started, i = True, i + 1
+    return segs, redirs, subs
+
+
+def runs(c: list[str], *progs: str) -> list[list[str]]:
+    """The words after every word naming one of these programs (or `-m argus...`): wrappers cannot hide them."""
+    hits = [k + 1 for k, w in enumerate(c) if os.path.basename(w) in progs]
+    hits += [k + 2 for k, w in enumerate(c[:-1]) if "argus" in progs and w == "-m" and c[k + 1].startswith("argus")]
+    return [c[k:] for k in hits]
+
+
+def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str]]:
+    """Every simple command in a shell string, looking two levels into `sh -c`, eval, $(...) and backticks."""
+    cmds, redirs, subs = lex(text)
+    for c in cmds:
+        subs += [" ".join(a) for a in runs(c, "eval")]
+        for a in runs(c, "sh", "bash", "zsh", "dash", "ksh"):
+            at = [k for k, w in enumerate(a[:-1]) if w[:1] == "-" and w[1:2] != "-" and "c" in w]
+            subs += [a[at[0] + 1]] if at else []
+    for s in subs if depth < 2 else []:
+        more, r = parse(s, depth + 1)
+        cmds, redirs = cmds + more, redirs + r
+    return cmds, redirs
+
+
+def opt(a: list[str], name: str) -> str | None:
+    for k, w in enumerate(a):
+        if w == name or w.startswith(name + "="):
+            return w[len(name) + 1 :] if w != name else a[k + 1] if k + 1 < len(a) else ""
+    return None
+
+
+def safe_id(s: str) -> bool:
+    return 0 < len(s) <= 128 and s[0] != "." and all(ch.isascii() and (ch.isalnum() or ch in "_-.") for ch in s)
+
+
+_CURL_SHORT = "XdFTHouAebcKwmxrEDUYyzCPQt"  # curl short options that take a value
+_VALUED = " --request --method --url --header --output --user --user-agent --referer --cookie --cookie-jar --config "
+_VALUED += "--write-out --max-time --proxy --range --cert --key --cacert --dump-header --retry --connect-timeout "
+_VALUED += "--output-document --output-file --auth --auth-type --session --timeout --tries --password --print -O -o "
+_VALUED += "-a -t -T -w -U -e -P -i -B -A -p -s "  # options of curl (long), wget, httpie and xh that take a value
+_DATA = " --json --form --form-string --upload-file --post-data --post-file --body-data --body-file --raw "
+_LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report")} | {("bug", "update")}
+_MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
+
+
+class Call:
+    """One hook event: who made the call, what it runs, and the fences that judge it."""
+
+    def __init__(self, ev: dict[str, object], ws: str, pol: Policy) -> None:
+        self.ev, self.ws, self.pol, self.raw = ev, ws, pol, ev.get("tool_input")
+        self.tool, self.agent, self.cwd = field(ev, "tool_name"), field(ev, "agent_id"), field(ev, "cwd") or os.getcwd()
+        self.inp: dict[str, object] = self.raw if isinstance(self.raw, dict) else {}
+        self.text = field(self.inp, "command") if self.tool == "Bash" else ""
+
+    def hits(self) -> list[Hit]:
+        self.cmds, self.redirs = parse(self.text)  # here, not in __init__: a lexer error reaches on_pre's rule
+        out = [self.fence_mcp()] + [h for c in self.cmds for h in (self.fence_jira(c), self.fence_staging(c))]
+        py = any(os.path.basename(w).startswith("python") for c in self.cmds for w in c)
+        if py and ("approvals" in self.text or ("jira" in self.text and "publish" in self.text)):
+            out.append(("deny", "jira.python", "Python may not reach the approval tokens or the Jira publisher"))
+        return [h for h in [*out, self.fence_secrets(), self.fence_breaker()] if h]
+
+    def fence_mcp(self) -> Hit | None:
+        """Fences 1 and 3 for MCP tools: Jira only through mcp_read_tools; Grafana reads only, and bounded."""
+        tool, lists, names = self.tool, self.pol.lists, {self.tool, self.tool.split("__", 2)[-1]}
+        if any(glob(p.lower(), tool.lower()) for p in lists["jira.mcp_tool_patterns"]):
+            if names & set(lists["jira.mcp_read_tools"]):
+                return PASS
+            return "deny", "jira.mcp_write", f"{tool} may write to Jira; Jira writes go through `argus bug publish`"
+        if not any(glob(p.lower(), tool.lower()) for p in lists["grafana.mcp_tool_patterns"]):
+            return None
+        if not names & set(lists["grafana.read_tools"]):
+            return "deny", "grafana.tool", f"{tool} is not a Grafana read tool in guard_policy.json"
+        ints, key = self.pol.ints, self.pol.texts["grafana.limit_key"]
+        top, span = ints["grafana.max_limit"], ints["grafana.max_range_s"]
+        if not names & set(lists["grafana.bounded_tools"]):
+            return PASS
+        if not isinstance(lim := self.inp.get(key), int) or isinstance(lim, bool) or not 1 <= lim <= top:
+            return "deny", "grafana.limit", f"set {key} to a whole number from 1 to {top}"
+        a, b = (rfc3339(self.inp.get(k)) for k in lists["grafana.range_keys"])
+        if a is None or b is None or not 0 <= b - a <= span:
+            keys = " and ".join(lists["grafana.range_keys"])
+            return "deny", "grafana.range", f"set {keys} as RFC 3339 times at most {span} s apart"
+        return PASS
+
+    def fence_jira(self, c: list[str]) -> Hit | None:
+        """Fence 1 for one shell command: raw acli writes, the agents' scope, mint, and the approval token."""
+        if any(set(a) & set(self.pol.lists["jira.acli_write_verbs"]) for a in runs(c, "acli")):
+            return "deny", "jira.acli_write", "raw acli writes are denied; stage a draft and use `argus bug publish`"
+        lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
+        for a in runs(c, "argus"):  # (family, verb) is any two adjacent non-option words: options may come first
+            nf, token = [w for w in a if w[:1] != "-"], opt(a, "--approve-token")
+            ops = {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)}
+            publish = ("bug", "publish") in ops
+            if lane and ({"admin", "auth", "seed"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
+                return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is for the coordinator, not this agent"
+            if not publish or (token is None and "--mint" not in a):
+                continue
+            if self.agent:
+                return "deny", "jira.subagent", "only the coordinator may mint or publish"
+            if token is None:
+                return "ask", "jira.mint", "approve this Jira write? The previewed draft may then be published once."
+            if why := self.token_problem(token, a[a.index("publish") + 1 :]):
+                return "deny", "jira.token", f"approval refused: {why}; preview again and ask the human for a new mint"
+            return PASS
+        return None
+
+    def token_problem(self, token: str, rest: list[str]) -> str:
+        """Why `bug publish <draft> --approve-token <token>` may not run, or '' (spec 7, step 4)."""
+        drafts = [w for k, w in enumerate(rest) if w[:1] != "-" and (k == 0 or rest[k - 1] != "--approve-token")]
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            return "malformed token id"
+        if len(drafts) != 1:
+            return "name exactly one draft"
+        path = os.path.join(self.ws, self.pol.texts["approvals.dir"], f"{token}.json")
+        try:
+            with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+                st, data = os.fstat(f.fileno()), json.loads(f.read(65536))
+        except (OSError, ValueError):
+            return "no such token: never minted, already used or swept"
+        if st.st_mode & 0o170777 != 0o100600 or st.st_uid != os.getuid():
+            return "the token file is not a private regular file owned by this user"
+        if not isinstance(data, dict) or data.get("token_id") != token or not isinstance(data.get("expires_ms"), int):
+            return "the token file is malformed"
+        if data["expires_ms"] <= time.time() * 1000:
+            return "the token expired"
+        return "" if data.get("draft_id") == drafts[0] else "the token was minted for another draft"
+
+    def fence_staging(self, c: list[str]) -> Hit | None:
+        """Fence 2: a mutating request from a shell HTTP client goes to a staging host or nowhere."""
+        for prog in ("curl", "wget", "http", "https", "xh", "xhs"):
+            for a in runs(c, prog):
+                method, urls = self.http_request(prog, a)
+                if method is None or (method in ("GET", "HEAD", "OPTIONS", "get", "head", "options")):
+                    continue
+                if any("$" in w or "`" in w or w.startswith(("--resolve", "--connect-to")) for w in a):
+                    return "deny", "staging.dynamic", f"a {method} request with a computed URL or host override"
+                for u in urls or [""]:
+                    netloc = u.split("://", 1)[-1].split("/")[0].split("?")[0].split("#")[0]
+                    if not any(host_allowed(e, netloc) for e in self.pol.staging):
+                        return "deny", "staging.host", f"{method} requests may only go to staging_hosts"
+                return PASS
+        return None
+
+    def http_request(self, prog: str, args: list[str]) -> tuple[str | None, list[str]]:
+        """(method, URL candidates) of a curl, wget, httpie or xh command."""
+        method, data, get, urls, k, httpie = None, False, False, [], 0, prog not in ("curl", "wget")
+        while k < len(args):
+            w, nxt = args[k], args[k + 1] if k + 1 < len(args) else ""
+            name, eq, val = w.partition("=")
+            took, in_data = 0, f" {name} " in _DATA and (not httpie or name == "--raw")  # httpie --json is a flag
+            if prog == "curl" and w[:1] == "-" and w[1:2] not in ("-", ""):  # a cluster such as -sSX POST
+                for j, ch in enumerate(w[1:], 1):
+                    if ch in _CURL_SHORT:
+                        value, took = (w[j + 1 :], 0) if w[j + 1 :] else (nxt, 1)
+                        method, data = value if ch == "X" else method, data or ch in "dFT"
+                        break
+                    get = get or ch == "G"
+            elif w[:1] == "-" and (name.startswith("--data") or f" {name} " in _VALUED or in_data):
+                took, value = (0, val) if eq else (1, nxt)
+                method = value if name in ("--request", "--method") else method
+                urls += [value] if name == "--url" else []
+                data = data or name.startswith("--data") or in_data
+            elif w[:1] == "-":
+                get = get or w == "--get"
+            elif httpie and method is None and not urls and (w.isupper() or "$" in w):
+                method = w
+            elif httpie and urls:  # a request item: field=value, field:=json and field@file send a body
+                data = data or ("=" in w and "==" not in w) or ("@" in w and ":" not in w)
+            else:
+                urls.append(w)
+            k += 1 + took
+        return method or ("POST" if data and not get else None), urls
+
+    def fence_secrets(self) -> Hit | None:
+        """Fence 4: no tool reads the vault, the approval tokens or the keyfile."""
+        deny, inp = self.pol.lists["secrets.deny_paths"], self.inp
+        dirs = [os.path.normpath(os.path.join(self.ws, os.path.expanduser(p))) for p in deny]
+        dirs, marks = [*dirs, *map(os.path.realpath, dirs)], [m for p in deny if "/" in (m := p.strip("~/"))]
+        words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
+        words += [os.path.join(field(inp, "path") or self.cwd, field(inp, "pattern"))] if self.tool == "Glob" else []
+        if any(self.is_secret(w, dirs, marks) for c in [*self.cmds, words] for w in c):
+            return "deny", "secrets.path", "the vault, approval tokens and keyfile are off limits"
+        return None
+
+    def is_secret(self, word: str, dirs: list[str], marks: list[str]) -> bool:
+        """Does a path, or a word that may be one (a glob, --opt=path, @path), name a secret directory or the key?"""
+        for w in {word, word.partition("=")[2]} - {""}:
+            if "vault.key" in w or any(m in w for m in marks):
+                return True
+            w = "/".join("*" if "{" in x or "[" in x else x for x in w.split("/"))  # braces, classes: any name
+            p = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(w.lstrip("@"))))
+            if "*" in p or "?" in p:  # component-wise, and like the shell a '*' never matches a leading dot
+                for want in (d.split("/") for d in dirs):
+                    pairs, n = zip(p.split("/"), want, strict=False), len(p.split("/"))
+                    if n >= len(want) and all(glob(x, y) and (x[:1] == "." or y[:1] != ".") for x, y in pairs):
+                        return True
+            elif any(q == d or q.startswith(d + "/") for q in (p, os.path.realpath(p)) for d in dirs):
+                return True
+        return False
+
+    def runtime_dir(self, sub: str) -> str:
+        """<XDG_RUNTIME_DIR>/argus/<sub>, else /tmp/argus-<uid>/<sub>; each level must be ours and 0700."""
+        x = os.environ.get("XDG_RUNTIME_DIR")
+        base = os.path.join(x, "argus") if x else f"/tmp/argus-{os.getuid()}"  # noqa: S108 - owner, mode checked
+        for d in (base, os.path.join(base, sub)):
+            os.makedirs(d, 0o700, exist_ok=True)
+            if (st := os.lstat(d)).st_mode & 0o170777 != 0o040700 or st.st_uid != os.getuid():
+                raise OSError(f"{d} is not a private directory")
+        return os.path.join(base, sub)
+
+    def lease(self, record: bool) -> str:
+        """The lease a call runs under: its agent's first --lease, kept on tmpfs; else the command's own."""
+        own = next((v for c in self.cmds for a in runs(c, "argus") if safe_id(v := opt(a, "--lease") or "")), "")
+        if not safe_id(self.agent):
+            return own
+        path = os.path.join(self.runtime_dir("agents"), self.agent)
+        if record and own and not os.path.exists(path):
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(own)
+        if not os.path.exists(path):
+            return own
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+
+    def failures(self, lease: str) -> int:
+        try:
+            with open(os.path.join(self.runtime_dir("leases"), lease), "rb") as f:
+                return int(f.read() or b"0")
+        except FileNotFoundError:
+            return 0
+
+    def fence_breaker(self) -> Hit | None:
+        """Fence 5: after max_consecutive_failures under one lease only `run record-page --blocked` may run."""
+        lease = self.lease(record=True)
+        ok = [a[:2] == ["run", "record-page"] and "--blocked" in a for c in self.cmds for a in runs(c, "argus") or [[]]]
+        if not lease or (ok and all(ok)) or self.failures(lease) < self.pol.ints["breaker.max_consecutive_failures"]:
+            return None
+        return "deny", "breaker", f"too many failures; run `argus run record-page --lease {lease} --blocked`"
+
+    def log(self, event: str, rule: str) -> None:
+        """One JSON line in .argus/guard/denials.log, never any tool input; a decision stands without its line."""
+        line = json.dumps({"ts": int(time.time() * 1000), "event": event, "tool": self.tool, "rule": rule}) + "\n"
+        try:
+            os.makedirs(d := os.path.join(self.ws, ".argus", "guard"), mode=0o700, exist_ok=True)
+            with open(os.path.join(d, "denials.log"), "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            return
+
+    def on_pre(self, malformed: bool) -> None:
+        try:
+            hits = self.hits()
+        except Exception:  # an error denies a call that looks fenced, and steps aside otherwise
+            fenced = any(m in self.tool + json.dumps(self.raw) for m in _MARKERS)
+            hits = [("deny", "guard.error", "the guard could not check this call")] if fenced else []
+        if hits and malformed:
+            hits = [("deny", "policy", ".argus/guard_policy.json is missing or malformed; run `argus admin setup`")]
+        if verdict := max((h for h in hits if h[0] != "pass"), default=None):  # a deny outranks an ask
+            if verdict[0] == "deny":
+                self.log("PreToolUse", verdict[1])
+            emit(verdict[0], f"argus guard [{verdict[1]}]: {verdict[2]}")
+
+    def on_post(self, failed: bool) -> None:
+        """Fence 5's count, and the token backstop after a publish (spec 7, step 6)."""
+        self.cmds, self.redirs = parse(self.text)
+        if lease := self.lease(record=False):
+            path = os.path.join(self.runtime_dir("leases"), lease)
+            if failed:  # exclusive create, then rename over the old count
+                with open(tmp := f"{path}.{os.getpid()}.tmp", "x", encoding="utf-8") as f:
+                    f.write(str(self.failures(lease) + 1))
+                os.replace(tmp, path)
+            elif os.path.exists(path):
+                os.unlink(path)
+        published = [a for c in self.cmds for a in runs(c, "argus") if "bug" in a and "publish" in a]
+        used = {f"{t}.json" for a in published if (t := opt(a, "--approve-token"))}
+        d = os.path.join(self.ws, self.pol.texts["approvals.dir"])
+        for name in os.listdir(d) if published and os.path.isdir(d) else []:
+            try:
+                with open(os.path.join(d, name), "rb") as f:
+                    exp = json.loads(f.read()).get("expires_ms")
+            except (OSError, ValueError, AttributeError):
+                exp = 0
+            if name.endswith(".json") and (name in used or not isinstance(exp, int) or exp <= time.time() * 1000):
+                os.unlink(os.path.join(d, name))
+
+    def on_subagent_stop(self) -> None:
+        """Release the stopped explorer's lease at once (spec 6.6), then forget the agent and the lease."""
+        if not safe_id(self.agent) or not os.path.exists(path := os.path.join(self.runtime_dir("agents"), self.agent)):
+            return
+        with open(path, encoding="utf-8") as f:
+            lease = f.read().strip()
+        os.unlink(path)
+        if safe_id(lease):
+            if os.path.exists(counter := os.path.join(self.runtime_dir("leases"), lease)):
+                os.unlink(counter)
+            os.chdir(self.ws or ".")
+            null = [(os.POSIX_SPAWN_OPEN, fd, os.devnull, os.O_RDWR, 0) for fd in (0, 1, 2)]
+            argv = ["argus", "run", "record-page", "--lease", lease, "--release"]
+            os.waitpid(os.posix_spawnp("argus", argv, dict(os.environ), file_actions=null), 0)
+
+
+def main() -> int:
+    ws = os.environ.get("ARGUS_WS", "")
+    try:
+        ev = json.loads(sys.stdin.buffer.read() or b"{}")
+    except ValueError:
+        return 0
+    try:
+        with open(os.path.join(ws, ".argus", "guard_policy.json"), "rb") as f:
+            pol, malformed = Policy(json.loads(f.read())), False
+    except (OSError, ValueError):
+        pol, malformed = Policy(None), True
+    call = Call(ev if isinstance(ev, dict) else {}, ws, pol)
+    try:
+        if (event := field(ev, "hook_event_name")) == "PreToolUse":
+            call.on_pre(malformed)
+        elif event in ("PostToolUse", "PostToolUseFailure"):
+            call.on_post(event == "PostToolUseFailure")
+        elif event == "PermissionDenied":
+            call.log(event, "permission")
+        elif event == "SubagentStop":
+            call.on_subagent_stop()
+    except Exception:  # noqa: S110 - only PreToolUse decides; the other events must never get in the way
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
