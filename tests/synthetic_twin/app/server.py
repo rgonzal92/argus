@@ -297,6 +297,17 @@ class Twin:
 
     # ---------------------------------------------------------------- REST (members)
     def _rest(self, req: Request) -> Response:
+        """Logs each call with the trace id from its traceparent and echoes x-request-id, so the headers the
+        network layer adds or keeps can be observed."""
+        self.log(
+            "toolshed-lending", f"INFO rest {req.method} {req.path}", _trace_id(req.headers.get("traceparent", ""))
+        )
+        resp = self._rest_reply(req)
+        if request_id := req.headers.get("x-request-id"):
+            resp.headers["x-request-id"] = request_id
+        return resp
+
+    def _rest_reply(self, req: Request) -> Response:
         if req.path == "/api/token":
             persona = self._persona("members", req)
             if persona is None:
