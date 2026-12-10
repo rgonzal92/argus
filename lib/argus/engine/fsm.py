@@ -1,35 +1,30 @@
-"""The Run FSM (spec section 6.1, plus T15: re-plan from a Gate back to PLANNED).
-
-TRANSITIONS is the whole graph as data. transition() is the only way a Run's status changes after it is
-created: it checks the table, runs the transition's guard, moves the status with an UPDATE guarded by the
-status it read, and appends the run.transition event, all inside the caller's write transaction, so a
-refusal or a fault anywhere leaves the status and the ledger as they were.
-
-A guard is looked up by name in GUARDS. A transition whose guard has no implementation is refused, never
-waved through.
-"""
+"""The Run FSM (spec section 6; plus T15: re-plan from a Gate back to PLANNED). transition() is the only way a
+Run's status changes after it is created: table check, guard (by name in GUARDS; a missing one refuses), an
+UPDATE guarded by the status read, and the run.transition event, all in the caller's write. A Gate (6.4) is its
+list of reasons to wait; advance() takes the automatic steps. Each command opens its own write."""
 
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-from argus.core.enums import RunStatus
-from argus.core.models import JsonValue, RunRecord, Struct
-from argus.store import events, runs
+from argus.core.enums import BudgetMode, BugStatus, DraftAction, QAStatus, ResolvedBy, RunMode
+from argus.core.enums import ObligationKind as K
+from argus.core.enums import ObligationStatus as O
+from argus.core.enums import PageQueueStatus as Q
+from argus.core.enums import RunStatus as S
+from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
+from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 
-S = RunStatus
+Conn = sqlite3.Connection
+Payload = Mapping[str, JsonValue]
 TRANSITION_EVENT = "run.transition"
+AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
+REVERIFIED_EVENT, WAIVED_EVENT = "bug.reverified", "obligation.waived"
+AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
+CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED})  # a FILED bug was CONFIRMED first
+NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
 TERMINAL = frozenset({S.REPORTED, S.ABORTED})
-BEFORE_CLOSED = (
-    S.CREATED,
-    S.HYDRATED,
-    S.PLANNED,
-    S.AWAITING_PLAN_APPROVAL,
-    S.PREPASS_RUNNING,
-    S.DISPATCHED,
-    S.EXPLORING,
-    S.AWAITING_CLOSE_DECISION,
-)
+BEFORE_CLOSED = tuple(s for s in S if s not in (S.CLOSED, *TERMINAL))  # in declaration order
 
 
 class Transition(Struct, frozen=True):
@@ -38,38 +33,28 @@ class Transition(Struct, frozen=True):
     guard: str | None = None  # a key of GUARDS; None: the transition has no guard
 
 
-# Returns the reasons the transition may not happen now; empty when it may. Called inside the write, with the
-# Run as read there, the acting principal, and the payload the event will carry.
-Guard = Callable[[sqlite3.Connection, RunRecord, str, Mapping[str, JsonValue]], list[str]]
+# (conn, Run as read in the write, actor, event payload) -> reasons the transition may not happen now; [] if it may.
+Guard = Callable[[Conn, RunRecord, str, Payload], list[str]]
+T = Transition
 
-TRANSITIONS: dict[tuple[RunStatus | None, RunStatus], Transition] = {
-    (None, S.CREATED): Transition(id="T1", trigger="run start", guard="persona_signed_in"),
-    (S.CREATED, S.HYDRATED): Transition(id="T2", trigger="plan hydrate", guard="dossier_stored"),
-    (S.HYDRATED, S.PLANNED): Transition(id="T3", trigger="run plan", guard="plan_complete"),
-    (S.PLANNED, S.AWAITING_PLAN_APPROVAL): Transition(id="T4", trigger="automatic"),
-    (S.AWAITING_PLAN_APPROVAL, S.PREPASS_RUNNING): Transition(
-        id="T5", trigger="automatic, or run plan --approve", guard="plan_gate"
-    ),
-    (S.PREPASS_RUNNING, S.DISPATCHED): Transition(id="T6", trigger="run prepass completes", guard="prepass_complete"),
-    (S.PREPASS_RUNNING, S.AWAITING_PLAN_APPROVAL): Transition(
-        id="T7", trigger="env check fails", guard="env_failure_recorded"
-    ),
-    (S.DISPATCHED, S.EXPLORING): Transition(
-        id="T8", trigger="first run claim-page that returns a lease", guard="page_queued"
-    ),
-    (S.DISPATCHED, S.AWAITING_CLOSE_DECISION): Transition(id="T9", trigger="automatic", guard="nothing_queued"),
-    (S.EXPLORING, S.AWAITING_CLOSE_DECISION): Transition(
-        id="T10", trigger="run record-page on the last page", guard="exploration_done"
-    ),
-    (S.AWAITING_CLOSE_DECISION, S.CLOSED): Transition(id="T11", trigger="automatic, or run close", guard="close_gate"),
-    (S.AWAITING_CLOSE_DECISION, S.EXPLORING): Transition(id="T12", trigger="run close --requeue"),
-    (S.CLOSED, S.REPORTED): Transition(id="T13", trigger="run report", guard="no_live_fixtures"),
-    **{(s, S.ABORTED): Transition(id="T14", trigger="run close --abort", guard="abort") for s in BEFORE_CLOSED},
-    (S.AWAITING_PLAN_APPROVAL, S.PLANNED): Transition(id="T15", trigger="run plan --replan"),
-    (S.AWAITING_CLOSE_DECISION, S.PLANNED): Transition(id="T15", trigger="run plan --replan"),
+TRANSITIONS: dict[tuple[S | None, S], Transition] = {
+    (None, S.CREATED): T(id="T1", trigger="run start", guard="persona_signed_in"),
+    (S.CREATED, S.HYDRATED): T(id="T2", trigger="plan hydrate", guard="dossier_stored"),
+    (S.HYDRATED, S.PLANNED): T(id="T3", trigger="run plan", guard="plan_complete"),
+    (S.PLANNED, S.AWAITING_PLAN_APPROVAL): T(id="T4", trigger="automatic"),
+    (S.AWAITING_PLAN_APPROVAL, S.PREPASS_RUNNING): T(id="T5", trigger="automatic or --approve", guard="plan_gate"),
+    (S.PREPASS_RUNNING, S.DISPATCHED): T(id="T6", trigger="run prepass completes", guard="prepass_complete"),
+    (S.PREPASS_RUNNING, S.AWAITING_PLAN_APPROVAL): T(id="T7", trigger="env check fails", guard="env_failure_recorded"),
+    (S.DISPATCHED, S.EXPLORING): T(id="T8", trigger="first run claim-page that returns a lease", guard="page_queued"),
+    (S.DISPATCHED, S.AWAITING_CLOSE_DECISION): T(id="T9", trigger="automatic", guard="nothing_queued"),
+    (S.EXPLORING, S.AWAITING_CLOSE_DECISION): T(id="T10", trigger="last record-page", guard="exploration_done"),
+    (S.AWAITING_CLOSE_DECISION, S.CLOSED): T(id="T11", trigger="automatic, or run close", guard="close_gate"),
+    (S.AWAITING_CLOSE_DECISION, S.EXPLORING): T(id="T12", trigger="run close --requeue"),
+    (S.CLOSED, S.REPORTED): T(id="T13", trigger="run report", guard="no_live_fixtures"),
+    **{(s, S.ABORTED): T(id="T14", trigger="run close --abort", guard="abort") for s in BEFORE_CLOSED},
+    (S.AWAITING_PLAN_APPROVAL, S.PLANNED): T(id="T15", trigger="run plan --replan"),
+    (S.AWAITING_CLOSE_DECISION, S.PLANNED): T(id="T15", trigger="run plan --replan"),
 }
-
-GUARDS: dict[str, Guard] = {}
 
 
 class FsmError(Exception):
@@ -77,7 +62,7 @@ class FsmError(Exception):
 
 
 class IllegalTransition(FsmError):
-    """The table has no edge from the Run's status to the requested one."""
+    """The table has no edge from the Run's status to the requested one, or the Run is terminal."""
 
 
 class StaleStatus(FsmError):
@@ -91,40 +76,324 @@ class GuardRefused(FsmError):
         self.reasons = reasons
 
 
-def transition(
-    conn: sqlite3.Connection,
-    run_id: str,
-    to: RunStatus,
-    *,
-    actor: str,
-    payload: Mapping[str, JsonValue] | None = None,
-    ts_ms: int | None = None,
-) -> RunRecord:
-    """Move the Run to `to` inside the caller's write and return it as it now is. The run.transition event
-    carries `payload` plus 'transition', 'from' and 'to', which the payload cannot override. Raises
-    IllegalTransition, GuardRefused or StaleStatus; the caller's write then rolls everything back."""
-    if not conn.in_transaction:
-        raise RuntimeError("a transition runs inside the caller's write transaction")
+def _get(conn: Conn, run_id: str, *, live: bool = False) -> RunRecord:
     run = runs.get(conn, run_id)
     if run is None:
         raise FsmError(f"no run {run_id}")
+    if live and run.status in TERMINAL:
+        raise IllegalTransition(f"{run_id} is {run.status}: it takes no more commands")
+    return run
+
+
+def _check(conn: Conn, t: Transition, run: RunRecord, actor: str, body: Payload) -> None:
+    if t.guard and t.guard not in GUARDS:
+        raise FsmError(f"{t.id}: guard {t.guard!r} is not implemented")
+    if t.guard and (reasons := GUARDS[t.guard](conn, run, actor, body)):
+        raise GuardRefused(t.id, reasons)
+
+
+def transition(
+    conn: Conn, run_id: str, to: S, *, actor: str, payload: Payload | None = None, ts_ms: int | None = None
+) -> RunRecord:
+    """Move the Run to `to` in the caller's write; the event carries `payload` plus 'transition', 'from' and 'to'
+    (not overridable). Raises IllegalTransition, GuardRefused or StaleStatus, and the caller's write rolls back."""
+    if not conn.in_transaction:
+        raise RuntimeError("a transition runs inside the caller's write transaction")
+    run = _get(conn, run_id)
     t = TRANSITIONS.get((run.status, to))
     if t is None:
         raise IllegalTransition(f"{run_id}: no transition from {run.status} to {to}")
     body = dict(payload or {})
-    if t.guard is not None:
-        guard = GUARDS.get(t.guard)
-        if guard is None:
-            raise FsmError(f"{t.id}: guard {t.guard!r} is not implemented")
-        reasons = guard(conn, run, actor, body)
-        if reasons:
-            raise GuardRefused(t.id, reasons)
+    _check(conn, t, run, actor, body)
     ts = ts_ms or now_ms()
     if not runs.set_status(conn, run_id, run.status, to, ts_ms=ts):
         raise StaleStatus(f"{run_id}: status changed from {run.status} before {t.id}")
     body |= {"transition": t.id, "from": run.status.value, "to": to.value}
     events.append(conn, run_id, actor, TRANSITION_EVENT, body, ts_ms=ts)
-    after = runs.get(conn, run_id)
-    if after is None:
-        raise StaleStatus(f"{run_id} vanished during {t.id}")
-    return after
+    return _get(conn, run_id)
+
+
+def _pages(conn: Conn, run_id: str, *statuses: Q) -> list[RunPage]:
+    return [p for p in run_pages.for_run(conn, run_id) if p.status in statuses]
+
+
+def _open(conn: Conn, run_id: str, kind: K | None = None) -> list[Obligation]:
+    return coverage.for_run(conn, run_id, status=O.OPEN, kind=kind)
+
+
+def _questions(conn: Conn, run: RunRecord, *, run_only: bool = False) -> list[Decision]:
+    """Unanswered blocking questions of the ticket and the Run, or of the Run alone (env, Build, unplaced bug)."""
+    found = decisions.open_blocking(conn, run.ticket_key, run.run_id)
+    prefix = decisions.run_question(run.run_id, "")
+    return [d for d in found if d.question.startswith(prefix)] if run_only else found
+
+
+def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
+    """SUSPECTED bugs sighted in this Run with no bug.reverified event here at or after their last sighting."""
+    sightings = bugs.run_sightings(conn, run.run_id)  # oldest first, so each bug keeps its last sighting
+    last = {s.bug_id: s.ts_ms for s in sightings if s.bug_status is BugStatus.SUSPECTED}
+    tries = events.of_type(conn, REVERIFIED_EVENT, run_id=run.run_id)
+    return [b for b, ts in last.items() if not any(e.payload.get("bug_id") == b and e.ts_ms >= ts for e in tries)]
+
+
+def _approved(conn: Conn, run: RunRecord) -> bool:
+    """A human approved the Gate the Run waits at since it last arrived there."""
+    moves = events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id)
+    arrived = max((e.seq for e in moves if e.payload.get("to") == run.status), default=0)
+    return bool(events.of_type(conn, APPROVED_EVENT, run_id=run.run_id, after_seq=arrived))
+
+
+def _unless(ok: object, reason: str) -> list[str]:
+    return [] if ok else [reason]
+
+
+def _busy(conn: Conn, run: RunRecord) -> list[str]:
+    busy = _pages(conn, run.run_id, Q.QUEUED, Q.CLAIMED)
+    return _unless(not busy, f"{len(busy)} page(s) still QUEUED or CLAIMED")
+
+
+def _explored(conn: Conn, run: RunRecord) -> list[str]:
+    unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
+    sweep = _unless(not _open(conn, run.run_id, K.BACKEND_SWEEP), "the backend sweep obligation is OPEN")
+    return _busy(conn, run) + unchecked + sweep
+
+
+def _no_fixtures(conn: Conn, run: RunRecord) -> list[str]:
+    live = fixtures.live(conn, run.run_id)
+    return _unless(not live, f"{len(live)} live fixture(s) must be torn down first")
+
+
+def _planned(conn: Conn, run: RunRecord) -> list[str]:
+    acs = run.mode is RunMode.EXPLORE or coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
+    pages = _unless(run_pages.for_run(conn, run.run_id), "no page is planned")
+    return pages + _unless(acs, "no acceptance criterion has a coverage obligation")
+
+
+def _still_open(conn: Conn, run: RunRecord) -> list[str]:
+    return [f"obligation {o.obligation_id} ({o.kind} {o.ref}) is OPEN" for o in _open(conn, run.run_id)]
+
+
+def _ask_reasons(found: list[Decision]) -> list[str]:
+    return [f"blocking question {d.decision_id} is unanswered: {d.question}" for d in found]
+
+
+# T1's payload is {"signed_in": bool} from the surface; T14's is {"reason": str}. T8 follows the claim that takes
+# the page, so a CLAIMED page counts. T5 also passes a Gate a human approved unless a blocking question is open.
+GUARDS: dict[str, Guard] = {
+    "persona_signed_in": lambda c, r, a, p: _unless(r.persona and p.get("signed_in") is True, "persona not signed in"),
+    "dossier_stored": lambda c, r, a, p: (
+        _unless(r.dossier_cas, "no ticket dossier is stored")
+        + _unless(r.mode is RunMode.EXPLORE or r.ticket_hash, "the ticket was neither read nor pasted")
+    ),
+    "plan_complete": lambda c, r, a, p: _planned(c, r),
+    "plan_gate": lambda c, r, a, p: _ask_reasons(_questions(c, r)) if _approved(c, r) else plan_gate(c, r),
+    "prepass_complete": lambda c, r, a, p: [
+        f"no pre-pass result yet for {pg.route}" for pg in run_pages.for_run(c, r.run_id) if pg.prepass is None
+    ],
+    "env_failure_recorded": lambda c, r, a, p: _unless(_questions(c, r, run_only=True), "no env failure recorded"),
+    "page_queued": lambda c, r, a, p: _unless(_pages(c, r.run_id, Q.QUEUED, Q.CLAIMED), "no page is QUEUED"),
+    "nothing_queued": lambda c, r, a, p: _busy(c, r),
+    "exploration_done": lambda c, r, a, p: _explored(c, r),
+    "close_gate": lambda c, r, a, p: _still_open(c, r),
+    "no_live_fixtures": lambda c, r, a, p: _no_fixtures(c, r),
+    "abort": lambda c, r, a, p: _unless(str(p.get("reason") or "").strip(), NO_REASON) + _no_fixtures(c, r),
+}
+
+
+def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
+    """6.4: an unanswered blocking question of the ticket or Run (env, Build), drift, --review. Empty: pass."""
+    drift = [f"drift (obligation {o.obligation_id}): re-plan or proceed" for o in _open(conn, run.run_id, K.DRIFT)]
+    return _ask_reasons(_questions(conn, run)) + drift + _unless(not run.review, REVIEW)
+
+
+def close_gate(conn: Conn, run: RunRecord) -> list[str]:
+    """6.4: an OPEN obligation (drift is one), the Run's own blocking question (an unplaced bug), --review."""
+    questions = _ask_reasons(_questions(conn, run, run_only=True))
+    return _still_open(conn, run) + questions + _unless(not run.review, REVIEW)
+
+
+def qa_status(conn: Conn, run: RunRecord) -> QAStatus | None:
+    """6.5: FAILED by a confirmed own-change bug sighted in this Run, else BLOCKED unless all VERIFIED, else PASSED."""
+    if run.mode is RunMode.EXPLORE:
+        return None
+    own = {s.bug_id for s in bugs.run_sightings(conn, run.run_id) if s.own_change and s.bug_status in CONFIRMED}
+    obligations = coverage.for_run(conn, run.run_id)
+    if any(o.status is O.FAILED and o.bug_id in own for o in obligations):
+        return QAStatus.FAILED
+    return QAStatus.BLOCKED if any(o.status is not O.VERIFIED for o in obligations) else QAStatus.PASSED
+
+
+def _close(conn: Conn, run: RunRecord, actor: str) -> RunRecord:
+    if (status := qa_status(conn, run)) is not None:  # fixed at T11, in the same write
+        runs.set_fields(conn, run.run_id, {"qa_status": status.value})
+    return transition(conn, run.run_id, S.CLOSED, actor=actor)
+
+
+def advance(conn: Conn, run_id: str) -> RunRecord:
+    """In the caller's write, take T4, T5 and T11 (Gate empty), T9 and T10 until none applies; return the Run."""
+    if not conn.in_transaction:
+        raise RuntimeError("advance runs inside the caller's write transaction")
+    while True:
+        s = (run := _get(conn, run_id)).status
+        if s is S.PLANNED:
+            transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=AUTO)
+        elif s is S.AWAITING_PLAN_APPROVAL and not plan_gate(conn, run):
+            events.append(conn, run_id, AUTO, AUTO_PASS_EVENT, {"gate": "plan"})
+            transition(conn, run_id, S.PREPASS_RUNNING, actor=AUTO)
+        elif (s is S.DISPATCHED and not _busy(conn, run)) or (s is S.EXPLORING and not _explored(conn, run)):
+            transition(conn, run_id, S.AWAITING_CLOSE_DECISION, actor=AUTO)
+        elif s is S.AWAITING_CLOSE_DECISION and not close_gate(conn, run):
+            events.append(conn, run_id, AUTO, AUTO_PASS_EVENT, {"gate": "close"})
+            _close(conn, run, AUTO)
+        else:
+            return run
+
+
+def start(
+    conn: Conn,
+    *,
+    mode: RunMode,
+    persona: str,
+    signed_in: bool,
+    ticket_key: str | None = None,
+    targets: Sequence[str] = (),
+    tenant: str | None = None,
+    budget: BudgetMode,
+    review: bool = False,
+) -> RunRecord:
+    """T1. The surface says whether the persona is signed in. EXPLORE targets live in the run.started event."""
+    if mode is RunMode.EXPLORE and not targets:
+        raise ValueError("an EXPLORE run needs at least one target page")
+    t, body = TRANSITIONS[(None, S.CREATED)], {"signed_in": signed_in}
+    with db.write(conn):
+        run = runs.create(
+            conn, mode=mode, persona=persona, ticket_key=ticket_key, tenant=tenant, budget=budget, review=review
+        )
+        _check(conn, t, run, COORDINATOR, body)
+        moved: dict[str, JsonValue] = {**body, "transition": t.id, "from": None, "to": run.status.value}
+        events.append(conn, run.run_id, COORDINATOR, TRANSITION_EVENT, moved, ts_ms=run.created_ms)
+        started: dict[str, JsonValue] = {"mode": mode.value, "budget": budget.value, "targets": list(targets)}
+        events.append(conn, run.run_id, COORDINATOR, STARTED_EVENT, started, ts_ms=run.created_ms)
+    return run
+
+
+def approve(conn: Conn, run_id: str, actor: str) -> RunRecord:
+    """T5 by a human, refused only by an unanswered blocking question. Proceeding past drift waives it (6.7)."""
+    with db.write(conn):
+        if _get(conn, run_id).status is S.PLANNED:
+            transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=AUTO)
+        events.append(conn, run_id, actor, APPROVED_EVENT, {"gate": "plan"})
+        for o in _open(conn, run_id, K.DRIFT):
+            coverage.resolve(conn, o.obligation_id, O.WAIVED, ResolvedBy.HUMAN, waiver_reason=f"{actor} approved")
+        transition(conn, run_id, S.PREPASS_RUNNING, actor=actor)
+        return advance(conn, run_id)
+
+
+def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
+    """Store a Decision's answer, then advance: a Gate with nothing left to decide passes on its own."""
+    with db.write(conn):
+        _get(conn, run_id, live=True)
+        if not decisions.answer(conn, decision_id, text):
+            raise FsmError(f"no decision {decision_id}")
+        return advance(conn, run_id)
+
+
+def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) -> RunRecord:
+    """A human waives one of the Run's OPEN obligations with a reason, then advance."""
+    with db.write(conn):
+        _get(conn, run_id, live=True)
+        if obligation_id not in {o.obligation_id for o in _open(conn, run_id)}:
+            raise FsmError(f"{obligation_id} is not an OPEN obligation of {run_id}")
+        reason = reason.strip()
+        coverage.resolve(conn, obligation_id, O.WAIVED, ResolvedBy.HUMAN, waiver_reason=reason)
+        events.append(conn, run_id, actor, WAIVED_EVENT, {"obligation_id": obligation_id, "reason": reason})
+        return advance(conn, run_id)
+
+
+def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
+    """T12: the pages of the OPEN obligations go back to QUEUED with their attempts reset."""
+    with db.write(conn):
+        _get(conn, run_id, live=True)
+        pages = sorted({o.page_id for o in _open(conn, run_id) if o.page_id is not None})
+        if not pages or not run_pages.requeue(conn, run_id, pages):
+            raise FsmError(f"{run_id}: no OPEN obligation has a page to re-queue")
+        transition(conn, run_id, S.EXPLORING, actor=actor, payload={"pages": list(pages)})
+        return advance(conn, run_id)
+
+
+def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
+    """T11 by a human: refused while an obligation is OPEN or the Run's own blocking question is unanswered."""
+    with db.write(conn):
+        run = _get(conn, run_id, live=True)
+        if waiting := _ask_reasons(_questions(conn, run, run_only=True)):
+            raise GuardRefused("T11", waiting)
+        return _close(conn, run, actor)
+
+
+def abort(conn: Conn, run_id: str, reason: str, actor: str) -> RunRecord:
+    """T14: refused while the Run has a LIVE fixture; abort_with_teardown removes them first."""
+    with db.write(conn):
+        runs.set_fields(conn, run_id, {"abort_reason": reason})
+        return transition(conn, run_id, S.ABORTED, actor=actor, payload={"reason": reason})
+
+
+async def abort_with_teardown(
+    conn: Conn, run_id: str, reason: str, actor: str, teardown: Callable[[], Awaitable[object]]
+) -> RunRecord:
+    """T14 after awaiting `teardown` outside any write; tears nothing down for an abort it would refuse."""
+    if conn.in_transaction:
+        raise RuntimeError("teardown runs outside any write transaction")
+    if (_get(conn, run_id).status, S.ABORTED) not in TRANSITIONS:
+        raise IllegalTransition(f"{run_id}: no transition to {S.ABORTED} from its status")
+    if not reason.strip():
+        raise GuardRefused("T14", [NO_REASON])
+    await teardown()
+    return abort(conn, run_id, reason, actor)
+
+
+def _comment(conn: Conn, run: RunRecord) -> str:
+    obligations, sightings = coverage.for_run(conn, run.run_id), bugs.run_sightings(conn, run.run_id)
+    lines = [f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})", "Coverage:"]
+    lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in obligations]
+    lines += ["Bugs seen:"] * bool(sightings)
+    for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
+        mine = any(s.own_change for s in sightings if s.bug_id == bug.bug_id)
+        note = " (to check)" * (bug.status is BugStatus.SUSPECTED) + " [this change]" * mine
+        lines.append(f"- {bug.jira_key or bug.bug_id} {bug.status}: {bug.title}{note}")
+    return "\n".join(lines)
+
+
+def report(conn: Conn, run_id: str, actor: str, *, project_key: str | None = None) -> tuple[RunRecord, Draft | None]:
+    """T13; stages a VERIFY Run's comment Draft (section 7 step 1), publishes nothing. project_key: unused yet."""
+    with db.write(conn):
+        run, draft = _get(conn, run_id, live=True), None
+        if run.mode is RunMode.VERIFY and run.ticket_key:
+            body: dict[str, JsonValue] = {"body": _comment(conn, run)}
+            draft = drafts.stage(conn, DraftAction.COMMENT, run.ticket_key, body, run_id=run_id)
+        payload: dict[str, JsonValue] = {"draft_id": draft.draft_id} if draft else {}
+        return transition(conn, run_id, S.REPORTED, actor=actor, payload=payload), draft
+
+
+def next_step(conn: Conn, run_id: str) -> str:
+    """The one command that moves the Run forward now (6.7)."""
+    run, r = _get(conn, run_id), run_id
+    s, opened = run.status, _open(conn, run_id)
+    if s in TERMINAL:
+        return f"nothing: {r} is {s}"
+    gate = s in (S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION)
+    if gate and (asks := _questions(conn, run, run_only=s is S.AWAITING_CLOSE_DECISION)):
+        return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
+    if s in (S.DISPATCHED, S.EXPLORING) and _pages(conn, r, Q.QUEUED):
+        return f"argus run claim-page {r}"
+    if s is S.EXPLORING and (claimed := _pages(conn, r, Q.CLAIMED)):
+        return f"argus run record-page {claimed[0].lease_id}"
+    if s is S.EXPLORING and (unchecked := _unchecked(conn, run)):
+        return f"argus bug reverify {unchecked[0]}"
+    if s is S.EXPLORING and any(o.kind is K.BACKEND_SWEEP for o in opened):
+        return f"argus run close --sweep {r}"
+    if s is S.AWAITING_CLOSE_DECISION and opened:
+        waive = f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
+        return f"argus run close --requeue {r}" if any(o.page_id is not None for o in opened) else waive
+    go = {S.CREATED: "plan hydrate", S.HYDRATED: "run plan", S.PREPASS_RUNNING: "run prepass", S.CLOSED: "run report"}
+    go |= {S.PLANNED: "run plan --approve", S.AWAITING_PLAN_APPROVAL: "run plan --approve"}
+    return f"argus {go.get(s, 'run close' if s is S.AWAITING_CLOSE_DECISION else 'run status')} {r}"
