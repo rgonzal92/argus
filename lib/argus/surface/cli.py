@@ -18,7 +18,7 @@ _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.
     ("cmd_run", 0, "env check,run start,run plan,run claim-page,run record-page,run status,run report"),
     ("cmd_run", 0, "run compile-spec,inbox"),
     ("cmd_run", READS_STDIN, "plan hydrate,run close"),
-    ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify,nav heal"),
+    ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify"),
     ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split())),
     ("cmd_misc", 0, "map impact,map dossier,bug search,bug update,bug publish,nav stats,feedback analyze,ping"),
     ("cmd_misc", 0, "admin quota,admin gc,admin migrate-v1,admin clean-diag"),

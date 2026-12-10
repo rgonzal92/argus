@@ -268,7 +268,7 @@ class CodeNode(msgspec.Struct, frozen=True):
 
 
 def find_nodes(conn: sqlite3.Connection, query: str, *, limit: int = 20) -> list[CodeNode]:
-    """`map impact --query`: code nodes whose name holds every word of the query (stemmed), or the whole query as
+    """Code nodes whose name holds every word of the query (stemmed), or the whole query as
     a substring when it has 3 characters or more. The exact name first, then routes, then shorter names."""
     words, text = _WORD.findall(query), query.strip()
     if not words:

@@ -73,7 +73,7 @@ def render(r: Report) -> str:
         heals = f"{_n(r.heals, 'locator heal')} ({r.a11y_regressions} lost role and name)"
         hints.append(f"{heals}, most on {_top(r.heals_by_intent)}: ask for a stable data-testid there.")
     for name, n in Counter(r.macro_failures).most_common(TOP):
-        hints.append(f"Macro {name!r} failed {n} times: re-record it (nav heal) or drop it.")
+        hints.append(f"Macro {name!r} failed {n} times: re-record it or drop it.")
     if r.lease_expiries:
         hints.append(f"{_n(r.lease_expiries, 'lease')} expired: explorers overran 180 s; split heavy pages up.")
     if r.blocked_pages:

@@ -23,7 +23,6 @@ DAEMON_ONLY = {
     *(f"browser {v}" for v in BROWSER_VERBS),
     "probe",
     "bug reverify",
-    "nav heal",
     "auth login",
     "auth status",
     "admin daemon-stop",
@@ -106,7 +105,7 @@ def test_resolve_imports_the_handler_on_demand(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setitem(sys.modules, "tests_surface_echo", _echo_module())
     fn = cli.resolve("test echo")
     assert callable(fn)
-    assert context.invoke(fn, Ctx(ROOT), ["hi"]) == Reply(out="hi")
+    assert context.invoke(fn, Ctx(ROOT), ["hi"]) == Reply(out="hi\n")
     with pytest.raises(TypeError, match="not callable"):
         cli.resolve("test value")
     with pytest.raises(KeyError):

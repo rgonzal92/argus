@@ -155,10 +155,6 @@ def test_map_impact_top_pages_by_risk(ctx: Ctx) -> None:
     assert call(ctx, cmd_misc.map_impact).out.startswith("top ")  # no ticket: the riskiest pages
 
 
-def test_map_impact_query_was_cut(ctx: Ctx) -> None:
-    assert call(ctx, cmd_misc.map_impact, "--query", "Badge").exit == 2  # cut to fit the line cap
-
-
 def test_map_dossier_of_a_page(ctx: Ctx) -> None:
     _bug(ctx)
     r = call(ctx, cmd_misc.map_dossier, "--route", "/catalog/items/:itemId/settings")
