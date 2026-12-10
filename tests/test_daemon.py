@@ -80,11 +80,11 @@ def ask(path: str, data: bytes) -> dict[str, object] | None:
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(15)
         s.connect(path)
-        s.sendall(data)
         f = s.makefile("rb")
         try:
+            s.sendall(data)
             head = f.read(4)
-        except ConnectionResetError:  # closed with our request unread
+        except (BrokenPipeError, ConnectionResetError):  # closed before our request was sent, or with it unread
             return None
         if not head:
             return None
