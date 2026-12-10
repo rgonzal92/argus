@@ -678,7 +678,7 @@ Zero LLM tokens. It runs in every budget.
 2. For each run page, in priority order, on the browser pool:
    1. Reach the page: replay its macro, or go to its route.
    2. Resolve its cached locators and check each one is present; heal once on a miss.
-   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion.
+   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion. A page has one baseline per viewport, tenant and persona, since what it shows depends on who looks: `visual_baselines.tenant` holds `<tenant>|<persona>`.
    4. Run the built-in accessibility checks: controls without an accessible name, `aria-labelledby` pointing nowhere, dialogs without a role, duplicate ids, inputs without a label.
    5. Compare each JSON response with the schema constraints of its operation.
    6. Run the probes the page is eligible for (8.6).

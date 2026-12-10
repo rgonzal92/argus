@@ -52,6 +52,12 @@ def _path(route: str) -> str:
     return re.sub(r":\w+", "1", route)
 
 
+def look_key(task: PageTask) -> str:
+    """The visual_baselines.tenant a page's look is kept under: '<tenant>|<persona>', since what a page shows
+    depends on who looks (no schema change: the column was the tenant alone)."""
+    return f"{task.tenant or ''}|{task.persona}"
+
+
 def page_check(
     pool: Pool, states: States, base: str, conn: Connection, cas: CAS, recipes: Sequence[SeedRecipe] = ()
 ) -> PageCheck:
@@ -97,7 +103,7 @@ def page_check(
             if task.persona != ANON and is_auth_call(pool.net_cfg.policy, page.url):
                 why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
                 return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
-            look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=task.tenant or "")
+            look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=look_key(task))
             moved = f"{look.ratio:.1%} differs from the baseline"
             drift = audits.Finding(
                 kind=SignalKind.VISUAL_DRIFT, rule="baseline", selector="", frame_url=page.url, message=moved

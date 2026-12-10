@@ -24,7 +24,7 @@ import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, EnvConfig, GuardPolicy, SeedCall, SeedConfig, WorkspaceConfig
-from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus
+from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus, SignalKind
 from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
@@ -32,6 +32,7 @@ from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
 from argus.integrations import audits, env_seed, probes
 from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
+from argus.store.signals import get_baseline
 from argus.store.db import now_ms
 from argus.surface import browser
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
@@ -398,6 +399,20 @@ async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_che
         *("perceptual_diff", "wcag", "auth_matrix"),  # the Section: no URL of its own to reload
         *("perceptual_diff", "wcag", "nav_resilience", "auth_matrix"),
     ]
+
+
+@BROWSER
+async def test_each_persona_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    for persona in ("admin", "readonly", "admin"):
+        task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona=persona)
+        outcome = await browser.hub_for(ctx).page_check(task)
+        assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], (persona, outcome.hits)
+    looks = {get_baseline(conn, page_id, "1440x900", tenant=f"|{p}") for p in ("admin", "readonly")}
+    assert None not in looks and get_baseline(conn, page_id, "1440x900") is None
 
 
 @BROWSER
