@@ -20,7 +20,7 @@ from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
 from argus.core.observability import LogQuery
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
-from argus.store import bugs, coverage, decisions, drafts, events, fixtures, run_pages, runs
+from argus.store import bugs, coverage, decisions, drafts, events, fixtures, pages, run_pages, runs
 from argus.store.db import now_ms
 
 BUG_OBSERVED = "bug.observed"
@@ -115,21 +115,23 @@ def observe(
     evidence_cas: str | None = None,
     actor: str,
 ) -> str:
-    """Record one finding of the Run on `page_id`, inside the caller's write; returns its bug id. Tier 1: the exact
-    fingerprint. Tier 2: a near match on an imported 'v1:' bug on the page, which takes the fingerprint. Else a new
-    SUSPECTED bug. A FIXED bug is REGRESSED. The sighting (strike = the bug's strikes) is the ticket's own when
-    `own_change` (asked before the write) says so; None, an unplaceable bug, asks a blocking run question that
-    holds the close Gate."""
+    """Record one finding of the Run on `page_id`, inside the caller's write; returns its bug id. The bug is the
+    page's: its fingerprint takes the page's route, not the one the finding names. Tier 1: the exact fingerprint.
+    Tier 2: a near match on an imported 'v1:' bug on the page, which takes the fingerprint. Else a new SUSPECTED bug.
+    A FIXED bug is REGRESSED. The sighting (strike = the bug's strikes) is the ticket's own when `own_change` (asked
+    before the write) says so; None, an unplaceable bug, asks a blocking run question that holds the close Gate."""
     _in_write(conn, "observe")
-    run = _run(conn, run_id)
-    fp = bug_fingerprint(obs.route_pattern, obs.http_status, obs.top_frame, obs.error_class)
+    run, route = _run(conn, run_id), pages.route(conn, page_id)
+    if route is None:
+        raise ValueError(f"no page {page_id}")
+    fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class)  # the page's, not the finding's
     tier, bug_id = 1, bugs.find_by_fingerprint(conn, fp)
     if bug_id is None:
         tier, bug_id = 2, _near_v1(conn, obs, page_id)
         if bug_id is not None:
             bugs.rebind_fingerprint(conn, bug_id, fp)
     if bug_id is None:
-        tier, bug_id = 0, bugs.insert_bug(conn, obs, build=run.build, fingerprint=fp)
+        tier, bug_id = 0, bugs.insert_bug(conn, obs, build=run.build, fingerprint=fp, page_id=page_id)
     else:
         bugs.mark_regressed(conn, bug_id, build=run.build)  # changes nothing unless the bug is FIXED
     _sight(conn, run, bug_id, _bug(conn, bug_id).strikes, bool(own_change), trace_id, evidence_cas)
@@ -208,21 +210,21 @@ def sweep_findings(
 ) -> list[Finding]:
     """The sweep's error lines as bugs, before the write opens: one per trace id the lines name, on the page of the
     net.trace event carrying it; lines naming none go to the Run's top page. Asks the code map (own_change)."""
-    pages = {p.page_id: p.route for p in run_pages.for_run(conn, run_id)}
+    routes = {p.page_id: p.route for p in run_pages.for_run(conn, run_id)}
     traces: dict[str, int] = {}
     for e in events.of_type(conn, NET_TRACE, run_id=run_id):
         tid = e.trace_id or e.payload.get("trace_id")
-        if isinstance(tid, str) and e.page_id in pages:
+        if isinstance(tid, str) and e.page_id in routes:
             traces.setdefault(tid, e.page_id)
     groups: dict[str | None, list[str]] = {}
     for line in _lines(results) or []:
         groups.setdefault(next((t for t in traces if t in line), None), []).append(line)
     found: list[Finding] = []
     for tid, group in groups.items():
-        page_id = traces[tid] if tid else next(iter(pages), None)
+        page_id = traces[tid] if tid else next(iter(routes), None)
         if page_id is None:
             raise ValueError(f"run {run_id} has no page to file the backend errors on")
-        route = pages[page_id]
+        route = routes[page_id]
         obs = BugObservation(
             route_pattern=route,
             title=f"Backend errors logged during the Run on {route}",

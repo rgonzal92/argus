@@ -184,6 +184,21 @@ def test_a_confirmed_bug_seen_in_a_new_run_takes_its_strike_count(conn: sqlite3.
     assert [s.strike for s in bugs.run_sightings(conn, run2.run_id)] == [2]
 
 
+def test_a_bug_is_filed_on_the_runs_page_whatever_route_the_finding_names(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    with db.write(conn):
+        page_id = ensure_page(conn, "/items/:itemId")
+        run_pages.add(conn, run.run_id, page_id, PageReason.IMPACT, 0.5)
+    found = []
+    for route in ("/items/42", "/items/:itemId"):
+        with db.write(conn):
+            obs = replace(OBS, route_pattern=route)
+            found.append(triage.observe(conn, run.run_id, obs, own_change=False, page_id=page_id, actor="prepass"))
+    assert found[0] == found[1]
+    assert _bug(conn, found[0]).page_id == page_id
+    assert conn.execute("SELECT count(*) FROM bugs").fetchone()[0] == 1
+
+
 # ---------------------------------------------------------------- observe: own change
 
 

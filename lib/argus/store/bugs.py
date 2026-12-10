@@ -36,9 +36,11 @@ def insert_bug(
     status: BugStatus = BugStatus.SUSPECTED,
     build: str | None = None,
     fingerprint: str | None = None,
+    page_id: int | None = None,
     ts_ms: int | None = None,
 ) -> str:
-    """A new bug row. The caller has already checked tier 1, inside the same write transaction."""
+    """A new bug row. The caller has already checked tier 1, inside the same write transaction. The bug is on
+    `page_id` when given, else on the page of the observation's normalized route."""
     ts = ts_ms or now_ms()
     bug_id = new_id("bug", ts)
     conn.execute(
@@ -48,7 +50,7 @@ def insert_bug(
         (
             bug_id,
             fingerprint or bug_fingerprint(obs.route_pattern, obs.http_status, obs.top_frame, obs.error_class),
-            ensure_page(conn, normalize_route(obs.route_pattern)),
+            page_id if page_id is not None else ensure_page(conn, normalize_route(obs.route_pattern)),
             obs.title,
             obs.symptom,
             obs.severity.value,
