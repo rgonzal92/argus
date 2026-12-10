@@ -138,8 +138,10 @@ def main(argv: list[str] | None = None) -> int:
         if (reply := ask(path, request)) is None and op == "admin daemon-stop":
             reply = "no argus daemon is running\n", "", 0
         elif reply is None or reply[2] == 75:  # none, or one on another version that now drains and exits
-            log = (os.POSIX_SPAWN_OPEN, 1, f"{ws}/.argus/daemon.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            files = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0), log, (os.POSIX_SPAWN_DUP2, 1, 2)]
+            if os.path.isfile(log := f"{ws}/.argus/daemon.log") and os.path.getsize(log) > 1 << 20:
+                os.replace(log, log + ".1")  # over 1 MiB: the old lines go to .1, which keeps one generation
+            out = (os.POSIX_SPAWN_OPEN, 1, log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            files = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0), out, (os.POSIX_SPAWN_DUP2, 1, 2)]
             cmd = [sys.executable, "-I", "-m", "argus.surface.daemon", ws]  # -I: nothing importable from the cwd
             os.posix_spawn(cmd[0], cmd, os.environ, file_actions=files)
             reply = ask(path, request, tries=250)  # up to 5 s

@@ -360,3 +360,12 @@ def test_a_failing_hub_chore_neither_loses_the_reply_nor_stops_the_daemon(
         reply = ask(d.path, request("test record"))
         assert reply and reply["out"] == "recorded\n" and listening(d.path)
     assert result == [0]
+
+
+def test_a_chore_failure_goes_to_the_log_masked(capsys: pytest.CaptureFixture[str]) -> None:
+    async def chore() -> None:
+        raise RuntimeError("the app said Authorization: Bearer abc.def.ghi")
+
+    asyncio.run(daemon._tend("finish lease L1", chore()))
+    err = capsys.readouterr().err
+    assert "argusd: finish lease L1: RuntimeError" in err and "abc.def" not in err

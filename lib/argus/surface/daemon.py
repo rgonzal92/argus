@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import msgspec
 
+from argus.core.sanitize import mask
 from argus.store.db import now_ms
 from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Reply
@@ -57,11 +58,11 @@ def _browser() -> Any:
 
 
 async def _tend(chore: str, call: Awaitable[object]) -> None:
-    """A browser-hub chore. Its failure goes to the log (.argus/daemon.log), never into a reply or the daemon."""
+    """A browser-hub chore. Its failure goes, masked, to .argus/daemon.log, never into a reply or the daemon."""
     try:
         await call
     except Exception as e:
-        print(f"argusd: {chore}: {type(e).__name__}: {e}", file=sys.stderr)
+        print(mask(f"argusd: {chore}: {type(e).__name__}: {e}"), file=sys.stderr)
 
 
 class Daemon:

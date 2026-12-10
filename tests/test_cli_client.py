@@ -2,6 +2,7 @@
 and what it loads. Fake handlers are put in cli.OPS with monkeypatch."""
 
 import io
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -187,3 +188,19 @@ def test_the_version_follows_this_checkout() -> None:
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout
     assert cli.head(str(root)) == head.strip()
     assert len(cli.version()) == 8
+
+
+def test_a_daemon_log_over_one_mib_is_rotated_before_a_daemon_starts(
+    ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = ws / ".argus" / "daemon.log"
+    log.write_bytes(b"x" * ((1 << 20) + 1))
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(os, "posix_spawn", lambda path, argv, env, **kw: spawned.append(argv))
+    monkeypatch.setattr(cli, "ask", lambda path, request, tries=1: None)  # no daemon answers: run in process
+    assert cli.main(["test", "echo", "hi"]) == 0
+    assert capsys.readouterr().out == "hi from ws\n" and len(spawned) == 1
+    assert (ws / ".argus" / "daemon.log.1").stat().st_size == (1 << 20) + 1 and not log.exists()
+    log.write_bytes(b"small")
+    assert cli.main(["test", "echo", "hi"]) == 0
+    assert log.read_bytes() == b"small"  # under the limit: left alone
