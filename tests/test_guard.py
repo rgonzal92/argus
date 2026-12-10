@@ -1,0 +1,549 @@
+"""hooks/guard.py and hooks/gate.sh, driven as Claude Code drives them: a subprocess with one hook event as JSON
+on stdin, in a temporary workspace with its own .argus/ and XDG_RUNTIME_DIR. Nothing touches the real ~/.claude,
+this repository's .argus/ or any Jira."""
+
+import ast
+import datetime
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+
+import msgspec
+import pytest
+
+from argus.core.config import GuardPolicy, host_allowed, parse_policy
+from argus.core.enums import DraftAction
+from argus.store import approvals
+from conftest import ROOT
+
+GUARD = ROOT / "hooks" / "guard.py"
+GATE = ROOT / "hooks" / "gate.sh"
+STAGING = "app.staging.example.com"
+POLICY = {
+    "version": 1,
+    "staging_hosts": [STAGING, "api.staging.example.com:8443"],
+    "deny": {"reviewed_ms": 0, "routes": [], "graphql_operations": [], "http": []},
+    "jira": {"mcp_read_tools": ["getJiraIssue"]},
+}
+TOKEN_SHA = "0" * 64
+
+
+@dataclass
+class Ws:
+    root: Path
+    env: dict[str, str]
+
+    def write_policy(self, policy: object) -> None:
+        text = policy if isinstance(policy, str) else json.dumps(policy)
+        (self.root / ".argus" / "guard_policy.json").write_text(text, encoding="utf-8")
+
+    def hook(self, event: dict[str, object], gate: bool = False) -> subprocess.CompletedProcess[str]:
+        argv = ["sh", str(GATE)] if gate else [sys.executable, "-I", "-S", str(GUARD)]
+        return subprocess.run(
+            argv, input=json.dumps(event), capture_output=True, text=True, env=self.env, cwd=self.root, check=False
+        )
+
+    def pre(self, tool: str, tool_input: dict[str, object], **extra: str) -> str | None:
+        """The PreToolUse decision (deny / ask), or None when the guard stays silent."""
+        ev = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "cwd": str(self.root)}
+        res = self.hook({**ev, **extra})
+        assert res.returncode == 0, res.stderr
+        if not res.stdout:
+            return None
+        out = json.loads(res.stdout)["hookSpecificOutput"]
+        assert out["hookEventName"] == "PreToolUse" and out["permissionDecisionReason"].startswith("argus guard")
+        return str(out["permissionDecision"])
+
+    def bash(self, command: str, **extra: str) -> str | None:
+        return self.pre("Bash", {"command": command}, **extra)
+
+    def post(self, event: str, command: str, **extra: str) -> None:
+        ev = {"hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": command}}
+        res = self.hook({**ev, **extra, "cwd": str(self.root)})
+        assert res.returncode == 0 and res.stdout == "", res.stderr
+
+    def denials(self) -> list[dict[str, object]]:
+        log = self.root / ".argus" / "guard" / "denials.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+@pytest.fixture
+def ws(tmp_path: Path) -> Ws:
+    root, home, rt = tmp_path / "ws", tmp_path / "home", tmp_path / "rt"
+    for d in (root / ".argus", home, rt):
+        d.mkdir(parents=True)
+    rt.chmod(0o700)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_RUNTIME_DIR": str(rt), "ARGUS_WS": str(root)}
+    w = Ws(root, env)
+    w.write_policy(POLICY)
+    return w
+
+
+def _mint(ws: Ws, draft: str = "draft_1") -> str:
+    return approvals.mint(ws.root / ".argus" / "approvals", draft, DraftAction.CREATE_BUG, "PROJ", TOKEN_SHA).token_id
+
+
+def _token_file(ws: Ws, token: str) -> Path:
+    return ws.root / ".argus" / "approvals" / f"{token}.json"
+
+
+# ------------------------------------------------------------------------------------------- fence 1: Jira
+@pytest.mark.parametrize(
+    "command",
+    [
+        "acli jira workitem create --project PROJ --summary x",
+        "cd /tmp && acli jira workitem comment create --key PROJ-1 --body hi",
+        "sudo -u me env A=1 /usr/local/bin/acli jira workitem transition --key PROJ-1",
+        "bash -c 'acli jira workitem edit --key PROJ-1'",
+        "sh -c \"bash -lc 'acli jira workitem delete --key PROJ-1'\"",
+        'echo "$(acli jira workitem assign --key PROJ-1)"',
+        "echo `acli jira workitem link`",
+        "eval acli jira workitem clone --key PROJ-1",
+    ],
+)
+def test_raw_acli_write_verbs_are_denied(ws: Ws, command: str) -> None:
+    assert ws.bash(command) == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.acli_write"
+
+
+def test_acli_reads_pass(ws: Ws) -> None:
+    assert ws.bash("acli jira workitem view PROJ-1 --json") is None
+    assert ws.bash("acli jira workitem search --jql 'project = PROJ' | head") is None
+
+
+def test_jira_mcp_tools_are_denied_unless_listed_as_reads(ws: Ws) -> None:
+    assert ws.pre("mcp__atlassian__createJiraIssue", {"summary": "x"}) == "deny"
+    assert ws.pre("mcp__claude_ai_Jira__editJiraIssue", {}) == "deny"
+    assert ws.pre("mcp__atlassian__getJiraIssue", {"issueIdOrKey": "PROJ-1"}) is None
+
+
+def test_mint_asks_the_human_and_is_denied_in_a_subagent(ws: Ws) -> None:
+    assert ws.bash("argus bug publish --mint draft_1") == "ask"
+    assert ws.bash("uv run --project /opt/argus argus bug publish --mint draft_1") == "ask"
+    assert ws.bash(f"{sys.executable} -m argus.surface.cli bug publish --mint draft_1") == "ask"
+    assert ws.bash("argus --no-daemon bug publish --mint draft_1") == "ask"  # options before the op
+    assert ws.bash("argus bug publish --mint draft_1", agent_id="a1", agent_type="general-purpose") == "deny"
+    assert ws.denials() == [] or ws.denials()[-1]["rule"] == "jira.subagent"
+
+
+def test_a_valid_token_passes_silently(ws: Ws) -> None:
+    token = _mint(ws)
+    assert ws.bash(f"argus bug publish draft_1 --approve-token {token}") is None
+    assert ws.bash(f"argus bug publish --approve-token={token} draft_1 --no-daemon") is None
+    assert _token_file(ws, token).exists(), "the pre-check never removes the token"
+
+
+def test_token_refusals(ws: Ws) -> None:
+    token = _mint(ws)
+    assert ws.bash(f"argus bug publish draft_2 --approve-token {token}") == "deny"  # another draft
+    assert ws.bash(f"argus bug publish --approve-token {token}") == "deny"  # no draft named
+    assert ws.bash(f"argus bug publish draft_1 --approve-token {'f' * 32}") == "deny"  # never minted
+    assert ws.bash("argus bug publish draft_1 --approve-token ../../x") == "deny"
+    assert ws.bash(f"argus bug publish draft_1 --approve-token {token}", agent_id="a1") == "deny"
+    _token_file(ws, token).chmod(0o644)
+    assert ws.bash(f"argus bug publish draft_1 --approve-token {token}") == "deny"
+    _token_file(ws, token).chmod(0o600)
+    data = json.loads(_token_file(ws, token).read_text())
+    _token_file(ws, token).write_text(json.dumps({**data, "expires_ms": int(time.time() * 1000) - 1}))
+    assert ws.bash(f"argus bug publish draft_1 --approve-token {token}") == "deny"
+    assert {d["rule"] for d in ws.denials()} == {"jira.token", "jira.subagent"}
+
+
+def test_explorers_and_mappers_stay_in_their_lane(ws: Ws) -> None:
+    for agent_type in ("argus-explorer", "argus:argus-explorer", "argus-mapper"):
+        who = {"agent_id": "a1", "agent_type": agent_type}
+        for command in (
+            "run start PROJ-1",
+            "run close",
+            "run report",
+            "bug update B1 --stage",
+            "admin gc",
+            "seed setup",
+        ):
+            assert ws.bash(f"argus {command}", **who) == "deny", (agent_type, command)
+        assert ws.bash("argus auth login", **who) == "deny"
+        assert ws.bash("argus --no-daemon run start PROJ-1", **who) == "deny"
+        assert ws.bash("argus --lease L1 admin gc", **who) == "deny"
+        assert ws.bash("argus run record-page --lease L1 --done", **who) is None
+        assert ws.bash("argus map dossier /items", **who) is None
+    assert ws.bash("argus run start PROJ-1") is None
+
+
+def test_python_may_not_reach_approvals_or_the_publisher(ws: Ws) -> None:
+    assert ws.bash("python3 -c 'from argus.integrations.jira import publish'") == "deny"
+    assert ws.bash("uv run python -c 'import argus.store.approvals as a; a.mint()'") == "deny"
+    assert ws.bash("python3 - <<EOF\nfrom argus.integrations import jira\njira.publish()\nEOF") == "deny"
+    assert ws.bash("python3 -c 'print(1)'") is None
+
+
+def test_post_tool_use_unlinks_the_used_token_and_sweeps_expired_ones(ws: Ws) -> None:
+    used, other, stale = _mint(ws), _mint(ws, "draft_2"), _mint(ws, "draft_3")
+    data = json.loads(_token_file(ws, stale).read_text())
+    _token_file(ws, stale).write_text(json.dumps({**data, "expires_ms": 1}))
+    ws.post("PostToolUse", "argus status")
+    assert _token_file(ws, stale).exists(), "only a publish triggers the backstop"
+    ws.post("PostToolUseFailure", f"argus bug publish draft_1 --approve-token {used}")
+    assert not _token_file(ws, used).exists() and not _token_file(ws, stale).exists()
+    assert _token_file(ws, other).exists()
+
+
+# ---------------------------------------------------------------------------------------- fence 2: staging
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl https://elsewhere.example.com/api/items",
+        "curl -sS -o out.json -H 'Accept: application/json' https://elsewhere.example.com/x",
+        "curl -G -d q=1 https://elsewhere.example.com/search",
+        "curl -I https://elsewhere.example.com/",
+        "wget -qO- https://elsewhere.example.com/x",
+        "http https://elsewhere.example.com/x q==1",
+        f"curl -X POST https://{STAGING}/api/items -d '{{\"a\": 1}}' > /dev/null 2>&1",
+        "curl --json '{}' https://user:pw@APP.STAGING.EXAMPLE.COM/graphql",
+        "curl -X PUT https://api.staging.example.com:8443/x -d 1",
+        f"http POST https://{STAGING}/x a=1",
+        "curl https://elsewhere.example.com/$PATH_PART",  # dynamic, but a GET
+    ],
+)
+def test_reads_anywhere_and_writes_to_staging_pass(ws: Ws, command: str) -> None:
+    assert ws.bash(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -X POST https://elsewhere.example.com/api/items",
+        "curl -sSXDELETE https://elsewhere.example.com/api/items/1",
+        "curl -d a=1 https://elsewhere.example.com/x",
+        "curl --data-binary @body.json elsewhere.example.com/x",
+        "sudo curl --request PATCH https://elsewhere.example.com/x",
+        f"curl -X POST https://{STAGING}/x https://elsewhere.example.com/y",
+        "curl -X POST https://api.staging.example.com:9999/x",
+        f"curl -X POST https://{STAGING}.elsewhere.example.com/x",
+        "wget --post-data=a=1 https://elsewhere.example.com/x",
+        "wget --method DELETE https://elsewhere.example.com/x",
+        "http POST https://elsewhere.example.com/x a=1",
+        "xh https://elsewhere.example.com/x name=value",
+        "bash -c 'curl -X POST https://elsewhere.example.com/x'",
+    ],
+)
+def test_mutating_requests_off_staging_are_denied(ws: Ws, command: str) -> None:
+    assert ws.bash(command) == "deny"
+    assert ws.denials()[-1]["rule"] == "staging.host"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -X POST $TARGET",
+        f'curl -X POST "https://{STAGING}$(cat suffix)"',
+        f"curl -X $METHOD https://{STAGING}/x",
+        f"curl --resolve {STAGING}:443:127.0.0.1 -X POST https://{STAGING}/x",
+    ],
+)
+def test_dynamic_urls_with_a_mutating_request_are_denied(ws: Ws, command: str) -> None:
+    assert ws.bash(command) == "deny"
+    assert ws.denials()[-1]["rule"] == "staging.dynamic"
+
+
+# ---------------------------------------------------------------------------------------- fence 3: Grafana
+LOKI = "mcp__grafana__query_loki_logs"
+RANGE = {"startRfc3339": "2026-12-10T10:00:00Z", "endRfc3339": "2026-12-10T11:00:00Z"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "decision"),
+    [
+        ("mcp__grafana__list_datasources", {}, None),
+        (LOKI, {"logql": '{app="x"}', "limit": 50, **RANGE}, None),
+        (LOKI, {"limit": 1, "startRfc3339": "2026-12-10T12:00:00+02:00", "endRfc3339": "2026-12-10T10:59:59.5Z"}, None),
+        (LOKI, RANGE, "deny"),  # no limit
+        (LOKI, {"limit": 51, **RANGE}, "deny"),
+        (LOKI, {"limit": "50", **RANGE}, "deny"),
+        (LOKI, {"limit": True, **RANGE}, "deny"),
+        (LOKI, {"limit": 10}, "deny"),  # no range
+        (LOKI, {"limit": 10, "startRfc3339": "now-1h", "endRfc3339": "now"}, "deny"),
+        (LOKI, {"limit": 10, **RANGE, "endRfc3339": "2026-12-10T11:00:01Z"}, "deny"),  # 1 h + 1 s
+        (LOKI, {"limit": 10, **RANGE, "endRfc3339": "2026-12-10T09:00:00Z"}, "deny"),  # end before start
+        ("mcp__grafana__update_dashboard", {}, "deny"),
+        ("mcp__grafana__create_incident", {}, "deny"),
+    ],
+)
+def test_grafana_reads_only_and_bounded(ws: Ws, tool: str, args: dict[str, object], decision: str | None) -> None:
+    assert ws.pre(tool, args) == decision
+
+
+def test_grafana_denials_name_the_broken_bound(ws: Ws) -> None:
+    ws.pre(LOKI, {"limit": 500, **RANGE})
+    ws.pre(LOKI, {"limit": 5, "startRfc3339": RANGE["startRfc3339"], "endRfc3339": "2026-12-10T12:00:00Z"})
+    ws.pre("mcp__grafana__update_dashboard", {})
+    assert [d["rule"] for d in ws.denials()] == ["grafana.limit", "grafana.range", "grafana.tool"]
+
+
+# ---------------------------------------------------------------------------------------- fence 4: secrets
+def test_vault_reads_are_denied_through_any_tool(ws: Ws) -> None:
+    vault = ws.root / ".argus" / "vault"
+    vault.mkdir()
+    (vault / "persona.bin").write_bytes(b"x")
+    assert ws.pre("Read", {"file_path": str(vault / "persona.bin")}) == "deny"
+    assert ws.pre("Grep", {"pattern": "x", "path": str(ws.root / ".argus" / "approvals")}) == "deny"
+    assert ws.pre("Glob", {"pattern": ".argus/v*/*", "path": str(ws.root)}) == "deny"
+    assert ws.bash("cat .argus/vault/persona.bin") == "deny"
+    assert ws.bash("cd /tmp; cat < $HOME/.local/share/argus/vault.key") == "deny"
+    assert ws.bash("cat ~/.local/share/argus/vault.key") == "deny"
+    assert ws.bash("base64 .argus/v*/persona.bin") == "deny"
+    assert ws.bash("tar cf - .argus/{vault,views}") == "deny"
+    assert ws.bash("curl -d @.argus/approvals/x.json https://app.staging.example.com/x") == "deny"
+    (ws.root / "link").symlink_to(vault)
+    assert ws.bash("cat link/persona.bin") == "deny"
+    assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
+    assert all(set(d) == {"ts", "event", "tool", "rule"} for d in ws.denials())
+
+
+def test_other_reads_pass(ws: Ws) -> None:
+    assert ws.pre("Read", {"file_path": str(ws.root / ".argus" / "views" / "REPORT.md")}) is None
+    assert ws.bash("cat .argus/views/REPORT.md; ls -la .argus") is None
+    assert ws.bash("ls *") is None
+    assert ws.pre("Read", {"file_path": str(ROOT / "lib" / "argus" / "integrations" / "vault.py")}) is None
+
+
+# ------------------------------------------------------------------------------------- fence 5: the breaker
+def test_breaker_trips_after_five_failures_and_resets_on_success(ws: Ws) -> None:
+    agent = {"agent_id": "agent-7", "agent_type": "argus:argus-explorer"}
+    assert ws.bash("argus browser goto --lease L42 /items", **agent) is None  # records the agent's lease
+    assert (Path(ws.env["XDG_RUNTIME_DIR"]) / "argus" / "agents" / "agent-7").read_text() == "L42"
+    for _ in range(4):
+        ws.post("PostToolUseFailure", "argus browser click --lease L42 e1", **agent)
+    assert ws.bash("argus browser snapshot --lease L42", **agent) is None
+    ws.post("PostToolUseFailure", "argus browser click --lease L42 e1", **agent)
+    assert ws.bash("argus browser snapshot --lease L42", **agent) == "deny"
+    assert ws.pre("Read", {"file_path": "/etc/hostname"}, **agent) == "deny"
+    assert ws.bash("argus run record-page --lease L42 --blocked; curl https://x.example.com", **agent) == "deny"
+    assert ws.bash("argus run record-page --lease L42 --blocked", **agent) is None
+    assert ws.bash("argus browser snapshot", **{**agent, "agent_id": "agent-8"}) is None  # another agent
+    assert ws.denials()[-1]["rule"] == "breaker"
+    ws.post("PostToolUse", "argus browser snapshot --lease L42", **agent)
+    assert ws.bash("argus browser snapshot --lease L42", **agent) is None
+
+
+def test_subagent_stop_releases_the_lease(ws: Ws, tmp_path: Path) -> None:
+    stub = tmp_path / "bin" / "argus"
+    stub.parent.mkdir()
+    stub.write_text(f'#!/bin/sh\necho "$PWD $*" >> {tmp_path / "calls.txt"}\necho noise\n')
+    stub.chmod(0o755)
+    ws.env["PATH"] = f"{stub.parent}:{ws.env['PATH']}"
+    agent = {"agent_id": "agent-9", "agent_type": "argus-explorer"}
+    assert ws.bash("argus browser goto --lease L77 /x", **agent) is None
+    ws.post("PostToolUseFailure", "argus browser click --lease L77 e1", **agent)
+    res = ws.hook({"hook_event_name": "SubagentStop", "stop_hook_active": False, **agent})
+    assert (res.returncode, res.stdout) == (0, "")
+    assert (tmp_path / "calls.txt").read_text() == f"{ws.root} run record-page --lease L77 --release\n"
+    rt = Path(ws.env["XDG_RUNTIME_DIR"]) / "argus"
+    assert not (rt / "agents" / "agent-9").exists() and not (rt / "leases" / "L77").exists()
+    res = ws.hook({"hook_event_name": "SubagentStop", **agent})  # nothing left to release
+    assert (res.returncode, res.stdout) == (0, "")
+    assert len((tmp_path / "calls.txt").read_text().splitlines()) == 1
+
+
+def test_subagent_stop_without_argus_on_path_still_exits_0(ws: Ws) -> None:
+    agent = {"agent_id": "agent-10", "agent_type": "argus-explorer"}
+    ws.bash("argus browser goto --lease L1 /x", **agent)
+    ws.env["PATH"] = "/nonexistent"
+    res = ws.hook({"hook_event_name": "SubagentStop", **agent})
+    assert (res.returncode, res.stdout) == (0, "")
+
+
+def test_unsafe_runtime_dir_fails_closed_for_lease_calls(ws: Ws) -> None:
+    rt = Path(ws.env["XDG_RUNTIME_DIR"]) / "argus"
+    rt.mkdir(mode=0o755)
+    rt.chmod(0o755)
+    agent = {"agent_id": "agent-11"}
+    assert ws.bash("argus browser goto --lease L1 /x", **agent) == "deny"
+    assert ws.denials()[-1]["rule"] == "guard.error"
+    assert ws.bash("ls", **agent) is None
+
+
+# ---------------------------------------------------------------------------- malformed policy and the log
+@pytest.mark.parametrize("policy", [None, "{not json", {"version": 2, "staging_hosts": [STAGING]}])
+def test_malformed_policy_denies_fenced_calls_and_steps_aside_on_others(ws: Ws, policy: object) -> None:
+    if policy is None:
+        (ws.root / ".argus" / "guard_policy.json").unlink()
+    else:
+        ws.write_policy(policy)
+    assert ws.bash("acli jira workitem create --summary x") == "deny"
+    assert ws.bash(f"curl -X POST https://{STAGING}/x") == "deny"
+    assert ws.bash(f"argus bug publish draft_1 --approve-token {_mint(ws)}") == "deny"
+    assert ws.bash("argus bug publish --mint draft_1") == "deny"
+    assert ws.pre(LOKI, {"limit": 5, **RANGE}) == "deny"
+    assert ws.pre("Read", {"file_path": str(ws.root / ".argus" / "vault" / "x")}) == "deny"
+    assert {d["rule"] for d in ws.denials()} == {"policy"}
+    assert ws.bash("curl https://elsewhere.example.com/x") is None
+    assert ws.bash("argus admin setup") is None
+    assert ws.pre("Read", {"file_path": str(ws.root / "README.md")}) is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"staging_hosts": []},
+        {"staging_hosts": ["user@app.staging.example.com"]},
+        {"staging_hosts": ["app.staging.example.com/path"]},
+        {"grafana": {"max_limit": "50"}},
+        {"grafana": []},
+        {"breaker": {"max_consecutive_failures": True}},
+        {"secrets": {"deny_paths": [1]}},
+        {"grafana": {"range_keys": ["start"]}},
+    ],
+)
+def test_policy_fields_are_type_checked(ws: Ws, bad: dict[str, object]) -> None:
+    ws.write_policy({**POLICY, **bad})
+    assert ws.bash("acli jira workitem view PROJ-1") is None
+    assert ws.bash("acli jira workitem create") == "deny"
+    assert ws.denials()[-1]["rule"] == "policy"
+
+
+def test_denial_log_holds_no_tool_input_and_records_permission_denied(ws: Ws) -> None:
+    ws.bash("acli jira workitem create --summary secret_text_xyz")
+    res = ws.hook({"hook_event_name": "PermissionDenied", "tool_name": "Bash", "tool_input": {"command": "x y z"}})
+    assert (res.returncode, res.stdout) == (0, "")
+    log = (ws.root / ".argus" / "guard" / "denials.log").read_text()
+    assert "secret_text" not in log and "x y z" not in log
+    assert [(d["event"], d["tool"], d["rule"]) for d in ws.denials()] == [
+        ("PreToolUse", "Bash", "jira.acli_write"),
+        ("PermissionDenied", "Bash", "permission"),
+    ]
+    assert all(isinstance(d["ts"], int) for d in ws.denials())
+
+
+def test_garbage_input_never_blocks(ws: Ws) -> None:
+    for text in ("", "not json", "[]", '{"hook_event_name": "PreToolUse", "tool_input": 3}'):
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", str(GUARD)],
+            input=text,
+            capture_output=True,
+            text=True,
+            env=ws.env,
+            check=False,
+        )
+        assert (res.returncode, res.stdout) == (0, "")
+
+
+# ------------------------------------------------------------------------------------------------ gate.sh
+def test_gate_without_argus_exits_silently(tmp_path: Path) -> None:
+    env = {"PATH": "/nonexistent", "HOME": str(tmp_path)}  # no python3 reachable: proves Python never starts
+    ev = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "acli x create"}})
+    res = subprocess.run(["/bin/sh", str(GATE)], input=ev, capture_output=True, text=True, cwd=tmp_path, env=env)
+    assert (res.returncode, res.stdout, res.stderr) == (0, "", "")
+
+
+def test_gate_finds_the_workspace_above_cwd_or_from_the_project_dir(ws: Ws, tmp_path: Path) -> None:
+    if not shutil.which("python3"):
+        pytest.skip("no python3 on PATH")
+    ev = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "acli jira workitem edit"}}
+    sub = ws.root / "a" / "b"
+    sub.mkdir(parents=True)
+    env = {k: v for k, v in ws.env.items() if k != "ARGUS_WS"}
+    for cwd, extra in ((sub, {}), (tmp_path, {"CLAUDE_PROJECT_DIR": str(ws.root)})):
+        res = subprocess.run(
+            ["sh", str(GATE)], input=json.dumps(ev), capture_output=True, text=True, cwd=cwd, env={**env, **extra}
+        )
+        assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_gate_passes_shellcheck() -> None:
+    if not shutil.which("shellcheck"):
+        pytest.skip("shellcheck is not installed")
+    res = subprocess.run(["shellcheck", str(GATE)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stdout
+
+
+def test_hooks_json_wires_every_event_through_the_gate() -> None:
+    hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+    assert set(hooks) == {"PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied", "SubagentStop"}
+    for entries in hooks.values():
+        for entry in entries:
+            assert [h["command"] for h in entry["hooks"]] == ['sh "${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh"']
+    stop = hooks["SubagentStop"][0]
+    assert stop["hooks"][0]["timeout"] == 30
+    assert all(re.fullmatch(stop["matcher"], t) for t in ("argus-explorer", "argus:argus-explorer"))
+    assert not re.fullmatch(stop["matcher"], "argus-mapper")
+    assert os.access(GATE, os.X_OK)
+
+
+# ------------------------------------------------------------------------------- agreement with lib/argus
+def _guard() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("argus_guard_under_test", GUARD)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_guard_imports_only_json_os_sys_time() -> None:
+    tree = ast.parse(GUARD.read_text(encoding="utf-8"))
+    names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert names == {"json", "os", "sys", "time"}
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+
+
+def test_a_policy_from_cores_encoder_parses_in_the_guard(ws: Ws) -> None:
+    policy = GuardPolicy(version=1, staging_hosts=(STAGING,), auth_hosts=("login.example.com",))
+    ws.write_policy(msgspec.json.encode(policy).decode())
+    assert parse_policy((ws.root / ".argus" / "guard_policy.json").read_text()) == policy
+    assert ws.bash(f"curl -X POST https://{STAGING}/x") is None
+    assert ws.bash("curl -X POST https://login.example.com/x") == "deny"
+
+
+def test_the_spec_example_policy_parses_in_core_and_the_guard(ws: Ws) -> None:
+    spec = (ROOT / "docs" / "ARGUS_V2_SPEC.md").read_text(encoding="utf-8")
+    text = spec.split("### 11.3")[1].split("```json")[1].split("```")[0]
+    parse_policy(text)
+    ws.write_policy(text)
+    assert ws.bash("curl -X POST https://api.staging.example.com/x") is None
+    assert ws.bash("acli jira workitem create") == "deny"
+
+
+@pytest.mark.parametrize(
+    ("entry", "netloc"),
+    [
+        (STAGING, STAGING),
+        (STAGING, STAGING.upper() + "."),
+        (STAGING, f"{STAGING}:8443"),
+        (STAGING, f"user:pw@{STAGING}"),
+        (f"{STAGING}:8443", f"{STAGING}:8443"),
+        (f"{STAGING}:8443", f"{STAGING}:443"),
+        (f"{STAGING}:8443", STAGING),
+        (STAGING, f"x.{STAGING}"),
+        (STAGING, f"{STAGING}:99999"),
+        (STAGING, f"{STAGING}:x"),
+        (STAGING, f"{STAGING}/path"),
+        (f"u@{STAGING}", STAGING),
+        ("[::1]:8080", "[::1]:8080"),
+        ("[::1]", "[::1]:1"),
+        ("localhost", "localhost:"),
+        (STAGING, ""),
+    ],
+)
+def test_host_matching_agrees_with_core(entry: str, netloc: str) -> None:
+    assert _guard().host_allowed(entry, netloc) == host_allowed(entry, netloc)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["2026-12-10T10:00:00Z", "2026-02-28T23:59:59.25+05:30", "1999-12-31t00:00:00-08:00", "2024-02-29 12:00:00z"],
+)
+def test_rfc3339_agrees_with_datetime(text: str) -> None:
+    want = datetime.datetime.fromisoformat(text.upper().replace(" ", "T")).timestamp()
+    assert _guard().rfc3339(text) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("text", ["2026-12-10T10:00:00", "2026-13-10T10:00:00Z", "2026-12-10T10:00:00+0200", "x"])
+def test_rfc3339_rejects_partial_times(text: str) -> None:
+    assert _guard().rfc3339(text) is None
