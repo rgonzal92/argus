@@ -7,7 +7,9 @@ argument-hint: "[<ticket key> | --top <n> | --route <route>]"
 Map: $ARGUMENTS
 
 1. **Sync.** `argus map sync` (incremental; fast when little changed), then `argus map sync --status` for nodes, edges, the unresolved share (healthy is 5% or less), a table by repo and kind, and the mapper batch.
-2. **Mapper on one batch.** If unresolved edges exist and the budget is not lean, spawn one `argus-mapper` subagent (`argus:argus-mapper`) with the mapper batch from status verbatim as its prompt (at most 100 rows, the most useful kinds first). Above 5% also tell the human a rule is likely missing, show the repo and kind table, and suggest `argus admin clean-diag` for a counts-only report to share.
+2. **Mapper, one batch per run.** If unresolved edges exist and the budget is not lean, spawn one `argus-mapper` subagent (`argus:argus-mapper`) with the mapper batch from status verbatim as its prompt (at most 100 rows, printed whole, the most useful kinds first). Above 5% also tell the human a rule is likely missing, show the repo and kind table, and suggest `argus admin clean-diag` for a counts-only report to share.
+   - More batches: the first batch is always the front of the queue, so rows the mapper cannot answer would hide the other kinds. Rotate through the kinds in the table (`imports`, `renders`, then the rest): `argus map sync --status --kind <kind>` (and `--repo <repo>` to narrow it) lists that kind's rows with a count by reason. Page through them with `--after <id>`, the last id the batch printed, until it says no rows match.
+   - Stop after 5 mapper runs, when every kind has had its pass, or when the budget goes lean; say how many rows are left.
 3. **Answer the question asked:**
    - pages a ticket's change reaches: `argus map impact PROJ-123`
    - riskiest pages: `argus map impact --top 10`
