@@ -1,0 +1,432 @@
+"""The daemon's browser commands (spec section 8.3). Only the daemon imports this module: it calls `hub_for(ctx)`, and
+`shutdown()` on exit. The hub starts one headless Pool on the system channel on first use and keeps, per explorer
+lease, a Session with monitors, a lock and a breaker: BREAKER failures in a row refuse the lease's commands until its
+page is recorded blocked. A verb that is a macro step logs browser.step {lease_id, op, target, value} (the intent the
+session resolved; a secret fill masked). `bug reverify` replays them in a fresh context: the bug recurs when the text
+of an EXPECT_OP step (`run record-page --expect-text`) shows again or a monitor hit names its status, endpoint and
+error class (OVERNIGHT-QUESTIONS 62)."""
+
+import asyncio
+import contextlib
+import json
+import re
+import secrets
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from sqlite3 import Connection
+from typing import cast
+from urllib.parse import urljoin
+
+from playwright.async_api import Error, Page, StorageState, ViewportSize
+
+from argus.codemap.impact import MapFacts
+from argus.core.config import ANON, GuardPolicy, SeedRecipe
+from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
+from argus.core.models import Fixture, JsonValue, MacroStep, ProbeResult
+from argus.core.sanitize import MASK
+from argus.engine import fsm, hydrator, leases, prepass, triage
+from argus.engine.ports import BROWSER_STEP, PageCheck, PageOutcome, PageTask
+from argus.integrations import audits, env_seed, jira, locators, macros, monitors, probes
+from argus.integrations.browser_pool import Lease, Pool, WaitForHuman, find_channel, sign_in
+from argus.integrations.browser_pool import auth_status as check_auth
+from argus.integrations.netlayer import StoreSink, is_auth_call, net_config
+from argus.integrations.session import Session, SessionError
+from argus.integrations.vault import VaultError
+from argus.store import bugs, db, events, fixtures, navigation, run_pages, runs
+from argus.store.cas import CAS
+from argus.store.db import now_ms
+from argus.store.pages import mutation_names
+from argus.surface.context import Args, AsyncHandler, Ctx, Refused, Unavailable
+from argus.surface.envcheck import env_report
+
+BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
+EXPECT_OP = "expect"  # a browser.step whose value is text that showed the bug
+STEP_OPS = frozenset(op.value for op in MacroOp)
+PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
+LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
+_ARGC = {
+    "goto": 1,
+    "snapshot": 0,
+    "click": 1,
+    "fill": 2,
+    "select": 2,
+    "press": 1,
+    "wait": 1,
+    "eval": 1,
+    "screenshot": 0,
+}
+States = Mapping[str, StorageState | None]  # persona -> sign-in state
+
+
+def _path(route: str) -> str:
+    return re.sub(r":\w+", "1", route)
+
+
+def page_check(
+    pool: Pool, states: States, base: str, conn: Connection, cas: CAS, recipes: Sequence[SeedRecipe] = ()
+) -> PageCheck:
+    """The pre-pass check of one page: reach it (its macro, or its route), compare it with its visual baseline (the
+    first look stores it), replay the criteria's macros, scan it, audit layout and WCAG, and run PREPASS_PROBES, with
+    the monitors attached; report the hits, the findings and the trace ids the page sent."""
+
+    async def lease_as(persona: str) -> Lease:
+        return await pool.lease(f"prepass-{secrets.token_hex(4)}", states.get(persona), persona=persona)
+
+    async def nav(task: PageTask, lease: Lease) -> ProbeResult:
+        return await probes.nav_resilience(lease, base_url=base, route=_path(task.route))
+
+    async def matrix(task: PageTask, lease: Lease) -> ProbeResult:
+        w = probes.Writes(conn, cas, pool.net_cfg.policy, recipes, base, task.run_id)
+        extra = {p: await lease_as(p) for p in {ANON, *states} - {task.persona}} if w.policy.deny.reviewed_ms else {}
+        try:
+            mine = {task.persona: lease, **extra}
+            return await probes.auth_matrix(w, mine, captured_as=task.persona, oracles={}, page_id=task.page_id)
+        finally:
+            for other in extra.values():
+                await pool.release(other.lease_id)
+
+    async def check(task: PageTask) -> PageOutcome:
+        lease, run_probe = await lease_as(task.persona), {"nav_resilience": nav, "auth_matrix": matrix}
+        try:
+            mon, page = monitors.attach(lease, conn, cas, run_id=task.run_id, build=task.build), await lease.page()
+            await page.set_viewport_size(ViewportSize(width=1440, height=900))
+            macro = navigation.macro_by_name(conn, task.macro) if task.macro else None
+            if macro is None:
+                await page.goto(urljoin(base, _path(task.route)))
+            else:
+                await macros.replay(conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id)
+            await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
+            look = audits.perceptual_diff(
+                conn, cas, task.page_id, "1440x900", await page.screenshot(), tenant=task.tenant or ""
+            )
+            moved = f"{look.ratio:.1%} differs from the baseline"
+            drift = audits.Finding(
+                kind=SignalKind.VISUAL_DRIFT, rule="baseline", selector="", frame_url=page.url, message=moved
+            )
+            passed = []
+            for name in task.ac_macros:
+                found = navigation.macro_by_name(conn, name)
+                if found and (await macros.replay(conn, lease, found, base_url=base, run_id=task.run_id)).ok:
+                    passed.append(name.rsplit(":", 1)[-1])
+            await mon.scan(page)
+            await mon.report(page, [*[drift] * look.drifted, *await audits.layout(page), *await audits.wcag(page)])
+            bad = tuple(f for r in [await run_probe[n](task, lease) for n in PREPASS_PROBES] for f in r.findings)
+            await mon.settle()
+            hits = tuple(mon.drain())
+            traces = tuple(dict.fromkeys(c.trace_id for c in lease.network.calls if c.trace_id))
+            evidence = (*dict.fromkeys(c for h in hits for c in h.evidence_cas), *[look.image_cas] * look.drifted)
+            result = PrepassResult.ANOMALY if hits else PrepassResult.CLEAN
+            return PageOutcome(
+                result=result, hits=hits, findings=bad, ac_passed=tuple(passed), trace_ids=traces, evidence_cas=evidence
+            )
+        finally:
+            await pool.release(lease.lease_id)
+
+    return check
+
+
+class BrowserHub:
+    def __init__(self, ctx: Ctx) -> None:
+        self.ctx, self.sessions, self.fails = ctx, dict[str, Session](), dict[str, int]()
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._pool: Pool | None = None
+        self._starting = asyncio.Lock()
+
+    async def start_pool(self, *, headless: bool = True) -> Pool:
+        """A new pool on the configured system channel, or the other one; the caller stops it."""
+        cfg, conn = self.ctx.config, self.ctx.db()
+        if (channel := find_channel(cfg.browser.channel)) is None:
+            raise Unavailable("no system Chrome or Edge is installed", next_step="argus admin doctor")
+        mutations = frozenset(mutation_names(conn))
+        pool = Pool(net_config(cfg, self.ctx.policy, mutations), StoreSink(conn, cas=self.ctx.cas))
+        await pool.start(channel, self.ctx.data_dir / "browsers", headless=headless)
+        return pool
+
+    async def pool(self) -> Pool:
+        async with self._starting:
+            if self._pool is None:
+                self._pool, cfg = await self.start_pool(), self.ctx.config
+                personas = (ANON, *(p.name for p in cfg.auth.personas))
+                env = probes.ProbeEnv(
+                    cfg.seed.recipes, personas=personas, lease_for=self.lease_for, release=self.release
+                )
+                probes.register(env)
+            return self._pool
+
+    def state(self, persona: str) -> StorageState | None:
+        try:
+            return None if persona == ANON else cast(StorageState, json.loads(self.ctx.vault.get(persona)))
+        except VaultError:
+            raise Unavailable(f"persona {persona} is not signed in", next_step=f"argus auth login {persona}") from None
+
+    async def lease_for(self, persona: str) -> Lease:
+        """A context of the persona's own, outside any explorer lease; give it back with release()."""
+        return await (await self.pool()).lease(
+            f"{persona}-{secrets.token_hex(4)}", self.state(persona), persona=persona
+        )
+
+    async def release(self, lease: Lease) -> None:
+        await (await self.pool()).release(lease.lease_id)
+
+    @contextlib.asynccontextmanager
+    async def fresh(self, persona: str) -> AsyncIterator[Lease]:
+        lease = await self.lease_for(persona)
+        try:
+            yield lease
+        finally:
+            await self.release(lease)
+
+    async def page_check(self, task: PageTask) -> PageOutcome:
+        """engine.ports.PageCheck for `run prepass`, as every signed-in persona and anon."""
+        cfg, saved = self.ctx.config, {ANON, *self.ctx.vault.names()}
+        states = {p: self.state(p) for p in (ANON, *(p.name for p in cfg.auth.personas)) if p in saved}
+        pool, conn, cas = await self.pool(), self.ctx.db(), self.ctx.cas
+        return await page_check(pool, states, cfg.app.base_url, conn, cas, cfg.seed.recipes)(task)
+
+    async def session(self, lease_id: str) -> Session:
+        """The lease's session, opened on its first command as the Run's persona, monitors attached."""
+        if (s := self.sessions.get(lease_id)) is not None:
+            return s
+        conn, cas = self.ctx.db(), self.ctx.cas
+        page = next((p for p in run_pages.live_leases(conn, now_ms()) if p.lease_id == lease_id), None)
+        if page is None or (run := runs.get(conn, page.run_id)) is None:
+            raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
+        actor, base = f"explorer:{lease_id}", self.ctx.config.app.base_url
+        sink = StoreSink(conn, cas=cas, run_id=run.run_id, actor=actor, build=run.build)
+        lease = await (await self.pool()).lease(lease_id, self.state(run.persona), persona=run.persona, sink=sink)
+        mon = monitors.attach(lease, conn, cas, run_id=run.run_id, build=run.build)
+        s = Session(lease, conn, cas, base_url=base, run_id=run.run_id, build=run.build, actor=actor, drain=mon.drain)
+        return self.sessions.setdefault(lease_id, s)
+
+    async def run(self, lease_id: str, op: str, argv: list[str], call: Callable[[Session], Awaitable[str]]) -> str:
+        """One command on the lease's session, under its lock and breaker; a macro step is logged as browser.step."""
+        conn = self.ctx.db()
+        if self.fails.get(lease_id, 0) >= BREAKER:
+            why = f"{BREAKER} browser commands in a row failed on lease {lease_id}"
+            raise Refused(why, next_step=f"argus run record-page {lease_id} --blocked")
+        if not leases.heartbeat(conn, lease_id):
+            raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
+        async with self._locks.setdefault(lease_id, asyncio.Lock()):
+            s = await self.session(lease_id)
+            before = len(s.steps)
+            try:
+                out = await call(s)
+            except (SessionError, Error) as e:
+                self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
+                raise Refused(f"{op}: {macros.first_line(e)}", next_step=f"argus browser snapshot {lease_id}") from None
+            self.fails[lease_id] = 0
+            if op in STEP_OPS:
+                taken = s.steps[-1] if len(s.steps) > before and op != MacroOp.GOTO else None
+                target, value = (*argv, "")[:2] if op in ("goto", "click", "fill", "select") else ("", argv[0])
+                target = taken.step.target if taken else target
+                value = MASK if op == MacroOp.FILL and (taken is None or taken.secret) else value
+                step: dict[str, JsonValue] = {"lease_id": lease_id, "op": op, "target": target, "value": value}
+                with db.write(conn):
+                    events.append(conn, str(s.run_id), s.actor, BROWSER_STEP, step, page_id=s.page_id)
+        return out
+
+    async def reproduce(self, run_id: str, bug_id: str, steps: list[dict[str, JsonValue]]) -> bool | None:
+        """Replay a bug's steps in a fresh context: did it fail the same way? None when they did not replay, or when
+        nothing (an expected text; a status, endpoint or error class) says what failing looks like."""
+        conn = self.ctx.db()
+        if (run := runs.get(conn, run_id)) is None or (bug := bugs.get(conn, bug_id)) is None:
+            raise Refused(f"no run {run_id} or bug {bug_id}")
+        texts = [str(s.get("value")) for s in steps if s.get("op") == EXPECT_OP]
+        keys = [str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v]
+        if not (texts or keys):
+            return None
+        async with self.fresh(run.persona) as lease:
+            mon = monitors.attach(lease, conn, self.ctx.cas, run_id=run_id, build=run.build)
+            base = self.ctx.config.app.base_url
+            try:
+                for s in (s for s in steps if s.get("op") in STEP_OPS):
+                    step = MacroStep(op=MacroOp(str(s["op"])), target=str(s.get("target")), value=str(s.get("value")))
+                    await macros.run_step(conn, lease, step, base_url=base, fallback_page_id=bug.page_id, run_id=run_id)
+                    await lease.network.idle(quiet_ms=300)
+            except (locators.LocatorMiss, Error, TimeoutError):
+                return None
+            page = await lease.page()
+            try:
+                for text in texts:
+                    await macros.wait_for_text(page, text, 3_000)
+                shown = True
+            except TimeoutError:
+                shown = False
+            await mon.scan(page)
+            await mon.settle()
+            hit = bool(keys) and any(all(k in f"{h.sig_key} {h.message}" for k in keys) for h in mon.drain())
+        return (bool(texts) and shown) or hit
+
+    async def drop(self, lease_id: str) -> None:
+        """Close the lease's session and context (the daemon, once the page is recorded)."""
+        self.sessions.pop(lease_id, None)
+        self._locks.pop(lease_id, None)
+        self.fails.pop(lease_id, None)
+        if self._pool is not None:
+            await self._pool.release(lease_id)
+
+    async def drop_dead(self, now: int) -> list[str]:
+        """The watchdog's reaper: drop each session whose lease is not live at `now`; returns their lease ids."""
+        live = {p.lease_id for p in run_pages.live_leases(self.ctx.db(), now)}
+        dead = [lease_id for lease_id in self.sessions if lease_id not in live]
+        for lease_id in dead:
+            await self.drop(lease_id)
+        return dead
+
+    async def close(self) -> None:
+        for lease_id in list(self.sessions):
+            await self.drop(lease_id)
+        if (pool := self._pool) is not None:
+            self._pool = None
+            await pool.stop()
+
+
+_HUB: BrowserHub | None = None
+
+
+def hub_for(ctx: Ctx) -> BrowserHub:
+    """The daemon's hub, made on first use. One workspace per daemon: shutdown() before serving another."""
+    global _HUB
+    _HUB = _HUB or BrowserHub(ctx)
+    return _HUB
+
+
+async def shutdown() -> None:
+    """Close the hub, when one was made: its sessions, then its pool."""
+    global _HUB
+    hub, _HUB = _HUB, None
+    if hub is not None:
+        await hub.close()
+
+
+def _verb(op: str) -> AsyncHandler:
+    async def verb(ctx: Ctx, args: Args) -> str:
+        kw = {"depth": d} if op == "snapshot" and (d := args.int_opt("--depth", 0)) else {}
+        lease_id, *rest = args.finish(1 + _ARGC[op], 2 if op in ("snapshot", "screenshot") else 1 + _ARGC[op])
+        return await hub_for(ctx).run(lease_id, op, rest, lambda s: cast(Awaitable[str], getattr(s, op)(*rest, **kw)))
+
+    return verb
+
+
+browser_goto, browser_snapshot, browser_click, browser_fill, browser_select = map(_verb, list(_ARGC)[:5])
+browser_press, browser_wait, browser_eval, browser_screenshot = map(_verb, list(_ARGC)[5:])
+
+
+async def probe(ctx: Ctx, args: Args) -> str:
+    """`probe <lease> <name> [form]`."""
+    lease_id, *rest = args.finish(2, 3)
+    return await hub_for(ctx).run(lease_id, "probe", rest, lambda s: s.probe(*rest))
+
+
+def _next(ctx: Ctx, run_id: str, head: str) -> str:
+    return f"{head}\nnext: {fsm.next_step(ctx.db(), run_id)}\n"
+
+
+async def run_prepass(ctx: Ctx, args: Args) -> str:
+    """`run prepass <run> [--max-s 100]`: env check, ticket drift, then page checks until done or out of time;
+    rerun to resume with the pages still without a result."""
+    max_s, (run_id,) = args.int_opt("--max-s", 100), args.finish(1, 1)
+    conn, cfg = ctx.db(), ctx.config
+    if (run := runs.get(conn, run_id)) is None:
+        raise Refused(f"no run {run_id}", next_step="argus run status")
+    env = await asyncio.to_thread(env_report, cfg.app.base_url, cfg.env)
+    if run.ticket_key:
+        hydrator.check_drift(
+            conn, run_id, hydrator.ticket_from_json(await asyncio.to_thread(jira.view, run.ticket_key))
+        )
+    try:
+        async with asyncio.timeout(max_s):
+            check, n = hub_for(ctx).page_check, cfg.browser.max_explorers
+            run = await prepass.run(conn, run_id, env, check, facts=MapFacts(conn), concurrency=n)
+    except TimeoutError:
+        left = len(prepass.pending(conn, run_id))
+        return f"run {run_id}: pre-pass paused after {max_s} s, {left} pages left\nnext: argus run prepass {run_id}\n"
+    return _next(ctx, run_id, f"run {run_id}: {run.status}, build {run.build}, {env.detail or 'healthy'}")
+
+
+async def _teardown(ctx: Ctx, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
+    if not fixtures.live(ctx.db(), run_id):
+        return []
+    async with hub_for(ctx).fresh(next((r.persona for r in ctx.config.seed.recipes), ANON)) as lease:
+        return await env_seed.teardown(ctx.db(), lease.network, run_id)
+
+
+async def seed_setup(ctx: Ctx, args: Args) -> str:
+    """`seed setup <run> <kind>`: create one record by the kind's recipe, in the Run's fixtures ledger."""
+    run_id, kind = args.finish(2, 2)
+    if (recipe := next((r for r in ctx.config.seed.recipes if r.kind == kind), None)) is None:
+        raise Refused(f"no seed recipe of kind {kind!r}", next_step="add one under [seed] in .argus/config.toml")
+    async with hub_for(ctx).fresh(recipe.persona) as lease:
+        try:
+            fx = await env_seed.seed(ctx.db(), lease, recipe, base_url=ctx.config.app.base_url, run_id=run_id)
+        except env_seed.SeedError as e:
+            raise Refused(str(e)) from None
+    return f"seeded {kind} {fx.remote_id} for {run_id}\nnext: argus seed teardown {run_id}\n"
+
+
+async def seed_teardown(ctx: Ctx, args: Args) -> str:
+    (run_id,) = args.finish(1, 1)
+    done = await _teardown(ctx, run_id)
+    return "".join(f"{fx.kind} {fx.remote_id}: {status}\n" for fx, status in done) or f"{run_id}: no live fixtures\n"
+
+
+async def run_abort(ctx: Ctx, args: Args) -> str:
+    """`run close --abort <run> --reason R`: tear the Run's fixtures down, then T14."""
+    reason, (run_id,) = args.opt("--reason", "") or "", args.finish(1, 1)
+    try:
+        run = await fsm.abort_with_teardown(ctx.db(), run_id, reason, fsm.HUMAN, lambda: _teardown(ctx, run_id))
+    except fsm.FsmError as e:
+        raise Refused(str(e), next_step=f"argus run close --abort {run_id} --reason <why>") from None
+    return _next(ctx, run_id, f"run {run_id}: {run.status}")
+
+
+async def bug_reverify(ctx: Ctx, args: Args) -> str:
+    """`bug reverify <bug>`: the second strike, replaying its latest explorer sighting's steps in a fresh context."""
+    (bug_id,) = args.finish(1, 1)
+    conn = ctx.db()
+    if not (seen := [e for e in events.of_type(conn, triage.BUG_OBSERVED) if e.payload.get("bug_id") == bug_id]):
+        raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
+    run_id = seen[-1].run_id
+    steps = triage.steps_for(conn, run_id, bug_id)
+    again = await hub_for(ctx).reproduce(run_id, bug_id, steps) if steps else None
+    with db.write(conn):
+        status = triage.record_reverify(conn, run_id, bug_id, again)
+        fsm.advance(conn, run_id)
+    return _next(ctx, run_id, f"bug {bug_id}: {status} (reproduced: {'to check' if again is None else again})")
+
+
+def human_signs_in(policy: GuardPolicy) -> WaitForHuman:
+    """Returns once the page has been on a sign-in URL and left it: the person signed in."""
+
+    async def wait(page: Page) -> None:
+        seen = False
+        while not (seen and not is_auth_call(policy, page.url)):
+            if page.is_closed():
+                raise Refused("the sign-in window was closed before signing in")
+            seen |= is_auth_call(policy, page.url)
+            await asyncio.sleep(0.25)
+
+    return wait
+
+
+async def auth_login(ctx: Ctx, args: Args) -> str:
+    """`auth login <persona>`: the person signs in, in a browser of its own; the state goes to the vault."""
+    (persona,) = args.finish(1, 1)
+    pool = await hub_for(ctx).start_pool(headless=LOGIN_HEADLESS)
+    try:
+        save = lambda p, state: ctx.vault.put(p, json.dumps(state).encode())  # noqa: E731
+        await sign_in(pool, persona, ctx.config.auth.origins, human_signs_in(ctx.policy), save)
+    except (ValueError, Error) as e:
+        raise Refused(f"auth login {persona}: {macros.first_line(e)}") from None
+    finally:
+        await pool.stop()
+    return f"signed in as {persona}; the state is in the vault\nnext: argus auth status {persona}\n"
+
+
+async def auth_status(ctx: Ctx, args: Args) -> str:
+    """`auth status [persona...]`: one cheap authenticated GET per origin and signed-in persona."""
+    hub, saved, lines = hub_for(ctx), ctx.vault.names(), list[str]()
+    for p in args.finish() or [p.name for p in ctx.config.auth.personas]:
+        checks = await check_auth(await hub.pool(), hub.state(p), ctx.config.auth) if p in saved else []
+        lines += [f"{p} {c.origin}: {'signed in' if c.signed_in else 'signed out'} (HTTP {c.status})" for c in checks]
+        lines += [] if checks else [f"{p}: not signed in\nnext: argus auth login {p}"]
+    return "\n".join(lines) + "\n"
