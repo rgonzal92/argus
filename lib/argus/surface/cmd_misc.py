@@ -1,0 +1,185 @@
+"""Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no
+asyncio, no playwright. bug_publish is the one caller of approvals.mint and jira.publish (test_jira_call_sites)."""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+import msgspec
+
+from argus.codemap import sync
+from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs
+from argus.core.enums import BugStatus, DraftStatus
+from argus.core.sanitize import clean, mask_json
+from argus.engine import ci_triage as ci
+from argus.engine import feedback, triage
+from argus.integrations import jira
+from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
+from argus.surface.context import Args, Ctx, Refused, Usage
+from argus.views import dossier, tables
+from argus.views.setup import clean_diag_text
+
+DAY_MS = 86_400_000
+_UNRESOLVED = (  # the rows the mapper answers (spec 9.4); codemap has no reader for them yet
+    "SELECT u.id, n.repo_id || ':' || n.rel_path || ':' || coalesce(n.line, 0), u.kind, u.target_text, u.reason"
+    " FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src ORDER BY u.id LIMIT 200"
+)
+
+
+@contextmanager
+def _refused(next_step: str = "") -> Iterator[None]:
+    try:
+        yield
+    except (ValueError, approvals.ApprovalError, jira.JiraError, sqlite3.Error) as e:
+        raise Refused(str(e), next_step=next_step) from None
+
+
+def _page(conn: sqlite3.Connection, route: str) -> int:
+    if (page_id := pages.page_for_path(conn, route)) is None:
+        raise Refused(f"no page matches {route}", next_step="argus map sync")
+    return page_id
+
+
+def _status(value: str) -> BugStatus:
+    if value.upper() not in BugStatus.__members__:
+        raise Usage(f"{value!r} is not one of {', '.join(BugStatus)}")
+    return BugStatus(value.upper())
+
+
+def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
+    ctx.views_dir.mkdir(parents=True, exist_ok=True)
+    (ctx.views_dir / name).write_text(text, encoding="utf-8")
+    return f"wrote {ctx.views_dir / name}: {summary}"
+
+
+def map_sync(ctx: Ctx, args: Args) -> str:
+    status, drop, full, resolve = args.flag("--status"), args.flag("--drop"), args.flag("--full"), args.opt("--resolve")
+    conn, _ = ctx.db(), args.finish(0, 0)
+    if status:
+        return tables.map_status(pages.map_counts(conn), [tuple(r) for r in conn.execute(_UNRESOLVED)])
+    if resolve is not None:
+        with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
+            return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))
+    cfg, repos = ctx.config, () if drop else ctx.config.source_repos  # sync drops every repo it is not given
+    return tables.sync_report(sync.sync(conn, repos, ctx.workspace, cfg.codemap.names, full=full))
+
+
+def map_impact(ctx: Ctx, args: Args) -> str:
+    top, keys, facts = args.int_opt("--top", 0), args.finish(0, 1), MapFacts(ctx.db())
+    if top > 0 or not keys:
+        return tables.top_pages(pages.listing(facts.conn), top or 10)
+    files = sorted(facts.touched_files(keys[0]))
+    return tables.impact_hits(keys[0], files, facts.impact_of_files(files))
+
+
+def map_dossier(ctx: Ctx, args: Args) -> str:
+    route, _ = args.opt("--route"), args.finish(0, 0)
+    if route:
+        return dossier.page_dossier(ctx.db(), _page(ctx.db(), route))
+    return _view_file(ctx, "APP_DOSSIER.md", *dossier.app_dossier(ctx.db()))
+
+
+def bug_search(ctx: Ctx, args: Args) -> str:
+    status, sigs, route, conn = args.opt("--status"), args.flag("--signals"), args.opt("--route"), ctx.db()
+    if (words := " ".join(args.finish())) and not (status or sigs):
+        return tables.bug_hits(words, bugs.search(conn, words))
+    if sigs:
+        return tables.signal_rows(signals.active(conn, _page(conn, route) if route else None))
+    if not status:
+        raise Usage("give search words, --status STATUS or --signals")
+    found = bugs.for_pages(conn, [p[0] for p in pages.listing(conn)], statuses=[_status(status)])
+    return tables.bug_list(conn, status.upper(), found)
+
+
+def bug_attach_logs(ctx: Ctx, args: Args) -> str:
+    run_id, rest, conn = args.opt("--run"), args.finish(2, 2), ctx.db()
+    if not run_id or rest[1] != "-":
+        raise Usage("usage: bug attach-logs BUG --run RUN - (the logs on standard input)")
+    if (bug := bugs.get(conn, rest[0])) is None or runs.get(conn, run_id) is None:
+        raise Refused(f"no bug {rest[0]} or no run {run_id}")
+    h = ctx.cas.put(data := mask_json(clean(args.stdin().decode("utf-8", errors="replace"))).encode())
+    with db.write(conn):
+        events.append(conn, run_id, "coordinator", "bug.logs", {"bug_id": bug.bug_id, "cas": [h]}, page_id=bug.page_id)
+    return f"attached {len(data):,} bytes of logs to {bug.bug_id} (evidence {h[:12]})"
+
+
+def bug_update(ctx: Ctx, args: Args) -> str:
+    status, ignore, stage, conn = args.opt("--status"), args.int_opt("--ignore", 0), args.flag("--stage"), ctx.db()
+    rest = args.finish(0, 0 if ignore else 1)
+    if (status is not None or stage) if ignore else (not rest or (status is not None) == stage):
+        raise Usage("give a bug id with --status STATUS or --stage, or --ignore SIGNAL")
+    if stage and not (key := ctx.config.jira.project_key):
+        raise Refused("jira.project_key is not set", next_step="set [jira] project_key in .argus/config.toml")
+    with _refused(), db.write(conn):
+        if ignore and not signals.set_status(conn, ignore, "IGNORED"):
+            raise Refused(f"no signal {ignore}")
+        if status and not bugs.set_status(conn, rest[0], _status(status)):
+            raise Refused(f"no bug {rest[0]}")
+        if stage:
+            draft_id = triage.stage(conn, rest[0], project_key=key)
+            return f"staged {draft_id} for {rest[0]}\nnext: argus bug publish --preview {draft_id}"
+    return f"signal {ignore} ignored" if ignore else f"{rest[0]} is now {status and status.upper()}"
+
+
+def bug_publish(ctx: Ctx, args: Args) -> str:
+    """Spec section 7: --preview, then --mint (the human's approval, a permission prompt), then the publish."""
+    preview, mint, token, conn = args.flag("--preview"), args.flag("--mint"), args.opt("--approve-token"), ctx.db()
+    (draft_id,) = args.finish(1, 1)
+    if preview + mint + (token is not None) != 1:
+        raise Usage("give exactly one of --preview, --mint or --approve-token TOKEN")
+    if token is not None:
+        with _refused(next_step=f"argus bug publish --preview {draft_id}"):
+            return f"published {draft_id}: {jira.publish(conn, ctx.approvals_dir, draft_id, token)}"
+    if (draft := drafts.get(conn, draft_id)) is None or (mint and draft.status is not DraftStatus.STAGED):
+        raise Refused(f"no STAGED draft {draft_id}")
+    if preview:
+        return tables.preview(draft)
+    t = approvals.mint(ctx.approvals_dir, draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    return tables.minted(draft_id, ctx.approvals_dir / f"{t.token_id}.json", t.token_id)
+
+
+def ci_triage(ctx: Ctx, args: Args) -> str:
+    root, _, log = args.opt("--tests-root"), args.finish(1, 1), args.stdin().decode("utf-8", errors="replace")
+    return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=Path(root) if root else None))
+
+
+def nav_stats(ctx: Ctx, args: Args) -> str:
+    conn, _ = ctx.db(), args.finish(0, 0)
+    return tables.nav_stats(conn, [p[0] for p in pages.listing(conn) if navigation.has_navigation(conn, p[0])])
+
+
+def feedback_analyze(ctx: Ctx, args: Args) -> str:
+    days, _ = args.int_opt("--days", 7), args.finish(0, 0)
+    return feedback.render(feedback.analyze(ctx.db(), db.now_ms() - days * DAY_MS))
+
+
+def admin_quota(ctx: Ctx, args: Args) -> str:
+    days, _ = args.int_opt("--days", 7), args.finish(0, 0)
+    disk = sum(p.stat().st_size for p in ctx.argus_dir.rglob("*") if p.is_file())
+    return tables.quota(days, events.token_totals(ctx.db(), db.now_ms() - days * DAY_MS), disk)
+
+
+def admin_gc(ctx: Ctx, args: Args) -> str:
+    args.finish(0, 0)
+    return tables.counts("gc", ctx.cas.gc(ctx.db(), ctx.config.retention_days))
+
+
+def admin_migrate_v1(ctx: Ctx, args: Args) -> str:
+    if not (v1 := Path(args.finish(1, 1)[0])).is_file():
+        raise Refused(f"no v1 store at {v1}")
+    with _refused():
+        return tables.counts("migrated from v1", migrate_v1.migrate(ctx.db(), v1))
+
+
+def admin_clean_diag(ctx: Ctx, args: Args) -> str:
+    """Integer counts only (core.allowlists.CLEAN_DIAG_KEYS); per-rule match counts are not collected yet."""
+    log, repos, _ = ctx.argus_dir / "guard" / "denials.log", ctx.config.source_repos, args.finish(0, 0)
+    denials = len(log.read_text(encoding="utf-8").splitlines()) if log.is_file() else 0
+    found = feedback.clean_diag(ctx.db(), {"guard.denials": denials}, [ctx.workspace / r.root for r in repos])
+    return _view_file(ctx, "CLEAN_DIAG.json", clean_diag_text(found), f"{len(found)} counts")
+
+
+def ping(ctx: Ctx, args: Args) -> str:
+    args.finish(0, 0)
+    return "pong"

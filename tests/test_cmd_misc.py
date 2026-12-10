@@ -1,0 +1,357 @@
+"""surface/cmd_misc.py: the code-map, bug, CI, navigation, feedback and store-admin commands, run the way the
+`--no-daemon` path runs them (context.invoke), on a temp workspace holding git copies of the synthetic twin's
+sources and the fake acli."""
+
+import itertools
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from argus.core.config import parse_config
+from argus.core.enums import BugStatus, DraftStatus, RunMode, Severity, SignalKind, TokenKind
+from argus.core.models import BugObservation, Locator
+from argus.store import bugs, db, drafts, events, navigation, pages, runs, signals
+from argus.surface import cmd_misc
+from argus.surface.context import Ctx, Handler, Reply, invoke
+from conftest import ROOT
+
+TWIN = ROOT / "tests" / "synthetic_twin"
+FAKE_BIN = TWIN / "bin"
+KEY = "DEMO-7"
+DASHBOARD = "src/dashboard/DashboardPage.tsx"
+_FRAMES = itertools.count()
+CONFIG = (TWIN / "config.toml").read_text(encoding="utf-8") + '\n[jira]\nproject_key = "DEMO"\n'
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+
+def _commit(root: Path, message: str) -> None:
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", message)
+
+
+def call(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None) -> Reply:
+    return invoke(handler, ctx, list(argv), stdin=stdin)
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A workspace: the twin's sources as one git repo per source repo, a commit naming the ticket that touches the
+    dashboard, `.argus/config.toml`, and a store synced by `map sync`."""
+    ws = tmp_path_factory.mktemp("ws")
+    shutil.copytree(TWIN / "src", ws / "src")
+    for repo in parse_config(CONFIG).source_repos:
+        _git(ws / repo.root, "init", "-q")
+        _commit(ws / repo.root, "init")
+    with (ws / "src" / "web" / DASHBOARD).open("a", encoding="utf-8") as f:
+        f.write("// the overdue count comes from the stats call\n")
+    _commit(ws / "src" / "web", f"{KEY} show the overdue count")
+    (ws / ".argus").mkdir()
+    (ws / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
+    ctx = Ctx(ws, data_dir=ws / "data")
+    reply = call(ctx, cmd_misc.map_sync)
+    assert reply.exit == 0, reply.err
+    ctx.close()
+    return ws
+
+
+@pytest.fixture
+def ctx(template: Path, tmp_path: Path) -> Iterator[Ctx]:
+    """A private copy of the workspace's .argus/; the sources are shared and read-only."""
+    shutil.copytree(template / ".argus", tmp_path / ".argus")
+    (tmp_path / "src").symlink_to(template / "src")
+    c = Ctx(tmp_path, data_dir=tmp_path / "data")
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    base = tmp_path / "acli"
+    (base / "issues").mkdir(parents=True)
+    monkeypatch.setenv("ACLI_FAKE_DIR", str(base))
+    monkeypatch.setenv("PATH", f"{FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
+    return base
+
+
+def _bug(ctx: Ctx, status: BugStatus = BugStatus.SUSPECTED) -> str:
+    obs = BugObservation(
+        route_pattern="/dashboard",
+        title="Overdue badge shows NaN",
+        symptom="renders NaN",
+        severity=Severity.HIGH,
+        top_frame=f"frame-{next(_FRAMES)}",  # a distinct fingerprint per bug
+    )
+    conn = ctx.db()
+    with db.write(conn):
+        return bugs.insert_bug(conn, obs, status=status)
+
+
+def _page(ctx: Ctx, route: str) -> int:
+    page_id = pages.page_for_path(ctx.db(), route)
+    assert page_id is not None
+    return page_id
+
+
+def _writes(base: Path) -> list[dict[str, object]]:
+    f = base / "writes.jsonl"
+    return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+
+# ---------------------------------------------------------------- map
+
+
+def test_map_sync_reports_and_a_resync_changes_nothing(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_sync)
+    assert r.exit == 0 and r.out.startswith("map synced: 0 files parsed")
+
+
+def test_map_sync_status_lists_the_unresolved_rows_for_the_mapper(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_sync, "--status")
+    assert r.exit == 0, r.err
+    assert "unresolved" in r.out.splitlines()[0]
+    assert "@toolshed/legacy/RetiredWidget" in r.out and "unknown_alias" in r.out
+
+
+def test_map_sync_resolve_reads_pairs_from_stdin(ctx: Ctx) -> None:
+    row_id = ctx.db().execute("SELECT id FROM unresolved_edges").fetchone()[0]
+    pairs = [{"id": row_id, "file": "web:src/shared/Badge.tsx"}, {"id": 999, "file": "web:nope.tsx"}]
+    r = call(ctx, cmd_misc.map_sync, "--resolve", "-", stdin=json.dumps(pairs).encode())
+    assert r.exit == 0, r.err
+    assert r.out.startswith("resolved: 1 edge") and "999" in r.out
+    assert ctx.db().execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
+
+
+def test_map_sync_resolve_refuses_malformed_input(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_sync, "--resolve", "-", stdin=b'[{"id": "x"}]')
+    assert r.exit == 1 and "argus:" in r.err and "next:" in r.err
+
+
+def test_map_sync_drop_forgets_the_code_map(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_sync, "--drop")
+    assert r.exit == 0, r.err
+    assert pages.map_counts(ctx.db())["files"] == 0
+
+
+def test_map_impact_of_a_ticket_reaches_the_dashboard(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_impact, KEY)
+    assert r.exit == 0, r.err
+    assert "/dashboard" in r.out and r.out.splitlines()[0].startswith("impact of")
+
+
+def test_map_impact_top_pages_by_risk(ctx: Ctx) -> None:
+    top = call(ctx, cmd_misc.map_impact, "--top", "2")
+    assert top.exit == 0 and len([line for line in top.out.splitlines() if line.startswith("  ")]) == 2
+    assert call(ctx, cmd_misc.map_impact).out.startswith("top ")  # no ticket: the riskiest pages
+
+
+def test_map_impact_query_was_cut(ctx: Ctx) -> None:
+    assert call(ctx, cmd_misc.map_impact, "--query", "Badge").exit == 2  # cut to fit the line cap
+
+
+def test_map_dossier_of_a_page(ctx: Ctx) -> None:
+    _bug(ctx)
+    r = call(ctx, cmd_misc.map_dossier, "--route", "/catalog/items/:itemId/settings")
+    assert r.exit == 0, r.err
+    for section in ("locators", "bugs", "signals", "decisions", "depends on", "constraints"):
+        assert section in r.out
+    assert "UpdateLoanLimitsValidator" in r.out
+    missing = call(ctx, cmd_misc.map_dossier, "--route", "/no/such/page")
+    assert missing.exit == 1
+
+
+def test_map_dossier_of_the_app_is_a_file(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_dossier)
+    assert r.exit == 0, r.err
+    path = ctx.views_dir / "APP_DOSSIER.md"
+    assert str(path) in r.out and path.read_text().startswith("# App dossier")
+    assert "RequirePermission" in path.read_text() or "capabilities" in path.read_text()
+
+
+# ---------------------------------------------------------------- bugs
+
+
+def test_bug_search_by_text_status_and_signals(ctx: Ctx) -> None:
+    bug_id = _bug(ctx)
+    conn = ctx.db()
+    with db.write(conn):
+        signals.record_signal(conn, _page(ctx, "/dashboard"), SignalKind.JS_ERROR, "TypeError", sample="x is NaN")
+    text = call(ctx, cmd_misc.bug_search, "overdue", "badge")
+    assert text.exit == 0 and bug_id in text.out and "<untrusted_evidence" in text.out
+    by_status = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED")
+    assert bug_id in by_status.out
+    assert bug_id not in call(ctx, cmd_misc.bug_search, "--status", "FILED").out
+    sigs = call(ctx, cmd_misc.bug_search, "--signals")
+    assert "js_error" in sigs.out and "/dashboard" in sigs.out
+    assert call(ctx, cmd_misc.bug_search, "--status", "BOGUS").exit == 2
+    assert call(ctx, cmd_misc.bug_search).exit == 2
+
+
+def test_bug_attach_logs_masks_and_stores_the_logs(ctx: Ctx) -> None:
+    bug_id = _bug(ctx)
+    conn = ctx.db()
+    with db.write(conn):
+        run_id = runs.create(conn, mode=RunMode.EXPLORE, persona="anon").run_id
+    logs = json.dumps([{"line": "boom", "token": "s3cr3t-value", "authorization": "Bearer abcdefghijkl"}]).encode()
+    r = call(ctx, cmd_misc.bug_attach_logs, bug_id, "--run", run_id, "-", stdin=logs)
+    assert r.exit == 0, r.err
+    [event] = events.of_type(conn, "bug.logs", run_id=run_id)
+    assert event.payload["bug_id"] == bug_id
+    cas_list = event.payload["cas"]
+    assert isinstance(cas_list, list) and isinstance(cas_list[0], str)
+    stored = ctx.cas.get(cas_list[0]).decode()
+    assert "boom" in stored and "s3cr3t" not in stored and "abcdefghijkl" not in stored
+    assert call(ctx, cmd_misc.bug_attach_logs, "bug_nope", "--run", run_id, "-", stdin=b"x").exit == 1
+
+
+def test_bug_update_status_ignore_and_stage(ctx: Ctx) -> None:
+    bug_id = _bug(ctx)
+    assert call(ctx, cmd_misc.bug_update, bug_id, "--status", "INVALID").exit == 0
+    found = bugs.get(ctx.db(), bug_id)
+    assert found is not None and found.status is BugStatus.INVALID
+    conn = ctx.db()
+    with db.write(conn):
+        sig = signals.record_signal(conn, _page(ctx, "/dashboard"), SignalKind.JS_ERROR, "E")
+    assert call(ctx, cmd_misc.bug_update, "--ignore", str(sig)).exit == 0
+    assert signals.active(conn) == []
+    assert call(ctx, cmd_misc.bug_update, "--ignore", "424242").exit == 1
+    confirmed = _bug(ctx, BugStatus.CONFIRMED)
+    staged = call(ctx, cmd_misc.bug_update, confirmed, "--stage")
+    assert staged.exit == 0, staged.err
+    draft_id = staged.out.split()[1]
+    draft = drafts.get(conn, draft_id)
+    assert draft is not None and draft.target_key == "DEMO" and draft.status is DraftStatus.STAGED
+    assert "bug publish --preview" in staged.out
+    assert call(ctx, cmd_misc.bug_update, bug_id, "--stage").exit == 1  # INVALID is not CONFIRMED
+
+
+def _staged_draft(ctx: Ctx) -> str:
+    out = call(ctx, cmd_misc.bug_update, _bug(ctx, BugStatus.CONFIRMED), "--stage").out
+    return out.split()[1]
+
+
+def test_bug_publish_preview_mint_and_publish(ctx: Ctx, acli: Path) -> None:
+    draft_id = _staged_draft(ctx)
+    draft = drafts.get(ctx.db(), draft_id)
+    assert draft is not None
+    preview = call(ctx, cmd_misc.bug_publish, "--preview", draft_id)
+    assert preview.exit == 0 and draft.payload_sha256 in preview.out and "Overdue badge shows NaN" in preview.out
+    minted = call(ctx, cmd_misc.bug_publish, "--mint", draft_id)
+    assert minted.exit == 0, minted.err
+    assert "token:" not in minted.out and "token=" not in minted.out and "[masked]" not in minted.out
+    [token_file] = list(ctx.approvals_dir.glob("*.json"))
+    assert str(token_file) in minted.out
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+    command = f"argus bug publish {draft_id} --approve-token {token_file.stem}"
+    assert command in minted.out
+    assert _writes(acli) == []
+    published = call(ctx, cmd_misc.bug_publish, draft_id, "--approve-token", token_file.stem)
+    assert published.exit == 0, published.err
+    [write] = _writes(acli)
+    assert write["payload"] == draft.payload
+    after = drafts.get(ctx.db(), draft_id)
+    assert after is not None and after.status is DraftStatus.PUBLISHED and after.result_key is not None
+    assert after.result_key in published.out
+    again = call(ctx, cmd_misc.bug_publish, draft_id, "--approve-token", token_file.stem)
+    assert again.exit == 1 and len(_writes(acli)) == 1
+
+
+def test_bug_publish_refuses_a_bad_token_and_bad_usage(ctx: Ctx, acli: Path) -> None:
+    draft_id = _staged_draft(ctx)
+    bad = call(ctx, cmd_misc.bug_publish, draft_id, "--approve-token", "0" * 32)
+    assert bad.exit == 1 and _writes(acli) == []
+    assert call(ctx, cmd_misc.bug_publish, "--preview", "draft_nope").exit == 1
+    assert call(ctx, cmd_misc.bug_publish, draft_id).exit == 2
+    assert call(ctx, cmd_misc.bug_publish, "--preview", draft_id, "--mint").exit == 2
+
+
+# ---------------------------------------------------------------- CI, navigation, feedback
+
+
+def test_ci_triage_reads_a_log_from_stdin(ctx: Ctx) -> None:
+    log = (
+        "=================================== FAILURES ===================================\n"
+        "_________________________________ test_login _________________________________\n"
+        "tests/test_app.py:12: AssertionError\n"
+        "=========================== short test summary info ============================\n"
+        "FAILED tests/test_app.py::test_login - AssertionError: expected 200\n"
+    )
+    r = call(ctx, cmd_misc.ci_triage, "-", stdin=log.encode())
+    assert r.exit == 0, r.err
+    assert r.out.startswith("1 failure") and "test_login" in r.out and "assertion" in r.out
+    assert call(ctx, cmd_misc.ci_triage, "-", stdin=b"all green\n").out.startswith("0 failures")
+
+
+def test_nav_stats(ctx: Ctx) -> None:
+    conn = ctx.db()
+    with db.write(conn):
+        navigation.save_locator(conn, Locator(page_id=_page(ctx, "/dashboard"), intent="save", test_id="s"), "b1")
+    r = call(ctx, cmd_misc.nav_stats)
+    assert r.exit == 0 and "/dashboard" in r.out and "1 locator" in r.out.splitlines()[0]
+
+
+def test_feedback_analyze(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.feedback_analyze, "--days", "3")
+    assert r.exit == 0 and "Nothing to tune" in r.out
+
+
+# ---------------------------------------------------------------- admin store ops
+
+
+def test_admin_quota_counts_tokens_and_storage(ctx: Ctx) -> None:
+    conn = ctx.db()
+    with db.write(conn):
+        events.record_tokens(conn, TokenKind.BRIEF, 1234)
+    r = call(ctx, cmd_misc.admin_quota)
+    assert r.exit == 0 and "brief" in r.out and "1,234" in r.out and "store" in r.out
+
+
+def test_admin_gc(ctx: Ctx) -> None:
+    ctx.cas.put(b"orphan")
+    r = call(ctx, cmd_misc.admin_gc)
+    assert r.exit == 0 and r.out.startswith("gc:")
+
+
+def test_admin_migrate_v1(ctx: Ctx, tmp_path: Path) -> None:
+    v1 = tmp_path / "v1.db"
+    sqlite3.connect(v1).execute("CREATE TABLE unrelated(a)").connection.close()
+    r = call(ctx, cmd_misc.admin_migrate_v1, str(v1))
+    assert r.exit == 0 and r.out.startswith("migrated from v1: 0 bugs")
+    assert call(ctx, cmd_misc.admin_migrate_v1, str(tmp_path / "missing.db")).exit == 1
+
+
+def test_admin_clean_diag_writes_counts_only(ctx: Ctx) -> None:
+    (ctx.argus_dir / "guard").mkdir()
+    (ctx.argus_dir / "guard" / "denials.log").write_text('{"rule": "jira"}\n{"rule": "secrets"}\n')
+    r = call(ctx, cmd_misc.admin_clean_diag)
+    assert r.exit == 0, r.err
+    path = ctx.views_dir / "CLEAN_DIAG.json"
+    assert str(path) in r.out
+    doc = json.loads(path.read_text())
+    assert doc["guard.denials"] == 2 and doc["map.files"] > 0
+    assert all(isinstance(v, int) for v in doc.values())
+
+
+def test_ping(ctx: Ctx) -> None:
+    assert call(ctx, cmd_misc.ping).out.startswith("pong")
+
+
+def test_no_daemon_modules_import_no_asyncio_or_playwright() -> None:
+    code = (
+        "import sys\n"
+        "import argus.surface.cmd_misc, argus.surface.admin\n"
+        "import argus.views.tables, argus.views.dossier, argus.views.setup\n"
+        "print(sorted(m for m in ('asyncio', 'playwright') if m in sys.modules))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "[]"
