@@ -27,3 +27,10 @@ def test_each_layer_fits_its_budget() -> None:
     over = {k: _lines(f"lib/argus/{k}") for k in BUDGETS if _lines(f"lib/argus/{k}") > BUDGETS[k]}
     assert not over, f"over budget: {over}"
     assert _lines("hooks") <= HOOKS_BUDGET
+
+
+def test_no_code_outside_a_budgeted_layer() -> None:
+    loose = [p.name for p in (ROOT / "lib" / "argus").glob("*.py") if p.name != "__init__.py"]
+    assert not loose, f"not counted by any budget: {loose}"
+    unknown = [d.name for d in (ROOT / "lib" / "argus").iterdir() if d.is_dir() and d.name not in BUDGETS]
+    assert not {u for u in unknown if u != "__pycache__"}, f"layer without a budget: {unknown}"

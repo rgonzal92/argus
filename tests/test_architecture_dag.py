@@ -2,6 +2,7 @@
 functions, no forbidden or undeclared dependencies, and a standard-library-only hooks/ directory."""
 
 import ast
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -66,7 +67,9 @@ def test_lib_imports_follow_the_dag() -> None:
     problems = []
     for path in _py(LIB):
         if path.parent == LIB:
-            continue  # argus/__init__.py
+            if path.name != "__init__.py":
+                problems.append(f"{path.relative_to(ROOT)}: module outside every layer; move it into one")
+            continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         top = _top_level_import_nodes(tree)
         own = _layer_of(path)
@@ -116,9 +119,20 @@ def test_hooks_are_standalone_stdlib() -> None:
     assert not problems, "\n".join(problems)
 
 
+def _dist_name(spec: str) -> str:
+    """'pydantic~=2.0', 'transformers[torch]>=4' -> 'pydantic', 'transformers'."""
+    m = re.match(r"\s*([A-Za-z0-9._-]+)", spec)
+    return m.group(1).lower() if m else spec.lower()
+
+
+def test_dependency_names_ignore_version_and_extras() -> None:
+    specs = ["pydantic~=2.0", "pydantic!=1", "transformers[torch]>=4", "torch ; python_version>'3'", "scipy"]
+    assert [_dist_name(s) for s in specs] == ["pydantic", "pydantic", "transformers", "torch", "scipy"]
+
+
 def test_declared_dependencies_are_allowed() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    names = [d.split(">")[0].split("=")[0].split("<")[0].strip().lower() for d in project["project"]["dependencies"]]
+    names = [_dist_name(d) for d in project["project"]["dependencies"]]
     bad = [n for n in names if n.replace("-", "_") in FORBIDDEN or n in {"opencv-python", "huggingface-hub"}]
     assert not bad, bad
     assert "mcp" not in names

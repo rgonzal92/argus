@@ -76,9 +76,11 @@ def structural_findings(text: str) -> list[tuple[int, str]]:
 def test_structural_rules() -> None:
     problems = []
     for path in _files():
+        rel = str(path.relative_to(ROOT))
+        problems += [f"{rel}: file path: {why}" for _, why in structural_findings(rel.replace("/", " "))]
         text = _text(path)
         if text is not None and path != Path(__file__).resolve():  # this file holds bad samples on purpose
-            problems += [f"{path.relative_to(ROOT)}:{n}: {why}" for n, why in structural_findings(text)]
+            problems += [f"{rel}:{n}: {why}" for n, why in structural_findings(text)]
     assert not problems, "\n".join(problems)
 
 
@@ -88,6 +90,8 @@ def test_no_brain_deny_term() -> None:
     pats = _deny_patterns()
     problems = []
     for path in _files():
+        if any(p.search(str(path.relative_to(ROOT))) for p in pats):
+            problems.append(f"{path.relative_to(ROOT)} (file path)")
         text = _text(path)
         if text is None:
             continue
