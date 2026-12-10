@@ -62,7 +62,7 @@ LANGS = {
 }
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
-RULES_VERSION = 1  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 2  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -400,7 +400,8 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             path = resolve(repo_id, rel, spec)[0]
             if path and (found := exported(tag, repo_id, path, orig, hops + 1)):
                 return found
-        return []
+        doc = sym.removesuffix("Document")  # graphql-codegen names the document of operation X `XDocument`
+        return by.get(("operation", doc), []) if tag == "opconst" and doc != sym else []
 
     nodes = []
     first: dict[tuple[str, str], int] = {}  # a file's import problems are recorded on its first node
@@ -446,6 +447,12 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                     dsts = exported(tag, repo_id, path, sym)
                 else:
                     continue  # an external package, or an import reported below from the file's specs
+            elif tag == "hook":  # hook:<file>#<use<Name>Query>: the document a wrapper passes, else operation <Name>
+                fk, _, sym = rest.rpartition("#")
+                path = resolve(repo_id, rel, fk[1:])[0] if fk.startswith("@") else rel
+                dsts = exported("opconst", repo_id, path, sym) if path else []
+                op = typescript.GENERATED_HOOK.match(sym)
+                dsts = dsts or (by.get(("operation", op.group(1)), []) if op else [])
             elif tag == "url":  # a path an e2e test visits: the route pattern it is on
                 dsts = by.get(("route", pwtest.best_route(rest, routes) or ""), [])
             elif tag in ("op", "store", "input"):

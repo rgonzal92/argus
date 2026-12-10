@@ -461,7 +461,12 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     assert _unresolved(conn) == {("@gen/graphql", "unknown_alias")}
     calls: list[int] = []
     real = sync.resolve_all
-    monkeypatch.setattr(sync, "resolve_all", lambda c, ctx: calls.append(1) or real(c, ctx))
+
+    def counted(c: sqlite3.Connection, contexts: dict[str, typescript.TsContext]) -> tuple[int, int]:
+        calls.append(1)
+        return real(c, contexts)
+
+    monkeypatch.setattr(sync, "resolve_all", counted)
     sync.sync(conn, cfg, tmp_path, NAMES)
     assert not calls  # the spec was tried again, still fails: nothing to rebuild
 
@@ -642,7 +647,7 @@ def test_hooks_with_a_document_they_cannot_read_invent_no_operation() -> None:
     )
     facts = typescript.extract(src, "src/Page.tsx", typescript.TsContext(repo_id="r", root="/nowhere"))
     (page,) = [n for n in facts.nodes if n.kind == "component"]
-    assert [r[1] for r in page.refs] == ["opconst:@./docs#ITEM", "op:Item"]
+    assert [r[1] for r in page.refs] == ["opconst:@./docs#ITEM", "?hook:r:src/Page.tsx#useItemQuery"]
     assert (facts.counts["rule.gql-hook.matches"], facts.counts["rule.gql-hook.missed"]) == (2, 1)
 
 
@@ -651,6 +656,65 @@ def test_a_fragment_interpolated_in_a_gql_template_is_not_an_anonymous_operation
     facts = typescript.extract(src, "src/docs.ts", typescript.TsContext(repo_id="r", root="/nowhere"))
     assert [(n.kind, n.name, n.line) for n in facts.nodes] == [("operation", "Items", 3)]
     assert facts.counts == {"rule.gql-document.matches": 1}
+
+
+def _calls(conn: sqlite3.Connection, src: str) -> set[str]:
+    rows = conn.execute(
+        "SELECT d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src JOIN code_nodes d ON d.node_id = e.dst"
+        " WHERE s.name = ? AND e.kind = 'calls_operation'",
+        (src,),
+    )
+    return {r[0] for r in rows}
+
+
+def test_a_hook_named_like_an_operation_links_only_to_a_known_operation(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ops.graphql": "query Items { items { id } }\n",
+            "src/Page.tsx": "import { useMediaQuery } from '@mui/material';\n"
+            "import { useItemsQuery } from './generated';\n"
+            "export function Page() { useMediaQuery('(min-width: 600px)'); useItemsQuery(); return <p />; }\n",
+        },
+    )
+    assert _calls(conn, "Page") == {"Items"}  # the generated client is not there; useMediaQuery is no GraphQL hook
+    assert _unresolved(conn) == {("./generated", "missing_file")}
+
+
+def test_a_wrapper_hook_links_its_callers_to_the_operation_of_the_document_it_wraps(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ops.graphql": "query Thing { thing { id } }\nquery Other { other { id } }\n",
+            "src/documents.ts": "export const ThingDocument = gql`subscription ThingChanged { changed { id } }`;\n",
+            "src/gen/graphql.ts": "export const OtherUpdatedDocument = {} as DocumentNode;\n",  # codegen output
+            "src/hooks.ts": "import { ThingDocument } from './documents';\n"
+            "import { OtherUpdatedDocument } from './gen/graphql';\n"
+            "export function useThingSubscription(v) { return useSubscription(ThingDocument, v); }\n"
+            "export const useOtherQuery = () => useQuery(OtherUpdatedDocument);\n",
+            "src/Page.tsx": "import { useThingSubscription, useOtherQuery } from './hooks';\n"
+            "const LOCAL = gql`query LocalItems { items { id } }`;\n"
+            "function useLocalQuery() { return useQuery(LOCAL); }\n"
+            "export function Page() { useThingSubscription(); useOtherQuery(); useLocalQuery(); return <p />; }\n",
+            "src/ops2.graphql": "subscription OtherUpdated { other { id } }\nquery Local { a }\n",
+        },
+    )
+    assert _calls(conn, "Page") == {"ThingChanged", "OtherUpdated", "LocalItems"}  # not Thing, Other or Local
+    assert not _unresolved(conn)
+
+
+def test_a_default_exported_document_links_to_its_operation(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ThingDoc.ts": "export default gql`query ThingDoc { thing { id } }`;\n",
+            "src/OtherDoc.ts": "const OTHER = gql`query OtherDoc { other { id } }`;\nexport default OTHER;\n",
+            "src/Page.tsx": "import ThingDoc from './ThingDoc';\nimport OtherDoc from './OtherDoc';\n"
+            "export function Page() { useQuery(ThingDoc); useQuery(OtherDoc); return <p />; }\n",
+        },
+    )
+    assert _calls(conn, "Page") == {"ThingDoc", "OtherDoc"}
+    assert not _unresolved(conn)
 
 
 def test_empty_and_action_route_templates() -> None:

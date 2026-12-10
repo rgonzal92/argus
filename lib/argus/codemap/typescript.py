@@ -188,6 +188,8 @@ class _File:
                         defaults.add(c.text())
                     elif c.kind() == "call_expression" and is_default:
                         defaults |= {a.text() for a in _args(c) if a.kind() == "identifier"}
+                        if (f := c.field("function")) is not None and f.text() == "gql":
+                            self._gql(c, ["default"])
                     elif is_default and c.kind() in ("arrow_function", "function_expression") and _jsx(c, self.tsx):
                         self.facts.tally("component-def", False)  # anonymous: no name for the node
                     else:
@@ -212,9 +214,10 @@ class _File:
                     self.facts.tally("component-def")
                     self._component_body(comp, body)
                 elif body.kind() == "call_expression" and (f := body.field("function")) and f.text() == "gql":
-                    self._gql(body, name)
+                    self._gql(body, [name, "default"] if name in defaults else [name])
                 elif not name[:1].isupper():
                     self._function_body(name, body)
+                    self._wrapper(name, body)
 
     def _named(self, node: SgNode) -> list[tuple[str, SgNode]]:
         if node.kind() == "function_declaration" and node.field("name"):
@@ -226,6 +229,16 @@ class _File:
                 if d.parent() == node and d.field("value") is not None and d.field("name") is not None
             ]
         return []
+
+    def _wrapper(self, hook: str, body: SgNode) -> None:
+        """A hook that passes a document to a GraphQL hook re-exports it under its own name, for `?hook:` refs."""
+        for call in body.find_all(kind="call_expression") if GENERATED_HOOK.match(hook) else []:
+            fn, args = call.field("function"), _args(call)
+            if fn is not None and fn.text() in GQL_HOOKS and args and args[0].kind() == "identifier":
+                doc = args[0].text()
+                spec, name, _ = self.imports.get(doc, ("@./" + os.path.basename(self.rel), doc, False))
+                self.facts.reexports[hook] = [spec[1:], name]
+                return
 
     def _type(self, node: SgNode) -> None:
         name = (node.field("name") or node).text()
@@ -248,7 +261,7 @@ class _File:
             self.facts.node("validator", name, self.line(node)).constraints.append(("", "enum", "|".join(values)))
             self.facts.tally("ts-type")
 
-    def _gql(self, call: SgNode, const: str) -> None:
+    def _gql(self, call: SgNode, const: list[str]) -> None:
         tpl = call.find(kind="template_string")
         self.facts.tally("gql-document", False, n=tpl is None)
         text = "" if tpl is None else tpl.text().strip("`")
@@ -362,8 +375,9 @@ class _File:
                 src = self.imports.get(args[0].text(), (self.key, args[0].text(), False))
                 comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
             return
-        if m := GENERATED_HOOK.match(text):
-            comp.refs.append(("calls_operation", f"op:{m.group(1)}", ""))
+        if GENERATED_HOOK.match(text):  # sync.resolve_all: the document a wrapper passes, else a known operation <Name>
+            src = self.imports.get(text, (self.key, text, False))
+            comp.refs.append(("calls_operation", f"?hook:{src[0]}#{src[1]}", ""))
             self.facts.tally("gql-hook")
             return
         if text in self.ctx.names.guard_hooks:
