@@ -54,7 +54,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.coverage`: Coverage obligations: what a Run must show before it may close.
   - public: `add`, `for_run`, `resolve`, `reopen_verified`, `delete_open`
 - `argus.store.db`: SQLite connection, write transactions and forward migrations.
-  - public: `PRAGMAS`, `MIN_SQLITE`, `MIGRATIONS`, `now_ms`, `connect`, `migrate`, `write`
+  - public: `PRAGMAS`, `MIN_SQLITE`, `MIGRATIONS`, `CODE_MAP`, `SchemaError`, `now_ms`, `connect`, `migrate`, `schema_drift`, `upgrade`, `write`
 - `argus.store.decisions`: Decisions: ambiguities and their answers, kept across Runs.
   - public: `run_question`, `is_run_scoped`, `scoped_run`, `ask`, `get`, `answer`, `open_blocking`, `answered_for`, `about`
 - `argus.store.drafts`: Jira Drafts: the staged payload of a Jira write and its hash (spec section 7).

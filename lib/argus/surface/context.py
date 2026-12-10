@@ -137,6 +137,7 @@ class Ctx:
         xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
         self.data_dir = data_dir or Path(xdg) / "argus"
         self._local = local()
+        self.notices: list[str] = []  # what opening the store did; the next reply carries it on stderr
         self._files: dict[str, tuple[tuple[int, int], object]] = {}
 
     @classmethod
@@ -170,7 +171,14 @@ class Ctx:
     def db(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is None:
-            conn = self._local.conn = db.connect(self.argus_dir / STORE_FILE)
+            try:
+                conn = self._local.conn = db.connect(self.argus_dir / STORE_FILE, notice=self.notices.append)
+            except db.SchemaError as e:
+                raise Unavailable(
+                    str(e),
+                    next_step=f"argus admin daemon stop, then move {STORE_FILE} and its -wal and -shm files out "
+                    f"of {self.argus_dir} to keep them, then start a new store with argus map sync",
+                ) from None
         return conn
 
     def close(self) -> None:
@@ -220,19 +228,25 @@ def _failed(e: Exception) -> Reply:
     return reply_for(e if isinstance(e, Failure) else Failure(f"internal error: {type(e).__name__}: {e}"))
 
 
+def _noted(ctx: Ctx, r: Reply) -> Reply:
+    """The reply with what opening the store did (an upgrade) first on stderr."""
+    notes = [ctx.notices.pop(0) for _ in range(len(ctx.notices))]
+    return msgspec.structs.replace(r, err=mask("".join(f"{n}\n" for n in notes)) + r.err) if notes else r
+
+
 def invoke(
     handler: Handler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None
 ) -> Reply:
     try:
-        return _done(handler(ctx, Args(argv, stdin=stdin, cwd=cwd)))
+        return _noted(ctx, _done(handler(ctx, Args(argv, stdin=stdin, cwd=cwd))))
     except Exception as e:
-        return _failed(e)
+        return _noted(ctx, _failed(e))
 
 
 async def ainvoke(
     handler: AsyncHandler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None
 ) -> Reply:
     try:
-        return _done(await handler(ctx, Args(argv, stdin=stdin, cwd=cwd)))
+        return _noted(ctx, _done(await handler(ctx, Args(argv, stdin=stdin, cwd=cwd))))
     except Exception as e:
-        return _failed(e)
+        return _noted(ctx, _failed(e))

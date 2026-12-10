@@ -1,0 +1,96 @@
+"""A store made by an older argus. Code-map tables are rebuilt in place after a backup, because `map sync` refills
+them from source; a changed table that holds Run or bug state is refused, never dropped."""
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+import twin_workspace as tw
+from argus.store import db
+from argus.surface import cmd_misc
+from argus.surface.context import EXIT_UNAVAILABLE, Ctx, invoke
+from conftest import ROOT
+
+TWIN = ROOT / "tests" / "synthetic_twin"
+CURRENT = (ROOT / "lib" / "argus" / "store" / "schema.sql").read_text(encoding="utf-8")
+# The schema before the pw-test rule (3d183d3): no 'e2e_test' node kind, no 'covers' edge kind.
+BEFORE_PW_TEST = CURRENT.replace("'overlay','e2e_test'", "'overlay'").replace(",'guards','covers'", ",'guards'")
+# The first schema (14084b6): also no indexed_files.module column.
+FIRST = "\n".join(line for line in BEFORE_PW_TEST.splitlines() if not line.lstrip().startswith("module "))
+mapped = tw.mapped
+
+
+def _old_store(path: Path, schema: str) -> None:
+    """A store as that argus left it: its schema at user_version 1, with rows in a code-map and a state table."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, autocommit=True)
+    conn.execute("BEGIN")
+    for statement in db._statements(schema):
+        conn.execute(statement)
+    conn.execute("INSERT INTO repos(repo_id, root, role, head_sha) VALUES ('web', 'src/web', 'frontend', 'abc')")
+    conn.execute("INSERT INTO pages(route_pattern) VALUES ('/kept')")
+    conn.execute("INSERT INTO meta(key, value) VALUES ('rules:web', 'old'), ('current_build', 'b7')")
+    conn.execute("COMMIT")
+    conn.close()
+
+
+@pytest.fixture
+def ws(mapped: tw.Mapped, tmp_path: Path) -> Path:
+    (tmp_path / "src").symlink_to(mapped.base / "src")
+    (tmp_path / ".argus").mkdir()
+    (tmp_path / ".argus" / "config.toml").write_text((TWIN / "config.toml").read_text(encoding="utf-8"))
+    return tmp_path
+
+
+def test_the_old_schemas_are_what_this_test_claims() -> None:
+    assert BEFORE_PW_TEST != CURRENT and "'e2e_test'" not in BEFORE_PW_TEST and "'covers'" not in BEFORE_PW_TEST
+    assert "module " not in FIRST and "module " in BEFORE_PW_TEST
+
+
+@pytest.mark.parametrize("schema", [BEFORE_PW_TEST, FIRST], ids=["before-pw-test", "first"])
+def test_map_sync_upgrades_an_old_store_in_place_after_a_backup(ws: Path, schema: str) -> None:
+    store = ws / ".argus" / "argus.db"
+    _old_store(store, schema)
+    ctx = Ctx(ws, data_dir=ws / "data")
+    r = invoke(cmd_misc.map_sync, ctx, [])
+    ctx.close()
+    assert r.exit == 0, r.err
+    backups = sorted((ws / ".argus").glob("argus.db.*.bak"))
+    assert len(backups) == 1
+    assert "rebuilt the code map" in r.err and str(backups[0].name) in r.err and "[WARN]" in r.err
+    conn = sqlite3.connect(store)
+    assert conn.execute("SELECT count(*) FROM code_nodes WHERE kind = 'e2e_test'").fetchone()[0] > 0
+    assert conn.execute("SELECT count(*) FROM code_edges WHERE kind = 'covers'").fetchone()[0] > 0
+    assert conn.execute("SELECT count(*) FROM indexed_files WHERE module IS NOT NULL").fetchone()[0] > 0
+    assert conn.execute("SELECT 1 FROM pages WHERE route_pattern = '/kept'").fetchone()  # state is untouched
+    assert conn.execute("SELECT value FROM meta WHERE key = 'current_build'").fetchone()[0] == "b7"
+    old = sqlite3.connect(backups[0])  # the backup is the store as it was
+    assert old.execute("SELECT value FROM meta WHERE key = 'rules:web'").fetchone()[0] == "old"
+    assert "'e2e_test'" not in old.execute("SELECT sql FROM sqlite_master WHERE name = 'code_nodes'").fetchone()[0]
+    ctx = Ctx(ws, data_dir=ws / "data")
+    again = invoke(cmd_misc.map_sync, ctx, [])  # a current store is left alone
+    ctx.close()
+    assert again.exit == 0 and "[WARN]" not in again.err
+    assert len(list((ws / ".argus").glob("argus.db.*.bak"))) == 1
+
+
+def test_a_changed_state_table_is_refused_with_the_way_out_and_nothing_is_dropped(ws: Path) -> None:
+    store = ws / ".argus" / "argus.db"
+    _old_store(store, BEFORE_PW_TEST.replace("'tests','other'", "'tests','other','legacy'"))
+    ctx = Ctx(ws, data_dir=ws / "data")
+    r = invoke(cmd_misc.map_sync, ctx, [])
+    ctx.close()
+    assert r.exit == EXIT_UNAVAILABLE
+    assert "older argus" in r.err and "repos" in r.err and "next: " in r.err and "internal error" not in r.err
+    assert not list((ws / ".argus").glob("argus.db.*.bak"))
+    conn = sqlite3.connect(store)
+    assert "'e2e_test'" not in conn.execute("SELECT sql FROM sqlite_master WHERE name = 'code_nodes'").fetchone()[0]
+    assert conn.execute("SELECT 1 FROM pages WHERE route_pattern = '/kept'").fetchone()
+
+
+def test_a_new_store_matches_the_schema_and_is_not_backed_up(tmp_path: Path) -> None:
+    conn = db.connect(tmp_path / "argus.db")
+    assert db.schema_drift(conn) == ([], [])
+    conn.close()
+    assert not list(tmp_path.glob("*.bak"))
