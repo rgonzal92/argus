@@ -624,21 +624,3 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
     with db.write(conn):  # no name: every node the file declares
         assert impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=target)]) == (n, [])
     conn.close()
-
-
-def test_find_nodes_by_words_or_substring(twin: sqlite3.Connection) -> None:
-    exact = impact.find_nodes(twin, "UpdateLoanLimits")
-    assert exact[0].name == "UpdateLoanLimits" and exact[0].kind == "operation"
-    assert "UpdateLoanLimitsValidator" in [n.name for n in exact]
-    words = [n.name for n in impact.find_nodes(twin, "loan limits")]
-    assert "UpdateLoanLimitsValidator" in words and "CatalogStore" not in words
-    assert "DashboardPage" in [n.name for n in impact.find_nodes(twin, "boardPa")]  # trigram substring
-    dash = impact.find_nodes(twin, "dashboard")
-    assert dash[0].kind == "route" and dash[0].name == "/dashboard"
-    assert dash[0].repo_id == "web" and dash[0].line is not None and dash[0].node_id > 0
-    assert len(impact.find_nodes(twin, "loan", limit=2)) == 2
-
-
-@pytest.mark.parametrize("query", ["", "  ", '"', "zzzqqq", 'a" OR NEAR(b', "*", "x"])
-def test_find_nodes_takes_any_text(twin: sqlite3.Connection, query: str) -> None:
-    assert impact.find_nodes(twin, query) == []

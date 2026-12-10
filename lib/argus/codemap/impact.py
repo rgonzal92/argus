@@ -21,7 +21,6 @@ DECAY = 0.7
 COVER_ABOVE = 8  # a seed reaching more routes than this is reduced to a covering set
 COVER_GROUPS = 3
 DARK_KINDS = ("flag", "query_param", "guard", "storage_key", "overlay")
-_WORD = re.compile(r"\w+")
 
 _BACKWARD = f"""
 WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
@@ -266,34 +265,3 @@ def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tup
         conn.execute("DELETE FROM unresolved_edges WHERE id = ?", (p.id,))
         added += cur.rowcount
     return added, refused
-
-
-class CodeNode(msgspec.Struct, frozen=True):
-    node_id: int
-    repo_id: str
-    rel_path: str
-    kind: str
-    name: str
-    line: int | None
-
-
-def find_nodes(conn: sqlite3.Connection, query: str, *, limit: int = 20) -> list[CodeNode]:
-    """Code nodes whose name holds every word of the query (stemmed), or the whole query as
-    a substring when it has 3 characters or more. The exact name first, then routes, then shorter names."""
-    words, text = _WORD.findall(query), query.strip()
-    if not words:
-        return []
-    where = "node_id IN (SELECT rowid FROM code_fts_stem WHERE code_fts_stem MATCH :stem)"
-    if len(text) >= 3:
-        where += " OR node_id IN (SELECT rowid FROM code_fts_tri WHERE code_fts_tri MATCH :tri)"
-    rows = conn.execute(
-        f"SELECT node_id, repo_id, rel_path, kind, name, line FROM code_nodes WHERE {where}"
-        " ORDER BY name = :text DESC, kind != 'route', length(name), name, node_id LIMIT :limit",
-        {
-            "stem": " ".join(f'"{w}"' for w in words),
-            "tri": '"' + text.replace('"', '""') + '"',
-            "text": text,
-            "limit": limit,
-        },
-    )
-    return [CodeNode(*r) for r in rows]
