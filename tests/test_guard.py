@@ -591,6 +591,8 @@ EXPLORER = {"agent_id": "a1", "agent_type": "argus:argus-explorer"}
         "cd src && grep -r x . || grep -r token .",
         "cd src && cd .. && grep -r token .",
         "cd src | true && grep -r token .",  # the cd ran in a pipe's subshell
+        "cd src && grep -r x . | head; grep -r token .",  # the second grep runs where the shell was when cd failed
+        "cd src && grep -r x .; cd .. && grep -r token .",
         "cd src && grep -r x . | head || grep -r token .",
         "cd src && grep -r x . |& head; grep -r token .",
         "cd - && grep -r token .",
@@ -696,6 +698,8 @@ REPORT = "cat >> report.md <<'EOF'\n## Guard\nThe vault, approvals, keyfile and 
         "cd ~ && grep -rn x argus",
         'cd ~/argus && grep -rn -i "/version\\|build_url" . 2>/dev/null | grep -v "^./tests" | head -15',  # pipes
         "cd ~/argus && grep -rn x . 2>&1 | head",
+        'cd ~/argus && grep -rn -i "version_path" . 2>/dev/null | head -5; echo "exit ${{PIPESTATUS[0]}}"',  # verify 3
+        "cd ~/argus && grep -rn x . | head || echo none",  # what follows a ; or || may start anywhere, but says no path
         "find src -name '.a*'",  # find walks src; '.a*' is a name it looks for
         "cd .argus && sqlite3 argus.db 'SELECT count(*) FROM code_nodes'",
         "sqlite3 -readonly .argus/argus.db \"SELECT count(*) FROM pages WHERE path NOT LIKE '%.argus/vault/%'\"",

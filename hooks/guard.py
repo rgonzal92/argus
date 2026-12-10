@@ -1,6 +1,5 @@
-"""The argus guard (spec 11): every Claude Code hook event, through hooks/gate.sh. Only json, os, re, sys and time
-(spec 12.4): a hand shell lexer, glob and host matcher replace shlex, fnmatch and urllib. A malformed policy denies
-every fenced call, a guard error denies calls that look fenced, all else steps aside. It never approves."""
+"""The argus guard (spec 11) for every hook event, via hooks/gate.sh; json, os, re, sys and time only (spec 12.4).
+A malformed policy denies every fenced call, a guard error denies calls that look fenced; it never approves."""
 
 import json
 import os
@@ -209,8 +208,7 @@ def safe_id(s: str) -> bool:
 
 
 def _asks_help(a: list[str]) -> bool:
-    """Assumed, as acli is a cobra program: a --help or -h makes it print help and run nothing, and no acli command
-    uses -h for anything else. Not when an earlier option may take the flag as its value or a computed word hide it."""
+    """acli is cobra: a free --help or -h prints help and runs nothing (spec 11.2 fence 1 says when it is free)."""
     a = a[: a.index("--")] if "--" in a else a  # after `--` it is an argument
     free = any(w in ("--help", "-h") and (k == 0 or a[k - 1][:1] != "-" or "=" in a[k - 1]) for k, w in enumerate(a))
     return free and not any(set(w) & set("$`*?[{") for w in a)
@@ -397,38 +395,40 @@ class Call:
         dirs += list(map(os.path.realpath, dirs))
         for d in (cds := [a[-1] if a else "~" for c in self.cmds for a in runs(c, "cd", "pushd")]):  # every folder a
             self.bases |= {_resolve(b, d) for b in self.bases}  # later word may start in, from each: subshells undo cds
-        head, chain, rest = self.text.partition("&&")  # cd D && a | b: the pipe's subshells start in D too
+        lead = re.split(r";|\n|\|\||(?<![&>|])&(?![&>])", self.text)[0]  # cd D && a | b, up to a ;, ||, & or newline
+        head, chain, rest = lead.partition("&&")  # the pipe's subshells start in D too
         alone = chain and not set(head + re.sub(r"&&|\d?>&\d|(?<!\|)\|(?![|&])", "", rest)) & set(";|&()\n$`")
-        if alone and self.cmds[:1] == [["cd", *cds]] and ((cds[0] + "/")[:2] == "~/" or cds[0][:1] not in "-~"):
-            self.bases = {_resolve(self.cwd, cds[0])}  # so `cd D && ...` runs only in D (~ and ~/... too, not ~+ ~-)
+        ok = alone and self.cmds[:1] == [["cd", *cds]] and ((cds[0] + "/")[:2] == "~/" or cds[0][:1] not in "-~")
+        lone, first = (len(lex(lead)[0]), {_resolve(self.cwd, cds[0])}) if ok else (0, self.bases)  # D: ~, ~/.. too
         if len(self.bases) > 64:
             return "deny", "secrets.path", "too many folder changes to check this command's paths; split it up"
         words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
         words += [os.path.join(field(inp, "path") or self.cwd, field(inp, "pattern"))] if self.tool == "Glob" else []
-        pairs = [(w, 0) for w in words]  # (word, 0) or a folder a reader walks: (word, 1 | 2)
+        pairs, firsts = [(w, 0) for w in words], list[tuple[str, int]]()  # (word, 0), or walked: (word, 1 | 2)
         pairs += [(field(inp, "path") or ".", 1)] if self.tool == "Grep" else []  # ripgrep: 1, it skips hidden ones
-        for c in self.cmds:
-            patterns = set()  # a grep's pattern is no path
+        for n, c in enumerate(self.cmds):  # the lead's commands run in D alone; after a ; or ||, D or where it was
+            patterns, got = set(), list[tuple[str, int]]()  # a grep's pattern is no path
             for prog, o, a in ((p, o, a) for p, o in _TREES.items() for a in runs(c, p)):  # o: its short options
                 on = any(f" {w.split('=')[-1]} " in _WIDE or (w[:1] == "-" != w[1:2] and set(w) & set(o)) for w in a)
                 ps, pat = _operands(prog, a) if prog in _WALKS else ([k for k, w in enumerate(a) if w[:1] != "-"], -1)
                 up = 1 + on if "." in o else 2 * (on or not o)
                 patterns |= {len(c) - len(a) + pat} if pat >= 0 else set()
-                pairs += [(a[k], up) for k in ps] + [(".", up)] * (prog in _WALKS and up > 0 and not ps)
-            pairs += [(w, 0) for k, w in enumerate(c) if k not in patterns]
+                got += [(a[k], up) for k in ps] + [(".", up)] * (prog in _WALKS and up > 0 and not ps)
+            got += [(w, 0) for k, w in enumerate(c) if k not in patterns]
+            (firsts if n < lone else pairs).extend(got)
         code = [c for c in self.cmds if c[0] == "." or any(re.fullmatch(_CODE, os.path.basename(w)) for w in c)]
         given = [w for c in code for w in c] + (self.texts if code else [])  # their heredocs and here-strings too
         names = [t for x in given for t in re.split(r"[^\w./~$*?@%-]+", x) if t.strip("*?")]  # the path-like runs
         pairs += [(n, 0) for n in names] + [("$/" + n, 0) for n in names]  # code may join a name to any folder
-        if any(self.is_secret(w, dirs, up) for w, up in dict.fromkeys(pairs)):
+        judged = [(p, self.bases) for p in dict.fromkeys(pairs)] + [(p, first) for p in dict.fromkeys(firsts)]
+        if any(self.is_secret(w, dirs, up, b) for (w, up), b in judged):
             return "deny", "secrets.path", "the vault, approval tokens, keyfile and guard policy are off limits"
         return None
 
-    def is_secret(self, word: str, dirs: list[str], up: int = 0) -> bool:
-        """Is a path (also a glob, --opt=path or @path) a secret or inside one or, walked (up), above one? A folder
-        from `$`, a backtick or $(...) on is any folder: the names after it must spell a secret's last two on."""
+    def is_secret(self, word: str, dirs: list[str], up: int, bases: set[str]) -> bool:
+        """A path (glob, --opt=path, @path) at, in or, walked, above a secret; after a $ part, its last two names."""
         for w in {word, word.partition("=")[2]} - {""}:
-            for r in {s for b in self.bases for p in [_resolve(b, w.lstrip("@"))] for s in (p, os.path.realpath(p))}:
+            for r in {s for b in bases for p in [_resolve(b, w.lstrip("@"))] for s in (p, os.path.realpath(p))}:
                 q = ["*" if {"{", "["} & set(x) and "$" not in x else x for x in r.rstrip("/").split("/")]
                 cut = max((k + 1 for k, x in enumerate(q) if "$" in x or "`" in x), default=0)  # {a,b}, [ab]: any
                 for t in (d.split("/") for d in dirs):
