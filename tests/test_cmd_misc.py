@@ -126,7 +126,7 @@ def test_map_sync_drop_forgets_one_repo(ctx: Ctx) -> None:
     assert r.exit == 0, r.err
     assert r.out.startswith("map synced: 0 files parsed, ")
     kept = {row[0] for row in ctx.db().execute("SELECT DISTINCT repo_id FROM indexed_files")}
-    assert kept == {"web", "services"} and 0 < pages.map_counts(ctx.db())["files"] < files
+    assert kept == {"web", "services", "e2e"} and 0 < pages.map_counts(ctx.db())["files"] < files
     assert call(ctx, cmd_misc.map_sync, "--drop").exit == 2  # which repo: never all of them by accident
 
 

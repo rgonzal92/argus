@@ -38,6 +38,7 @@ RULE_NAMES = (
     "gql-input",
     "ts-type",
     "guard-branch",
+    "pw-test",
     "store-zustand",
     "store-redux",
     "schema-zod",

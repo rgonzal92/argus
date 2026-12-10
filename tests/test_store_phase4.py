@@ -505,8 +505,8 @@ def test_explorer_page_costs_cover_explored_pages_of_recent_runs(conn: sqlite3.C
 
 
 def test_rule_names_and_clean_diag_keys() -> None:
-    assert len(allowlists.RULE_NAMES) == len(set(allowlists.RULE_NAMES)) == 29
-    assert {"route-jsx", "cs-fluent", "guard-branch", "schema-openapi"} <= set(allowlists.RULE_NAMES)
+    assert len(allowlists.RULE_NAMES) == len(set(allowlists.RULE_NAMES)) == 30
+    assert {"route-jsx", "cs-fluent", "guard-branch", "pw-test", "schema-openapi"} <= set(allowlists.RULE_NAMES)
     keys = allowlists.CLEAN_DIAG_KEYS
     assert {"rule.route-jsx.matches", "rule.route-jsx.missed", "package.zod"} <= keys
     assert all(k.isascii() and " " not in k for k in keys)

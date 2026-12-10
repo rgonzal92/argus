@@ -19,6 +19,11 @@ root = "src/services"
 role = "backend"
 service_name = "toolshed-lending"
 
+[[source_repos]]
+id = "e2e"
+root = "src/e2e"
+role = "tests"
+
 [codemap.names]
 flag_accessors = ["capabilities"]
 guard_components = ["RequirePermission"]

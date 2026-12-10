@@ -267,7 +267,7 @@ CREATE TABLE code_nodes(
   rel_path TEXT NOT NULL,
   kind     TEXT NOT NULL CHECK(kind IN (
              'route','component','store','operation','api_client','handler','service','validator',
-             'flag','query_param','guard','storage_key','overlay')),
+             'flag','query_param','guard','storage_key','overlay','e2e_test')),
   name     TEXT NOT NULL,
   terms    TEXT NOT NULL,                   -- the name split into words, for stemmed search
   line     INTEGER,
@@ -281,7 +281,7 @@ CREATE TABLE code_edges(
   src      INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
   dst      INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
   kind     TEXT NOT NULL CHECK(kind IN (
-             'renders','imports','reads_store','calls_operation','served_by','invokes','validates','guards')),
+             'renders','imports','reads_store','calls_operation','served_by','invokes','validates','guards','covers')),
   variant  TEXT NOT NULL DEFAULT '',        -- prop-variant signature of a 'renders' edge
   PRIMARY KEY(src, dst, kind, variant)
 ) STRICT, WITHOUT ROWID;
@@ -892,6 +892,8 @@ Parser: ast-grep for TypeScript, TSX and C# (all three are built-in languages, i
 | `gql-input` | GraphQL | Input types in SDL: non-null fields and enum values | `schema_constraints` rows on the operation |
 | `ts-type` | TS | Literal-union and enum types of operation variables; optional members | `schema_constraints` rows |
 | `guard-branch` | TS, C# | `if (…) throw …` inside a handler, validator or submit function | `schema_constraints` row of rule `guard_branch` with the condition text |
+| **E2E tests** | | | |
+| `pw-test` | TS | In the `.spec.ts` and `.test.ts` files of a repo whose role is `tests`: Playwright `test.describe(…)` suites and `test(…)` or `it(…)` tests (also `.only`, `.skip`, `.fixme`, `.fail`, `.slow`) whose last argument is a function. Each keeps what its code, its suites' hooks and the file's top level name: routes (string literals from `/`), test ids (`getByTestId('…')`, `[data-testid="…"]`) and GraphQL operations (compared with or assigned to `operationName`, `query X` or `mutation X` text, or the name of a known operation) | `e2e_test` node named by the title path (`suite › test`), with `routes`, `test_ids` and `operations` in its attrs; `covers` edges to the route node of the most specific pattern each path fits and to the named operation nodes. `codemap.pwtest.e2e_tests_for` lists the tests linked to pages, operations or test ids |
 | **Inactive unless detected** | | | |
 | `store-zustand`, `store-redux`, `schema-zod`, `schema-openapi` | TS, JSON | Specified in the roadmap; not in the target stack | Built only if `admin clean-diag` reports the package |
 

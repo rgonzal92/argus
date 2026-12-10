@@ -48,7 +48,7 @@ CREATE TABLE code_nodes(
   rel_path TEXT NOT NULL,
   kind     TEXT NOT NULL CHECK(kind IN (
              'route','component','store','operation','api_client','handler','service','validator',
-             'flag','query_param','guard','storage_key','overlay')),
+             'flag','query_param','guard','storage_key','overlay','e2e_test')),
   name     TEXT NOT NULL,
   terms    TEXT NOT NULL,                   -- the name split into words, for stemmed search
   line     INTEGER,
@@ -62,7 +62,7 @@ CREATE TABLE code_edges(
   src      INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
   dst      INTEGER NOT NULL REFERENCES code_nodes(node_id) ON DELETE CASCADE,
   kind     TEXT NOT NULL CHECK(kind IN (
-             'renders','imports','reads_store','calls_operation','served_by','invokes','validates','guards')),
+             'renders','imports','reads_store','calls_operation','served_by','invokes','validates','guards','covers')),
   variant  TEXT NOT NULL DEFAULT '',        -- prop-variant signature of a 'renders' edge
   PRIMARY KEY(src, dst, kind, variant)
 ) STRICT, WITHOUT ROWID;
