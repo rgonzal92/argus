@@ -54,7 +54,19 @@ The repo is its own plugin marketplace (`.claude-plugin/marketplace.json`). In C
 
 From a local checkout instead: `/plugin marketplace add ~/argus`. From a shell:
 `claude plugin marketplace add rgonzal92/argus` then `claude plugin install argus@argus`.
-Update later with `/plugin marketplace update argus`.
+
+Claude Code runs a GitHub-marketplace install from its own cached copy, not from your checkout, so after a
+`git pull` update that copy too (the plugin pins no version, so the update follows the commits):
+
+```
+claude plugin marketplace update argus
+claude plugin update argus@argus
+```
+
+then `/reload-plugins` in Claude Code (or restart it). A marketplace added from a local folder
+(`/plugin marketplace add ~/argus`) loads the checkout in place: after a `git pull` it only needs
+`/reload-plugins` or a new session. `argus admin doctor` warns (`plugin copy`) when the cached copy's guard
+differs from the checkout's.
 
 The plugin adds ten `/argus:*` skills (`verify`, `explore`, `inbox`, `map`, `explain`, `bug`, `publish`, `reverify`,
 `triage`, `feedback`), the `argus-explorer` and `argus-mapper` agents, and the hook guard (`hooks/`).

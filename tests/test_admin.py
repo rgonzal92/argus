@@ -510,3 +510,39 @@ def test_doctor_imports_no_asyncio_or_playwright(ctx: Ctx) -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=os.environ)
     assert out.stdout.strip() == "[]"
+
+
+def _cached(home: Path, version: str, text: bytes) -> Path:
+    """A copy of the plugin in Claude Code's cache, as a GitHub marketplace install leaves it."""
+    guard = home / ".claude" / "plugins" / "cache" / "argus" / "argus" / version / "hooks" / "guard.py"
+    guard.parent.mkdir(parents=True)
+    guard.write_bytes(text)
+    return guard
+
+
+def test_doctor_passes_without_a_cached_plugin_copy(ctx: Ctx) -> None:
+    line = _line(call(ctx, doctor=True).out, "plugin copy")
+    assert line == (
+        "PASS plugin copy: no cached copy (a marketplace added from a local folder loads this checkout in place)"
+    )
+
+
+def test_doctor_compares_the_cached_plugin_guard_with_the_checkout(ctx: Ctx, home: Path) -> None:
+    mine = (admin.CHECKOUT / "hooks" / "guard.py").read_bytes()
+    guard = _cached(home, "abc123", mine)
+    assert _line(call(ctx, doctor=True).out, "plugin copy").startswith("PASS plugin copy: same as this checkout")
+    guard.write_bytes(mine + b"# older\n")
+    line = _line(call(ctx, doctor=True).out, "plugin copy")
+    assert line.startswith("WARN plugin copy: ") and str(guard) in line
+    assert "claude plugin marketplace update argus && claude plugin update argus@argus" in line
+    assert "then /reload-plugins (or restart Claude Code)" in line
+    assert guard.read_bytes() == mine + b"# older\n"  # read only
+
+
+def test_doctor_judges_the_newest_cached_copy(ctx: Ctx, home: Path) -> None:
+    """Claude Code may keep an older version's folder beside the one it runs: the newest decides."""
+    mine = (admin.CHECKOUT / "hooks" / "guard.py").read_bytes()
+    old = _cached(home, "old", b"# stale\n")
+    new = _cached(home, "new", mine)
+    os.utime(old, (1, 1))
+    assert _line(call(ctx, doctor=True).out, "plugin copy").startswith("PASS plugin copy: same as this checkout")

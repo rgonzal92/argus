@@ -200,6 +200,20 @@ def _guard(ctx: Ctx) -> dict[str, tuple[bool, str]]:
     return {"guard script": (True, str(script)), "guard self-test": (ok, _DENIED if ok else said)}
 
 
+def _plugin_copy() -> tuple[bool, str]:
+    """Claude Code runs a GitHub-marketplace plugin from its cache, not from this checkout: the newest cached
+    hooks/guard.py must hold the same bytes as the checkout's. Read only."""
+    cache = Path.home() / ".claude" / "plugins" / "cache"
+    copies = sorted(cache.glob("*/argus/*/hooks/guard.py"), key=lambda g: g.stat().st_mtime_ns)
+    if not copies:
+        return True, "no cached copy (a marketplace added from a local folder loads this checkout in place)"
+    try:
+        same = copies[-1].read_bytes() == (CHECKOUT / "hooks" / "guard.py").read_bytes()
+    except OSError as e:
+        return False, f"not compared: {e}"
+    return same, f"same as this checkout ({copies[-1]})" if same else str(copies[-1])
+
+
 def _jira_fields(ctx: Ctx, mapped: dict[str, str]) -> tuple[bool, str]:
     """[jira.fields] against the field list the user saved; Jira itself is not asked."""
     if not mapped:
@@ -284,5 +298,6 @@ def admin_doctor(ctx: Ctx, args: Args) -> Reply:
     ignored = _ignored(ctx.workspace)
     said = "not in a git work tree" if ignored is None else ".argus/ ignored" if ignored else ".argus/ not ignored"
     git = {"git ignore": (ignored is not False, said)}
-    report, failed = setup.doctor_report(_facts(ctx) | git | _guard(ctx), version=cli.about())
+    found = _facts(ctx) | git | _guard(ctx) | {"plugin copy": _plugin_copy()}
+    report, failed = setup.doctor_report(found, version=cli.about())
     return Reply(out=report + ("\n\n" + setup.bench_table(_bench(ctx)) if bench else ""), exit=int(failed))

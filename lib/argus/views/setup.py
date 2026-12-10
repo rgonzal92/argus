@@ -57,6 +57,11 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "git ignore": ("WARN", "run argus admin setup, which adds it to .git/info/exclude"),
     "guard script": ("WARN", "not found: the guard self-test is skipped"),
     "guard self-test": ("FAIL", "the guard let an explorer run a coordinator command (agent.scope)"),
+    "plugin copy": (
+        "WARN",
+        "differs from this checkout: claude plugin marketplace update argus && claude plugin update argus@argus,"
+        " then /reload-plugins (or restart Claude Code)",
+    ),
 }
 
 
