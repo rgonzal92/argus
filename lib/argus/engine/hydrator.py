@@ -4,7 +4,7 @@ runs.ticket_hash is what drift is checked against (spec 6.7). The code map is as
 
 import re
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
 from typing import NamedTuple
 
@@ -56,6 +56,7 @@ class Ticket(Struct, frozen=True):
     description: str = ""
     acs: tuple[AcceptanceCriterion, ...] = ()
     acs_inferred: bool = False  # the ticket states none: the summary stands in as the one criterion
+    details: tuple[tuple[str, str], ...] = ()  # (role, text) of the other [jira.fields] roles it has, e.g. 'build'
 
 
 class Ambiguity(NamedTuple):
@@ -101,9 +102,9 @@ def flatten_adf(node: JsonValue) -> str:
     return inner.rstrip("\n") + "\n" if kind in _ADF_BLOCKS else inner
 
 
-def extract_acs(text: str) -> tuple[AcceptanceCriterion, ...]:
-    """Lines that define a criterion ('AC1: ...', '- AC 2) ...'); failing those, the list under an 'Acceptance
-    criteria' heading. A number already taken gets the next free one."""
+def _found(text: str) -> list[tuple[int, str]]:
+    """(number or 0, text) of each criterion: the lines that define one ('AC1: ...', '- AC 2) ...'); failing
+    those, the list under an 'Acceptance criteria' heading."""
     lines = text.splitlines()
     found = [(int(m[1]), _norm(m[2])) for line in lines if (m := _AC_DEF.match(line))]
     start = next((i for i, line in enumerate(lines) if _AC_HEADING.match(line)), None)
@@ -112,6 +113,11 @@ def extract_acs(text: str) -> tuple[AcceptanceCriterion, ...]:
             found.append((0, _norm(m[1])))
         elif line.strip() or found:
             break
+    return found
+
+
+def _numbered(found: Sequence[tuple[int, str]]) -> tuple[AcceptanceCriterion, ...]:
+    """A number already taken (or none) gets the next free one."""
     taken: list[int] = []
     for n, _ in found:
         free = next(i for i in range(1, 2 * len(found) + 1) if i not in taken)
@@ -119,23 +125,58 @@ def extract_acs(text: str) -> tuple[AcceptanceCriterion, ...]:
     return tuple(AcceptanceCriterion(id=f"AC-{n}", text=body) for n, (_, body) in zip(taken, found, strict=True))
 
 
-def _ticket(key: str, summary: str, description: str) -> Ticket:
+def extract_acs(text: str) -> tuple[AcceptanceCriterion, ...]:
+    """Lines that define a criterion ('AC1: ...', '- AC 2) ...'); failing those, the list under an 'Acceptance
+    criteria' heading. A number already taken gets the next free one."""
+    return _numbered(_found(text))
+
+
+def field_text(value: JsonValue) -> str:
+    """A Jira field's value as text: ADF flattened, an option, version or user by its value or name, a list
+    joined with ', '; nothing for an empty or unknown shape."""
+    if isinstance(value, list):
+        return ", ".join(t for v in value if (t := field_text(v)))
+    if isinstance(value, dict):
+        if value.get("type") == "doc":
+            return flatten_adf(value).strip()
+        return next((str(value[k]).strip() for k in ("value", "name", "displayName") if value.get(k)), "")
+    return "" if value is None or isinstance(value, bool) else str(value).strip()
+
+
+def _field_criteria(text: str) -> list[tuple[int, str]]:
+    """The criteria of a field that holds only criteria: its definitions or heading list, else each list item or
+    non-blank line."""
+    lines = [line for line in text.splitlines() if line.strip() and not _AC_HEADING.match(line)]
+    return _found(text) or [(0, _norm(m[1] if (m := _LIST_ITEM.match(line)) else line)) for line in lines]
+
+
+def _ticket(
+    key: str, summary: str, description: str, criteria: str = "", details: tuple[tuple[str, str], ...] = ()
+) -> Ticket:
+    """Criteria from the mapped field first, then the description's less those the field already states (case
+    aside). Without a criteria field, exactly the description's, as before [jira.fields]."""
     summary, description = _norm(summary), description.strip()
     if not key or not summary:
         raise HydrateError("a ticket needs a key and a summary")
-    if acs := extract_acs(description):
-        return Ticket(key=key, summary=summary, description=description, acs=acs)
+    first = _field_criteria(criteria)
+    stated = {body.casefold() for _, body in first}
+    if acs := _numbered([*first, *(c for c in _found(description) if c[1].casefold() not in stated)]):
+        return Ticket(key=key, summary=summary, description=description, acs=acs, details=details)
     only = (AcceptanceCriterion(id=f"AC-{len(acs) + 1}", text=summary),)
-    return Ticket(key=key, summary=summary, description=description, acs=only, acs_inferred=True)
+    return Ticket(key=key, summary=summary, description=description, acs=only, acs_inferred=True, details=details)
 
 
-def ticket_from_json(raw: JsonValue) -> Ticket:
-    """A ticket from the issue JSON `acli jira workitem view` prints. An error body is refused."""
-    fields = raw.get("fields") if isinstance(raw, dict) else None
-    if not isinstance(raw, dict) or not isinstance(fields, dict) or not isinstance(raw.get("key"), str):
+def ticket_from_json(raw: JsonValue, fields: Mapping[str, str] | None = None) -> Ticket:
+    """A ticket from the issue JSON `acli jira workitem view` prints. An error body is refused. `fields` is
+    [jira.fields] (role -> field id): the acceptance_criteria field's criteria join the description's, and the
+    other mapped roles are kept as the ticket's details."""
+    got = raw.get("fields") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(got, dict) or not isinstance(raw.get("key"), str):
         raise HydrateError(f"not a Jira issue: {str(raw)[:120]!r}")
-    summary = fields.get("summary")
-    return _ticket(raw["key"], summary if isinstance(summary, str) else "", flatten_adf(fields.get("description")))
+    summary, text = got.get("summary"), {r: field_text(got.get(f)) for r, f in (fields or {}).items()}
+    criteria, description = text.pop("acceptance_criteria", ""), flatten_adf(got.get("description"))
+    details = tuple((r, t) for r, t in text.items() if t)
+    return _ticket(raw["key"], summary if isinstance(summary, str) else "", description, criteria, details)
 
 
 def ticket_from_paste(text: str, key: str) -> Ticket:
@@ -145,8 +186,10 @@ def ticket_from_paste(text: str, key: str) -> Ticket:
 
 
 def ticket_hash(ticket: Ticket) -> str:
-    """BLAKE3 of the summary, description and criteria with whitespace collapsed."""
+    """BLAKE3 of the summary, description, criteria and details with whitespace collapsed (no details: the hash
+    a ticket had before [jira.fields] existed)."""
     parts = [ticket.summary, ticket.description, *(f"{a.id} {a.text}" for a in ticket.acs)]
+    parts += [f"{role} {text}" for role, text in ticket.details]
     return content_hash("\n".join(_norm(p) for p in parts).encode())
 
 
@@ -264,6 +307,9 @@ def render(dossier: Dossier) -> str:
     lines += [f"Known bug {b.bug_id} [{b.status}] {b.title}" for b in d.known_bugs]
     lines += [f"Impacted pages: {', '.join(f'{p.route} ({p.score:g})' for p in d.impact)}"] if d.impact else []
     lines += [f"Touched files ({len(d.touched_files)}): {', '.join(d.touched_files)}"] if d.touched_files else []
+    for role, text in t.details if t else ():
+        label, body = role.replace("_", " ").capitalize(), text[:1000].splitlines()
+        lines += [f"{label}: {body[0]}"] if len(body) == 1 else [f"{label}:", *(f"  {b}" for b in body)]
     lines += ["Description:", *t.description[:1500].splitlines()] if t and t.description else []
     return for_model("\n".join(line[:240] for line in lines), RENDER_CAP - _FENCE_TOKENS)
 

@@ -588,3 +588,38 @@ def test_phase5_config_rejects(old: str, new: str) -> None:
     assert old in PHASE5
     with pytest.raises(ValueError):
         parse_config(PHASE5.replace(old, new, 1))
+
+
+JIRA_FIELDS = PHASE5.replace(
+    "[grafana]\n",
+    '[jira.fields]\nacceptance_criteria = "customfield_10001"\nenvironment = "environment"\n'
+    'build = "fixVersions"\n[grafana]\n',
+    1,
+)
+
+
+def test_jira_fields_map_roles_to_field_ids() -> None:
+    assert parse_config(PHASE5).jira.fields.mapped() == {}
+    fields = parse_config(JIRA_FIELDS).jira.fields
+    assert fields.mapped() == {
+        "acceptance_criteria": "customfield_10001",
+        "environment": "environment",
+        "build": "fixVersions",
+    }
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        'acceptance_criteria = "Acceptance Criteria"',  # a name: names repeat, so never accepted
+        'acceptance_criteria = "Severity"',
+        'acceptance_criteria = "customfield_"',
+        'acceptance_criteria = "customfield_10001,summary"',
+        'acceptance_criteria = "cf[10001]"',
+        'acceptance_criterion = "customfield_10001"',  # an unknown role
+        'reviewer = "customfield_10001"',
+    ],
+)
+def test_jira_fields_reject_names_bad_ids_and_unknown_roles(new: str) -> None:
+    with pytest.raises(ValueError, match=r"jira\.fields"):
+        parse_config(JIRA_FIELDS.replace('acceptance_criteria = "customfield_10001"', new, 1))

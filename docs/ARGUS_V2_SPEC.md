@@ -655,7 +655,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 | # | From | To | Trigger | Guard |
 |---|---|---|---|---|
 | T1 | (none) | `CREATED` | `run start` | A persona is configured and signed in. |
-| T2 | `CREATED` | `HYDRATED` | `plan hydrate` | VERIFY: the ticket was read through `acli`, or its text was pasted. EXPLORE: every target resolves to a page. The Ticket dossier is stored. |
+| T2 | `CREATED` | `HYDRATED` | `plan hydrate` | VERIFY: the ticket was read through `acli` (with its `[jira.fields]`, section 7), or its text was pasted. EXPLORE: every target resolves to a page. The Ticket dossier is stored. |
 | T3 | `HYDRATED` | `PLANNED` | `run plan` | At least one row in `run_pages`; every acceptance criterion has a coverage obligation. |
 | T4 | `PLANNED` | `AWAITING_PLAN_APPROVAL` | automatic | None. |
 | T5 | `AWAITING_PLAN_APPROVAL` | `PREPASS_RUNNING` | automatic, or `run plan --approve` | Automatic when the plan Gate has nothing to decide (6.4). Otherwise a human approves. |
@@ -764,6 +764,8 @@ Rules:
 - **D15 (default).** A raw `acli` write verb and any write tool of a Jira MCP server are denied outright, for every agent, with or without a token. `bug publish` is the only write path. The roadmap allows a token to cover a direct MCP write; argus does not, because the guard cannot hash a payload it did not build.
 - Explorers and mappers are denied the mint and publish commands.
 - Attachments and status transitions are not automated; `run report` prints what to do by hand.
+
+**Team fields (`[jira.fields]`, optional).** Teams keep acceptance criteria and repro steps in custom fields, and one site can hold hundreds of fields with repeated names (two called "Severity"). So the untracked config maps roles to field **ids** only: `acceptance_criteria`, `steps_to_reproduce`, `environment`, `severity` and `build`, each `customfield_<digits>` or a system id such as `environment`; a name, or a role not in that list, is refused. When any role is mapped, `workitem view` is run with `--fields summary,description,<ids>` (this flag is not yet checked against the installed `acli`), and the hydrator reads each mapped value as text (ADF flattened; an option, version or user by its value or name; a list joined). Criteria from the `acceptance_criteria` field come first, then the description's, less those the field already states (case aside); a number already taken gets the next free one; the other roles are kept as the ticket's details, rendered in the Ticket dossier and part of `ticket_hash`, so a change to them is Drift. With nothing mapped, the view, the criteria and the hash are exactly as before. The hydrations of `plan hydrate`, `run plan --replan` and the claim-page drift check use the map; `run prepass`'s drift check must too (until it does, a mapped field reads as Drift there). `admin doctor` checks each mapped id against `.argus/jira_fields.json`, Jira's field list as the user saved it (`<site>/rest/api/3/field`, a JSON list of `{id, name}`), and warns "not checked" without it; it never asks Jira. `create_bug` Drafts do not fill these fields yet: how custom fields go into `workitem create --from-json` is unknown until `acli jira workitem create --generate-json` is seen.
 
 ## 8. Browser
 

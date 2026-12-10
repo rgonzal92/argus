@@ -15,6 +15,7 @@ from pathlib import Path
 
 import msgspec
 
+from argus.core.config import FIELD_ID
 from argus.core.enums import DraftAction, DraftStatus
 from argus.core.models import JsonValue
 from argus.store import approvals, db, drafts
@@ -22,6 +23,7 @@ from argus.store import approvals, db, drafts
 TIMEOUT_S = 60.0
 _KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
 _FOUND_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]+-[0-9]+\b")
+VIEW_FIELDS = ("summary", "description")  # what the hydrator reads besides the mapped fields
 _NOT_FOUND = "issue does not exist or you do not have permission to see it"  # Jira's words, lower-cased
 
 
@@ -34,8 +36,11 @@ class JiraError(Exception):
 # ---------------------------------------------------------------- argv templates: the only place acli flags live
 
 
-def _view_argv(key: str) -> list[str]:
-    return ["jira", "workitem", "view", key, "--json"]
+def _view_argv(key: str, fields: Sequence[str] = ()) -> list[str]:
+    # UNVERIFIED: `--fields <a,b>` is assumed to make view return those fields, custom ones included (its default
+    # set holds none). Passed only when [jira.fields] maps one, so an unmapped workspace runs the verified form.
+    more = ["--fields", ",".join(dict.fromkeys([*VIEW_FIELDS, *fields]))] if fields else []
+    return ["jira", "workitem", "view", key, *more, "--json"]
 
 
 def _search_argv(jql: str) -> list[str]:
@@ -61,11 +66,14 @@ def not_found(err: JiraError) -> bool:
     return _NOT_FOUND in f"{err}\n{err.output}".lower()
 
 
-def view(key: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
-    """The issue's JSON. JiraError for any failure; not_found(e) holds when Jira has no such issue."""
+def view(key: str, fields: Sequence[str] = (), *, timeout_s: float = TIMEOUT_S) -> JsonValue:
+    """The issue's JSON, with these field ids too ([jira.fields]). JiraError for any failure; not_found(e) holds
+    when Jira has no such issue."""
     _check_keys([key])
+    if bad := [f for f in fields if not FIELD_ID.fullmatch(f)]:
+        raise JiraError(f"not a field id: {bad[0]!r}")
     try:
-        return _parse_json(_run(_view_argv(key), timeout_s))
+        return _parse_json(_run(_view_argv(key, fields), timeout_s))
     except JiraError as e:
         if not not_found(e):
             raise

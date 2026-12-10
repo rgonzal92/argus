@@ -25,7 +25,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.allowlists`: Public values that may appear in tracked files and in diagnostics leaving the laptop.
   - public: `RESERVED_HOSTS`, `RESERVED_HOST_SUFFIXES`, `is_reserved_host`, `RULE_NAMES`, `DETECTED_PACKAGES`, `CLEAN_DIAG_KEYS`
 - `argus.core.config`: Workspace configuration, parsed from the text of `.argus/config.toml`, and the network sections of `guard_policy.json` (spec section 11.3).
-  - public: `HTTP_METHODS`, `ANON`, `host_allowed`, `ambiguous_url`, `RepoConfig`, `AppConfig`, `Persona`, `AuthConfig`, `SeedCall`, `SeedRecipe`, `SeedConfig`, `BrowserConfig`, `CodemapNames`, `CodemapConfig`, `EnvConfig`, `JiraConfig`, `GrafanaTools`, `GrafanaConfig`, `HttpDeny`, `DenyConfig`, `WorkspaceConfig`, `parse_config`, `DenyPolicy`, `GuardPolicy`, `parse_policy`
+  - public: `HTTP_METHODS`, `ANON`, `FIELD_ID`, `host_allowed`, `ambiguous_url`, `RepoConfig`, `AppConfig`, `Persona`, `AuthConfig`, `SeedCall`, `SeedRecipe`, `SeedConfig`, `BrowserConfig`, `CodemapNames`, `CodemapConfig`, `EnvConfig`, `JiraFields`, `JiraConfig`, `GrafanaTools`, `GrafanaConfig`, `HttpDeny`, `DenyConfig`, `WorkspaceConfig`, `parse_config`, `DenyPolicy`, `GuardPolicy`, `parse_policy`
 - `argus.core.enums`: Closed vocabularies.
   - public: `RunMode`, `RunStatus`, `BudgetMode`, `QAStatus`, `PageQueueStatus`, `ObligationKind`, `ObligationStatus`, `BugStatus`, `Severity`, `MacroOp`, `FixtureStatus`, `DraftAction`, `TokenKind`, `DraftStatus`, `SignalKind`, `PrepassResult`, `PageReason`, `ResolvedBy`
 - `argus.core.fingerprint`: BLAKE3 hashing and the tier-1 bug fingerprint.
@@ -110,7 +110,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.fsm`: The Run FSM (spec section 6; plus T15: re-plan from a Gate back to PLANNED).
   - public: `Conn`, `Payload`, `TRANSITION_EVENT`, `AUTO_PASS_EVENT`, `APPROVED_EVENT`, `STARTED_EVENT`, `WAIVED_EVENT`, `RELEASED_EVENT`, `AUTO`, `COORDINATOR`, `HUMAN`, `CONFIRMED`, `NO_REASON`, `REVIEW`, `TERMINAL`, `BEFORE_CLOSED`, `MAX_EXPLORERS`, `affirmative`, `Transition`, `Guard`, `T`, `TRANSITIONS`, `FsmError`, `IllegalTransition`, `StaleStatus`, `GuardRefused`, `transition`, `GUARDS`, `plan_gate`, `close_gate`, `qa_status`, `advance`, `start`, `approve`, `answer`, `waive`, `requeue`, `close`, `abort`, `abort_with_teardown`, `report`, `next_step`
 - `argus.engine.hydrator`: T2: read the ticket (acli JSON or pasted text), find its acceptance criteria and ambiguities, and store the Ticket dossier in the CAS.
-  - public: `ACTOR`, `RENDER_CAP`, `DRIFT_REF`, `SEARCH_ALONE`, `SEARCH_SUPPLEMENT`, `HydrateError`, `AcceptanceCriterion`, `Ticket`, `Ambiguity`, `PageRef`, `Dossier`, `flatten_adf`, `extract_acs`, `ticket_from_json`, `ticket_from_paste`, `ticket_hash`, `ambiguities`, `ask`, `hydrate`, `load`, `render`, `check_drift`
+  - public: `ACTOR`, `RENDER_CAP`, `DRIFT_REF`, `SEARCH_ALONE`, `SEARCH_SUPPLEMENT`, `HydrateError`, `AcceptanceCriterion`, `Ticket`, `Ambiguity`, `PageRef`, `Dossier`, `flatten_adf`, `extract_acs`, `field_text`, `ticket_from_json`, `ticket_from_paste`, `ticket_hash`, `ambiguities`, `ask`, `hydrate`, `load`, `render`, `check_drift`
 - `argus.engine.leases`: Explorer leases on the run-page queue (spec 6.6).
   - public: `LEASE_TTL_MS`, `MAX_EXPLORERS`, `MAX_ATTEMPTS`, `CLAIMED`, `EXPIRED`, `RECORDED`, `RELEASED`, `Q`, `BLOCKED`, `Resolutions`, `Claim`, `Finding`, `Recorded`, `StaleLease`, `claim`, `heartbeat`, `release`, `record_page`
 - `argus.engine.planner`: T3: turn the Ticket dossier into run pages and coverage obligations; T15: re-plan after drift.
@@ -133,7 +133,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.env_seed`: Environment seeding (spec section 8.6): records argus creates in the app, and their removal.
   - public: `GONE`, `JSON_HEADERS`, `WARM_QUIET_MS`, `SeedError`, `call_matches`, `value_at`, `enter`, `parse_json`, `accepted`, `send`, `seed`, `CreateWatch`, `watch_creates`, `teardown`
 - `argus.integrations.jira`: Jira through the `acli` binary (spec section 7): synchronous subprocess calls, no shell, no stored credential.
-  - public: `TIMEOUT_S`, `JiraError`, `not_found`, `view`, `search`, `search_keys`, `publish`
+  - public: `TIMEOUT_S`, `VIEW_FIELDS`, `JiraError`, `not_found`, `view`, `search`, `search_keys`, `publish`
 - `argus.integrations.locators`: Locators (spec section 8.5): an intent ('reserve button') is found through its anchors in the order test id, role and accessible name, stable selector, source component, inside the frame its frame chain names.
   - public: `TEST_ID`, `ROLE`, `SELECTOR`, `COMPONENT`, `SETTLE_MS`, `INTENT_CAP`, `REF`, `Root`, `LocatorMiss`, `Resolved`, `frame_root`, `resolve`, `claim`, `ref_role_name`, `anchors_from_ref`
 - `argus.integrations.macros`: Navigation macros (spec section 8.5): replay a stored list of `{op, target, value}` steps, and harvest the steps a session took since its last goto into a new, unverified macro.
@@ -183,7 +183,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.run`: What the run ops print, and the REPORT file (spec 6.7, 7, 10.3).
   - public: `ROWS`, `EVENTS`, `ended`, `run_of`, `gate`, `status`, `env`, `reverified`, `paused`, `drift`, `recorded`, `claimed`, `sweep`, `sweep_calls`, `sweep_results`, `report_md`, `reported`, `written`
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: guard_policy.json (spec section 11.3), the Claude Code permission rules, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
-  - public: `MASK_PATTERNS`, `JIRA`, `BENCH_ROWS`, `CHECKS`, `deny_entries`, `guard_policy`, `settings_rules`, `merge_settings`, `grafana_sources`, `grafana_stored`, `setup_report`, `doctor_report`, `bench_table`, `clean_diag_text`, `auth_status`
+  - public: `MASK_PATTERNS`, `JIRA`, `BENCH_ROWS`, `FIELD_EXPORT`, `CHECKS`, `deny_entries`, `guard_policy`, `settings_rules`, `merge_settings`, `grafana_sources`, `grafana_stored`, `setup_report`, `doctor_report`, `jira_fields`, `bench_table`, `clean_diag_text`, `auth_status`
 - `argus.views.tables`: Short tables for the code-map, bug, CI, navigation and store commands.
   - public: `BODY_TOKENS`, `MAPPER_SHARE`, `counts`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
 
@@ -219,7 +219,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.integrations.audits` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.store.cas`, `argus.store.db`, `argus.store.signals` |
 | `argus.integrations.browser_pool` | `argus.core.config`, `argus.integrations.netlayer`, `argus.integrations.recorder` |
 | `argus.integrations.env_seed` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures` |
-| `argus.integrations.jira` | `argus.core.enums`, `argus.core.models`, `argus.store.approvals`, `argus.store.db`, `argus.store.drafts` |
+| `argus.integrations.jira` | `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.store.approvals`, `argus.store.db`, `argus.store.drafts` |
 | `argus.integrations.locators` | `argus.core.enums`, `argus.core.models`, `argus.store.db`, `argus.store.events`, `argus.store.navigation`, `argus.store.signals` |
 | `argus.integrations.macros` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.store.db`, `argus.store.events`, `argus.store.navigation`, `argus.store.pages` |
 | `argus.integrations.monitors` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.audits`, `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.store.cas`, `argus.store.db`, `argus.store.pages`, `argus.store.signals`, `argus.store.write_queue` |

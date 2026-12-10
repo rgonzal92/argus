@@ -54,6 +54,17 @@ health_path = "/health"
 project_key = "PROJ"                 # where `bug update --stage` files new bugs
 inbox_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
 
+# Optional: the Jira fields where your team keeps these, by field ID, never by name. Names are not unique
+# (one site can have two fields called "Severity"), so a name is refused. Find the IDs in Jira's field list:
+# open <your Jira site>/rest/api/3/field while signed in and save the JSON as .argus/jira_fields.json, and
+# `argus admin doctor` checks each ID below against it. A system field uses its own ID, e.g. "environment".
+# [jira.fields]
+# acceptance_criteria = "customfield_10001"   # its criteria come first, then those in the description
+# steps_to_reproduce = "customfield_10002"
+# environment = "environment"
+# severity = "customfield_10003"
+# build = "customfield_10004"
+
 [grafana]                            # the Grafana MCP server installed in Claude Code
 server = "grafana"                   # tools are called mcp__<server>__<tool>
 service_label = "service_name"       # the Loki label holding the service name

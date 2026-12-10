@@ -273,6 +273,30 @@ def test_doctor_flags_a_policy_that_disagrees_with_the_config(ctx: Ctx) -> None:
     assert _line(call(ctx, doctor=True).out, "policy").startswith("WARN")
 
 
+def test_doctor_checks_the_mapped_jira_fields_against_a_field_export(ctx: Ctx, tmp_path: Path) -> None:
+    """[jira.fields] ids against .argus/jira_fields.json (Jira's field list, saved by the user); no Jira call."""
+    call(ctx)
+    assert _line(call(ctx, doctor=True).out, "jira fields") == "PASS jira fields: none mapped"
+    cfg = ctx.argus_dir / "config.toml"
+    mapped = '\n[jira.fields]\nacceptance_criteria = "customfield_10001"\nenvironment = "environment"\n'
+    cfg.write_text(cfg.read_text() + mapped)
+    export = ctx.argus_dir / "jira_fields.json"
+    line = _line(call(ctx, doctor=True).out, "jira fields")
+    assert line.startswith(f"WARN jira fields: not checked: no {export}") and "rest/api/3/field" in line
+    fields = [{"id": "customfield_10001", "name": "Acceptance Criteria"}, {"id": "environment", "name": "Environment"}]
+    export.write_text(json.dumps([*fields, {"id": "customfield_10002", "name": "Severity"}]))
+    line = _line(call(ctx, doctor=True).out, "jira fields")
+    assert line == (
+        "PASS jira fields: acceptance_criteria = customfield_10001 (Acceptance Criteria), "
+        "environment = environment (Environment)"
+    )
+    export.write_text(json.dumps(fields[:1]))
+    line = _line(call(ctx, doctor=True).out, "jira fields")
+    assert line.startswith("WARN jira fields: not in Jira's field list: environment = environment")
+    export.write_text('{"not": "a list"}')
+    assert _line(call(ctx, doctor=True).out, "jira fields").startswith("WARN jira fields: not checked: ")
+
+
 def test_doctor_warns_on_bypass_permissions(ctx: Ctx) -> None:
     (ctx.workspace / ".claude").mkdir()
     (ctx.workspace / ".claude" / "settings.json").write_text('{"permissions": {"defaultMode": "bypassPermissions"}}')

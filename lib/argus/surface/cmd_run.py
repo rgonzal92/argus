@@ -55,11 +55,17 @@ def env_check(ctx: Ctx, args: Args) -> Reply:
     return Reply(out=view.env(report), exit=0 if report.healthy else EXIT_FAILED)
 
 
+def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
+    """The ticket read from Jira with the [jira.fields] the workspace maps."""
+    mapped = ctx.config.jira.fields.mapped()
+    return hydrator.ticket_from_json(jira.view(key, list(mapped.values())), mapped)
+
+
 def _drift(ctx: Ctx, run: RunRecord) -> str:
     if run.ticket_key is None or run.ticket_hash is None:
         return ""
     try:
-        ticket = hydrator.ticket_from_json(jira.view(run.ticket_key))
+        ticket = _ticket(ctx, run.ticket_key)
     except (jira.JiraError, hydrator.HydrateError) as e:
         return f"drift not checked: {e}"
     return view.drift(run) if hydrator.check_drift(ctx.db(), run.run_id, ticket) else ""
@@ -74,7 +80,7 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
         if run.mode is RunMode.VERIFY:
             key = run.ticket_key or ""
             raw = args.stdin().decode(errors="replace") if paste else ""
-            ticket = hydrator.ticket_from_paste(raw, key) if paste else hydrator.ticket_from_json(jira.view(key))
+            ticket = hydrator.ticket_from_paste(raw, key) if paste else _ticket(ctx, key)
         run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, personas=names)
         return view.status(conn, run_id, head=hydrator.render(hydrator.load(ctx.cas, run)))
 
@@ -147,7 +153,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
         elif approve:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
-            ticket = hydrator.ticket_from_json(jira.view(run.ticket_key or ""))
+            ticket = _ticket(ctx, run.ticket_key or "")
             planner.replan(conn, ctx.cas, run_id, facts, ticket, personas=[p.name for p in ctx.config.auth.personas])
         else:
             planner.plan(conn, ctx.cas, run_id, facts, extra_routes=extra)

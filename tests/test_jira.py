@@ -77,6 +77,24 @@ def test_view_and_search_parse_json(fake_dir: Path) -> None:
     assert jira.search("project = DEMO") == [{"key": "DEMO-1", "fields": {"summary": "s"}}]
 
 
+def test_view_asks_for_mapped_fields_only_when_there_are_some(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--fields` (unverified) is passed only for [jira.fields]; it names what the hydrator reads besides them."""
+    _stub(tmp_path, monkeypatch, 'import json, sys; print(json.dumps({"argv": sys.argv[1:]}))')
+    assert jira.view("DEMO-1") == {"argv": ["jira", "workitem", "view", "DEMO-1", "--json"]}
+    got = jira.view("DEMO-1", ["customfield_10001", "environment"])
+    fields = "summary,description,customfield_10001,environment"
+    assert got == {"argv": ["jira", "workitem", "view", "DEMO-1", "--fields", fields, "--json"]}
+    with pytest.raises(JiraError, match="field id"):
+        jira.view("DEMO-1", ["customfield_1,summary"])
+
+
+def test_the_fake_view_keeps_only_the_fields_asked_for(fake_dir: Path) -> None:
+    issue = {"key": "DEMO-1", "fields": {"summary": "s", "description": "d", "customfield_10001": "AC1: x", "o": 1}}
+    (fake_dir / "issues" / "DEMO-1.json").write_text(json.dumps(issue))
+    want = {"key": "DEMO-1", "fields": {"summary": "s", "description": "d", "customfield_10001": "AC1: x"}}
+    assert jira.view("DEMO-1", ["customfield_10001"]) == want
+
+
 def test_search_pages_through_every_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub(tmp_path, monkeypatch, "import json, sys; print(json.dumps(sys.argv[1:]))")
     argv = jira.search("project = DEMO")

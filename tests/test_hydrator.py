@@ -123,6 +123,66 @@ def test_a_plain_text_description_and_a_missing_one_are_read() -> None:
     assert t2.description == ""
 
 
+MAPPED = {
+    "acceptance_criteria": "customfield_10001",
+    "steps_to_reproduce": "customfield_10002",
+    "environment": "environment",
+    "severity": "customfield_10003",
+    "build": "customfield_10004",
+}
+
+
+def test_mapped_fields_are_read_and_their_criteria_come_first() -> None:
+    """[jira.fields]: criteria from the mapped field (ADF, unnumbered) come before the description's, a repeat
+    once; the other roles are kept as text, from ADF, plain text, an option or a list."""
+    raw: JsonValue = {
+        "key": KEY,
+        "fields": {
+            "summary": "Badge count",
+            "description": "AC1: the badge hides at zero\nAC2: the badge shows the count",
+            "customfield_10001": _adf(_bullets("The badge shows the count", "the badge links to /inbox")),
+            "customfield_10002": _adf(_para("Open the dashboard"), _para("Read the badge")),
+            "environment": "staging, Chrome",
+            "customfield_10003": {"self": "https://jira.example.com/x", "value": "High", "id": "1"},
+            "customfield_10004": [{"name": "b41"}, {"name": "b42"}],
+            "customfield_10099": "not mapped",
+        },
+    }
+    t = hydrator.ticket_from_json(raw, MAPPED)
+    assert [(a.id, a.text) for a in t.acs] == [
+        (AC1, "The badge shows the count"),
+        (AC2, "the badge links to /inbox"),
+        (AC3, "the badge hides at zero"),  # the description's AC1 and AC2 take the next free numbers; a repeat goes
+    ]
+    assert t.details == (
+        ("steps_to_reproduce", "Open the dashboard\nRead the badge"),
+        ("environment", "staging, Chrome"),
+        ("severity", "High"),
+        ("build", "b41, b42"),
+    )
+    assert not t.acs_inferred
+    rendered = hydrator.render(Dossier(run_id="run_1", mode=RunMode.VERIFY, ticket=t))
+    assert "Steps to reproduce:" in rendered and "  Open the dashboard" in rendered
+    assert "Environment: staging, Chrome" in rendered and "Build: b41, b42" in rendered
+
+
+def test_numbered_criteria_in_a_field_keep_their_numbers_and_absent_fields_add_nothing() -> None:
+    raw: JsonValue = {"key": KEY, "fields": {"summary": "S", "description": "", "customfield_10001": "AC2: two"}}
+    t = hydrator.ticket_from_json(raw, MAPPED)
+    assert [(a.id, a.text) for a in t.acs] == [(AC2, "two")] and t.details == ()
+    plain = hydrator.ticket_from_json({"key": KEY, "fields": {"summary": "S", "description": "AC1: one"}})
+    mapped = hydrator.ticket_from_json({"key": KEY, "fields": {"summary": "S", "description": "AC1: one"}}, MAPPED)
+    assert hydrator.ticket_hash(plain) == hydrator.ticket_hash(mapped)  # nothing mapped is set: the same hash
+
+
+def test_a_changed_mapped_field_changes_the_hash() -> None:
+    def ticket(steps: str) -> hydrator.Ticket:
+        fields: dict[str, JsonValue] = {"summary": "S", "description": "AC1: one", "customfield_10002": steps}
+        return hydrator.ticket_from_json({"key": KEY, "fields": fields}, MAPPED)
+
+    assert hydrator.ticket_hash(ticket("open it")) != hydrator.ticket_hash(ticket("open it twice"))
+
+
 @pytest.mark.parametrize("raw", ["Error: work item was not found", {"key": KEY}, {"fields": {"summary": "s"}}, None])
 def test_an_error_body_or_a_shapeless_issue_is_refused(raw: JsonValue) -> None:
     with pytest.raises(HydrateError):

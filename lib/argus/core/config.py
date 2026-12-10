@@ -17,6 +17,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]+")
 _SERVER = re.compile(r"[A-Za-z0-9_-]+")
 _LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+FIELD_ID = re.compile(r"customfield_[0-9]+|[a-z][a-zA-Z]*")  # a custom field's id, or a system one: 'fixVersions'
 
 
 class _Cfg(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
@@ -205,9 +206,33 @@ class EnvConfig(_Cfg, frozen=True):
             raise ValueError(f"env.build_key: {self.build_key!r} is not a dotted path such as 'build'")
 
 
+class JiraFields(_Cfg, frozen=True):
+    """Where the team keeps these in Jira, by field id: 'customfield_<n>' or a system id such as 'environment'.
+    Never a field's name: names repeat (two fields may both be called 'Severity'). Empty: not mapped."""
+
+    acceptance_criteria: str = ""
+    steps_to_reproduce: str = ""
+    environment: str = ""
+    severity: str = ""
+    build: str = ""
+
+    def __post_init__(self) -> None:
+        for role, field_id in self.mapped().items():
+            if not FIELD_ID.fullmatch(field_id):
+                raise ValueError(
+                    f"jira.fields.{role}: {field_id!r} is not a field id such as 'customfield_10042' or "
+                    "'environment' (names are not accepted: they repeat)"
+                )
+
+    def mapped(self) -> dict[str, str]:
+        """Role -> field id, for the roles mapped."""
+        return {r: getattr(self, r) for r in self.__struct_fields__ if getattr(self, r)}
+
+
 class JiraConfig(_Cfg, frozen=True):
     project_key: str = ""  # where `bug update --stage` files new bugs; empty until configured
     inbox_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
+    fields: JiraFields = JiraFields()
 
     def __post_init__(self) -> None:
         if self.project_key and not _PROJECT_KEY.fullmatch(self.project_key):

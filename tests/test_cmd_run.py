@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -194,6 +194,25 @@ def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
     assert f"acceptance_criterion {AC1}" in out and "backend_sweep backend" in out
 
 
+def test_hydrate_reads_the_mapped_jira_fields_and_drift_watches_them(ctx: Ctx, acli: Path) -> None:
+    """[jira.fields]: the view asks for the mapped ids, the criteria field leads, the steps reach the dossier; a
+    change to a mapped field is drift at the first claim-page."""
+    config = ctx.argus_dir / "config.toml"
+    fields = '\n[jira.fields]\nacceptance_criteria = "customfield_10001"\nsteps_to_reproduce = "customfield_10002"\n'
+    config.write_text(config.read_text(encoding="utf-8") + fields, encoding="utf-8")
+    issue = json.loads(json.dumps(tw.TICKET))
+    issue["fields"] |= {"customfield_10001": "- the badge is red when overdue", "customfield_10002": "Open it"}
+    (acli / f"{KEY}.json").write_text(json.dumps(issue), encoding="utf-8")
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    out = ok(ctx, cmd_run.plan_hydrate, run_id)
+    assert f"{AC1}: the badge is red when overdue" in out and "Steps to reproduce: Open it" in out
+    assert "the overdue badge on /dashboard shows a number" in out  # the description's criteria still count
+    ok(ctx, cmd_run.run_plan, run_id)
+    issue["fields"]["customfield_10002"] = "Open it twice"
+    (acli / f"{KEY}.json").write_text(json.dumps(issue), encoding="utf-8")
+    assert "drift" in ok(ctx, cmd_run.run_claim_page, run_id).lower()
+
+
 def test_a_persona_without_a_vault_entry_is_sent_to_sign_in(ctx: Ctx) -> None:
     r = call(ctx, cmd_run.run_start, KEY, "--persona", "readonly", exit=1)
     assert r.err == "argus: persona readonly is not signed in\nnext: argus auth login readonly\n"
@@ -358,9 +377,9 @@ def test_claim_page_checks_drift_once_per_process(ctx: Ctx, acli: Path, monkeypa
     reads: list[str] = []
     real = jira.view
 
-    def counted(key: str) -> JsonValue:
+    def counted(key: str, fields: Sequence[str] = ()) -> JsonValue:
         reads.append(key)
-        return real(key)
+        return real(key, fields)
 
     monkeypatch.setattr(jira, "view", counted)
 

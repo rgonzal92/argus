@@ -109,6 +109,20 @@ def _signed_out(ctx: Ctx, personas: list[str]) -> tuple[bool, str]:
     return not missing, ", ".join(missing) or "every persona signed in"
 
 
+def _jira_fields(ctx: Ctx, mapped: dict[str, str]) -> tuple[bool, str]:
+    """[jira.fields] against the field list the user saved; Jira itself is not asked."""
+    if not mapped:
+        return True, "none mapped"
+    path = ctx.argus_dir / setup.FIELD_EXPORT
+    try:
+        export = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False, f"not checked: no {path}"
+    except (OSError, ValueError) as e:
+        return False, f"not checked: {path}: {e}"
+    return setup.jira_fields(mapped, export)
+
+
 def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
     """Check name -> (passed, detail); views.setup.CHECKS says how bad a failure is and what to do."""
     missing = [w for w in WHEELS if find_spec(w) is None]
@@ -148,6 +162,7 @@ def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
         "deny list": (policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
         "browser channel": (any(map(shutil.which, CHANNELS[cfg.browser.channel])), cfg.browser.channel),
         "persona sign-ins": _signed_out(ctx, [p.name for p in cfg.auth.personas]),
+        "jira fields": _jira_fields(ctx, cfg.jira.fields.mapped()),
     }
 
 
