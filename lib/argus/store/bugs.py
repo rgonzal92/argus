@@ -27,8 +27,13 @@ def find_by_fingerprint(conn: sqlite3.Connection, fingerprint: str) -> str | Non
 
 
 def insert_bug(
-    conn: sqlite3.Connection, obs: BugObservation, *, status: BugStatus = BugStatus.SUSPECTED,
-    build: str | None = None, fingerprint: str | None = None, ts_ms: int | None = None,
+    conn: sqlite3.Connection,
+    obs: BugObservation,
+    *,
+    status: BugStatus = BugStatus.SUSPECTED,
+    build: str | None = None,
+    fingerprint: str | None = None,
+    ts_ms: int | None = None,
 ) -> str:
     """A new bug row. The caller has already checked tier 1, inside the same write transaction."""
     ts = ts_ms or now_ms()
@@ -41,19 +46,37 @@ def insert_bug(
             bug_id,
             fingerprint or bug_fingerprint(obs.route_pattern, obs.http_status, obs.top_frame, obs.error_class),
             ensure_page(conn, normalize_route(obs.route_pattern)),
-            obs.title, obs.symptom, obs.severity.value, status.value,
+            obs.title,
+            obs.symptom,
+            obs.severity.value,
+            status.value,
             2 if status is BugStatus.CONFIRMED else 1,
-            obs.http_status, obs.error_class, obs.top_frame, obs.endpoint, build, build,
-            minhash.signature(f"{obs.title}\n{obs.symptom}"), ts, ts,
+            obs.http_status,
+            obs.error_class,
+            obs.top_frame,
+            obs.endpoint,
+            build,
+            build,
+            minhash.signature(f"{obs.title}\n{obs.symptom}"),
+            ts,
+            ts,
         ),
     )
     return bug_id
 
 
 def add_sighting(
-    conn: sqlite3.Connection, bug_id: str, run_id: str, *, strike: int = 1, own_change: bool = False,
-    build: str | None = None, tenant: str | None = None, trace_id: str | None = None,
-    evidence_cas: str | None = None, ts_ms: int | None = None,
+    conn: sqlite3.Connection,
+    bug_id: str,
+    run_id: str,
+    *,
+    strike: int = 1,
+    own_change: bool = False,
+    build: str | None = None,
+    tenant: str | None = None,
+    trace_id: str | None = None,
+    evidence_cas: str | None = None,
+    ts_ms: int | None = None,
 ) -> bool:
     """Record a sighting and refresh the bug's last-seen fields. False when this sighting was already recorded."""
     ts = ts_ms or now_ms()
@@ -64,7 +87,8 @@ def add_sighting(
     )
     if cur.rowcount:
         conn.execute(
-            "UPDATE bugs SET last_seen_ms = max(last_seen_ms, ?), last_build = coalesce(?, last_build) WHERE bug_id = ?",
+            "UPDATE bugs SET last_seen_ms = max(last_seen_ms, ?), last_build = coalesce(?, last_build)"
+            " WHERE bug_id = ?",
             (ts, build, bug_id),
         )
     return cur.rowcount > 0
@@ -87,7 +111,12 @@ def _ranked(conn: sqlite3.Connection, table: str, query: str) -> list[int]:
 
 
 def search(
-    conn: sqlite3.Connection, text: str, *, fingerprint: str | None = None, limit: int = 10, rerank: bool = True,
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    fingerprint: str | None = None,
+    limit: int = 10,
+    rerank: bool = True,
 ) -> list[BugHit]:
     hits: list[BugHit] = []
     if fingerprint:
@@ -104,7 +133,9 @@ def search(
         return hits[:limit]
     top = sorted(fused, key=lambda r: fused[r], reverse=True)[:CANDIDATES]
     marks = ",".join("?" * len(top))
-    rows = {r[0]: r for r in conn.execute(f"SELECT id, bug_id, title, status, minhash FROM bugs WHERE id IN ({marks})", top)}
+    rows = {
+        r[0]: r for r in conn.execute(f"SELECT id, bug_id, title, status, minhash FROM bugs WHERE id IN ({marks})", top)
+    }
     best = max(fused.values())
     query_sig = minhash.signature(text) if rerank else b""
     seen = {h.bug_id for h in hits}

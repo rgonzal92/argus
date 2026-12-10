@@ -3,7 +3,13 @@
 from conftest import ROOT
 
 BUDGETS = {
-    "core": 1300, "store": 2400, "codemap": 1800, "integrations": 3300, "engine": 2700, "views": 800, "surface": 1200,
+    "core": 1300,
+    "store": 2400,
+    "codemap": 1800,
+    "integrations": 3300,
+    "engine": 2700,
+    "views": 800,
+    "surface": 1200,
 }
 HOOKS_BUDGET = 500
 

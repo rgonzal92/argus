@@ -58,7 +58,11 @@ class CAS:
         if dest.exists():
             return h
         dest.parent.mkdir(parents=True, exist_ok=True)
-        cctx = zstandard.ZstdCompressor(level=6, dict_data=self._latest) if self._latest else zstandard.ZstdCompressor(level=6)
+        cctx = (
+            zstandard.ZstdCompressor(level=6, dict_data=self._latest)
+            if self._latest
+            else zstandard.ZstdCompressor(level=6)
+        )
         _atomic_write(dest, cctx.compress(data))
         return h
 

@@ -101,11 +101,15 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
             existing = bugs.find_by_fingerprint(conn, fp)
             if existing is None:
                 obs = BugObservation(
-                    route_pattern=normalize_route(b["page"] or "/"), title=b["title"] or "(untitled)",
-                    symptom=b["symptom"] or "", severity=Severity.__members__.get(sev_text, Severity.MEDIUM),
+                    route_pattern=normalize_route(b["page"] or "/"),
+                    title=b["title"] or "(untitled)",
+                    symptom=b["symptom"] or "",
+                    severity=Severity.__members__.get(sev_text, Severity.MEDIUM),
                     endpoint=b["endpoint"],
                 )
-                existing = bugs.insert_bug(conn, obs, status=status, build=b["first_build"], fingerprint=fp, ts_ms=first)
+                existing = bugs.insert_bug(
+                    conn, obs, status=status, build=b["first_build"], fingerprint=fp, ts_ms=first
+                )
                 conn.execute(
                     "UPDATE bugs SET jira_key = ?, last_build = ?, fixed_build = ?, regressed_count = ?,"
                     " last_seen_ms = ? WHERE bug_id = ?",
@@ -119,7 +123,9 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
                 bug_id, first = by_hash[s["hash"]]
                 n_sight += bugs.add_sighting(conn, bug_id, s["run_id"], build=s["build"], ts_ms=first)
     if "locators" in tables:
-        for loc in v1.execute("SELECT page, name, locator, build, last_verified FROM locators WHERE coalesce(stale, 0) = 0"):
+        for loc in v1.execute(
+            "SELECT page, name, locator, build, last_verified FROM locators WHERE coalesce(stale, 0) = 0"
+        ):
             anchors = parse_locator(loc["locator"] or "")
             if anchors is None or not loc["name"]:
                 n_skip += 1
@@ -127,7 +133,9 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
             page_id = ensure_page(conn, normalize_route(loc["page"] or "/"))
             if navigation.get_locator(conn, page_id, loc["name"]) is None:
                 navigation.save_locator(
-                    conn, Locator(page_id=page_id, intent=loc["name"], **anchors), loc["build"],
+                    conn,
+                    Locator(page_id=page_id, intent=loc["name"], **anchors),
+                    loc["build"],
                     ts_ms=_ms(loc["last_verified"], t0),
                 )
                 n_loc += 1
@@ -137,12 +145,21 @@ def _import(conn: sqlite3.Connection, v1: sqlite3.Connection, tables: set[str]) 
                 "INSERT INTO decisions(page_id, ticket_key, tenant, question, answer, asked_ms, answered_ms)"
                 " VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (
-                    ensure_page(conn, normalize_route(q["page"])), q["ticket"], q["scope"], q["text"], q["answer"],
-                    _ms(q["first_seen"], t0), _ms(q["last_seen"], t0),
+                    ensure_page(conn, normalize_route(q["page"])),
+                    q["ticket"],
+                    q["scope"],
+                    q["text"],
+                    q["answer"],
+                    _ms(q["first_seen"], t0),
+                    _ms(q["last_seen"], t0),
                 ),
             )
             n_dec += cur.rowcount
     return MigrateReport(
-        bugs=n_bugs, sightings=n_sight, locators=n_loc, locators_skipped=n_skip, decisions=n_dec,
+        bugs=n_bugs,
+        sightings=n_sight,
+        locators=n_loc,
+        locators_skipped=n_skip,
+        decisions=n_dec,
         values_remapped=n_remap,
     )

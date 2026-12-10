@@ -10,10 +10,14 @@ _INVISIBLE = re.compile("[​-‏‪-‮⁠-⁤⁦-⁩﻿]")
 _FENCE_TAG = re.compile(r"<(/?)untrusted_evidence", re.I)
 MASK = "[masked]"
 _SECRETS = (
-    re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)[^\r\n]+"),
+    re.compile(
+        r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)[^\r\n]+"
+    ),
     re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),  # JWT
-    re.compile(r"(?i)([?&;\s\"']|^)(access_token|id_token|refresh_token|api_key|apikey|password|passwd|secret|client_secret)(\"?\s*[:=]\s*\"?)[^&\s\"',;}]+"),
+    re.compile(
+        r"(?i)([?&;\s\"']|^)(access_token|id_token|refresh_token|api_key|apikey|password|passwd|secret|client_secret)(\"?\s*[:=]\s*\"?)[^&\s\"',;}]+"
+    ),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)[^/\s:@]+:[^/\s@]+@"),  # user:password@host
 )
 
@@ -50,7 +54,7 @@ def cap(text: str, max_tokens: int) -> str:
             break
         kept.append(line)
         budget -= size
-    return "\n".join(kept + [f"[... {len(lines) - len(kept)} more lines left out]"])
+    return "\n".join([*kept, f"[... {len(lines) - len(kept)} more lines left out]"])
 
 
 def fence(text: str, nonce: str | None = None) -> str:

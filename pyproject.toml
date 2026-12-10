@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "hypothesis>=6.120", "mypy>=1.15"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "hypothesis>=6.120", "mypy>=1.15", "ruff>=0.11", "pytest-xdist>=3.6"]
 
 [build-system]
 requires = ["hatchling"]
@@ -26,10 +26,36 @@ packages = ["lib/argus"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+pythonpath = ["tests"]
+addopts = "-q -n 4 --dist worksteal"  # 4 workers measured fastest here; -n0 runs serially for debugging
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]
 strict = true
 python_version = "3.12"
 files = ["lib/argus"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["lib", "tests"]
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle, isort, bugbear, pyupgrade, simplify, comprehensions, return/raise style,
+# performance, ruff-specific, and S (bandit) for security smells
+select = ["F", "E", "W", "I", "B", "UP", "SIM", "C4", "RET", "RSE", "PERF", "RUF", "S"]
+ignore = [
+  "S101",   # assert is how pytest tests are written
+  "S603",   # subprocess with a fixed argv list (git, acli) is the design; no shell is used
+  "S607",   # git and acli are found on PATH on purpose
+  "S608",   # SQL is built only from constants and placeholders; values are always bound
+  "RUF001", "RUF002", "RUF003", # intentional non-ASCII in sanitizer tests and docs
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S104", "S105", "S106", "S108", "S310", "PERF"]  # S310: urllib only opens local test servers
+"tests/synthetic_twin/app/**" = ["E501"]  # inline HTML and JS fixture text
+"lib/argus/core/allowlists.py" = ["S104"]  # names 0.0.0.0 as a reserved host; binds nothing
+
+[tool.ruff.lint.isort]
+known-first-party = ["argus"]

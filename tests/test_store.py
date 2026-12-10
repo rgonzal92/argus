@@ -8,7 +8,6 @@ from pathlib import Path
 import msgspec
 import pytest
 import zstandard
-from conftest import ROOT
 
 from argus.core import enums
 from argus.core.enums import DraftAction, FixtureStatus, MacroOp, Severity, TokenKind
@@ -16,6 +15,7 @@ from argus.core.models import BugObservation, Fixture, Locator, MacroStep, NavMa
 from argus.store import approvals, bugs, db, events, fixtures, navigation
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page, section_route
+from conftest import ROOT
 
 # ---------------------------------------------------------------- schema and transactions
 
@@ -29,15 +29,23 @@ def test_schema_matches_the_spec() -> None:
 @pytest.mark.parametrize(
     ("enum", "table", "column"),
     [
-        (enums.RunMode, "runs", "mode"), (enums.RunStatus, "runs", "status"), (enums.BudgetMode, "runs", "budget"),
-        (enums.QAStatus, "runs", "qa_status"), (enums.PageQueueStatus, "run_pages", "status"),
+        (enums.RunMode, "runs", "mode"),
+        (enums.RunStatus, "runs", "status"),
+        (enums.BudgetMode, "runs", "budget"),
+        (enums.QAStatus, "runs", "qa_status"),
+        (enums.PageQueueStatus, "run_pages", "status"),
         (enums.ObligationKind, "coverage_obligations", "kind"),
-        (enums.ObligationStatus, "coverage_obligations", "status"), (enums.BugStatus, "bugs", "status"),
-        (enums.Severity, "bugs", "severity"), (enums.FixtureStatus, "fixtures_ledger", "status"),
-        (enums.DraftAction, "jira_drafts", "action"), (enums.TokenKind, "token_ledger", "kind"),
+        (enums.ObligationStatus, "coverage_obligations", "status"),
+        (enums.BugStatus, "bugs", "status"),
+        (enums.Severity, "bugs", "severity"),
+        (enums.FixtureStatus, "fixtures_ledger", "status"),
+        (enums.DraftAction, "jira_drafts", "action"),
+        (enums.TokenKind, "token_ledger", "kind"),
     ],
 )
-def test_enums_match_schema_checks(conn: sqlite3.Connection, enum: type[enums.StrEnum], table: str, column: str) -> None:
+def test_enums_match_schema_checks(
+    conn: sqlite3.Connection, enum: type[enums.StrEnum], table: str, column: str
+) -> None:
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
     m = re.search(rf"\b{column}\b[^\n]*?CHECK\({column} IN \(([^)]*)\)", sql, re.S)
     assert m, f"no CHECK list for {table}.{column}"
@@ -64,7 +72,9 @@ def test_write_rolls_back_on_error(conn: sqlite3.Connection) -> None:
     assert not conn.in_transaction
 
 
-def _run(conn: sqlite3.Connection, run_id: str = "run_1", status: str = "CREATED", closed_ms: int | None = None) -> None:
+def _run(
+    conn: sqlite3.Connection, run_id: str = "run_1", status: str = "CREATED", closed_ms: int | None = None
+) -> None:
     conn.execute(
         "INSERT INTO runs(run_id, mode, ticket_key, persona, status, created_ms, updated_ms, closed_ms)"
         " VALUES (?, 'VERIFY', 'DEMO-1', 'admin', ?, 1, 1, ?)",
@@ -107,15 +117,30 @@ def test_pages_and_sections(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------- bugs and search
 
 OBS = [
-    BugObservation(route_pattern="/items/1/limits", title="Saving loan limits fails",
-                   symptom="TypeError: Cannot read properties of undefined (reading 'limits') at saveLimits",
-                   severity=Severity.HIGH, http_status=None, error_class="TypeError", top_frame="at saveLimits (/a.js:1:2)",
-                   endpoint="POST /graphql SaveLimits"),
-    BugObservation(route_pattern="/dashboard", title="Badge shows NaN", symptom="Overdue badge renders NaN after branch switch",
-                   severity=Severity.MEDIUM),
-    BugObservation(route_pattern="/members", title="Readonly user can delete members",
-                   symptom="DELETE /api/members/9 returns 200 for the readonly persona", severity=Severity.CRITICAL,
-                   http_status=200, endpoint="DELETE /api/members/:id"),
+    BugObservation(
+        route_pattern="/items/1/limits",
+        title="Saving loan limits fails",
+        symptom="TypeError: Cannot read properties of undefined (reading 'limits') at saveLimits",
+        severity=Severity.HIGH,
+        http_status=None,
+        error_class="TypeError",
+        top_frame="at saveLimits (/a.js:1:2)",
+        endpoint="POST /graphql SaveLimits",
+    ),
+    BugObservation(
+        route_pattern="/dashboard",
+        title="Badge shows NaN",
+        symptom="Overdue badge renders NaN after branch switch",
+        severity=Severity.MEDIUM,
+    ),
+    BugObservation(
+        route_pattern="/members",
+        title="Readonly user can delete members",
+        symptom="DELETE /api/members/9 returns 200 for the readonly persona",
+        severity=Severity.CRITICAL,
+        http_status=200,
+        endpoint="DELETE /api/members/:id",
+    ),
 ]
 
 
@@ -163,19 +188,28 @@ def test_sightings_are_recorded_once(conn: sqlite3.Connection, bug_ids: list[str
 
 
 def test_search_latency(conn: sqlite3.Connection) -> None:
-    """Spec budget: three tiers in 1.5 ms in-process. Asserted at 3x to stay stable on a busy machine."""
+    """Spec budget: three tiers in 1.5 ms in-process. The best of 30 runs is compared, so other tests running
+    in parallel on the same cores do not make it flaky."""
     with db.write(conn):
         for i in range(300):
             o = OBS[i % 3]
-            bugs.insert_bug(conn, BugObservation(route_pattern=f"/p{i}", title=f"{o.title} {i}", symptom=o.symptom,
-                                                 severity=o.severity, top_frame=f"at f{i} (/x.js:1:1)"))
+            bugs.insert_bug(
+                conn,
+                BugObservation(
+                    route_pattern=f"/p{i}",
+                    title=f"{o.title} {i}",
+                    symptom=o.symptom,
+                    severity=o.severity,
+                    top_frame=f"at f{i} (/x.js:1:1)",
+                ),
+            )
     bugs.search(conn, "badge shows NaN")
     runs = []
     for _ in range(30):
         t = time.perf_counter()
         bugs.search(conn, "the overdue badge displays NaN", fingerprint="0" * 64)
         runs.append(time.perf_counter() - t)
-    assert sorted(runs)[15] < 0.0045
+    assert min(runs) < 0.0015
 
 
 # ---------------------------------------------------------------- CAS
@@ -198,8 +232,10 @@ def test_cas_dictionary_versions(tmp_path: Path) -> None:
     plain = cas.put(b'{"role":"button","name":"Save"}' * 3)
     with pytest.raises(ValueError):
         cas.train_dictionary([b"x"] * 99)
-    samples = [msgspec.json.encode({"role": "button", "name": f"Item {i}", "ref": f"e{i}", "children": list(range(i % 7))})
-               for i in range(400)]
+    samples = [
+        msgspec.json.encode({"role": "button", "name": f"Item {i}", "ref": f"e{i}", "children": list(range(i % 7))})
+        for i in range(400)
+    ]
     assert cas.train_dictionary(samples) == 1
     with_dict = cas.put(samples[3] + b" new")
     fresh = CAS(tmp_path / "cas")  # a new process loads the dictionaries from disk
@@ -213,7 +249,9 @@ def test_cas_gc(conn: sqlite3.Connection, tmp_path: Path) -> None:
     cas = CAS(tmp_path / "cas")
     day = 86_400_000
     now = 100 * day
-    blobs = {k: cas.put(k.encode()) for k in ("sighting", "open_run", "old_run", "recent_run", "orphan", "young_orphan")}
+    blobs = {
+        k: cas.put(k.encode()) for k in ("sighting", "open_run", "old_run", "recent_run", "orphan", "young_orphan")
+    }
     for k, h in blobs.items():
         if k != "young_orphan":
             os.utime(cas.path(h), ns=(0, 0))
@@ -258,7 +296,9 @@ def test_locators_and_heals(conn: sqlite3.Connection) -> None:
     navigation.record_heal(conn, healed, "b2", a11y_regressed=True)
     navigation.record_heal(conn, healed, "b2", a11y_regressed=False)
     navigation.record_hit(conn, pid, "save button")
-    row = conn.execute("SELECT heal_count, a11y_regressed, hit_count, test_id, confirmed_build FROM locator_cache").fetchone()
+    row = conn.execute(
+        "SELECT heal_count, a11y_regressed, hit_count, test_id, confirmed_build FROM locator_cache"
+    ).fetchone()
     assert tuple(row) == (2, 1, 1, "save-v2", "b2")
     assert navigation.get_locator(conn, pid, "missing") is None
 
@@ -281,8 +321,13 @@ def test_macros_prefer_verified_and_reliable(conn: sqlite3.Connection) -> None:
 def test_fixtures_tear_down_newest_first(conn: sqlite3.Connection) -> None:
     with db.write(conn):
         _run(conn)
-    ids = [fixtures.register(conn, Fixture(run_id="run_1", kind="item", remote_id=str(i), teardown_op="DeleteItem",
-                                           teardown_args={"id": i})) for i in range(3)]
+    ids = [
+        fixtures.register(
+            conn,
+            Fixture(run_id="run_1", kind="item", remote_id=str(i), teardown_op="DeleteItem", teardown_args={"id": i}),
+        )
+        for i in range(3)
+    ]
     assert [f.fixture_id for f in fixtures.live(conn, "run_1")] == ids[::-1]
     fixtures.mark(conn, ids[2], FixtureStatus.TORN_DOWN)
     fixtures.mark(conn, ids[1], FixtureStatus.ORPHANED)
@@ -307,7 +352,7 @@ def test_token_lifecycle(tmp_path: Path) -> None:
     with pytest.raises(approvals.ApprovalError, match="changed"):
         approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", "b" * 64)
     approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", SHA)
-    with pytest.raises(approvals.ApprovalError, match="already used|no such"):
+    with pytest.raises(approvals.ApprovalError, match=r"already used|no such"):
         approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", SHA)
     with pytest.raises(approvals.ApprovalError, match="malformed"):
         approvals.check(d, "../x", DraftAction.COMMENT, "DEMO-7")
@@ -334,10 +379,10 @@ def test_racing_publishers_consume_a_token_once(tmp_path: Path) -> None:
         barrier = threading.Barrier(8)
         wins: list[int] = []
 
-        def publish() -> None:
+        def publish(barrier: threading.Barrier = barrier, token_id: str = t.token_id, wins: list[int] = wins) -> None:
             barrier.wait()
             try:
-                approvals.consume(d, t.token_id, DraftAction.COMMENT, "DEMO-7", SHA)
+                approvals.consume(d, token_id, DraftAction.COMMENT, "DEMO-7", SHA)
                 wins.append(1)
             except approvals.ApprovalError:
                 pass
@@ -355,4 +400,3 @@ def test_sweep_removes_a_named_token(tmp_path: Path) -> None:
     t = approvals.mint(d, "draft_1", DraftAction.COMMENT, "DEMO-7", SHA)
     assert approvals.sweep(d, t.token_id) == 1
     assert approvals.sweep(tmp_path / "missing") == 0
-

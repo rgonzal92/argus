@@ -8,3 +8,4 @@ __pycache__/
 .hypothesis/
 dist/
 build/
+.ruff_cache/

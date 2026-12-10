@@ -8,9 +8,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import ROOT
 
 from argus.core.allowlists import is_reserved_host
+from conftest import ROOT
 
 DENY_TERMS = Path(os.environ.get("ARGUS_DENY_TERMS", "~/.local/share/qa-sdet-brain/deny-terms.txt")).expanduser()
 SKIP = {"uv.lock"}  # public package index URLs only
@@ -30,7 +30,10 @@ OK_IPS = {"127.0.0.1", "0.0.0.0"}
 def _files() -> list[Path]:
     out = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=ROOT, capture_output=True, check=True, text=True,
+        cwd=ROOT,
+        capture_output=True,
+        check=True,
+        text=True,
     ).stdout
     return [ROOT / f for f in out.split("\0") if f and f not in SKIP and (ROOT / f).is_file()]
 

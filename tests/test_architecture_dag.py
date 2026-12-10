@@ -12,8 +12,20 @@ LIB = ROOT / "lib" / "argus"
 HOOKS = ROOT / "hooks"
 LAYER = {"core": 0, "store": 1, "engine": 2, "codemap": 2, "integrations": 2, "views": 3, "surface": 3}
 FORBIDDEN = {
-    "pydantic", "marshmallow", "mcp", "fastembed", "sqlite_vec", "chromadb", "sqlalchemy", "onnxruntime",
-    "huggingface_hub", "transformers", "torch", "cv2", "scipy", "tree_sitter_language_pack",
+    "pydantic",
+    "marshmallow",
+    "mcp",
+    "fastembed",
+    "sqlite_vec",
+    "chromadb",
+    "sqlalchemy",
+    "onnxruntime",
+    "huggingface_hub",
+    "transformers",
+    "torch",
+    "cv2",
+    "scipy",
+    "tree_sitter_language_pack",
 }
 THIRD_PARTY = {"msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore"}
 CORE_THIRD_PARTY = {"msgspec", "blake3"}  # core: no heavy imports
@@ -72,9 +84,7 @@ def test_lib_imports_follow_the_dag() -> None:
                 target = name.split(".")[1] if "." in name else ""
                 if target not in LAYER:
                     problems.append(f"{where}: import of unknown argus package {name}")
-                elif target != own and not (
-                    LAYER[target] < LAYER[own] or (own == "surface" and target == "views")
-                ):
+                elif target != own and not (LAYER[target] < LAYER[own] or (own == "surface" and target == "views")):
                     problems.append(f"{where}: {own} (L{LAYER[own]}) may not import {target} (L{LAYER[target]})")
             elif root not in sys.stdlib_module_names:
                 allowed = CORE_THIRD_PARTY if own == "core" else THIRD_PARTY

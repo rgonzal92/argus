@@ -20,7 +20,8 @@ def content_hash(data: bytes) -> str:
 
 
 def normalize_route(url_or_path: str) -> str:
-    """'/items/42?tab=1' and 'https://app.example.com/items/42/' both become '/items/:id'. A Section's '#' part is kept."""
+    """'/items/42?tab=1' and 'https://app.example.com/items/42/' both become '/items/:id'.
+    A Section's '#' part is kept."""
     parts = urlsplit(url_or_path)
     path = parts.path or "/"
     segs = [":id" if _ID_SEGMENT.match(s) else s for s in path.split("/") if s]

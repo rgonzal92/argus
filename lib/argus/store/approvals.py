@@ -33,8 +33,12 @@ def _path(directory: Path, token_id: str) -> Path:
 def mint(directory: Path, draft_id: str, action: DraftAction, target_key: str, payload_sha256: str) -> ApprovalToken:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     token = ApprovalToken(
-        token_id=new_token_id(), draft_id=draft_id, action=action, target_key=target_key,
-        payload_sha256=payload_sha256, expires_ms=now_ms() + TTL_MS,
+        token_id=new_token_id(),
+        draft_id=draft_id,
+        action=action,
+        target_key=target_key,
+        payload_sha256=payload_sha256,
+        expires_ms=now_ms() + TTL_MS,
     )
     fd = os.open(_path(directory, token.token_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:

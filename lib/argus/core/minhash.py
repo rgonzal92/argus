@@ -19,8 +19,7 @@ _SPACE = re.compile(r"\s+")
 def shingles(text: str, k: int = SHINGLE) -> set[int]:
     t = _SPACE.sub(" ", text.lower()).strip().ljust(k)
     return {
-        int.from_bytes(hashlib.blake2b(t[i : i + k].encode(), digest_size=8).digest())
-        for i in range(len(t) - k + 1)
+        int.from_bytes(hashlib.blake2b(t[i : i + k].encode(), digest_size=8).digest()) for i in range(len(t) - k + 1)
     }
 
 

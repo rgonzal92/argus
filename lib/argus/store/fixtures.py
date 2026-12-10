@@ -30,7 +30,12 @@ def live(conn: sqlite3.Connection, run_id: str) -> list[Fixture]:
     )
     return [
         Fixture(
-            fixture_id=r[0], run_id=r[1], kind=r[2], remote_id=r[3], tenant=r[4], teardown_op=r[5],
+            fixture_id=r[0],
+            run_id=r[1],
+            kind=r[2],
+            remote_id=r[3],
+            tenant=r[4],
+            teardown_op=r[5],
             teardown_args=_decode_args(r[6]),
         )
         for r in rows

@@ -30,21 +30,87 @@ def v1(tmp_path: Path) -> Path:
     c.executescript(V1_SCHEMA)
     c.executemany(
         "INSERT INTO bugs(hash, page, title, severity, classification, status, first_seen, last_seen, symptom,"
-        " jira_key, endpoint, first_build, last_build, fixed_build, regressed_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " jira_key, endpoint, first_build, last_build, fixed_build, regressed_count)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
-            ("h1", "/items/42", "Save fails", "HIGH", "CONFIRMED", "OPEN", "2026-03-01T10:00:00Z",
-             "2026-04-01T10:00:00+00:00", "500 on save", None, "POST /graphql", "b1", "b3", None, 0),
-            ("h2", "/dashboard", "NaN badge", "MEDIUM", "SUSPECTED", "OPEN", "2026-03-02 09:00:00", None, None,
-             None, None, "b1", "b1", None, 0),
-            ("h3", "/members", "RBAC bypass", "CRITICAL", "CONFIRMED", "FILED", "2026-03-03T00:00:00", None, "x",
-             "DEMO-12", None, "b2", "b4", None, 0),
-            ("h4", "/items/7", "Overflow", "weird", "CONFIRMED", "WONTFIX", None, None, "x", None, None, None, None, "b5", 2),
+            (
+                "h1",
+                "/items/42",
+                "Save fails",
+                "HIGH",
+                "CONFIRMED",
+                "OPEN",
+                "2026-03-01T10:00:00Z",
+                "2026-04-01T10:00:00+00:00",
+                "500 on save",
+                None,
+                "POST /graphql",
+                "b1",
+                "b3",
+                None,
+                0,
+            ),
+            (
+                "h2",
+                "/dashboard",
+                "NaN badge",
+                "MEDIUM",
+                "SUSPECTED",
+                "OPEN",
+                "2026-03-02 09:00:00",
+                None,
+                None,
+                None,
+                None,
+                "b1",
+                "b1",
+                None,
+                0,
+            ),
+            (
+                "h3",
+                "/members",
+                "RBAC bypass",
+                "CRITICAL",
+                "CONFIRMED",
+                "FILED",
+                "2026-03-03T00:00:00",
+                None,
+                "x",
+                "DEMO-12",
+                None,
+                "b2",
+                "b4",
+                None,
+                0,
+            ),
+            (
+                "h4",
+                "/items/7",
+                "Overflow",
+                "weird",
+                "CONFIRMED",
+                "WONTFIX",
+                None,
+                None,
+                "x",
+                None,
+                None,
+                None,
+                None,
+                "b5",
+                2,
+            ),
         ],
     )
     c.executemany(
         "INSERT INTO sightings VALUES (?,?,?,?,?)",
-        [("r1", "explorer", "h1", "/items/42", "b1"), ("r1", "prepass", "h1", "/items/42", "b1"),
-         ("r2", "explorer", "h1", "/items/42", "b3"), ("r9", "x", "unknown-hash", "/", "b1")],
+        [
+            ("r1", "explorer", "h1", "/items/42", "b1"),
+            ("r1", "prepass", "h1", "/items/42", "b1"),
+            ("r2", "explorer", "h1", "/items/42", "b3"),
+            ("r9", "x", "unknown-hash", "/", "b1"),
+        ],
     )
     c.executemany(
         "INSERT INTO locators(page, name, locator, build, last_verified, stale) VALUES (?,?,?,?,?,?)",
@@ -56,10 +122,22 @@ def v1(tmp_path: Path) -> Path:
         ],
     )
     c.executemany(
-        "INSERT INTO questions(page, ticket, text, status, answer, first_seen, last_seen, scope) VALUES (?,?,?,?,?,?,?,?)",
-        [("/items/42", "DEMO-1", "Is the limit inclusive?", "resolved", "Yes", "2026-03-01T00:00:00Z", "2026-03-02T00:00:00Z", None),
-         ("/items/42", "DEMO-1", "Open question", "open", None, None, None, None),
-         ("/items/42", None, "Per tenant?", "resolved", "Only branch B", None, None, "branch-b")],
+        "INSERT INTO questions(page, ticket, text, status, answer, first_seen, last_seen, scope)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        [
+            (
+                "/items/42",
+                "DEMO-1",
+                "Is the limit inclusive?",
+                "resolved",
+                "Yes",
+                "2026-03-01T00:00:00Z",
+                "2026-03-02T00:00:00Z",
+                None,
+            ),
+            ("/items/42", "DEMO-1", "Open question", "open", None, None, None, None),
+            ("/items/42", None, "Per tenant?", "resolved", "Only branch B", None, None, "branch-b"),
+        ],
     )
     c.commit()
     c.close()
@@ -69,7 +147,13 @@ def v1(tmp_path: Path) -> Path:
 def test_import_counts_and_is_idempotent(conn: sqlite3.Connection, v1: Path) -> None:
     before = v1.read_bytes()
     report = migrate(conn, v1)
-    assert (report.bugs, report.sightings, report.locators, report.locators_skipped, report.decisions) == (4, 2, 2, 1, 2)
+    assert (report.bugs, report.sightings, report.locators, report.locators_skipped, report.decisions) == (
+        4,
+        2,
+        2,
+        1,
+        2,
+    )
     assert report.values_remapped == 2  # the unknown status and the unknown severity
     again = migrate(conn, v1)
     assert (again.bugs, again.sightings, again.locators, again.decisions) == (0, 0, 0, 0)
@@ -78,11 +162,18 @@ def test_import_counts_and_is_idempotent(conn: sqlite3.Connection, v1: Path) -> 
 
 def test_imported_bug_fields(conn: sqlite3.Connection, v1: Path) -> None:
     migrate(conn, v1)
-    rows = {r["fingerprint"]: r for r in conn.execute(
-        "SELECT b.*, p.route_pattern FROM bugs b JOIN pages p USING (page_id)")}
+    rows = {
+        r["fingerprint"]: r
+        for r in conn.execute("SELECT b.*, p.route_pattern FROM bugs b JOIN pages p USING (page_id)")
+    }
     h1, h2, h3, h4 = (rows[f"v1:h{i}"] for i in range(1, 5))
     assert (h1["status"], h1["strikes"], h1["route_pattern"], h1["first_build"], h1["last_build"]) == (
-        "CONFIRMED", 2, "/items/:id", "b1", "b3")
+        "CONFIRMED",
+        2,
+        "/items/:id",
+        "b1",
+        "b3",
+    )
     assert h1["first_seen_ms"] == 1772359200000 and h1["last_seen_ms"] == 1775037600000
     assert (h2["status"], h2["strikes"], h2["symptom"]) == ("SUSPECTED", 1, "")
     assert (h3["status"], h3["jira_key"]) == ("FILED", "DEMO-12")
@@ -97,8 +188,10 @@ def test_imported_locators_and_decisions(conn: sqlite3.Connection, v1: Path) -> 
     assert tab is not None and (tab.frame_chain, tab.aria_role, tab.aria_name) == ("#app", "tab", "Loans")
     assert navigation.get_locator(conn, pid, "old") is None
     rows = conn.execute("SELECT question, answer, tenant, ticket_key FROM decisions ORDER BY question").fetchall()
-    assert [tuple(r) for r in rows] == [("Is the limit inclusive?", "Yes", None, "DEMO-1"),
-                                        ("Per tenant?", "Only branch B", "branch-b", None)]
+    assert [tuple(r) for r in rows] == [
+        ("Is the limit inclusive?", "Yes", None, "DEMO-1"),
+        ("Per tenant?", "Only branch B", "branch-b", None),
+    ]
 
 
 def test_missing_v1_tables_are_skipped(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -111,9 +204,14 @@ def test_missing_v1_tables_are_skipped(conn: sqlite3.Connection, tmp_path: Path)
     ("expr", "anchors"),
     [
         ("getByTestId('save')", {"frame_chain": "", "test_id": "save"}),
-        ('getByRole("button", { exact: true, name: "Save" })', {"frame_chain": "", "aria_role": "button", "aria_name": "Save"}),
-        ("frameLocator('#a').locator('iframe.b').contentFrame().locator('.x > y')",
-         {"frame_chain": f"#a{FRAME_SEP}iframe.b", "stable_selector": ".x > y"}),
+        (
+            'getByRole("button", { exact: true, name: "Save" })',
+            {"frame_chain": "", "aria_role": "button", "aria_name": "Save"},
+        ),
+        (
+            "frameLocator('#a').locator('iframe.b').contentFrame().locator('.x > y')",
+            {"frame_chain": f"#a{FRAME_SEP}iframe.b", "stable_selector": ".x > y"},
+        ),
         ("getByRole('tab')", {"frame_chain": "", "aria_role": "tab"}),
         ("getByTestId('a').nth(1)", None),
         ("getByLabel('Name')", None),

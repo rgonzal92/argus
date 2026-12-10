@@ -31,7 +31,9 @@ def get_locator(conn: sqlite3.Connection, page_id: int, intent: str) -> Locator 
 
 
 def record_hit(conn: sqlite3.Connection, page_id: int, intent: str) -> None:
-    conn.execute("UPDATE locator_cache SET hit_count = hit_count + 1 WHERE page_id = ? AND intent = ?", (page_id, intent))
+    conn.execute(
+        "UPDATE locator_cache SET hit_count = hit_count + 1 WHERE page_id = ? AND intent = ?", (page_id, intent)
+    )
 
 
 def record_heal(conn: sqlite3.Connection, healed: Locator, build: str | None, *, a11y_regressed: bool) -> None:
@@ -71,7 +73,8 @@ def macro_for_page(conn: sqlite3.Connection, page_id: int, *, verified_only: boo
 def record_replay(conn: sqlite3.Connection, name: str, ok: bool, build: str | None) -> None:
     if ok:
         conn.execute(
-            "UPDATE nav_macros SET ok_count = ok_count + 1, verified_build = coalesce(?, verified_build) WHERE name = ?",
+            "UPDATE nav_macros SET ok_count = ok_count + 1, verified_build = coalesce(?, verified_build)"
+            " WHERE name = ?",
             (build, name),
         )
     else:

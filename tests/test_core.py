@@ -116,9 +116,9 @@ def test_sweep_splits_by_hour_and_id_batch() -> None:
 
 def test_query_bounds_are_enforced() -> None:
     with pytest.raises(ValueError):
-        observability.LogQuery("{a=\"b\"}", 0, 3_600_001, 40)
+        observability.LogQuery('{a="b"}', 0, 3_600_001, 40)
     with pytest.raises(ValueError):
-        observability.LogQuery("{a=\"b\"}", 0, 10, 51)
+        observability.LogQuery('{a="b"}', 0, 10, 51)
     with pytest.raises(ValueError):
         observability.stream_selector("bad label", ["x"])
     with pytest.raises(ValueError):
@@ -135,7 +135,7 @@ def test_label_values_are_escaped() -> None:
 def test_mask_credentials() -> None:
     text = (
         "Authorization: Bearer abcdefgh12345678\nCookie: sid=s3cr3t; x=1\n"
-        "GET /cb?access_token=zzz123&state=1\n{\"password\": \"hunter2\"}\n"
+        'GET /cb?access_token=zzz123&state=1\n{"password": "hunter2"}\n'
         "https://user:pw@db.example.com/x\ntoken eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"
     )
     out = sanitize.mask(text)
@@ -196,7 +196,7 @@ def test_config_parses() -> None:
         CONFIG + '[[source_repos]]\nid = "web"\nroot = "/x"\nrole = "frontend"\n',
         CONFIG.replace('"lean"', '"huge"'),
         CONFIG + "typo_field = 1\n",
-        '[app]\nstaging_hosts = []\n',
+        "[app]\nstaging_hosts = []\n",
         "not toml [",
     ],
 )

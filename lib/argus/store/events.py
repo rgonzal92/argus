@@ -41,16 +41,27 @@ def for_run(conn: sqlite3.Connection, run_id: str, after_seq: int = 0) -> list[E
     )
     return [
         Event(
-            seq=r["seq"], run_id=r["run_id"], page_id=r["page_id"], actor=r["actor"], event_type=r["event_type"],
-            payload=_decode_payload(r["payload"]), trace_id=r["trace_id"], ts_ms=r["ts_ms"],
+            seq=r["seq"],
+            run_id=r["run_id"],
+            page_id=r["page_id"],
+            actor=r["actor"],
+            event_type=r["event_type"],
+            payload=_decode_payload(r["payload"]),
+            trace_id=r["trace_id"],
+            ts_ms=r["ts_ms"],
         )
         for r in rows
     ]
 
 
 def record_tokens(
-    conn: sqlite3.Connection, kind: TokenKind, est_tokens: int, *, run_id: str | None = None,
-    page_id: int | None = None, ts_ms: int | None = None,
+    conn: sqlite3.Connection,
+    kind: TokenKind,
+    est_tokens: int,
+    *,
+    run_id: str | None = None,
+    page_id: int | None = None,
+    ts_ms: int | None = None,
 ) -> None:
     conn.execute(
         "INSERT INTO token_ledger(run_id, page_id, kind, est_tokens, ts_ms) VALUES (?,?,?,?,?)",

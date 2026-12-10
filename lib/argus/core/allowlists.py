@@ -6,4 +6,6 @@ RESERVED_HOST_SUFFIXES = (".example.com", ".example.org", ".example.net", ".test
 
 def is_reserved_host(host: str) -> bool:
     h = host.lower().rstrip(".")
-    return h in RESERVED_HOSTS or h in {"example.com", "example.org", "example.net"} or h.endswith(RESERVED_HOST_SUFFIXES)
+    return (
+        h in RESERVED_HOSTS or h in {"example.com", "example.org", "example.net"} or h.endswith(RESERVED_HOST_SUFFIXES)
+    )
