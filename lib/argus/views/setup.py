@@ -43,7 +43,7 @@ CHECKS = {  # doctor check, in report order -> (status when it fails, what to do
     "vault key": ("FAIL", "must be mode 0600 and yours"),
     "persona sign-ins": ("WARN", "no sign-in: argus auth login"),
     "socket dir": ("FAIL", "must be mode 0700 and yours"),
-    "daemon": ("WARN", "start it with any daemon command; doctor does not ping it yet"),
+    "daemon": ("WARN", "any argus command starts it"),
     "python3 for hooks": ("FAIL", "not on PATH: the guard cannot run"),
     "permission mode": ("WARN", "defaultMode bypassPermissions: the mint prompt may be skipped"),
 }

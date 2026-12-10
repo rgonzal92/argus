@@ -11,10 +11,13 @@ from pathlib import Path
 
 import pytest
 
+import test_daemon
 from argus.core.config import parse_policy
 from argus.store import grafana
-from argus.surface import admin
+from argus.surface import admin, cli
 from argus.surface.context import Ctx, Reply, invoke
+
+runtime = test_daemon.runtime  # a fixture: a short XDG_RUNTIME_DIR, for a socket path under 108 bytes
 
 CONFIG = """
 [app]
@@ -223,10 +226,11 @@ def test_doctor_checks_the_vault(ctx: Ctx) -> None:
     assert _line(r.out, "vault key").startswith("FAIL")
     assert _line(r.out, "persona sign-ins").startswith("WARN") and "admin" in _line(r.out, "persona sign-ins")
     key.chmod(0o600)
-    (ctx.argus_dir / "vault").mkdir()
-    (ctx.argus_dir / "vault" / "admin.bin").write_bytes(b"x")
+    ctx.vault.put("admin", b"{}")  # auth login's entry: named for the persona
     r = call(ctx, doctor=True)
     assert _line(r.out, "vault key").startswith("PASS") and _line(r.out, "persona sign-ins").startswith("PASS")
+    (ctx.argus_dir / "vault").chmod(0o755)
+    assert "wider than 0700" in _line(call(ctx, doctor=True).out, "persona sign-ins")
 
 
 def test_doctor_without_a_policy_says_to_run_setup(ctx: Ctx) -> None:
@@ -251,8 +255,19 @@ def test_doctor_checks_the_socket_dir_mode(ctx: Ctx, tmp_path: Path) -> None:
     (tmp_path / "run" / "argus").mkdir(parents=True)
     os.chmod(tmp_path / "run" / "argus", 0o740)
     assert _line(call(ctx, doctor=True).out, "socket dir").startswith("FAIL")
+    assert "not private" in _line(call(ctx, doctor=True).out, "daemon")
     os.chmod(tmp_path / "run" / "argus", 0o700)
     assert _line(call(ctx, doctor=True).out, "socket dir").startswith("PASS")
+
+
+def test_doctor_pings_the_daemon(ctx: Ctx, runtime: Path) -> None:
+    call(ctx)
+    assert _line(call(ctx, doctor=True).out, "daemon") == "WARN daemon: not running: any argus command starts it"
+    with test_daemon.running(ctx.workspace) as (d, _):
+        assert _line(call(ctx, doctor=True).out, "daemon").startswith("WARN daemon: on another argus version")
+    with test_daemon.running(ctx.workspace) as (d, _):
+        d.version = cli.version()
+        assert _line(call(ctx, doctor=True).out, "daemon") == "PASS daemon: running, same version"
 
 
 def test_doctor_bench_prints_the_latency_table(ctx: Ctx) -> None:

@@ -101,7 +101,7 @@ def version() -> str:
     return f"{zlib.crc32(f'{head(os.path.dirname(os.path.dirname(PKG)))}:{st.st_size}:{st.st_mtime_ns}'.encode()):08x}"
 
 
-def _ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | None:
+def ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | None:
     """One request and its reply, connecting every 20 ms for up to `tries`; None when no daemon listens."""
     for i in range(tries):
         with socket.socket(socket.AF_UNIX) as s:
@@ -135,14 +135,14 @@ def main(argv: list[str] | None = None) -> int:
     if not local and os.path.isdir(os.path.join(ws, ".argus")) and (not os.path.lexists(folder) or private(folder)):
         text = None if stdin is None else stdin.decode("latin-1")  # JSON has no bytes; latin-1 maps each byte
         request = json.dumps({"v": version(), "op": op, "argv": rest, "cwd": os.getcwd(), "stdin": text}).encode()
-        if (reply := _ask(path, request)) is None and op == "admin daemon-stop":
+        if (reply := ask(path, request)) is None and op == "admin daemon-stop":
             reply = "no argus daemon is running\n", "", 0
         elif reply is None or reply[2] == 75:  # none, or one on another version that now drains and exits
             log = (os.POSIX_SPAWN_OPEN, 1, f"{ws}/.argus/daemon.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             files = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0), log, (os.POSIX_SPAWN_DUP2, 1, 2)]
             cmd = [sys.executable, "-I", "-m", "argus.surface.daemon", ws]  # -I: nothing importable from the cwd
             os.posix_spawn(cmd[0], cmd, os.environ, file_actions=files)
-            reply = _ask(path, request, tries=250)  # up to 5 s
+            reply = ask(path, request, tries=250)  # up to 5 s
     if reply is None and daemon_only(op):
         why = f"argus: {op} runs on the daemon only, and no daemon could serve it\n"
         reply = "", why + "next: drop --no-daemon, or see .argus/daemon.log\n", 3

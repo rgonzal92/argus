@@ -17,7 +17,9 @@ from pathlib import Path
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import parse_policy
+from argus.integrations.vault import VaultError
 from argus.store import bugs, db, grafana, navigation, pages
+from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Failure, Refused, Reply
 from argus.views import setup
 
@@ -93,10 +95,31 @@ def _settings_mode(path: Path) -> object:
         return None
 
 
+def _daemon(ws: Path) -> tuple[bool, str]:
+    """A ping over the socket, as the client sends it. A daemon on another code version answers 75 and then drains
+    and exits, as it would for the next command."""
+    request = json.dumps({"v": cli.version(), "op": "ping", "argv": [], "cwd": str(ws), "stdin": None}).encode()
+    if os.path.lexists(folder := os.path.dirname(path := cli.socket_path(str(ws)))) and not cli.private(folder):
+        return False, "not pinged: the socket dir is not private"  # as the client: none is trusted in it
+    if (reply := cli.ask(path, request)) is None:
+        return False, "not running"
+    if reply[2] == context.EXIT_RELOAD:
+        return False, "on another argus version"
+    ok = reply[0] == "pong\n" and reply[2] == 0
+    return ok, "running, same version" if ok else reply[1].strip() or f"ping exited {reply[2]}"
+
+
+def _signed_out(ctx: Ctx, personas: list[str]) -> tuple[bool, str]:
+    try:
+        missing = [p for p in personas if p not in ctx.vault.names()]
+    except VaultError as e:
+        return False, str(e)
+    return not missing, ", ".join(missing) or "every persona signed in"
+
+
 def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
     """Check name -> (passed, detail); views.setup.CHECKS says how bad a failure is and what to do."""
-    missing, run_dir = [w for w in WHEELS if find_spec(w) is None], os.environ.get("XDG_RUNTIME_DIR")
-    sock = Path(run_dir, "argus") if run_dir else Path(f"/tmp/argus-{os.getuid()}")  # noqa: S108
+    missing, sock = [w for w in WHEELS if find_spec(w) is None], Path(cli.socket_path(str(ctx.workspace))).parent
     mounts = [m.split()[1:3] for m in Path("/proc/mounts").read_text(encoding="utf-8").splitlines()]
     fs = max((m for m in mounts if f"{ctx.workspace}/".startswith(m[0].rstrip("/") + "/")), key=lambda m: len(m[0]))[1]
     browsers, cache = ctx.data_dir / "browsers", Path.home() / ".cache" / "ms-playwright"
@@ -110,8 +133,8 @@ def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
         "ms-playwright": (not cache.exists(), str(cache)),
         "acli": (bool(shutil.which("acli")), "on PATH"),
         "vault key": (_private(ctx.data_dir / "vault.key", 0o600), str(ctx.data_dir / "vault.key")),
-        "socket dir": (_private(sock, 0o700), str(sock)),
-        "daemon": (False, "not checked"),
+        "socket dir": (not sock.exists() or cli.private(str(sock)), str(sock)),
+        "daemon": _daemon(ctx.workspace),
         "python3 for hooks": (bool(shutil.which("python3")), "on PATH"),
         "permission mode": (
             all(_settings_mode(p) != "bypassPermissions" for p in (*claude, Path.home() / ".claude" / "settings.json")),
@@ -127,13 +150,12 @@ def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
         cfg.app.auth_hosts,
         setup.deny_entries(cfg.deny),
     )
-    unsigned = [p.name for p in cfg.auth.personas if not (ctx.argus_dir / "vault" / f"{p.name}.bin").is_file()]
     return found | {
         "config": (True, "config.toml and guard_policy.json parse"),
         "policy": (same, "agrees with config.toml" if same else "differs from config.toml"),
         "deny list": (policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
         "browser channel": (any(map(shutil.which, CHANNELS[cfg.browser.channel])), cfg.browser.channel),
-        "persona sign-ins": (not unsigned, ", ".join(unsigned) or "every persona signed in"),
+        "persona sign-ins": _signed_out(ctx, [p.name for p in cfg.auth.personas]),
     }
 
 
