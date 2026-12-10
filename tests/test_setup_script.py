@@ -1,7 +1,8 @@
 """scripts/wsl2_setup.sh in a temporary HOME, on a PATH holding only a fake `uv` and the few system tools it needs;
 the fake `uv sync` puts a recording `argus` in the checkout's venv. The script syncs with native TLS and no
-browser download, links the CLI, makes a private browsers folder, runs the doctor through the link, leaves shell
-rc files alone, and gives the same result when run twice."""
+browser download, links the CLI, makes a private browsers folder, runs no argus command (the doctor needs a
+workspace's .argus/, which a fresh install has not got: it is a next step), leaves shell rc files alone, and gives
+the same result when run twice."""
 
 import os
 import shutil
@@ -78,8 +79,7 @@ def test_setup_is_idempotent_and_stays_in_its_lane(env: dict[str, str]) -> None:
     assert tree - {*RC_FILES, ".config", ".config/fish"} == INSTALLED
     calls = Path(env["CALLS"]).read_text(encoding="utf-8").splitlines()
     assert [c for c in calls if c.startswith("uv ")] == [f"uv sync --frozen --native-tls|{repo}|1|true"] * 2
-    assert [c.split("|")[0] for c in calls if c.startswith("argus ")] == ["argus admin doctor --no-daemon"] * 2
-    assert len(calls) == 4
+    assert [c for c in calls if not c.startswith("uv ")] == []  # no argus command: no workspace yet
     link = home / ".local" / "bin" / "argus"
     assert link.is_symlink() and os.readlink(link) == f"{repo}/.venv/bin/argus"
     browsers = home / ".local" / "share" / "argus" / "browsers"
@@ -87,6 +87,9 @@ def test_setup_is_idempotent_and_stays_in_its_lane(env: dict[str, str]) -> None:
     assert {rc: (home / rc).stat().st_mtime_ns for rc in RC_FILES} == rc_before
     assert all((home / rc).read_text(encoding="utf-8") == "# untouched\n" for rc in RC_FILES)
     assert "not on your PATH" in first.stderr
+    steps = first.stdout.split("next steps:")[1]
+    assert "argus admin doctor" in steps and "argus auth login <persona>" in steps
+    assert steps.index("argus admin setup") < steps.index("argus admin doctor") < steps.index("argus auth login")
 
 
 def test_a_loose_browsers_folder_is_made_private(env: dict[str, str]) -> None:
@@ -95,12 +98,6 @@ def test_a_loose_browsers_folder_is_made_private(env: dict[str, str]) -> None:
     browsers.chmod(0o755)
     assert _run(env).returncode == 0
     assert stat.S_IMODE(browsers.stat().st_mode) == 0o700
-
-
-def test_a_failing_doctor_does_not_fail_the_setup(env: dict[str, str]) -> None:
-    Path(env["FAKE_ARGUS"]).write_text(RECORD + "exit 1\n", encoding="utf-8")
-    done = _run(env)
-    assert done.returncode == 0 and "doctor" in done.stderr
 
 
 def test_setup_refuses_without_uv(env: dict[str, str]) -> None:

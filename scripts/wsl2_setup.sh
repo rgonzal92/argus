@@ -1,8 +1,8 @@
 #!/bin/sh
 # One-time setup of argus on WSL2 (or any Linux). Safe to run again.
-# Syncs the Python environment with uv, links `argus` into ~/.local/bin, makes the private browsers folder and
-# runs the doctor. It never installs uv, never downloads a browser (argus drives the system Chrome or Edge
-# channel) and never edits shell rc files. ARGUS_REPO overrides the checkout to set up.
+# Syncs the Python environment with uv, links `argus` into ~/.local/bin and makes the private browsers folder.
+# It never installs uv, never downloads a browser (argus drives the system Chrome or Edge channel) and never edits
+# shell rc files. The doctor needs a workspace's .argus/, so it is a next step. ARGUS_REPO overrides the checkout.
 set -eu
 
 say() { printf 'argus setup: %s\n' "$*"; }
@@ -40,10 +40,8 @@ mkdir -p "$(dirname -- "$browsers")"
 chmod 700 "$browsers"
 say "browsers folder $browsers (stays empty: argus uses the system browser channel)"
 
-say "running the doctor"
-"$bin_dir/argus" admin doctor --no-daemon || warn "the doctor reported problems; fix its FAIL lines and run it again"
-
 say "next steps:"
 printf '  1. in your app workspace: argus admin setup   (prints the Claude Code permission rules to review)\n'
-printf '  2. sign in once per persona: argus auth login\n'
-printf '  3. in Claude Code: /plugin marketplace add %s, then /plugin install argus@argus\n' "$repo"
+printf '  2. in the same workspace: argus admin doctor    (fix its FAIL lines, then run it again)\n'
+printf '  3. sign in once per persona: argus auth login <persona>\n'
+printf '  4. in Claude Code: /plugin marketplace add %s, then /plugin install argus@argus\n' "$repo"
