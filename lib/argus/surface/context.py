@@ -1,0 +1,218 @@
+"""What every command handler gets: the workspace (Ctx), its arguments (Args), and the failures that become exit
+codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on the daemon; `invoke` runs it."""
+
+import os
+import sqlite3
+from collections.abc import Awaitable, Callable, Sequence
+from functools import cached_property
+from pathlib import Path
+from threading import local
+from typing import cast
+
+import msgspec
+
+from argus.core.config import GuardPolicy, WorkspaceConfig, parse_config, parse_policy
+from argus.core.models import JsonValue
+from argus.core.sanitize import mask
+from argus.integrations.vault import Vault
+from argus.store import db
+from argus.store.cas import CAS
+
+EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
+STORE_FILE = "argus.db"
+
+
+class Failure(Exception):
+    """A command that cannot go on: `argus: <reason>` and `next: <next_step>` on stderr."""
+
+    exit = EXIT_FAILED
+
+    def __init__(self, reason: str, *, next_step: str = "") -> None:
+        super().__init__(reason)
+        self.reason, self.next_step = reason, next_step
+
+
+class Refused(Failure):
+    pass
+
+
+class Usage(Failure):
+    exit = EXIT_USAGE
+
+
+class Unavailable(Failure):
+    exit = EXIT_UNAVAILABLE
+
+
+class Reply(msgspec.Struct, frozen=True, kw_only=True):
+    """out and err pass through sanitize.mask in invoke. meta goes to the daemon only, never to the terminal."""
+
+    out: str = ""
+    err: str = ""
+    exit: int = EXIT_OK
+    meta: dict[str, JsonValue] = {}
+
+
+class Args:
+    """A command's arguments, options anywhere. A handler asks for its options first, then calls finish() for the
+    positionals; an option it did not ask for is a usage error. `--` ends the options; `-` is a value."""
+
+    def __init__(self, argv: Sequence[str], *, stdin: bytes | None = None) -> None:
+        cut = argv.index("--") if "--" in argv else len(argv)
+        self._argv, self._tail, self._stdin = list(argv[:cut]), list(argv[cut + 1 :]), stdin
+        self._used: set[int] = set()
+
+    def _find(self, name: str) -> list[int]:
+        return [i for i, a in enumerate(self._argv) if a == name or a.startswith(name + "=")]
+
+    def flag(self, name: str) -> bool:
+        found = self._find(name)
+        if any(self._argv[i] != name for i in found):
+            raise Usage(f"{name} takes no value")
+        self._used.update(found)
+        return bool(found)
+
+    def _values(self, name: str) -> list[str]:
+        values = []
+        for i in self._find(name):
+            self._used.add(i)
+            if self._argv[i] != name:
+                values.append(self._argv[i].partition("=")[2])
+                continue
+            if i + 1 >= len(self._argv) or self._argv[i + 1].startswith("--"):
+                raise Usage(f"{name} needs a value")
+            self._used.add(i + 1)
+            values.append(self._argv[i + 1])
+        return values
+
+    def many(self, name: str) -> list[str]:
+        """Every value given for the option; a value may also list several, comma-separated."""
+        return [v for value in self._values(name) for v in value.split(",") if v]
+
+    def opt(self, name: str, default: str | None = None) -> str | None:
+        values = self._values(name)
+        if len(values) > 1:
+            raise Usage(f"{name} may be given once")
+        return values[0] if values else default
+
+    def int_opt(self, name: str, default: int) -> int:
+        value = self.opt(name)
+        try:
+            return default if value is None else int(value)
+        except ValueError:
+            raise Usage(f"{name} takes a whole number, not {value!r}") from None
+
+    def finish(self, least: int = 0, most: int | None = None) -> list[str]:
+        """The positionals. Usage error for an option nobody asked for, or too few or too many positionals."""
+        rest = [a for i, a in enumerate(self._argv) if i not in self._used]
+        if unknown := [a for a in rest if a.startswith("--")]:
+            raise Usage(f"unknown option {unknown[0].partition('=')[0]}")
+        rest += self._tail
+        if len(rest) < least or (most is not None and len(rest) > most):
+            want = f"at least {least}" if most is None else str(most) if most == least else f"{least} to {most}"
+            raise Usage(f"expected {want} arguments, got {len(rest)}")
+        return rest
+
+    def stdin(self) -> bytes:
+        if self._stdin is None:
+            raise Usage("this command reads standard input; pipe it in and pass '-'")
+        return self._stdin
+
+
+class Ctx:
+    """One workspace: the folder holding `.argus/`. Long-lived on the daemon, so files are re-read when they change
+    and each thread gets its own store connection."""
+
+    def __init__(self, workspace: Path, *, data_dir: Path | None = None) -> None:
+        self.workspace = workspace
+        self.argus_dir = workspace / ".argus"
+        self.approvals_dir = self.argus_dir / "approvals"
+        self.views_dir = self.argus_dir / "views"
+        xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        self.data_dir = data_dir or Path(xdg) / "argus"
+        self._local = local()
+        self._files: dict[str, tuple[tuple[int, int], object]] = {}
+
+    @classmethod
+    def find(cls, start: Path, *, data_dir: Path | None = None) -> "Ctx":
+        for folder in (start, *start.parents):
+            if (folder / ".argus").is_dir():
+                return cls(folder, data_dir=data_dir)
+        raise Unavailable(f"no .argus/ folder at or above {start}", next_step="create .argus/config.toml")
+
+    def _read[T](self, name: str, parse: Callable[[str], T], hint: str) -> T:
+        path = self.argus_dir / name
+        try:
+            st = path.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            if (cached := self._files.get(name)) is None or cached[0] != key:
+                self._files[name] = (key, parse(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            raise Unavailable(f"{path} is missing", next_step=hint) from None
+        except ValueError as e:
+            raise Unavailable(str(e), next_step=f"fix {path}") from None
+        return cast(T, self._files[name][1])
+
+    @property
+    def config(self) -> WorkspaceConfig:
+        return self._read("config.toml", parse_config, "create .argus/config.toml")
+
+    @property
+    def policy(self) -> GuardPolicy:
+        return self._read("guard_policy.json", parse_policy, "argus admin setup")
+
+    def db(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._local.conn = db.connect(self.argus_dir / STORE_FILE)
+        return conn
+
+    def close(self) -> None:
+        """Close this thread's store connection."""
+        if (conn := getattr(self._local, "conn", None)) is not None:
+            conn.close()
+            self._local.conn = None
+
+    @cached_property
+    def cas(self) -> CAS:
+        return CAS(self.argus_dir / "cas")
+
+    @cached_property
+    def vault(self) -> Vault:
+        return Vault(self.argus_dir / "vault", self.data_dir)
+
+
+Handler = Callable[[Ctx, Args], Reply | str]
+AsyncHandler = Callable[[Ctx, Args], Awaitable[Reply | str]]
+
+
+def reply_for(e: Failure) -> Reply:
+    err = f"argus: {e.reason}\n" + (f"next: {e.next_step}\n" if e.next_step else "")
+    return Reply(err=mask(err), exit=e.exit)
+
+
+def _done(result: Reply | str) -> Reply:
+    r = Reply(out=result) if isinstance(result, str) else result
+    return msgspec.structs.replace(r, out=mask(r.out), err=mask(r.err))
+
+
+def _crashed(e: Exception) -> Reply:
+    return reply_for(Failure(f"internal error: {type(e).__name__}: {e}"))
+
+
+def invoke(handler: Handler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None) -> Reply:
+    try:
+        return _done(handler(ctx, Args(argv, stdin=stdin)))
+    except Failure as e:
+        return reply_for(e)
+    except Exception as e:
+        return _crashed(e)
+
+
+async def ainvoke(handler: AsyncHandler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None) -> Reply:
+    try:
+        return _done(await handler(ctx, Args(argv, stdin=stdin)))
+    except Failure as e:
+        return reply_for(e)
+    except Exception as e:
+        return _crashed(e)

@@ -1,0 +1,141 @@
+"""surface/cli.py, the parts the other streams build on: the OPS table, argv -> op, and resolve(op). The client
+itself must stay standard-library only, so the test pins its imports."""
+
+import ast
+import re
+import subprocess
+import sys
+
+import pytest
+
+from argus.surface import cli, context
+from argus.surface.context import Args, Ctx, Reply
+from conftest import ROOT
+
+CLI = ROOT / "lib" / "argus" / "surface" / "cli.py"
+ALLOWED_IMPORTS = {"socket", "struct", "json", "os", "sys", "zlib", "time", "importlib"}
+BROWSER_VERBS = ("goto", "snapshot", "click", "fill", "select", "press", "wait", "eval", "screenshot")
+DAEMON_ONLY = {
+    "seed setup",
+    "seed teardown",
+    "run prepass",
+    "run abort",
+    *(f"browser {v}" for v in BROWSER_VERBS),
+    "probe",
+    "bug reverify",
+    "nav heal",
+    "auth login",
+    "auth status",
+    "admin daemon-stop",
+}
+READS_STDIN = {"plan hydrate", "run close", "map sync", "bug attach-logs", "ci triage", "admin setup"}
+EVERY_OP = DAEMON_ONLY | {
+    "env check",
+    "plan hydrate",
+    "run start",
+    "run plan",
+    "run claim-page",
+    "run record-page",
+    "run close",
+    "run status",
+    "run report",
+    "run compile-spec",
+    "inbox",
+    "map sync",
+    "map impact",
+    "map dossier",
+    "bug search",
+    "bug attach-logs",
+    "bug update",
+    "bug publish",
+    "ci triage",
+    "nav stats",
+    "feedback analyze",
+    "admin quota",
+    "admin gc",
+    "admin migrate-v1",
+    "admin clean-diag",
+    "admin setup",
+    "admin doctor",
+    "ping",
+}
+
+
+def test_the_ops_table_covers_every_command_once() -> None:
+    assert set(cli.OPS) == EVERY_OP
+    assert {op for op in cli.OPS if cli.daemon_only(op)} == DAEMON_ONLY
+    assert {op for op in cli.OPS if cli.reads_stdin(op)} == READS_STDIN
+
+
+def test_every_target_names_a_surface_function() -> None:
+    pattern = re.compile(r"argus\.surface\.(cmd_run|cmd_misc|browser|admin|daemon):[a-z][a-z0-9_]*")
+    bad = [op for op, (target, flags) in cli.OPS.items() if not pattern.fullmatch(target) or flags & ~3]
+    assert not bad
+    browser_ops = {op for op, (target, _) in cli.OPS.items() if target.startswith("argus.surface.browser:")}
+    assert browser_ops == DAEMON_ONLY - {"admin daemon-stop"}  # the browser lives on the daemon only
+    assert len({target for target, _ in cli.OPS.values()}) == len(cli.OPS)
+
+
+@pytest.mark.parametrize(
+    ("argv", "op", "rest"),
+    [
+        (["run", "status", "--events"], "run status", ["--events"]),
+        (["inbox"], "inbox", []),
+        (["probe", "--lease", "L1", "double_submit"], "probe", ["--lease", "L1", "double_submit"]),
+        (["run", "close", "run_1", "--abort"], "run abort", ["run_1"]),
+        (["run", "close", "--abort", "run_1"], "run abort", ["run_1"]),
+        (["run", "close", "run_1", "--", "--abort"], "run close", ["run_1", "--", "--abort"]),
+        (["run", "abort", "run_1"], "run abort", ["run_1"]),
+        (["browser", "fill", "--lease", "L1", "e3", "hello"], "browser fill", ["--lease", "L1", "e3", "hello"]),
+        (["admin", "migrate-v1"], "admin migrate-v1", []),
+    ],
+)
+def test_argv_splits_into_an_op_and_its_arguments(argv: list[str], op: str, rest: list[str]) -> None:
+    assert cli.split(argv) == (op, rest)
+
+
+@pytest.mark.parametrize("argv", [[], ["run"], ["run", "nope"], ["nope"], ["--no-daemon"], ["status", "run"]])
+def test_an_unknown_command_is_refused(argv: list[str]) -> None:
+    with pytest.raises(ValueError, match="unknown command"):
+        cli.split(argv)
+
+
+def test_resolve_imports_the_handler_on_demand(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(cli.OPS, "test echo", ("tests_surface_echo:echo", 0))
+    monkeypatch.setitem(cli.OPS, "test value", ("argus.surface.context:STORE_FILE", 0))
+    monkeypatch.setitem(sys.modules, "tests_surface_echo", _echo_module())
+    fn = cli.resolve("test echo")
+    assert callable(fn)
+    assert context.invoke(fn, Ctx(ROOT), ["hi"]) == Reply(out="hi")
+    with pytest.raises(TypeError, match="not callable"):
+        cli.resolve("test value")
+    with pytest.raises(KeyError):
+        cli.resolve("no such op")
+
+
+def _echo_module() -> object:
+    def echo(ctx: Ctx, args: Args) -> str:
+        return " ".join(args.finish())
+
+    module = type(sys)("tests_surface_echo")
+    module.echo = echo  # type: ignore[attr-defined]
+    return module
+
+
+def test_the_client_imports_only_allowed_standard_library_modules() -> None:
+    imported = set()
+    for node in ast.walk(ast.parse(CLI.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            imported |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported.add("." * node.level + (node.module or ""))
+    assert imported <= ALLOWED_IMPORTS, imported - ALLOWED_IMPORTS
+
+
+def test_importing_the_client_loads_nothing_else_of_argus() -> None:
+    code = "import sys, argus.surface.cli; print(' '.join(sorted(sys.modules)))"
+    loaded = set(
+        subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.split()
+    )
+    assert {m for m in loaded if m.startswith("argus")} == {"argus", "argus.surface", "argus.surface.cli"}
+    assert not loaded & {"msgspec", "sqlite3", "asyncio", "playwright", "typing"}
