@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from argus.core.enums import MacroOp
 from argus.core.models import FRAME_SEP, ApiCall, JsonValue, Locator, NavMacro, Struct
 from argus.core.sanitize import mask, mask_json
-from argus.engine.ports import ac_macro_name
+from argus.engine.ports import ac_macro_prefix
 from argus.store import runs
 from argus.store.cas import CAS
 from argus.store.navigation import get_locator, macro_by_name, macro_names
@@ -85,7 +85,7 @@ def compile(
 
 def _run_macros(conn: sqlite3.Connection, run_id: str) -> list[str]:
     run = runs.get(conn, run_id)
-    prefix = ac_macro_name(run.ticket_key, "") if run and run.ticket_key else None
+    prefix = ac_macro_prefix(run.ticket_key) if run and run.ticket_key else None
     return macro_names(conn, source_run=run_id, prefix=prefix)
 
 

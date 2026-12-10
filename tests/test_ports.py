@@ -7,6 +7,7 @@ from collections.abc import Collection, Sequence
 
 from argus.codemap.impact import ImpactHit, MapFacts
 from argus.core.enums import PrepassResult, Severity, SignalKind
+from argus.core.fingerprint import content_hash
 from argus.core.models import BugObservation, MonitorHit
 from argus.engine import ports
 from argus.engine.ports import CodeFacts, EnvReport, Hit, PageCheck, PageOutcome, PageTask, ReadTicket
@@ -77,7 +78,10 @@ def test_a_page_check_is_awaited_with_a_task() -> None:
 
 
 def test_names_and_env_report() -> None:
-    assert ports.ac_macro_name("DEMO-7", f"AC-{2}") == f"ac:DEMO-7:AC-{2}"
+    name = ports.ac_macro_name("DEMO-7", f"AC-{2}", "The badge shows a number")
+    assert name == f"ac:DEMO-7:AC-{2}:{content_hash(b'The badge shows a number')[:8]}"  # rewritten text: a new name
+    assert name.startswith(ports.ac_macro_prefix("DEMO-7"))
+    assert ports.ac_macro_name("DEMO-7", f"AC-{2}", "The badge shows a count") != name
     assert (ports.BROWSER_STEP, ports.NET_TRACE) == ("browser.step", "net.trace")
     env = EnvReport(build="b1", healthy=False, detail="503 from /health")
     assert (env.build, env.healthy, env.detail) == ("b1", False, "503 from /health")

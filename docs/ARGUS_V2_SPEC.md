@@ -633,7 +633,7 @@ The importer opens the v1 database read-only, is idempotent, and prints row coun
 | v1 | Argus | Rule |
 |---|---|---|
 | `bugs.hash` | `bugs.fingerprint` | Stored as `v1:<hash>`. The two algorithms differ, so tier 1 cannot match an imported bug; tier 2 does, and the first accepted re-sighting replaces the fingerprint. |
-| `bugs.page` | `bugs.page_id` | Looked up in `pages.route_pattern`; the page row is created if missing. |
+| `bugs.page` | `bugs.page_id` | The page the path is on, matched as any URL is (`/items/42` is on the code map's `/items/:itemId`); failing that, the normalized route's page, created if missing. `locators.page` and `questions.page` are looked up the same way. |
 | `bugs.title`, `symptom`, `severity`, `endpoint`, `jira_key` | same names | Copied. |
 | `bugs.status` | `bugs.status`, `strikes` | `FILED`, `FIXED`, `INVALID`, `REGRESSED` copy. `OPEN` becomes `CONFIRMED` (2 strikes) or `SUSPECTED` (1 strike) according to `bugs.classification`, which v1 writes as `CONFIRMED` or `SUSPECTED` (inspected). |
 | `bugs.first_seen`, `last_seen` | `first_seen_ms`, `last_seen_ms` | ISO text to milliseconds. |
@@ -662,7 +662,7 @@ Every transition appends a `run.transition` event in the same transaction that c
 | T7 | `PREPASS_RUNNING` | `AWAITING_PLAN_APPROVAL` | `env check` fails, or the persona's sign-in expires on a page | Records a blocking ambiguity naming the failure; for a sign-in, the persona and `argus auth login <persona>`. |
 | T8 | `DISPATCHED` | `EXPLORING` | first `run claim-page` that returns a lease | A page is `QUEUED`. |
 | T9 | `DISPATCHED` | `AWAITING_CLOSE_DECISION` | automatic | The dispatch policy left no page `QUEUED`. |
-| T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved. |
+| T10 | `EXPLORING` | `AWAITING_CLOSE_DECISION` | `run record-page` on the last page | No page is `QUEUED` or `CLAIMED`; every `SUSPECTED` bug of the Run has had its second-strike attempt; the `backend_sweep` obligation is resolved, or the Run's last recorded sweep found no log source (no Loki datasource), which leaves it `OPEN` for the human to waive at the close Gate. |
 | T11 | `AWAITING_CLOSE_DECISION` | `CLOSED` | automatic, or `run close` | Automatic when the close Gate has nothing to decide (6.4). Otherwise a human waives or re-queues. No obligation may be `OPEN`. |
 | T12 | `AWAITING_CLOSE_DECISION` | `EXPLORING` | `run close --requeue` | The pages of the `OPEN` obligations return to `QUEUED`. |
 | T13 | `CLOSED` | `REPORTED` | `run report` | Views rendered. QA Status was fixed at T11. |
@@ -683,8 +683,8 @@ Zero LLM tokens. It runs in every budget.
    5. Compare each JSON response with the schema constraints of its operation.
    6. Run the probes the page is eligible for (8.6).
    7. Monitors watch throughout; any error records its trace id.
-3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached or the sign-in had expired). An expired sign-in also stops the pre-pass: no further page is checked, the Run takes T7 and waits at the plan Gate until the human signs in again and answers yes, and the next `run prepass` re-checks the pages the expiry left in `error`.
-4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer.
+3. Each page ends `clean`, `anomaly` (a monitor, check or probe found something) or `error` (the page could not be reached, its check ran past 60 s, or the sign-in had expired). An expired sign-in also stops the pre-pass: no further page is checked, the Run takes T7 and waits at the plan Gate until the human signs in again and answers yes, and the next `run prepass` re-checks the pages the expiry left in `error`.
+4. An `impacted_page` obligation becomes `VERIFIED` when its page is `clean`. An `acceptance_criterion` obligation becomes `VERIFIED` only when a macro and assertion already recorded for that criterion pass; otherwise it stays `OPEN` for an explorer. The macro is named `ac:<ticket>:<AC id>:<first 8 hex of the BLAKE3 hash of the criterion's text>`: AC ids are positional, so a criterion whose text was rewritten has no macro until an explorer verifies it again.
 
 `plan hydrate` and `map impact`, which the roadmap lists as pre-pass steps, run earlier, at T2 and T3. They are also zero-token.
 
@@ -737,14 +737,14 @@ A bug is the ticket's own when the code map connects it to a file the ticket's c
 
 ### 6.7 Resuming in another session
 
-- `run status` prints the Run's state and the one command that moves it forward. All state is in `runs` and the ledger; nothing depends on a session.
+- `run status` prints the Run's state and the one command that moves it forward. All state is in `runs` and the ledger; nothing depends on a session. It offers `run claim-page` only when a claim can succeed: with `max_explorers` leases live across all Runs, or a `lean` Run already holding one, it names `run record-page` for a live lease instead (the Run's own first), since recording one is what frees a slot.
 - An interrupted pre-pass is run again; pages that already hold a result for the Run's Build are skipped.
 - **Drift** is checked at `run prepass`, at the first `run claim-page` after the daemon starts, and at `run close`: a fresh ticket read is hashed and compared with `ticket_hash`. On a mismatch the Run waits at its next Gate. The human either re-plans (`run plan --replan`: back to `PLANNED`, keeping verified obligations whose text is unchanged) or proceeds, which records a waived `drift` obligation and so caps QA Status at `BLOCKED`.
 - **Build change.** A Run belongs to one Build. If `env check` finds another, the Run waits at the plan Gate; continuing resets every `VERIFIED` obligation to `OPEN` and discards the pre-pass results.
 
 ## 7. The Jira boundary
 
-Reads are automatic and go through `acli` (`workitem view`, `workitem search`). Argus tolerates `acli` returning an error body with exit code 0. Argus stores no Jira credential.
+Reads are automatic and go through `acli` (`workitem view`, `workitem search --paginate`, so a search returns every result rather than its first page). Argus tolerates `acli` returning an error body with exit code 0. Argus stores no Jira credential. `inbox` asks about FILED bugs' tickets with `key in (...)` searches of at most 50 keys each: a ticket deleted in Jira fails only its own batch, which is reported under a `[WARN]` line, and the other batches still mark their done tickets' bugs `FIXED`.
 
 Writes follow one path. There are two kinds: `create_bug` and `comment`.
 
@@ -936,7 +936,7 @@ Argus never speaks MCP. It synthesizes the exact arguments of each Grafana MCP c
 | One trace | The explorer needs the span tree | Fetch the trace by id from Tempo | One trace |
 | Pre-close sweep | Before the close Gate, every budget | LogQL: the stream selector of every service the Run touched, filtered by an error pattern and by the Run's trace ids and fixture ids | From `prepass_started_ms` to now, split into calls of at most 1 hour; at most 50 ids per call; limit 40 |
 
-The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
+The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does. With no Loki datasource stored, `run close --sweep --results -` takes `null`: the sweep is recorded as not run, the obligation stays `OPEN`, the Run leaves `EXPLORING` (T10), and the close Gate's next step is to waive it. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
 
 ### 10.3 Tool binding
 
@@ -1053,7 +1053,7 @@ All values below are fictional.
 `run plan` has two forms, told apart by its first positional. A run id (`run_` followed by lowercase letters and digits) names the Run whose plan Gate it is: `run plan <run> [--page <route>...]` plans, and `--approve`, `--replan` and `--answer <decision_id> <text>` (which advances the Run) are as in 6.4. Anything else is standalone and involves no Run, so it creates no `runs` row and is a coordinator operation (the guard's subagent fence denies `run plan` to `argus-explorer` and `argus-mapper`):
 
 - `run plan --ask "<question>" [--page <route_pattern>] [--ticket <key>] [--tenant <t>] [--assumption "<text>"]` parks a non-blocking Decision with no `[<run_id>]` prefix and prints `decision <id> parked` and the command that answers it. `--page` must equal the `route_pattern` of an existing `pages` row (a Section's is `<host route>#<section path>`); an unknown route is refused with `argus map sync` as the next step, and no page is created from free text. `--ticket` must be a ticket key. Asking the same question again (same page, question and tenant) returns the existing id and leaves its answer alone.
-- `run plan --answer <decision_id> "<answer>"` stores the answer for any Decision, whether or not it belongs to a Run. A blank answer or a non-numeric id is a usage error; an unknown id is refused.
+- `run plan --answer <decision_id> "<answer>"` stores the answer for a Decision that is not a Run's own: a parked question, or a ticket's ambiguity. A Run's own question (its `[<run_id>] ` prefix: an env failure, a Build change, an unplaced bug) is refused, answers nothing, and names `run plan <run> --answer <decision_id> "<answer>"` as the next step, since only the Run form applies the answer's effects (an unplaced bug's own-change flag, the Gate). A blank answer or a non-numeric id is a usage error; an unknown id is refused.
 
 An answered standalone Decision is recalled by `plan hydrate` like any other answered Decision: for its ticket, for a page the Run reaches, or when it shares three words with the ticket's text, filtered by the Run's tenant.
 

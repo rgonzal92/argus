@@ -77,6 +77,22 @@ def test_view_and_search_parse_json(fake_dir: Path) -> None:
     assert jira.search("project = DEMO") == [{"key": "DEMO-1", "fields": {"summary": "s"}}]
 
 
+def test_search_pages_through_every_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, "import json, sys; print(json.dumps(sys.argv[1:]))")
+    argv = jira.search("project = DEMO")
+    assert argv == ["jira", "workitem", "search", "--jql", "project = DEMO", "--paginate", "--json"]
+
+
+def test_a_key_search_returns_only_those_keys_and_fails_on_a_missing_one(fake_dir: Path) -> None:
+    """The fake acli answers `key in (...)` as Jira does: those issues, or an error when one does not exist."""
+    one, two, gone = (f"DEMO-{n}" for n in (1, 2, 404))
+    for key in (one, two):
+        (fake_dir / "issues" / f"{key}.json").write_text(json.dumps({"key": key}))
+    assert jira.search(f"key in ({one})") == [{"key": one}]
+    with pytest.raises(JiraError, match=gone):
+        jira.search(f"key in ({one}, {gone})")
+
+
 def test_view_of_a_missing_key_is_an_error_even_though_acli_exits_zero(fake_dir: Path) -> None:
     with pytest.raises(JiraError, match="DEMO-404"):
         jira.view("DEMO-404")

@@ -329,7 +329,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     finding = leases.Finding(obs, own_change=True, expect_text="NaN for cookie: sid=abc123")
     res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
     rec = leases.record_page(conn, lease, outcome="done", resolutions=res, finding=finding, now=1_001)
-    assert rec.bug_id is not None and rec.ac_macros == (ac_macro_name("DEMO-7", AC1),)
+    assert rec.bug_id is not None and rec.ac_macros == (ac_macro_name("DEMO-7", AC1, "Saves"),)
     assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}
     (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (

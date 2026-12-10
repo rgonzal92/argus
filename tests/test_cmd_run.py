@@ -306,6 +306,19 @@ def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
     assert f"run {run_id} PREPASS_RUNNING" in out
 
 
+def test_a_standalone_answer_to_a_runs_own_question_is_refused_with_the_run_form(ctx: Ctx) -> None:
+    """A Run's own question ([run_...]) has effects (an unplaced bug's own_change, the Gate): only the Run form
+    applies them."""
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    with db.write(ctx.db()):
+        asked = decisions.ask(ctx.db(), decisions.run_question(run_id, "is bug_x this change's own?"), blocking=True)
+    err = call(ctx, cmd_run.run_plan, "--answer", str(asked), "yes", exit=1).err
+    assert f"decision {asked} is {run_id}'s own question" in err
+    assert last(err) == f'next: argus run plan {run_id} --answer {asked} "<answer>"'
+    got = decisions.get(ctx.db(), asked)
+    assert got and got.answer is None
+
+
 def test_an_answered_standalone_decision_is_recalled_by_a_later_runs_dossier(ctx: Ctx) -> None:
     asks = {
         "page": ["--ask", "Does the badge count archived items?", "--page", "/dashboard"],
@@ -358,6 +371,18 @@ def test_claim_page_checks_drift_once_per_process(ctx: Ctx, acli: Path, monkeypa
     assert reads == [KEY]
 
 
+def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> None:
+    config = ctx.workspace / ".argus" / "config.toml"
+    config.write_text(config.read_text(encoding="utf-8") + "\n[browser]\nmax_explorers = 1\n", encoding="utf-8")
+    run_id = dispatched(ctx)
+    lease, _ = claim(ctx, run_id)
+    assert last(ok(ctx, cmd_run.run_status, run_id)) == f"next: argus run record-page {lease}"
+    out = ok(ctx, cmd_run.run_claim_page, run_id)
+    assert "no page claimed" in out and last(out) == f"next: argus run record-page {lease}"
+    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")
+    assert last(out) == f"next: argus run claim-page {run_id}"
+
+
 def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
@@ -368,10 +393,12 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     assert {o.status for o in coverage.for_run(conn, run_id) if o.page_id == page_id} == {ObligationStatus.VERIFIED}
     assert last(out) == f"next: argus run claim-page {run_id}"
     acs = [
-        o.ref for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION) if o.page_id == page_id
+        ac_macro_name(KEY, o.ref, o.text)
+        for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)
+        if o.page_id == page_id
     ]
     assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
-    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": [ac_macro_name(KEY, ref) for ref in acs]}
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": acs}
 
 
 def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
@@ -620,10 +647,40 @@ def test_inbox_skips_fixed_marking_when_the_filed_keys_cannot_be_read(
 
     monkeypatch.setattr(jira, "search", no_key_search)
     out = ok(ctx, cmd_run.inbox)
-    assert out.startswith("[WARN] Jira sync skipped: FILED bugs not checked for FIXED: acli timed out after 60s\n")
+    why = f"FILED bugs not checked for FIXED: 1 key(s) from {FILED_KEY}: acli timed out after 60s"
+    assert out.startswith(f"[WARN] Jira sync skipped: {why}\n")
     assert "2 assigned tickets" in out and "FIXED" not in out.splitlines()[-1]  # the fake acli lists every issue
     bug = bugs.get(ctx.db(), bug_id)
     assert bug and bug.status is BugStatus.FILED
+
+
+def test_inbox_checks_filed_keys_in_batches_and_a_failing_batch_spares_the_others(
+    ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FILED key deleted in Jira fails its batch's `key in (...)` query, not every FILED bug's."""
+    monkeypatch.setattr(cmd_run, "KEY_BATCH", 2)
+    run_id, first, _, _ = _inbox_work(ctx, acli)  # FILED_KEY, done in Jira
+    gone, later = (f"DEMO-{n}" for n in (101, 102))  # sorted after FILED_KEY: batches [FILED_KEY, gone], [later]
+    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
+    assert page is not None
+    filed = {}
+    with db.write(conn):
+        for key, http in ((gone, 502), (later, 503)):  # a status of its own: a bug of its own (tier 1)
+            obs = BugObservation(
+                route_pattern="/dashboard", title=key, symptom="x", severity=Severity.LOW, http_status=http
+            )
+            filed[key] = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
+            bugs.set_status(conn, filed[key], BugStatus.CONFIRMED)
+            drafts.mark_published(conn, triage.stage(conn, filed[key], project_key="DEMO"), key)
+    done = {"key": later, "fields": {"summary": "s", "status": {"name": "Done", "statusCategory": {"key": "done"}}}}
+    (acli / f"{later}.json").write_text(json.dumps(done))
+    out = ok(ctx, cmd_run.inbox)
+    assert out.startswith(f"[WARN] Jira sync skipped: FILED bugs not checked for FIXED: 2 key(s) from {FILED_KEY}: ")
+    assert f"'{gone}' does not exist" in out.splitlines()[0] and "1 bug FIXED" in out
+    status = {k: getattr(bugs.get(conn, b), "status", None) for k, b in {FILED_KEY: first, **filed}.items()}
+    assert status == {FILED_KEY: BugStatus.FILED, gone: BugStatus.FILED, later: BugStatus.FIXED}
+    text = (ctx.views_dir / "INBOX.md").read_text()
+    assert f"{filed[later]} FILED -> FIXED ({later})" in text and "Not checked: FILED bugs not checked" in text
 
 
 # ---------------------------------------------------------------- views on their own

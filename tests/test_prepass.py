@@ -31,6 +31,7 @@ from argus.store.pages import ensure_page
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 KEY = "DEMO-7"
 AC1, AC2 = (f"AC-{n}" for n in (1, 2))
+AC1_TEXT = "the badge shows a number"
 TRACE = f"{0xA1:032x}"
 CLEAN = PageOutcome(result=PrepassResult.CLEAN)
 OBS = BugObservation(
@@ -89,7 +90,7 @@ def _run(
             run_pages.add(conn, run.run_id, ids[route], PageReason.IMPACT, priority)
             coverage.add(conn, run.run_id, K.IMPACTED_PAGE, route, f"{route} works", page_id=ids[route])
         first = next(iter(ids.values()))
-        coverage.add(conn, run.run_id, K.ACCEPTANCE_CRITERION, AC1, "the badge shows a number", page_id=first)
+        coverage.add(conn, run.run_id, K.ACCEPTANCE_CRITERION, AC1, AC1_TEXT, page_id=first)
         coverage.add(conn, run.run_id, K.BACKEND_SWEEP, "backend", "no backend errors")
     return run.run_id, ids
 
@@ -197,15 +198,25 @@ def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlit
     with db.write(conn):
         navigation.save_macro(conn, NavMacro(name="to-items", target_page_id=ids["/items"], steps=(step,)))
         for ac in (AC1, AC2):  # the second has a macro but no obligation in this Run
-            navigation.save_macro(
-                conn, NavMacro(name=ac_macro_name(KEY, ac), target_page_id=ids["/items"], steps=(step,))
-            )
+            name = ac_macro_name(KEY, ac, AC1_TEXT)
+            navigation.save_macro(conn, NavMacro(name=name, target_page_id=ids["/items"], steps=(step,)))
     _record(conn, run_id, ids["/members"])
     tasks = prepass.pending(conn, run_id)
     assert [t.route for t in tasks] == ["/dashboard", "/items"]
     dash, items = tasks
     assert dash == PageTask(run_id=run_id, page_id=ids["/dashboard"], route="/dashboard", build="a", persona="admin")
-    assert (items.macro, items.ac_macros) == ("to-items", (ac_macro_name(KEY, AC1),))  # the criterion is on /items
+    assert (items.macro, items.ac_macros) == ("to-items", (ac_macro_name(KEY, AC1, AC1_TEXT),))  # it is on /items
+
+
+def test_pending_offers_no_macro_recorded_for_a_criterion_since_rewritten(conn: sqlite3.Connection) -> None:
+    """AC ids are positional: a macro recorded for a criterion's old text must not verify its new text."""
+    run_id, ids = _run(conn, {"/items": 1.0}, build="a")
+    step = MacroStep(op=MacroOp.GOTO, target="/items")
+    old = ac_macro_name(KEY, AC1, "the badge shows a count")
+    with db.write(conn):
+        navigation.save_macro(conn, NavMacro(name=old, target_page_id=ids["/items"], steps=(step,)))
+    (items,) = prepass.pending(conn, run_id)
+    assert items.ac_macros == ()
 
 
 # ---------------------------------------------------------------- record
@@ -335,6 +346,28 @@ async def test_run_checks_pending_pages_outside_any_write_then_dispatches(conn: 
     assert by_page == {"/a": PrepassResult.CLEAN, "/b": PrepassResult.CLEAN, "/c": PrepassResult.ERROR}
     errored = [e for e in events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id) if e.page_id == ids["/c"]]
     assert "TimeoutError" in str(errored[0].payload["error"])
+
+
+@pytest.mark.asyncio
+async def test_a_page_check_that_never_settles_ends_as_an_error(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung check (a rAF that never fires in a hidden iframe) would hold every later `run prepass` on the same
+    first page; past PAGE_CHECK_S it is that page's error and the others are checked."""
+    monkeypatch.setattr(prepass, "PAGE_CHECK_S", 0.05)
+    run_id, ids = _run(conn, {"/a": 1.0, "/hangs": 2.0}, build="a")
+
+    async def check(task: PageTask) -> PageOutcome:
+        if task.route == "/hangs":
+            await asyncio.Event().wait()
+        return CLEAN
+
+    run = await asyncio.wait_for(prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=FACTS), 5)
+    assert run.status is S.DISPATCHED
+    by_page = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
+    assert by_page == {"/a": PrepassResult.CLEAN, "/hangs": PrepassResult.ERROR}
+    (hung,) = [e for e in events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id) if e.page_id == ids["/hangs"]]
+    assert hung.payload["error"] == "the page check took longer than 0.05 s"
 
 
 @pytest.mark.asyncio

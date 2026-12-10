@@ -24,11 +24,12 @@ import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, EnvConfig, GuardPolicy, SeedConfig, WorkspaceConfig
-from argus.core.enums import BugStatus, FixtureStatus, PrepassResult, RunStatus
+from argus.core.enums import BugStatus, FixtureStatus, MacroOp, PrepassResult, RunStatus
+from argus.core.models import MacroStep, NavMacro
 from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
-from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
+from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, probes
 from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
@@ -298,6 +299,21 @@ async def test_a_page_check_that_lands_on_sign_in_reports_an_expired_sign_in(ctx
     assert "sign-in" in outcome.error and len(outcome.evidence_cas) == 1 and not outcome.findings
     anon = await check(msgspec.structs.replace(task, persona=ANON))  # anon on a sign-in screen is no expiry
     assert not anon.auth_expired and anon.result is not PrepassResult.ERROR
+
+
+@BROWSER
+async def test_a_page_check_passes_a_criterion_by_its_id_when_its_macro_replays(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    name = ac_macro_name(e2e.KEY, f"AC-{2}", "the catalog lists the items")
+    with db.write(conn):
+        step = MacroStep(op=MacroOp.GOTO, target="/catalog")
+        navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin", ac_macros=(name,))
+    outcome = await browser.hub_for(ctx).page_check(task)
+    assert outcome.ac_passed == (f"AC-{2}",), outcome
 
 
 REAL_HUMAN_SIGNS_IN = browser.human_signs_in

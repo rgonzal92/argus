@@ -26,6 +26,7 @@ from argus.store.db import now_ms
 
 ACTOR = "prepass"
 PREPASS_PAGE, BUILD_CHANGED = "prepass.page", "env.build_changed"
+PAGE_CHECK_S = 60.0  # one page's check; past it the page is an error, so a hung page cannot hold every rerun
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 
 
@@ -123,7 +124,8 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     tasks = []
     for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None):
         macro = navigation.macro_for_page(conn, p.page_id)
-        names = [ac_macro_name(run.ticket_key, o.ref) for o in open_acs if run.ticket_key and o.page_id == p.page_id]
+        key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
+        names = [ac_macro_name(key, o.ref, o.text) for o in mine] if key else []
         acs = tuple(n for n in names if navigation.macro_by_name(conn, n))
         task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build, persona=run.persona)
         tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))
@@ -192,9 +194,9 @@ async def run(
     conn: sqlite3.Connection, run_id: str, env: EnvReport, check: PageCheck, *, facts: CodeFacts, concurrency: int = 1
 ) -> RunRecord:
     """`run prepass`: the env check, then up to `concurrency` page checks at once, each awaited outside any write
-    and recorded as it completes (a check that raises records an error), then finish() once every page holds a
-    result. An expired sign-in stops it: no further page is checked. Returns the Run; it stays put when the env
-    check failed or another process moved it."""
+    and recorded as it completes (a check that raises or runs past PAGE_CHECK_S records an error), then finish()
+    once every page holds a result. An expired sign-in stops it: no further page is checked. Returns the Run; it
+    stays put when the env check failed or another process moved it."""
     if not apply_env(conn, run_id, env):
         return _run(conn, run_id)
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
@@ -205,10 +207,17 @@ async def run(
                 return
             if conn.in_transaction:
                 raise RuntimeError("a page check never runs inside a store write")
+            cap = asyncio.timeout(PAGE_CHECK_S)
             try:
-                outcome = await check(task)
+                async with cap:
+                    outcome = await check(task)
             except Exception as e:  # the page could not be checked: that is its result
-                outcome = PageOutcome(result=PrepassResult.ERROR, error=f"{type(e).__name__}: {e}"[:500])
+                why = (
+                    f"the page check took longer than {PAGE_CHECK_S:g} s"
+                    if cap.expired()
+                    else f"{type(e).__name__}: {e}"
+                )
+                outcome = PageOutcome(result=PrepassResult.ERROR, error=why[:500])
             record(conn, run_id, task.page_id, outcome, facts=facts)
             if outcome.auth_expired:
                 stop.set()

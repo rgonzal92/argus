@@ -26,6 +26,7 @@ from argus.views import run as view
 _RUN_ID = re.compile(r"run_[0-9a-z]+")
 REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
 _drift_checked: set[str] = set()  # Runs whose ticket this process re-read at claim-page
+KEY_BATCH = 50  # FILED keys per `key in (...)` search: a key deleted in Jira fails only its own batch
 
 
 @contextmanager
@@ -37,6 +38,11 @@ def _engine(ctx: Ctx, run_id: str | None = None) -> Iterator[sqlite3.Connection]
     except (*REFUSED, ValueError) as e:
         step = fsm.next_step(conn, run_id) if run_id and runs.get(conn, run_id) else ""
         raise Refused(str(e), next_step=step) from e
+
+
+def _most(ctx: Ctx) -> int:
+    """browser.max_explorers: whether a claim can succeed, so whether next_step offers one."""
+    return ctx.config.browser.max_explorers
 
 
 def env_check(ctx: Ctx, args: Args) -> Reply:
@@ -110,6 +116,10 @@ def _answer(ctx: Ctx, decision: str, text: str) -> str:
     if not decision.isdecimal() or not text.strip():
         raise Usage("--answer takes a decision id and the answer's text")
     with _engine(ctx) as conn, db.write(conn):
+        asked = decisions.get(conn, int(decision))
+        if asked and (run_id := decisions.scoped_run(asked.question)):  # its effects come with the Run's form only
+            step = f'argus run plan {run_id} --answer {decision} "<answer>"'
+            raise Refused(f"decision {decision} is {run_id}'s own question: answer it through the Run", next_step=step)
         if not decisions.answer(conn, int(decision), text):
             raise Refused(f"no decision {decision}")
     return f"decision {decision} answered\n"
@@ -119,7 +129,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
     """Two forms, told apart by the first positional. A run id (`run_` and lowercase letters or numbers) names the
     Run whose plan Gate this is: `<run> [--page <route>...]` plans, or `--approve`, `--replan`, `--answer <id>
     <text>`. Anything else is standalone, with no Run: `--ask <question> [--page <route>] [--ticket <key>] [--tenant
-    <t>] [--assumption <text>]` parks a question, and `--answer <id> <text>` answers any decision."""
+    <t>] [--assumption <text>]` parks a question, and `--answer <id> <text>` answers any decision but a Run's own."""
     if (question := args.opt("--ask")) is not None:
         return _park(ctx, args, question.strip())
     approve, replan, extra = args.flag("--approve"), args.flag("--replan"), args.many("--page")
@@ -149,9 +159,9 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         note = "" if run_id in _drift_checked else _drift(ctx, view.run_of(conn, run_id))
         _drift_checked.add(run_id)
-        most, label = ctx.config.browser.max_explorers, ctx.config.grafana.service_label
+        most, label = _most(ctx), ctx.config.grafana.service_label
         got = leases.claim(conn, run_id, max_explorers=most, service_label=label)
-        return view.claimed(conn, run_id, got, note)
+        return view.claimed(conn, run_id, got, note, most)
 
 
 def run_record_page(ctx: Ctx, args: Args) -> Reply:
@@ -174,8 +184,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             raise Refused(f"lease {lease} is {'not held' if outcome == ['release'] else 'not live'}")
         meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": []}
         if outcome == ["release"]:
-            to = leases.release(conn, lease, reason="released")
-            return Reply(out=view.status(conn, page.run_id, head=f"lease {lease}: released, page {to}"), meta=meta)
+            head = f"lease {lease}: released, page {leases.release(conn, lease, reason='released')}"
+            return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
         finding = None
         if title and symptom:
             sev = Severity((severity or "MEDIUM").upper())
@@ -189,7 +199,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         meta["ac_macros"] = list(rec.ac_macros)
         own = finding.own_change if finding else None
         head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), own)
-        return Reply(out=view.status(conn, page.run_id, head=head), meta=meta)
+        return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
 
 
 def run_close(ctx: Ctx, args: Args) -> str:
@@ -216,14 +226,14 @@ def run_close(ctx: Ctx, args: Args) -> str:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:
             fsm.requeue(conn, run_id) if requeue else fsm.close(conn, run_id, fsm.HUMAN)
-        return view.status(conn, run_id, head=note.strip())
+        return view.status(conn, run_id, head=note.strip(), most=_most(ctx))
 
 
 def run_status(ctx: Ctx, args: Args) -> str:
     with_events, ids = args.flag("--events"), args.finish(0, 1)
     with _engine(ctx) as conn:
         newest = [r.run_id for r in runs.open_runs(conn)][-1:]
-        return view.status(conn, (ids or newest or ["(no open run)"])[0], with_events=with_events)
+        return view.status(conn, (ids or newest or ["(no open run)"])[0], with_events=with_events, most=_most(ctx))
 
 
 def run_report(ctx: Ctx, args: Args) -> str:
@@ -246,9 +256,24 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
         return view.written(paths, fsm.next_step(conn, run_id) if run_id else "argus run status")
 
 
+def _fixed(conn: sqlite3.Connection, keys: list[str]) -> tuple[list[Bug], str]:
+    """The FILED bugs whose ticket is done, asked KEY_BATCH keys at a time, now FIXED; and why any batch could
+    not be read ('' when every one was)."""
+    done, failed = [], []
+    for batch in (keys[i : i + KEY_BATCH] for i in range(0, len(keys), KEY_BATCH)):
+        try:
+            done += [t.key for t in inbox_view.tickets(jira.search(f"key in ({', '.join(batch)})")) if t.done]
+        except jira.JiraError as e:
+            failed.append(f"{len(batch)} key(s) from {batch[0]}: {e}")
+    with db.write(conn):
+        fixed = triage.fixed_in_jira(conn, done)
+    return fixed, f"FILED bugs not checked for FIXED: {'; '.join(failed)}" if failed else ""
+
+
 def inbox(ctx: Ctx, args: Args) -> str:
     """INBOX.md; a FILED bug whose Jira ticket is in the Done status category becomes FIXED (v1's rule). When
-    Jira cannot be read, the local work is listed all the same, under a warning, and no bug is marked FIXED."""
+    Jira cannot be read, the local work is listed all the same, under a warning, and no bug is marked FIXED; a
+    batch of FILED keys that cannot be read (a ticket deleted in Jira fails its query) leaves only its own."""
     args.finish(0, 0)
     with _engine(ctx) as conn:
         assigned: list[inbox_view.Ticket] | str
@@ -257,14 +282,9 @@ def inbox(ctx: Ctx, args: Args) -> str:
         except jira.JiraError as e:
             assigned = str(e)
         fixed: list[Bug] | str = "Jira was not read" if isinstance(assigned, str) else []
+        unchecked = ""
         if isinstance(fixed, list) and (keyed := triage.filed(conn)):
-            try:
-                done = inbox_view.tickets(jira.search(f"key in ({', '.join(keyed)})"))
-            except jira.JiraError as e:
-                fixed = f"FILED bugs not checked for FIXED: {e}"
-            else:
-                with db.write(conn):
-                    fixed = triage.fixed_in_jira(conn, [t.key for t in done if t.done])
-        text, summary = inbox_view.inbox(conn, assigned, fixed)
+            fixed, unchecked = _fixed(conn, sorted(keyed))
+        text, summary = inbox_view.inbox(conn, assigned, fixed, unchecked)
         path = write_file(ctx.views_dir / "INBOX.md", text)
-        return f"{inbox_view.warning(assigned, fixed)}inbox: {path}\n{summary}\n"
+        return f"{inbox_view.warning(assigned, fixed, unchecked)}inbox: {path}\n{summary}\n"

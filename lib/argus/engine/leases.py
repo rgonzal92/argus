@@ -16,7 +16,7 @@ from argus.store import coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 
 LEASE_TTL_MS = 180_000
-MAX_EXPLORERS = 3
+MAX_EXPLORERS = fsm.MAX_EXPLORERS
 MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
 CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", "page.recorded", fsm.RELEASED_EVENT
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
@@ -207,4 +207,4 @@ def record_page(
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         key = run.ticket_key if run else None
         verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
-        return Recorded(done, found, tuple(ac_macro_name(key, o.ref) for o in verified if key))
+        return Recorded(done, found, tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key))
