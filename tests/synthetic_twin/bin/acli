@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Fake `acli` for tests: put this directory first on PATH and set ACLI_FAKE_DIR.
 
-Reads answer from $ACLI_FAKE_DIR/issues/<KEY>.json. Every other jira command is recorded, with its argv
-and any --from-json payload, as one line of $ACLI_FAKE_DIR/writes.jsonl. Like the real tool in some
-versions, a failed read prints an error and still exits 0.
+Reads answer from $ACLI_FAKE_DIR/issues/<KEY>.json. Like the real tool in some versions, a failed view prints an
+error and still exits 0.
+
+The writes `workitem create --from-json F` and `workitem comment create --key K --body-file F` are recorded, with
+their argv and payload (--from-json's JSON as "payload", the body file's text as "body"), as one line of
+$ACLI_FAKE_DIR/writes.jsonl. Any other write form, the old `comment --key K --from-json F` included, fails (exit
+1) as acli fails on an unknown command or flag. `--help` prints tests/fixtures/acli/<words>.help if there is one.
 """
 
 import json
@@ -11,29 +15,75 @@ import os
 import sys
 from pathlib import Path
 
+HELP = Path(__file__).resolve().parents[2] / "fixtures" / "acli"
+WRITES = {  # the write commands and the flags each takes (a value follows every one)
+    ("create",): {"--from-json"},
+    ("comment", "create"): {"--key", "--body-file"},
+}
 base = Path(os.environ.get("ACLI_FAKE_DIR", "."))
 args = sys.argv[1:]
-if args[:3] == ["jira", "workitem", "view"] and len(args) > 3:
-    issue = base / "issues" / f"{args[3]}.json"
-    print(issue.read_text() if issue.is_file() else f"Error: work item {args[3]} was not found")
-elif args[:3] == ["jira", "workitem", "search"]:
-    jql = args[args.index("--jql") + 1] if "--jql" in args else ""
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def issue(key: str) -> dict[str, object] | None:
+    path = base / "issues" / f"{key}.json"
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def view(key: str) -> None:
+    found = issue(key)
+    if found is None:
+        print(f"Error: work item {key} was not found")
+        return
+    print(json.dumps(found))
+
+
+def search(jql: str) -> None:
     if jql.startswith("key in (") and jql.endswith(")"):  # as Jira: those issues; a missing key fails the query
         keys = [k.strip() for k in jql[len("key in (") : -1].split(",")]
-        gone = [k for k in keys if not (base / "issues" / f"{k}.json").is_file()]
-        found = [json.loads((base / "issues" / f"{k}.json").read_text()) for k in keys if k not in gone]
+        gone = [k for k in keys if issue(k) is None]
+        found = [issue(k) for k in keys if k not in gone]
         print(f"Error: an issue with key '{gone[0]}' does not exist for field 'key'" if gone else json.dumps(found))
     else:
         print(json.dumps([json.loads(p.read_text()) for p in sorted((base / "issues").glob("*.json"))]))
-elif args[:1] == ["jira"]:
-    payload = None
-    if "--from-json" in args:
-        payload = json.loads(Path(args[args.index("--from-json") + 1]).read_text())
-    writes = base / "writes.jsonl"
-    count = sum(1 for _ in writes.open()) if writes.exists() else 0
-    with writes.open("a") as f:
-        f.write(json.dumps({"argv": args, "payload": payload}) + "\n")
-    print(f"Work item DEMO-{100 + count} created" if "create" in args else "Done")
+
+
+def write(words: tuple[str, ...], rest: list[str]) -> None:
+    allowed = WRITES[words]
+    flags, values = rest[0::2], rest[1::2]
+    if bad := [f for f in flags if f not in allowed]:
+        fail(f"✗ Error: unknown flag: {bad[0]}")
+    if set(flags) != allowed or len(values) != len(flags):
+        fail(f"✗ Error: {' '.join(words)} needs {', '.join(sorted(allowed))}")
+    given = dict(zip(flags, values, strict=True))
+    payload = json.loads(Path(given["--from-json"]).read_text()) if "--from-json" in given else None
+    body = Path(given["--body-file"]).read_text() if "--body-file" in given else None
+    log = base / "writes.jsonl"
+    count = sum(1 for _ in log.open()) if log.exists() else 0
+    with log.open("a") as f:
+        f.write(json.dumps({"argv": args, "payload": payload, "body": body}) + "\n")
+    print(f"Work item DEMO-{100 + count} created" if words == ("create",) else f"Comment added to {given['--key']}")
+
+
+words = [a for a in args if not a.startswith("-")]
+if "--help" in args or "-h" in args:
+    page = HELP / f"{'_'.join(words[1:])}.help"
+    print(page.read_text() if page.is_file() else "usage: acli jira workitem ...")
+elif args[:3] == ["jira", "workitem", "view"] and len(args) > 3:
+    view(args[3])
+elif args[:3] == ["jira", "workitem", "search"]:
+    search(args[args.index("--jql") + 1] if "--jql" in args else "")
+elif args[:2] == ["jira", "workitem"]:
+    command = tuple(w for w in args[2:4] if not w.startswith("-"))
+    if command == ("comment",):  # a group: its only flag is -h
+        fail(f"✗ Error: unknown flag: {args[3] if len(args) > 3 else ''}")
+    if command not in WRITES:
+        fail(f"✗ Error: unknown command {' '.join(command)!r} for acli jira workitem")
+    write(command, args[2 + len(command) :])
 else:
-    print("usage: acli jira workitem view|search|create|comment ...", file=sys.stderr)
+    print("usage: acli jira workitem view|search|create|comment create ...", file=sys.stderr)
     sys.exit(2)

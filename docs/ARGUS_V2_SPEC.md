@@ -747,7 +747,7 @@ A bug is the ticket's own when the code map connects it to a file the ticket's c
 
 Reads are automatic and go through `acli` (`workitem view`, `workitem search --paginate`, so a search returns every result rather than its first page). Argus tolerates `acli` returning an error body with exit code 0. Argus stores no Jira credential. `inbox` asks about FILED bugs' tickets with `key in (...)` searches of at most 50 keys each: a ticket deleted in Jira fails only its own batch, which is reported under a `[WARN]` line, and the other batches still mark their done tickets' bugs `FIXED`.
 
-Writes follow one path. There are two kinds: `create_bug` and `comment`.
+Writes follow one path. There are two kinds: `create_bug` and `comment`. `create_bug` runs `acli jira workitem create --from-json <file>`, the file holding the Draft's JSON payload. `comment` runs `acli jira workitem comment create --key <key> --body-file <file>`, the file holding the Draft's `body` text as plain text (`comment` is a group of `create`, `delete`, `list`, `update` and `visibility`; `comment create` has no `--from-json`). Argus never passes `--edit-last`, which rewrites an older comment, or `--editor`, which waits on a terminal. `tests/fixtures/acli/` holds the `--help` output of these commands and `tests/test_acli_contract.py` checks every flag argus passes against it; the files are reconstructed from the user's report until the real output replaces them. The guard's raw-`acli` read list (section 11.3) holds `workitem view` and `workitem search`, which argus runs, and neither write.
 
 | Step | Who | What happens |
 |---|---|---|
@@ -1156,7 +1156,7 @@ A test pins the two halves together: every route in the parsed source exists in 
 
 **Stand-ins for outside systems:**
 
-- **Jira:** a fake `acli` executable placed first on `PATH` in tests. It answers `workitem view`, `search`, `create` and `comment` from JSON files and records the writes it receives.
+- **Jira:** a fake `acli` executable placed first on `PATH` in tests. It answers `workitem view`, `search`, `create` and `comment create` from JSON files, records the writes it receives, and fails the old `comment --key ... --from-json` form as acli does.
 - **Grafana:** the twin keeps its log lines in memory, and a small evaluator answers the LogQL subset argus generates (one stream selector, `|=` and `|~` filters) from them, so the query builders are tested end to end. Tempo is not stood in until a phase uses it. No MCP server is built, because argus never speaks MCP (section 10); the guard's Grafana fence is tested with recorded hook inputs.
 
 ## 15. Gap Cards
@@ -1252,5 +1252,5 @@ Nothing here blocks approving this spec. Each is proved, or the design changed, 
 | Tool names and argument keys of the Grafana MCP server. | Section 10.3 | Gap Card 5, then the host's MCP listing |
 | A hook can answer "ask" for one command even when the session auto-approves others; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
 | A hook cannot rewrite a tool's output. | Section 11.2 | Disproved in Phase 5: a PostToolUse hook can replace a tool's output with `updatedToolOutput`. argus still scrubs where output is produced (`core/sanitize.py`); no fence depends on rewriting output. |
-| `acli` has a comment command. | Section 7 | Gap Card 7 |
+| `acli` has a comment command. | Section 7 | Answered by the user's report (B11): `workitem comment create --key --body-file`. Still open from Gap Card 7: whether a plain-text body's Markdown renders, and the real `--help` text behind `tests/fixtures/acli/`. |
 | WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop. The build PC is inside every ceiling (section 12.4, Phase 5 column: hook 16–18 ms, pre-gate 0.8 ms, `argus ping` through the daemon 14–16 ms, `--no-daemon ping` 67–75 ms, dispatch 0.05 ms), but not inside the roadmap's own 10 ms hook and 40 ms `--no-daemon` budgets; the laptop is not measured yet. |

@@ -165,9 +165,35 @@ def test_a_comment_is_published_to_its_ticket(conn: sqlite3.Connection, tmp_path
     token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
     assert jira.publish(conn, directory, draft.draft_id, token.token_id) == "DEMO-7"
     (write,) = _writes(fake_dir)
-    assert write["payload"] == {"body": "Verified on b2"}
-    assert "DEMO-7" in _argv(write)
+    assert write["body"] == "Verified on b2"  # --body-file takes the text itself, not the Draft's JSON
+    argv = _argv(write)
+    assert argv[:-1] == ["jira", "workitem", "comment", "create", "--key", "DEMO-7", "--body-file"]
+    assert not Path(argv[-1]).exists()  # the temp body file is removed
     assert _draft(conn, draft.draft_id).status is DraftStatus.PUBLISHED
+
+
+def test_the_fake_acli_refuses_the_old_comment_form(fake_dir: Path, tmp_path: Path) -> None:
+    """acli's `comment` is a group whose only flag is -h, and `comment create` has no --from-json."""
+    body = tmp_path / "body.json"
+    body.write_text('{"body": "x"}')
+    for argv in (
+        ["comment", "--key", "DEMO-7", "--from-json", str(body)],
+        ["comment", "create", "--key", "DEMO-7", "--from-json", str(body)],
+        ["comment", "create", "--key", "DEMO-7", "--edit-last"],
+    ):
+        with pytest.raises(JiraError, match="unknown flag"):
+            jira._run(["jira", "workitem", *argv], 10)
+    assert _writes(fake_dir) == []
+
+
+def test_a_comment_draft_without_a_text_body_fails(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    with db.write(conn):
+        draft = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"text": "Verified on b2"})
+    directory = tmp_path / "approvals"
+    token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    with pytest.raises(JiraError, match="body"):
+        jira.publish(conn, directory, draft.draft_id, token.token_id)
+    assert _writes(fake_dir) == [] and _draft(conn, draft.draft_id).status is DraftStatus.FAILED
 
 
 def test_reusing_a_token_is_refused_and_runs_nothing(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:

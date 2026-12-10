@@ -243,7 +243,12 @@ def test_fake_acli(tmp_path: Path) -> None:
     missing = acli("jira", "workitem", "view", "DEMO-9")
     assert missing.returncode == 0 and missing.stdout.startswith("Error")  # an error body with exit 0
     assert "DEMO-100 created" in acli("jira", "workitem", "create", "--from-json", str(payload)).stdout
-    acli("jira", "workitem", "comment", "create", "--key", "DEMO-7", "--body", "Verified")
+    body = tmp_path / "body.txt"
+    body.write_text("Verified")
+    assert acli("jira", "workitem", "comment", "create", "--key", "DEMO-7", "--body-file", str(body)).returncode == 0
+    old = acli("jira", "workitem", "comment", "--key", "DEMO-7", "--from-json", str(payload))
+    assert old.returncode == 1 and "unknown flag: --key" in old.stderr  # `comment` is a group
+    assert "--body-file" in acli("jira", "workitem", "comment", "create", "--help").stdout  # the fixture
     writes = [json.loads(line) for line in (tmp_path / "writes.jsonl").read_text().splitlines()]
-    assert [w["payload"] for w in writes] == [{"summary": "Double booking"}, None]
-    assert writes[1]["argv"][:3] == ["jira", "workitem", "comment"]
+    assert [(w["payload"], w["body"]) for w in writes] == [({"summary": "Double booking"}, None), (None, "Verified")]
+    assert writes[1]["argv"][:4] == ["jira", "workitem", "comment", "create"]

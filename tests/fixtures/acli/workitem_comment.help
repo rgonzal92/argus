@@ -1,0 +1,17 @@
+# RECONSTRUCTED from the user's report, not captured. Replace this whole file, header included, with the output of: acli jira workitem comment --help > tests/fixtures/acli/workitem_comment.help
+Add, delete, list and update comments on work items.
+
+Usage:
+  acli jira workitem comment [command]
+
+Available Commands:
+  create      Create a comment on a work item
+  delete      Delete a comment
+  list        List the comments of a work item
+  update      Update a comment
+  visibility  Set who can see a comment
+
+Flags:
+  -h, --help   help for comment
+
+Use "acli jira workitem comment [command] --help" for more information about a command.

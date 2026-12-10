@@ -1,0 +1,12 @@
+# RECONSTRUCTED from the user's report, not captured. Replace this whole file, header included, with the output of: acli jira workitem comment create --help > tests/fixtures/acli/workitem_comment_create.help
+Create a comment on a work item.
+
+Usage:
+  acli jira workitem comment create [flags]
+
+Flags:
+      --body-file string   Read the comment body from a file (plain text or Atlassian Document Format)
+      --edit-last          Edit your last comment instead of adding one
+      --editor             Write the comment in a text editor
+  -h, --help               help for create
+      --key string         The work item key

@@ -44,9 +44,10 @@ def _create_argv(payload_file: Path) -> list[str]:
     return ["jira", "workitem", "create", "--from-json", str(payload_file)]
 
 
-def _comment_argv(key: str, payload_file: Path) -> list[str]:
-    # Gap Card 7: the real comment flags are unconfirmed. Change them here, and nowhere else.
-    return ["jira", "workitem", "comment", "--key", key, "--from-json", str(payload_file)]
+def _comment_argv(key: str, body_file: Path) -> list[str]:
+    # `comment` is a group; `comment create` reads the body (plain text or ADF) from --body-file. Never --edit-last
+    # (it rewrites an older comment) or --editor (it waits on a terminal). tests/test_acli_contract.py pins these.
+    return ["jira", "workitem", "comment", "create", "--key", key, "--body-file", str(body_file)]
 
 
 # ---------------------------------------------------------------- reads
@@ -93,12 +94,13 @@ def publish(
         with db.write(conn):
             drafts.release(conn, draft_id)
         raise
-    fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json")  # 0600
+    create = draft.action is DraftAction.CREATE_BUG
+    fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json" if create else ".txt")  # 0600
     payload_file = Path(name)
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(msgspec.json.encode(draft.payload))
-        if draft.action is DraftAction.CREATE_BUG:
+        with os.fdopen(fd, "wb") as f:  # a comment's file is its body text: what the human previewed under "body"
+            f.write(msgspec.json.encode(draft.payload) if create else _body(draft.payload).encode())
+        if create:
             out = _run(_create_argv(payload_file), timeout_s)
             found = _FOUND_KEY_RE.search(out)
             if not found:
@@ -124,6 +126,13 @@ def publish(
 
 
 # ---------------------------------------------------------------- internals
+
+
+def _body(payload: JsonValue) -> str:
+    body = payload.get("body") if isinstance(payload, dict) else None
+    if not isinstance(body, str) or not body.strip():
+        raise JiraError("the comment draft has no text body")
+    return body
 
 
 def _run(argv: list[str], timeout_s: float) -> str:
