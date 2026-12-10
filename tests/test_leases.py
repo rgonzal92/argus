@@ -16,10 +16,13 @@ from argus.core.enums import (
     ResolvedBy,
     RunMode,
     RunStatus,
+    Severity,
 )
+from argus.core.models import BugObservation
 from argus.engine import fsm, leases
 from argus.engine.leases import StaleLease
-from argus.store import coverage, db, events, run_pages, runs
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
+from argus.store import bugs, coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
 
@@ -285,7 +288,7 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
     ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     claim = _claim(conn, run_id, 1_000)
-    page = leases.record_page(
+    rec = leases.record_page(
         conn,
         claim.lease_id,
         outcome="done",
@@ -293,6 +296,8 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
         result_cas="cas_result",
         now=2_000,
     )
+    page = rec.page
+    assert (rec.bug_id, rec.ac_macros) == (None, ())  # no finding; an explore Run has no ticket to name macros by
     assert (page.status, page.result_cas, page.lease_id) == (P.DONE, "cas_result", None)
     got = {o.obligation_id: (o.status, o.resolved_by, o.bug_id, o.evidence_cas) for o in coverage.for_run(conn, run_id)}
     assert got == {
@@ -310,8 +315,43 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
 def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0})
     claim = _claim(conn, run_id, 1_000)
-    page = leases.record_page(conn, claim.lease_id, outcome="blocked", resolutions={}, now=1_001)
-    assert page.status is P.BLOCKED
+    rec = leases.record_page(conn, claim.lease_id, outcome="blocked", resolutions={}, now=1_001)
+    assert rec.page.status is P.BLOCKED
+
+
+def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    conn.execute("UPDATE runs SET mode = 'VERIFY', ticket_key = 'DEMO-7' WHERE run_id = ?", (run_id,))
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
+    lease = _claim(conn, run_id, 1_000).lease_id
+    obs = BugObservation(route_pattern="/a", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
+    finding = leases.Finding(obs, own_change=True, expect_text="NaN for cookie: sid=abc123")
+    res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
+    rec = leases.record_page(conn, lease, outcome="done", resolutions=res, finding=finding, now=1_001)
+    assert rec.bug_id is not None and rec.ac_macros == (ac_macro_name("DEMO-7", AC1),)
+    assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}
+    (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
+    assert (
+        step.actor == f"explorer:{lease}"
+        and step.payload["op"] == EXPECT_OP
+        and "abc123" not in str(step.payload["value"])
+    )
+    assert _types(conn, run_id).index(BROWSER_STEP) < _types(conn, run_id).index("page.recorded")
+
+
+def test_a_refused_record_files_no_finding(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0})
+    other, other_ids = _run(conn, {"/b": 1.0})
+    theirs = coverage.add(conn, other, ObligationKind.ANOMALY, "odd", "Odd", page_id=other_ids["/b"])
+    lease = _claim(conn, run_id, 1_000).lease_id
+    obs = BugObservation(route_pattern="/a", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
+    with pytest.raises(ValueError, match="not an obligation of"):
+        res = {theirs: (ObligationStatus.FAILED, None, None)}
+        leases.record_page(
+            conn, lease, outcome="done", resolutions=res, finding=leases.Finding(obs, None, "NaN"), now=1
+        )
+    assert bugs.run_sightings(conn, run_id) == [] and BROWSER_STEP not in _types(conn, run_id)
 
 
 def test_a_stale_lease_cannot_record(conn: sqlite3.Connection) -> None:

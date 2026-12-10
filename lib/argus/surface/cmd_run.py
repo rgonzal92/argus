@@ -10,21 +10,18 @@ from urllib.parse import urlsplit
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, host_allowed
-from argus.core.enums import BudgetMode, BugStatus, ObligationKind, ObligationStatus, RunMode, Severity
+from argus.core.enums import BudgetMode, BugStatus, ObligationStatus, RunMode, Severity
 from argus.core.models import BugObservation, JsonValue, RunRecord
-from argus.core.sanitize import mask
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
-from argus.engine.ports import BROWSER_STEP, ac_macro_name
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, coverage, db, events, pages, run_pages, runs
+from argus.store import bugs, db, pages, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage
 from argus.surface.envcheck import env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 
-EXPECT_OP = "expect"  # browser.EXPECT_OP (bug reverify waits for this text), not imported: browser loads playwright
 REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
 _drift_checked: set[str] = set()  # Runs whose ticket this process re-read at claim-page
 
@@ -144,28 +141,19 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         if outcome == ["release"]:
             to = leases.release(conn, lease, reason="released")
             return Reply(out=view.status(conn, page.run_id, head=f"lease {lease}: released, page {to}"), meta=meta)
-        mine = {o.obligation_id: o for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
-        if bad := set(ids) - set(mine):
-            raise Refused(f"#{min(bad)} is not an obligation of lease {lease} (page {page.route})")
-        bug_id, own, actor = None, None, f"{triage.EXPLORER_ACTOR}{lease}"
+        finding = None
         if title and symptom:
             sev = Severity((severity or "MEDIUM").upper())
             obs = BugObservation(route_pattern=page.route, title=title, symptom=symptom, severity=sev)
-            own = triage.own_change(conn, page.run_id, page.page_id, obs, MapFacts(conn))
-            step: dict[str, JsonValue] = {"lease_id": lease, "op": EXPECT_OP, "target": "", "value": mask(expect or "")}
-            with db.write(conn):  # leases.record_page opens its own write: the bug goes in just before it
-                if expect:  # bug reverify replays the lease's steps; the last one waits for what the failure showed
-                    events.append(conn, page.run_id, actor, BROWSER_STEP, step, page_id=page.page_id)
-                bug_id = triage.observe(conn, page.run_id, obs, own_change=own, page_id=page.page_id, actor=actor)
-        res = {i: (s, bug_id if s is ObligationStatus.FAILED else None, None) for i, s in ids.items()}
-        done = leases.record_page(conn, lease, outcome="blocked" if outcome == ["blocked"] else "done", resolutions=res)
-        key, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
-        meta["ac_macros"] = [
-            ac_macro_name(key.ticket_key, mine[i].ref)
-            for i, s in ids.items()
-            if key and key.ticket_key and s is ObligationStatus.VERIFIED and mine[i].kind is ac
-        ]
-        head = view.recorded(lease, done, bugs.get(conn, bug_id or ""), own)
+            own = triage.own_change(conn, page.run_id, page.page_id, obs, MapFacts(conn))  # read before the write
+            finding = leases.Finding(obs, own, expect or "")
+        res = {i: (s, None, None) for i, s in ids.items()}
+        rec = leases.record_page(
+            conn, lease, outcome="blocked" if outcome == ["blocked"] else "done", resolutions=res, finding=finding
+        )
+        meta["ac_macros"] = list(rec.ac_macros)
+        own = finding.own_change if finding else None
+        head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), own)
         return Reply(out=view.status(conn, page.run_id, head=head), meta=meta)
 
 

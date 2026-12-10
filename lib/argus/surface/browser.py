@@ -24,7 +24,7 @@ from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
 from argus.core.models import Fixture, JsonValue, MacroStep, ProbeResult
 from argus.core.sanitize import MASK
 from argus.engine import fsm, hydrator, leases, prepass, triage
-from argus.engine.ports import BROWSER_STEP, PageCheck, PageOutcome, PageTask
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PageCheck, PageOutcome, PageTask
 from argus.integrations import audits, env_seed, jira, locators, macros, monitors, probes
 from argus.integrations.browser_pool import Lease, Pool, WaitForHuman, find_channel, sign_in
 from argus.integrations.browser_pool import auth_status as check_auth
@@ -39,7 +39,6 @@ from argus.surface.context import Args, AsyncHandler, Ctx, Refused, Unavailable
 from argus.surface.envcheck import env_report
 
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
-EXPECT_OP = "expect"  # a browser.step whose value is text that showed the bug
 STEP_OPS = frozenset(op.value for op in MacroOp)
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
 LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback

@@ -320,7 +320,7 @@ def test_record_page_refuses_bad_input_before_writing(ctx: Ctx) -> None:
     assert "one of --done, --blocked, --release" in call(ctx, cmd_run.run_record_page, lease, exit=2).err
     assert "--bug" in call(ctx, cmd_run.run_record_page, lease, "--done", "--failed", "1", exit=2).err
     argv = (lease, "--done", "--failed", str(other), "--bug", "t", "--symptom", "s")
-    assert f"not an obligation of lease {lease}" in call(ctx, cmd_run.run_record_page, *argv, exit=1).err
+    assert f"{other} is not an obligation of {run_id}" in call(ctx, cmd_run.run_record_page, *argv, exit=1).err
     assert bugs.run_sightings(conn, run_id) == []
     assert "--severity" in call(ctx, cmd_run.run_record_page, lease, "--done", "--severity", "odd", exit=2).err
     assert "not live" in call(ctx, cmd_run.run_record_page, "lease_nope", "--done", exit=1).err

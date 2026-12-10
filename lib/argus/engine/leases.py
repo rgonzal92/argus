@@ -7,9 +7,11 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Literal
 
-from argus.core.enums import BudgetMode, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
-from argus.core.models import JsonValue, RunPage, Struct
-from argus.engine import dispatcher, fsm
+from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
+from argus.core.models import BugObservation, JsonValue, RunPage, Struct
+from argus.core.sanitize import mask
+from argus.engine import dispatcher, fsm, triage
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
 from argus.store import coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 
@@ -30,6 +32,21 @@ class Claim(Struct, frozen=True):
     route: str
     expires_ms: int
     brief: str
+
+
+class Finding(Struct, frozen=True):
+    """A failed check an explorer records with its page. own_change is asked before the write (triage.own_change);
+    expect_text, the text that showed the bug, is what bug reverify waits for."""
+
+    obs: BugObservation
+    own_change: bool | None
+    expect_text: str = ""
+
+
+class Recorded(Struct, frozen=True):
+    page: RunPage
+    bug_id: str | None  # the finding's bug, which each FAILED resolution without a bug of its own takes
+    ac_macros: tuple[str, ...]  # ac_macro_name of each criterion verified now: the lease's steps are stored as these
 
 
 class StaleLease(Exception):
@@ -142,23 +159,34 @@ def record_page(
     *,
     outcome: Literal["done", "blocked"],
     resolutions: Resolutions,
+    finding: Finding | None = None,
     result_cas: str | None = None,
     now: int | None = None,
-) -> RunPage:
-    """An explorer's result, in one write: resolve the given obligations of the leased page (by the explorer; one
-    no longer OPEN is left as it is), finish the page DONE or BLOCKED, log page.recorded, then let the FSM advance
-    (which may take T10). Raises StaleLease unless the lease is live, ValueError for an obligation that is not
-    the page's (another Run's, another page's, or a Run-wide one such as drift or the backend sweep)."""
+) -> Recorded:
+    """An explorer's result, in one write: file the finding (its expect step, then triage.observe), resolve the
+    given obligations of the leased page (by the explorer; one no longer OPEN is left as it is), finish the page
+    DONE or BLOCKED, log page.recorded, then let the FSM advance (which may take T10). Raises StaleLease unless the
+    lease is live, ValueError for an obligation that is not the page's (another Run's, another page's, or a
+    Run-wide one such as drift or the backend sweep); either way nothing is written."""
     now = now or now_ms()
     with db.write(conn):
         page = _live(conn, lease_id, now)
         if page is None:
             raise StaleLease(f"lease {lease_id} is not live")
-        mine = {o.obligation_id for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
+        mine = {o.obligation_id: o for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
+        if bad := sorted(set(resolutions) - set(mine)):
+            raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
+        found, actor = None, _explorer(lease_id)
+        if finding is not None:
+            if finding.expect_text:  # bug reverify replays the lease's steps; the last one waits for this text
+                step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
+                step["value"] = mask(finding.expect_text)
+                events.append(conn, page.run_id, actor, BROWSER_STEP, step, page_id=page.page_id, ts_ms=now)
+            obs, own = finding.obs, finding.own_change
+            found = triage.observe(conn, page.run_id, obs, own_change=own, page_id=page.page_id, actor=actor)
         resolved = []
         for oid, (status, bug_id, evidence_cas) in resolutions.items():
-            if oid not in mine:
-                raise ValueError(f"{oid} is not an obligation of {page.run_id} on page {page.route}")
+            bug_id = bug_id or (found if status is ObligationStatus.FAILED else None)
             if coverage.resolve(
                 conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id, evidence_cas=evidence_cas, ts_ms=now
             ):
@@ -174,6 +202,9 @@ def record_page(
             "resolved": resolved,
             "result_cas": result_cas,
         }
-        events.append(conn, page.run_id, _explorer(lease_id), RECORDED, payload, page_id=page.page_id, ts_ms=now)
+        events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
         fsm.advance(conn, page.run_id)
-        return done
+        run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
+        key = run.ticket_key if run else None
+        verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
+        return Recorded(done, found, tuple(ac_macro_name(key, o.ref) for o in verified if key))

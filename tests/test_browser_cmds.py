@@ -28,7 +28,7 @@ from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
-from argus.store import bugs, db, events, fixtures, navigation, runs
+from argus.store import bugs, events, fixtures, navigation, runs
 from argus.store.db import now_ms
 from argus.surface import browser
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
@@ -191,12 +191,9 @@ async def test_bug_reverify_confirms_a_bug_whose_expected_text_recurs(ctx: Ctx) 
     run_id, claims = await _dispatched(ctx)
     dash = claims["/dashboard"]
     await _ok(browser.browser_goto, ctx, dash.lease_id, "/dashboard")
-    actor = f"explorer:{dash.lease_id}"
-    expect = {"lease_id": dash.lease_id, "op": browser.EXPECT_OP, "target": "", "value": "NaN"}
-    with db.write(conn):  # what `run record-page --failed ... --expect-text NaN` logs
-        events.append(conn, run_id, actor, BROWSER_STEP, dict(expect), page_id=dash.page_id)
-        bug_id = triage.observe(conn, run_id, e2e.NAN, own_change=True, page_id=dash.page_id, actor=actor)
-    leases.record_page(conn, dash.lease_id, outcome="done", resolutions={})
+    finding = leases.Finding(e2e.NAN, own_change=True, expect_text="NaN")  # `run record-page --expect-text NaN`
+    bug_id = leases.record_page(conn, dash.lease_id, outcome="done", resolutions={}, finding=finding).bug_id
+    assert bug_id is not None
 
     out = await _ok(browser.bug_reverify, ctx, bug_id)
     bug = bugs.get(conn, bug_id)

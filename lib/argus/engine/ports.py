@@ -11,6 +11,7 @@ from argus.core.enums import PrepassResult
 from argus.core.models import BugObservation, JsonValue, MonitorHit, Struct
 
 BROWSER_STEP = "browser.step"  # one browser command an explorer ran; bug reverify replays them
+EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bug reverify waits for it
 NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sweep queries by it
 
 
