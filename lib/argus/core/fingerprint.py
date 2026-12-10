@@ -5,10 +5,10 @@ from urllib.parse import urlsplit
 
 import blake3
 
-_ID_SEGMENT = re.compile(
-    r"^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|(?=[^/]*\d)[A-Za-z0-9_-]{24,})$",
-    re.I,
-)
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_HEX_RUN = r"[0-9a-f]{16,}"
+_ID_SEGMENT = re.compile(rf"^(?:\d+|{_UUID}|{_HEX_RUN}|(?=[^/]*\d)[A-Za-z0-9_-]{{24,}})$", re.I)
+ID_IN_TEXT = re.compile(rf"\b(?:{_UUID}|{_HEX_RUN})\b", re.I)  # a UUID or a hex id inside free text
 _LINE_COL = re.compile(r":\d+(?::\d+)?(?=\)?$)")
 # A plain lowercase word such as 'settings' is part of the name; only hex or mixed-case/digit runs are hashes.
 _BUNDLE_HASH = re.compile(r"([\w-]+)[-.](?![a-z]*[g-z][a-z]*\.m?js\b)[0-9a-zA-Z_]{6,}(\.m?js)\b")

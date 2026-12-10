@@ -35,6 +35,14 @@ def test_messages_are_normalized_for_dedupe() -> None:
     assert normalize_message("token=abcdefgh1234 failed\n  twice") == "token=[masked] failed twice"
 
 
+def test_ids_in_messages_are_reduced_like_route_ids() -> None:
+    uuid = "Item 3f2b8c1e-9a4d-4e7f-b2c6-0d1e2f3a4b5c not found"
+    assert normalize_message(uuid) == normalize_message(uuid.replace("3f2b8c1e", "aaaabbbb")) == "Item # not found"
+    hexes = [normalize_message(f"order {h} failed") for h in ("deadbeefcafe0123", "0123456789abcdefabcd")]
+    assert hexes == ["order # failed"] * 2
+    assert normalize_message("decaf coffee") == "decaf coffee"  # a short hex-looking word stays
+
+
 def test_hydration_messages_are_told_apart_from_other_console_errors() -> None:
     assert monitors.console_kind("Warning: Text content did not match. Server: x Client: y") == SignalKind.HYDRATION
     assert monitors.console_kind("Hydration failed because the initial UI does not match") == SignalKind.HYDRATION
