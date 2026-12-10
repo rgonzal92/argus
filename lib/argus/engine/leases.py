@@ -165,5 +165,5 @@ def record_page(
             "result_cas": result_cas,
         }
         events.append(conn, page.run_id, _explorer(lease_id), RECORDED, payload, page_id=page.page_id, ts_ms=now)
-        fsm.advance(conn, page.run_id)  # type: ignore[attr-defined]  # the FSM stream adds advance; Stage 2 drops this
+        fsm.advance(conn, page.run_id)
         return done
