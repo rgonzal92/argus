@@ -138,6 +138,54 @@ def test_declared_dependencies_are_allowed() -> None:
     assert "mcp" not in names
 
 
+BROWSER_TEXT_RULES = (
+    (re.compile(r"\bsync_api\b"), "Playwright's sync API; use playwright.async_api"),
+    (re.compile(r"\blaunch_persistent_context\b"), "launch_persistent_context; argus needs several contexts"),
+    (re.compile(r"\bplaywright\s+install\b"), "a browser download; argus only uses the system channel"),
+)
+
+
+def browser_rule_findings(source: str) -> list[str]:
+    """The browser hard rules (spec section 8.1, ADR 0003), by line."""
+    found = [
+        f"{n}: {why}"
+        for n, line in enumerate(source.splitlines(), 1)
+        for pattern, why in BROWSER_TEXT_RULES
+        if pattern.search(line)
+    ]
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "launch"
+            and not any(k.arg == "channel" for k in node.keywords)
+        ):
+            found.append(f"{node.lineno}: .launch( without channel=; only a system channel may be launched")
+    return found
+
+
+def test_browser_rules_hold_in_lib() -> None:
+    problems = [
+        f"{path.relative_to(ROOT)}:{finding}"
+        for path in _py(LIB)
+        for finding in browser_rule_findings(path.read_text(encoding="utf-8"))
+    ]
+    assert not problems, "\n".join(problems)
+
+
+def test_the_browser_rules_fire() -> None:
+    bad = (
+        "from playwright.sync_api import sync_playwright\n"
+        "async def f(pw, opts):\n"
+        "    await pw.chromium.launch(headless=True)\n"
+        "    await pw.chromium.launch(**opts)\n"
+        "    await pw.chromium.launch_persistent_context('dir')\n"
+        "    run('playwright install chromium')\n"
+        "    await pw.chromium.launch(channel='chrome')\n"
+    )
+    assert sorted(int(f.split(":")[0]) for f in browser_rule_findings(bad)) == [1, 3, 4, 5, 6]
+
+
 def test_the_checker_catches_violations(tmp_path: Path) -> None:
     """Guard against a DAG test that silently passes: the rules must fire on a bad module."""
     tree = ast.parse("import os\ndef f():\n    import json\n")
