@@ -138,6 +138,12 @@ def _questions(conn: Conn, run: RunRecord, *, run_only: bool = False) -> list[De
     return [d for d in found if d.question.startswith(prefix)] if run_only else found
 
 
+def _plan_questions(conn: Conn, run: RunRecord) -> list[Decision]:
+    """The questions that hold the plan Gate: all but an unplaced bug's (triage), which waits at the close Gate."""
+    unplaced = {triage.unplaced_question(run.run_id, s.bug_id) for s in bugs.run_sightings(conn, run.run_id)}
+    return [d for d in _questions(conn, run) if d.question not in unplaced]
+
+
 def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
     """SUSPECTED bugs sighted in this Run with no bug.reverified event here at or after their last sighting."""
     sightings = bugs.run_sightings(conn, run.run_id)  # oldest first, so each bug keeps its last sighting
@@ -196,7 +202,7 @@ GUARDS: dict[str, Guard] = {
         + _unless(r.mode is RunMode.EXPLORE or r.ticket_hash, "the ticket was neither read nor pasted")
     ),
     "plan_complete": lambda c, r, a, p: _planned(c, r),
-    "plan_gate": lambda c, r, a, p: _ask_reasons(_questions(c, r)) if _approved(c, r) else plan_gate(c, r),
+    "plan_gate": lambda c, r, a, p: _ask_reasons(_plan_questions(c, r)) if _approved(c, r) else plan_gate(c, r),
     "prepass_complete": lambda c, r, a, p: [
         f"no pre-pass result yet for {pg.route}" for pg in run_pages.for_run(c, r.run_id) if pg.prepass is None
     ],
@@ -211,9 +217,10 @@ GUARDS: dict[str, Guard] = {
 
 
 def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
-    """6.4: an unanswered blocking question of the ticket or Run (env, Build), drift, --review. Empty: pass."""
+    """6.4: an unanswered blocking question of the ticket or Run (env, Build; not an unplaced bug's), drift,
+    --review. Empty: pass."""
     drift = [f"drift (obligation {o.obligation_id}): re-plan or proceed" for o in _open(conn, run.run_id, K.DRIFT)]
-    return _ask_reasons(_questions(conn, run)) + drift + _unless(not run.review, REVIEW)
+    return _ask_reasons(_plan_questions(conn, run)) + drift + _unless(not run.review, REVIEW)
 
 
 def close_gate(conn: Conn, run: RunRecord) -> list[str]:
@@ -399,8 +406,9 @@ def next_step(conn: Conn, run_id: str) -> str:
     s, opened = run.status, _open(conn, run_id)
     if s in TERMINAL:
         return f"nothing: {r} is {s}"
-    gate = s in (S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION)
-    if gate and (asks := _questions(conn, run, run_only=s is S.AWAITING_CLOSE_DECISION)):
+    closing = s is S.AWAITING_CLOSE_DECISION
+    asks = _questions(conn, run, run_only=True) if closing else _plan_questions(conn, run)
+    if (closing or s is S.AWAITING_PLAN_APPROVAL) and asks:
         return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
     live = [p for p in claimed if (p.lease_expires_ms or 0) > now]  # a claim re-queues the expired ones
@@ -410,7 +418,6 @@ def next_step(conn: Conn, run_id: str) -> str:
         return f"argus run record-page {live[0].lease_id}"
     if s is S.EXPLORING and (unchecked := _unchecked(conn, run)):
         return f"argus bug reverify {unchecked[0]}"
-    closing = s is S.AWAITING_CLOSE_DECISION
     if closing and any(o.page_id is not None for o in opened):
         return f"argus run close --requeue {r}"
     if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened):

@@ -455,6 +455,16 @@ def test_the_plan_gate_waits_for_questions_drift_and_review(conn: sqlite3.Connec
     assert fsm.plan_gate(conn, _run(conn, review)) == ["the Run was started with --review"]
 
 
+def test_an_unplaced_bug_question_holds_the_close_gate_only(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.AWAITING_PLAN_APPROVAL)  # back at the plan Gate after a Build change
+    cause = decisions.ask(conn, triage.unplaced_question(run_id, _bug(conn, run_id)), blocking=True)
+    assert fsm.plan_gate(conn, _run(conn, run_id)) == []
+    assert fsm.next_step(conn, run_id) == f"argus run plan --approve {run_id}"
+    assert fsm.approve(conn, run_id, "human").status is S.PREPASS_RUNNING
+    reasons = fsm.close_gate(conn, _run(conn, run_id))
+    assert [r for r in reasons if r.startswith(f"blocking question {cause} ")]
+
+
 def test_the_close_gate_waits_for_obligations_drift_causes_and_review(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
     _ask(conn)  # a ticket ambiguity holds only the plan Gate
