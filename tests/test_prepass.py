@@ -209,7 +209,7 @@ def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlit
 
 
 def test_pending_offers_no_macro_recorded_for_a_criterion_since_rewritten(conn: sqlite3.Connection) -> None:
-    """AC ids are positional: a macro recorded for AC-1's old text must not verify its new text."""
+    """AC ids are positional: a macro recorded for a criterion's old text must not verify its new text."""
     run_id, ids = _run(conn, {"/items": 1.0}, build="a")
     step = MacroStep(op=MacroOp.GOTO, target="/items")
     old = ac_macro_name(KEY, AC1, "the badge shows a count")
