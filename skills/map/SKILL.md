@@ -6,8 +6,8 @@ argument-hint: "[<ticket key> | --top <n> | --route <route>]"
 
 Map: $ARGUMENTS
 
-1. **Sync.** `argus map sync` (incremental; fast when little changed), then `argus map sync --status` for nodes, edges and unresolved edges.
-2. **Mapper, only when it helps.** If unresolved edges exist and are under 5% of all edges (status says so) and the budget is not lean, spawn one `argus-mapper` subagent (`argus:argus-mapper`) with the unresolved rows from status verbatim as its prompt. At 5% or more, do not spawn it: a rule is missing, so tell the human and suggest `argus admin clean-diag` for a counts-only report to share.
+1. **Sync.** `argus map sync` (incremental; fast when little changed), then `argus map sync --status` for nodes, edges, the unresolved share (healthy is 5% or less), a table by repo and kind, and the mapper batch.
+2. **Mapper on one batch.** If unresolved edges exist and the budget is not lean, spawn one `argus-mapper` subagent (`argus:argus-mapper`) with the mapper batch from status verbatim as its prompt (at most 100 rows, the most useful kinds first). Above 5% also tell the human a rule is likely missing, show the repo and kind table, and suggest `argus admin clean-diag` for a counts-only report to share.
 3. **Answer the question asked:**
    - pages a ticket's change reaches: `argus map impact PROJ-123`
    - riskiest pages: `argus map impact --top 10`

@@ -700,7 +700,7 @@ The budget decides which pages get an explorer. It does not stop an explorer tha
 | Open acceptance criteria after the pre-pass | One explorer, one page at a time, with a brief of at most 600 tokens naming only the open criteria | Covered by the row above | Covered by the row above |
 | Pages cleared without an explorer | All the rest | Pre-pass `clean` and none of the conditions above | None |
 | Brief size cap | 600 tokens | 1,200 tokens | 1,200 tokens |
-| Mapper | Never | Only when unresolved edges exist and are under 5% of all edges | Same as `standard` |
+| Mapper | Never | When unresolved edges exist, on a batch of at most 100 rows (section 9.4) | Same as `standard` |
 | Backend logs | Queries are synthesized for each error and printed; the coordinator runs the pre-close sweep | The explorer pulls logs for an anomaly in one MCP call; the coordinator runs the sweep | Same as `standard` |
 
 A page the policy clears has status `CLEARED`. Each cleared page adds a `prepass_saved` row to `token_ledger`, valued at the median estimated cost of the explorer pages in the last 20 Runs.
@@ -920,7 +920,9 @@ Edges point from the dependent node to what it depends on; impact walks them bac
 
 ### 9.4 The mapper
 
-`argus-mapper` is called only when `unresolved_edges` is not empty and holds fewer than 5% of all edges. Above 5% the rule catalog is wrong for this codebase, and the fix is a rule, found through `clean-diag`, not an LLM. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Each pair is also kept in `meta` (`resolved_pairs`, with the hash of the source node's file) and re-applied after every re-resolve; a pair whose source file changed or whose target node is gone is dropped, and its row goes back to the mapper. Never in `lean`.
+The unresolved share is `unresolved_edges` over all edges, resolved and unresolved. At most 5% is healthy. Above 5% the rule catalog is likely wrong for this codebase, and the lasting fix is a rule, found through `clean-diag`, not an LLM. `map sync` and `map sync --status` print the count, the share against that healthy 5%, and a table of unresolved edges by repo and edge kind (the 10 largest pairs first, with how many pairs there are in all).
+
+`argus-mapper` is called when `unresolved_edges` is not empty, whatever the share (coordinator decision, 2026-12-10, after a first full sync left about a quarter unresolved). Each call gets one capped batch: `map sync --status` lists at most 100 rows, the highest-value kinds first, those that tie a page to the backend (`calls_operation`, `served_by`, `invokes`), then `renders`, then `imports`, then the rest, oldest first within a kind. Above 5% the human is also told that a rule is likely missing. The mapper receives the unresolved rows (file, line, what the source wrote) and returns pairs that `map sync --resolve` stores as edges. Each pair is also kept in `meta` (`resolved_pairs`, with the hash of the source node's file) and re-applied after every re-resolve; a pair whose source file changed or whose target node is gone is dropped, and its row goes back to the mapper. Never in `lean`.
 
 ## 10. Backend observability
 

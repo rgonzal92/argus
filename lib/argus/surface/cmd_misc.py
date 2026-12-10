@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import msgspec
 
 from argus.codemap import explain, sync
-from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs, unresolved_rows
+from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs, unresolved_by_repo_kind, unresolved_rows
 from argus.core.enums import BugStatus, DraftStatus, TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.sanitize import clean, est_tokens, mask_json
@@ -61,13 +61,14 @@ def map_sync(ctx: Ctx, args: Args) -> str:
     args.finish(0, 0)
     conn = ctx.db()
     if status:
-        return tables.map_status(pages.map_counts(conn), unresolved_rows(conn))
+        return tables.map_status(pages.map_counts(conn), unresolved_rows(conn), unresolved_by_repo_kind(conn))
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))
     cfg = ctx.config
     repos = tuple(r for r in cfg.source_repos if r.id != drop)  # sync drops every repo it is not given
-    return tables.sync_report(sync.sync(conn, repos, ctx.workspace, cfg.codemap.names, full=full))
+    report = sync.sync(conn, repos, ctx.workspace, cfg.codemap.names, full=full)
+    return tables.sync_report(report, unresolved_by_repo_kind(conn))
 
 
 def map_impact(ctx: Ctx, args: Args) -> str:

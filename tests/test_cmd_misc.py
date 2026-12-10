@@ -106,6 +106,57 @@ def test_map_sync_status_lists_the_unresolved_rows_for_the_mapper(ctx: Ctx) -> N
     assert "@toolshed/legacy/RetiredWidget" in r.out and "unknown_alias" in r.out
 
 
+def test_map_status_says_the_twin_is_healthy_and_tables_its_one_row(ctx: Ctx) -> None:
+    out = call(ctx, cmd_misc.map_sync, "--status").out
+    edges = pages.map_counts(ctx.db())["edges"]
+    share = 1 / (edges + 1)
+    assert f"unresolved: 1 of {edges + 1} edges ({share:.1%}); healthy is 5% or less" in out
+    assert "unresolved by repo and kind" in out
+    assert any(line.split() == ["web", "imports", "1"] for line in out.splitlines())
+    synced = call(ctx, cmd_misc.map_sync).out  # the sync summary says the same
+    assert synced.startswith("map synced: 0 files parsed") and "healthy is 5% or less" in synced
+    assert any(line.split() == ["web", "imports", "1"] for line in synced.splitlines())
+
+
+def _seed_unresolved(ctx: Ctx, repo: str, kind: str, n: int) -> None:
+    conn = ctx.db()
+    src = conn.execute("SELECT node_id FROM code_nodes WHERE repo_id = ? LIMIT 1", (repo,)).fetchone()[0]
+    with db.write(conn):
+        conn.executemany(
+            "INSERT INTO unresolved_edges(src, kind, target_text, reason) VALUES (?,?,?,'other')",
+            [(src, kind, f"seed-{kind}-{i}") for i in range(n)],
+        )
+
+
+def test_map_status_above_the_healthy_share_tables_and_batches_the_best_rows_first(ctx: Ctx) -> None:
+    _seed_unresolved(ctx, "web", "renders", 95)
+    _seed_unresolved(ctx, "gateway", "imports", 12)
+    _seed_unresolved(ctx, "web", "calls_operation", 5)
+    _seed_unresolved(ctx, "services", "invokes", 2)
+    _seed_unresolved(ctx, "gateway", "served_by", 1)
+    for repo in ("e2e", "services", "gateway", "web"):  # more repo x kind pairs than the table shows
+        _seed_unresolved(ctx, repo, "covers", 1)
+        _seed_unresolved(ctx, repo, "validates", 1)
+    r = call(ctx, cmd_misc.map_sync, "--status")
+    assert r.exit == 0, r.err
+    lines = r.out.splitlines()
+    total, edges = 1 + 95 + 12 + 5 + 2 + 1 + 8, pages.map_counts(ctx.db())["edges"]
+    assert f"unresolved: {total} of {edges + total} edges" in r.out and "healthy is 5% or less" in r.out
+    assert "admin clean-diag" in r.out  # above the healthy share: a rule is likely missing
+    at = next(i for i, line in enumerate(lines) if line.startswith("unresolved by repo and kind"))
+    assert "top 10 of 14" in lines[at]
+    table = [line.split() for line in lines[at + 1 : at + 11]]
+    assert table[:3] == [["web", "renders", "95"], ["gateway", "imports", "12"], ["web", "calls_operation", "5"]]
+    assert f"mapper batch: 100 of {total} rows" in r.out
+    batch = [line for line in lines if "seed-" in line or "RetiredWidget" in line]
+    assert len(batch) == 100
+    first = [line.split()[2] for line in batch[:8]]
+    assert sorted(first) == ["calls_operation"] * 5 + ["invokes"] * 2 + ["served_by"]  # pages to the backend first
+    assert {line.split()[2] for line in batch[8:]} == {"renders"}  # then renders; imports and the rest wait
+    assert "RetiredWidget" not in r.out  # the twin's own imports row is past the cap
+    assert lines[-1].startswith("next: pipe")
+
+
 def test_map_sync_resolve_reads_pairs_from_stdin(ctx: Ctx) -> None:
     row_id = ctx.db().execute("SELECT id FROM unresolved_edges").fetchone()[0]
     pairs = [{"id": row_id, "file": "web:src/shared/Badge.tsx"}, {"id": 999, "file": "web:nope.tsx"}]

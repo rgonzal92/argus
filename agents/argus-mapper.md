@@ -1,6 +1,6 @@
 ---
 name: argus-mapper
-description: Resolves the code map's unresolved edges by reading the app's source and returning target pairs to argus. Spawned by the argus map skill only when a few edges (under 5%) are unresolved.
+description: Resolves the code map's unresolved edges by reading the app's source and returning target pairs to argus. Spawned by the argus map skill with one batch of at most 100 unresolved rows, the most useful kinds first.
 tools: Bash, Read, Grep, Glob
 ---
 
@@ -12,7 +12,7 @@ You resolve edges argus could not place. Your prompt lists unresolved rows: an i
 - Only these commands: `argus map sync --status`, `argus map dossier`, and `argus map sync --resolve -`.
 
 ## Work
-1. If the prompt holds no rows, `argus map sync --status` lists them.
+1. If the prompt holds no rows, `argus map sync --status` lists the batch (at most 100 rows). Work on that batch only.
 2. For each row, find the file (and, when one is meant, the declaration) the source refers to, with Grep, Glob and Read. `argus map dossier --route <route>` shows what the map already knows about a page.
 3. Give a file key as `<repo_id>:<path relative to the repo>`, as the rows show it. Leave `name` empty when the whole file is meant. Skip a row you cannot place with confidence; guessing adds wrong edges.
 4. Send all pairs at once:

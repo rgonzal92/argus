@@ -18,7 +18,8 @@ from argus.store.signals import Signal
 from argus.views.inbox import Ticket
 
 BODY_TOKENS = 1_500
-MAPPER_SHARE = 0.05  # spec 9.4: the mapper only runs below this share of unresolved edges
+HEALTHY_SHARE = 0.05  # spec 9.4: at most this share of all edges unresolved; above it a rule is likely missing
+TABLE_ROWS = 10  # repo x kind rows shown, the most first
 
 
 def _n(n: int, word: str) -> str:
@@ -34,19 +35,37 @@ def counts(head: str, result: msgspec.Struct) -> str:
     return f"{head}: " + ", ".join(f"{getattr(result, f)} {f.replace('_', ' ')}" for f in result.__struct_fields__)
 
 
-def sync_report(r: SyncReport) -> str:
+def unresolved(edges: int, missing: int, by: Sequence[tuple[str, str, int]]) -> list[str]:
+    """The unresolved share of all edges (resolved and not) against the healthy one, then the repo x kind table."""
+    share = missing / max(edges + missing, 1)
+    verdict = (
+        "within it" if share <= HEALTHY_SHARE else "above it, a rule is likely missing: see `argus admin clean-diag`"
+    )
+    lines = [f"unresolved: {missing} of {edges + missing} edges ({share:.1%}); healthy is 5% or less: {verdict}"]
+    shown = "all" if len(by) <= TABLE_ROWS else f"top {TABLE_ROWS} of {len(by)}"
+    lines += [f"unresolved by repo and kind ({shown}):"] if by else []
+    return lines + [f"  {repo:<14} {kind:<16} {n:>6}" for repo, kind, n in by[:TABLE_ROWS]]
+
+
+def sync_report(r: SyncReport, by: Sequence[tuple[str, str, int]] = ()) -> str:
     head = f"map synced: {_n(r.parsed, 'file')} parsed, {r.removed} removed"
-    return f"{head}; {r.nodes} nodes, {r.edges} edges, {r.unresolved} unresolved ({r.elapsed_ms:.0f} ms)"
+    head = f"{head}; {r.nodes} nodes, {r.edges} edges, {r.unresolved} unresolved ({r.elapsed_ms:.0f} ms)"
+    return "\n".join([head, *unresolved(r.edges, r.unresolved, by)])
 
 
-def map_status(totals: dict[str, int], unresolved: Sequence[tuple[int, str, str, str, str]]) -> str:
-    """Totals, whether the mapper may run, and the unresolved rows it answers: id, source, kind, text, reason."""
-    share = totals["unresolved_edges"] / max(totals["edges"], 1)
-    verdict = "nothing to resolve" if not share else "for the mapper" if share < MAPPER_SHARE else "fix the rules"
-    head = f"map: {', '.join(f'{v} {k}' for k, v in totals.items())} ({share:.1%} unresolved: {verdict})"
-    rows = [f"{i} {src} {kind} {text!r} {why}" for i, src, kind, text, why in unresolved]
-    tail = ['next: pipe [{"id": ROW, "file": "REPO:PATH", "name": ""}] to argus map sync --resolve -'] if rows else []
-    return "\n".join([_fenced(head, rows), *tail])
+def map_status(
+    totals: dict[str, int], rows: Sequence[tuple[int, str, str, str, str]], by: Sequence[tuple[str, str, int]]
+) -> str:
+    """Totals, the unresolved share and table, and the mapper's batch: id, source, kind, text, reason. The mapper
+    may run on a batch whatever the share (spec 9.4)."""
+    missing = totals["unresolved_edges"]
+    lines = [f"map: {', '.join(f'{v} {k}' for k, v in totals.items())}", *unresolved(totals["edges"], missing, by)]
+    if not rows:
+        return "\n".join(lines)
+    batch = f"mapper batch: {len(rows)} of {missing} rows, highest-value kinds first (page to backend, then renders)"
+    found = [f"{i} {src} {kind} {text!r} {why}" for i, src, kind, text, why in rows]
+    tail = 'next: pipe [{"id": ROW, "file": "REPO:PATH", "name": ""}] to argus map sync --resolve -'
+    return "\n".join([*lines, _fenced(batch, found), tail])
 
 
 def resolved(added: int, refused: Sequence[int]) -> str:
