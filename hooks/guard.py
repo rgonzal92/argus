@@ -70,6 +70,8 @@ class Policy:
 
 
 def glob(pat: str, s: str) -> bool:  # '*' any run, '?' one character; ok[j]: the pattern so far matches s[:j]
+    if {"*", "?"}.isdisjoint(pat) or s[:1] == "." != pat[:1]:  # like the shell, only a dot matches a first dot
+        return pat == s
     ok = [True] + [False] * len(s)
     for ch in pat:
         if ch == "*":
@@ -206,6 +208,10 @@ _DATA = " --json --form --form-string --upload-file --post-data --post-file --bo
 _LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report")} | {("bug", "update")}
 _METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
+_GREPS = ("grep", "egrep", "fgrep", "rg", "ag")  # the first operand is the pattern; no path: their folder
+_TREES = {"tar": "", "zip": "", "7z": "", "rsync": "", "find": "", "cp": "rRa", "scp": "r", "rg": "u.", "ag": "u."}
+_TREES |= {"grep": "rR", "egrep": "rR", "fgrep": "rR"}  # recursive readers: always, or by one of these short options
+_WIDE = " --recursive --dereference-recursive recurse --archive --hidden --unrestricted --no-ignore-hidden "  # long
 
 
 class Call:
@@ -343,34 +349,41 @@ class Call:
         return method or ("POST" if data and not get else None), urls
 
     def fence_secrets(self) -> Hit | None:
-        """Fence 4: no tool reaches the vault, the approval tokens, the keyfile or the guard's own policy."""
+        """Fence 4: no tool reaches the vault, tokens, keyfile or guard policy, or walks a folder holding one."""
         deny, inp, self.bases = self.pol.lists["secrets.deny_paths"], self.inp, {self.cwd}
         dirs = [os.path.normpath(os.path.join(self.ws, os.path.expanduser(p))) for p in deny]
         dirs, marks = [*dirs, *map(os.path.realpath, dirs)], [m for p in deny if "/" in (m := p.strip("~/"))]
-        for a in (a for c in self.cmds for a in runs(c, "cd", "pushd")):  # every folder a later word may start in
-            self.bases |= {_resolve(b, a[-1] if a else "~") for b in self.bases}  # from each: subshells may undo a cd
+        for d in (cds := [a[-1] if a else "~" for c in self.cmds for a in runs(c, "cd", "pushd")]):  # every folder a
+            self.bases |= {_resolve(b, d) for b in self.bases}  # later word may start in, from each: subshells undo cds
+        alone = not set(self.text.replace("&&", "")) & set(";|&()\n$`")  # an && chain: nothing undoes or skips a cd
+        if alone and self.cmds[:1] == [["cd", *cds]] and cds[0][:1] not in "-~":  # so `cd D && ...` runs only in D
+            self.bases = {_resolve(self.cwd, cds[0])}
         if len(self.bases) > 64:
             return "deny", "secrets.path", "too many folder changes to check this command's paths; split it up"
         words = [field(inp, k) for k in ("file_path", "path", "notebook_path") if field(inp, k)] + self.redirs
         words += [os.path.join(field(inp, "path") or self.cwd, field(inp, "pattern"))] if self.tool == "Glob" else []
-        if any(self.is_secret(w, dirs, marks) for c in [*self.cmds, words] for w in c):
+        pairs = [(w, 0) for c in [*self.cmds, words] for w in c]  # (word, 0) or a folder a reader walks: (word, 1 | 2)
+        pairs += [(field(inp, "path") or ".", 1)] if self.tool == "Grep" else []  # ripgrep: 1, it skips hidden ones
+        for prog, opts, a in ((p, o, a) for p, o in _TREES.items() for c in self.cmds for a in runs(c, p)):
+            on = any(f" {w.rpartition('=')[2]} " in _WIDE or (w[:1] == "-" != w[1:2] and set(w) & set(opts)) for w in a)
+            ps = [w for w in a if w[:1] != "-"][prog in _GREPS :]  # a grep's first operand is its pattern
+            here = prog in (*_GREPS, "find") and not any(os.path.exists(_resolve(b, w)) for b in self.bases for w in ps)
+            pairs += [(w, 1 + on if "." in opts else 2 * (on or not opts)) for w in ps + ["."] * here]
+        if any(self.is_secret(w, dirs, marks, up) for w, up in pairs):
             return "deny", "secrets.path", "the vault, approval tokens, keyfile and guard policy are off limits"
         return None
 
-    def is_secret(self, word: str, dirs: list[str], marks: list[str]) -> bool:
-        """Does a path, or a word that may be one (a glob, --opt=path, @path), name a secret directory or the key?"""
+    def is_secret(self, word: str, dirs: list[str], marks: list[str], up: int = 0) -> bool:
+        """Does a path (or a glob, --opt=path, @path) name a secret dir or the key, or, walked (up), hold one?"""
         for w in {word, word.partition("=")[2]} - {""}:
             if "vault.key" in w or "guard_policy.json" in w or any(m in w for m in marks):
                 return True
             for p in {_resolve(b, w.lstrip("@")) for b in self.bases}:  # braces and classes, here or in a cd: any name
                 p = "/".join("*" if "{" in x or "[" in x else x for x in p.split("/"))
-                if "*" in p or "?" in p:  # component-wise, and like the shell a '*' never matches a leading dot
-                    for want in (d.split("/") for d in dirs):
-                        pairs, n = zip(p.split("/"), want, strict=False), len(p.split("/"))
-                        if n >= len(want) and all(glob(x, y) and (x[:1] == "." or y[:1] != ".") for x, y in pairs):
-                            return True
-                elif any(q == d or q.startswith(d + "/") for q in (p, os.path.realpath(p)) for d in dirs):
-                    return True
+                for q, t in ((r.rstrip("/").split("/"), d.split("/")) for r in {p, os.path.realpath(p)} for d in dirs):
+                    deep = len(q) >= len(t) or up > any(x[:1] == "." for x in t[len(q) :])  # 1: not past a dot-name
+                    if deep and all(glob(x, y) for x, y in zip(q, t, strict=False)):
+                        return True
         return False
 
     def runtime_dir(self, sub: str) -> str:
