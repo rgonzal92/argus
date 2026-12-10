@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import twin_workspace as tw
-from argus.codemap import graphql, impact, sync
+from argus.codemap import csharp, graphql, impact, sync, typescript
 from argus.core.config import RepoConfig, parse_config
 from argus.core.enums import Severity
 from argus.core.models import BugObservation
@@ -528,6 +528,53 @@ def test_an_interface_typed_client_and_a_method_route(tmp_path: Path) -> None:
     assert not _unresolved(conn)
 
 
+def test_a_default_export_through_an_export_clause_is_rendered(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/Page.tsx": "function Page() { return <p />; }\nexport { Page as default };\n",
+            "src/App.tsx": "import { Route, Routes } from 'react-router-dom';\nimport Page from './Page';\n"
+            'export default function App() { return <Routes><Route path="/p" element={<Page />} /></Routes>; }\n',
+        },
+    )
+    assert _edge(conn, "/p", "Page", "renders")
+    assert not _unresolved(conn)
+
+
+def test_hooks_with_a_document_they_cannot_read_invent_no_operation() -> None:
+    src = (
+        "import { ITEM } from './docs';\nexport function Page() {\n  useLazyQuery(Docs.ITEM);\n"
+        "  useSuspenseQuery(ITEM);\n  useItemQuery();\n  return <p />;\n}\n"
+    )
+    facts = typescript.extract(src, "src/Page.tsx", typescript.TsContext(repo_id="r", root="/nowhere"))
+    (page,) = [n for n in facts.nodes if n.kind == "component"]
+    assert [r[1] for r in page.refs] == ["opconst:@./docs#ITEM", "op:Item"]
+    assert (facts.counts["rule.gql-hook.matches"], facts.counts["rule.gql-hook.missed"]) == (2, 1)
+
+
+def test_a_fragment_interpolated_in_a_gql_template_is_not_an_anonymous_operation() -> None:
+    src = "export const Q = gql`\n  ${ITEM_FIELDS}\n  query Items { items { ...ItemFields } }\n`;\n"
+    facts = typescript.extract(src, "src/docs.ts", typescript.TsContext(repo_id="r", root="/nowhere"))
+    assert [(n.kind, n.name, n.line) for n in facts.nodes] == [("operation", "Items", 3)]
+    assert facts.counts == {"rule.gql-document.matches": 1}
+
+
+def test_empty_and_action_route_templates() -> None:
+    src = (
+        '[Route("api/[controller]/[action]")]\npublic class LoansController : ControllerBase {\n'
+        '  [HttpGet("")] public IActionResult Overdue() => Ok();\n'
+        '  [HttpPost("{id}")] public IActionResult Renew(string id) => Ok();\n}\n'
+        '[Route("api/items")]\npublic class ItemsController : ControllerBase {\n'
+        '  [HttpGet("")] public IActionResult List() => Ok();\n}\n'
+    )
+    rests = {n.name: n.attrs["rest"] for n in csharp.extract(src, "L.cs", "svc:L.cs").nodes if n.kind == "handler"}
+    assert rests == {
+        "LoansController.Overdue": "GET /api/loans/overdue",
+        "LoansController.Renew": "POST /api/loans/renew/:p",
+        "ItemsController.List": "GET /api/items",
+    }
+
+
 # ---------------------------------------------------------------- GraphQL reader
 
 
@@ -535,7 +582,7 @@ def test_graphql_reader() -> None:
     doc = graphql.parse(
         '"""doc"""\nquery Q($a: [ID!]! = [], $b: In) @live { x: real(a: "}") { ...F } other }\n'
         'fragment F on T { y }\ntype T { y: Int }\ninput In { a: Int! @deprecated(reason: "x") b: E }\n'
-        "enum E { ONE TWO }\n{ anonymous }"
+        'enum E { ONE @deprecated(reason: "gone") TWO @tag(name: "x", other: 1) }\n{ anonymous }'
     )
     q = doc.operations[0]
     assert (q.name, q.variables, q.root_fields) == ("Q", {"a": "[ID!]!", "b": "In"}, ("real", "other"))

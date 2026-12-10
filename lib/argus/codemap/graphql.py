@@ -8,7 +8,7 @@ import msgspec
 _TOKEN = re.compile(
     r'(?P<block>"""(?:[^"\\]|\\.|"(?!""))*""")|(?P<str>"(?:[^"\\\n]|\\.)*")|(?P<comment>#[^\n]*)'
     r"|(?P<name>[_A-Za-z][_0-9A-Za-z]*)|(?P<num>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(?P<spread>\.\.\.)"
-    r"|(?P<punct>[!$&()\:=@\[\]{|}])|(?P<nl>\n)|(?P<skip>[\s,]+|.)"
+    r"|(?P<punct>[!$&()\:=@\[\]{|}])|(?P<nl>\n)|(?P<skip>[^\S\n]+|.)"  # a newline inside a run of blanks still counts
 )
 _OPS = {"query", "mutation", "subscription"}
 _SKIPPED_DEFS = {"type", "interface", "schema", "extend", "fragment"}
@@ -144,6 +144,8 @@ def parse(text: str, first_line: int = 1) -> GraphQLFile:
                     v = r.take()
                     if v == "@":
                         r.take()
+                        if r.peek() == "(":
+                            r.skip_group("(", ")")
                     elif re.fullmatch(r"[_A-Za-z]\w*", v):
                         values.append(v)
                 enums[name] = tuple(values)

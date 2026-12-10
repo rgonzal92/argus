@@ -176,6 +176,9 @@ class _File:
         defaults: set[str] = set()
         for child in self.root.children():
             if child.kind() == "export_statement":
+                for s in [] if child.field("source") else child.find_all(kind="export_specifier"):
+                    if (alias := s.field("alias")) and alias.text() == "default" and (name := s.field("name")):
+                        defaults.add(name.text())  # export { Page as default }
                 is_default = any(c.text() == "default" for c in child.children())
                 inner = [c for c in child.children() if c.is_named()]
                 for c in inner:
@@ -250,7 +253,11 @@ class _File:
     def _gql(self, call: SgNode, const: str) -> None:
         tpl = call.find(kind="template_string")
         self.facts.tally("gql-document", False, n=tpl is None)
-        for op in [] if tpl is None else graphql.parse(tpl.text().strip("`"), self.line(tpl)).operations:
+        text = "" if tpl is None else tpl.text().strip("`")
+        for sub in [] if tpl is None else tpl.children():  # ${FRAGMENT} is no GraphQL; its newlines keep the lines
+            if sub.kind() == "template_substitution":
+                text = text.replace(sub.text(), "\n" * sub.text().count("\n"), 1)
+        for op in [] if tpl is None else graphql.parse(text, self.line(tpl)).operations:
             add_operation(self.facts, op, const=const)
 
     # ---------------------------------------------------------------- bodies
@@ -336,12 +343,11 @@ class _File:
             return
         text = fn.text()
         lit = _str(args[0]) if args else None
-        if text in GQL_HOOKS:
+        if text in GQL_HOOKS:  # useLazyQuery(X.y) names no document, and no operation 'Lazy' either
             self.facts.tally("gql-hook", bool(args) and args[0].kind() == "identifier")
-        if text in GQL_HOOKS and args and args[0].kind() == "identifier":
-            const = args[0].text()
-            src = self.imports.get(const, (self.key, const, False))
-            comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
+            if args and args[0].kind() == "identifier":
+                src = self.imports.get(args[0].text(), (self.key, args[0].text(), False))
+                comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
             return
         if m := GENERATED_HOOK.match(text):
             comp.refs.append(("calls_operation", f"op:{m.group(1)}", ""))

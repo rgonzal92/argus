@@ -23,9 +23,11 @@ def _attrs(node: SgNode) -> list[tuple[str, str]]:
     for lst in (c for c in node.children() if c.kind() == "attribute_list"):
         for a in (c for c in lst.children() if c.kind() == "attribute"):
             name = a.find(kind="identifier")
-            lit = a.find(kind="string_literal_content")
+            lit = a.find(kind="string_literal")  # [HttpGet("")] has a literal with no content: '', not '""'
+            content = lit.find(kind="string_literal_content") if lit else None
             args = a.find(kind="attribute_argument_list")
-            out.append((name.text() if name else "", lit.text() if lit else (args.text().strip("()") if args else "")))
+            arg = (content.text() if content else "") if lit else (args.text().strip("()") if args else "")
+            out.append((name.text() if name else "", arg))
     return out
 
 
@@ -133,7 +135,7 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                     "handler",
                     f"{cname}.{mname}",
                     m.range().start.line + 1,
-                    rest=rest_key(verb, route_join(prefix, template)),
+                    rest=rest_key(verb, route_join(prefix, template).replace("[action]", mname)),
                 )
                 _sends(h, m)
                 _guard_branches(h, m)
