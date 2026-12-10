@@ -338,6 +338,28 @@ async def test_run_checks_pending_pages_outside_any_write_then_dispatches(conn: 
 
 
 @pytest.mark.asyncio
+async def test_a_page_check_that_never_settles_ends_as_an_error(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung check (a rAF that never fires in a hidden iframe) would hold every later `run prepass` on the same
+    first page; past PAGE_CHECK_S it is that page's error and the others are checked."""
+    monkeypatch.setattr(prepass, "PAGE_CHECK_S", 0.05)
+    run_id, ids = _run(conn, {"/a": 1.0, "/hangs": 2.0}, build="a")
+
+    async def check(task: PageTask) -> PageOutcome:
+        if task.route == "/hangs":
+            await asyncio.Event().wait()
+        return CLEAN
+
+    run = await asyncio.wait_for(prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=FACTS), 5)
+    assert run.status is S.DISPATCHED
+    by_page = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
+    assert by_page == {"/a": PrepassResult.CLEAN, "/hangs": PrepassResult.ERROR}
+    (hung,) = [e for e in events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id) if e.page_id == ids["/hangs"]]
+    assert hung.payload["error"] == "the page check took longer than 0.05 s"
+
+
+@pytest.mark.asyncio
 async def test_run_resumes_with_only_the_unchecked_pages(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0, "/b": 2.0}, build="a")
     _record(conn, run_id, ids["/b"])

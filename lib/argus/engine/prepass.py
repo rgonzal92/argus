@@ -26,6 +26,7 @@ from argus.store.db import now_ms
 
 ACTOR = "prepass"
 PREPASS_PAGE, BUILD_CHANGED = "prepass.page", "env.build_changed"
+PAGE_CHECK_S = 60.0  # one page's check; past it the page is an error, so a hung page cannot hold every rerun
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 
 
@@ -192,9 +193,9 @@ async def run(
     conn: sqlite3.Connection, run_id: str, env: EnvReport, check: PageCheck, *, facts: CodeFacts, concurrency: int = 1
 ) -> RunRecord:
     """`run prepass`: the env check, then up to `concurrency` page checks at once, each awaited outside any write
-    and recorded as it completes (a check that raises records an error), then finish() once every page holds a
-    result. An expired sign-in stops it: no further page is checked. Returns the Run; it stays put when the env
-    check failed or another process moved it."""
+    and recorded as it completes (a check that raises or runs past PAGE_CHECK_S records an error), then finish()
+    once every page holds a result. An expired sign-in stops it: no further page is checked. Returns the Run; it
+    stays put when the env check failed or another process moved it."""
     if not apply_env(conn, run_id, env):
         return _run(conn, run_id)
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
@@ -205,10 +206,17 @@ async def run(
                 return
             if conn.in_transaction:
                 raise RuntimeError("a page check never runs inside a store write")
+            cap = asyncio.timeout(PAGE_CHECK_S)
             try:
-                outcome = await check(task)
+                async with cap:
+                    outcome = await check(task)
             except Exception as e:  # the page could not be checked: that is its result
-                outcome = PageOutcome(result=PrepassResult.ERROR, error=f"{type(e).__name__}: {e}"[:500])
+                why = (
+                    f"the page check took longer than {PAGE_CHECK_S:g} s"
+                    if cap.expired()
+                    else f"{type(e).__name__}: {e}"
+                )
+                outcome = PageOutcome(result=PrepassResult.ERROR, error=why[:500])
             record(conn, run_id, task.page_id, outcome, facts=facts)
             if outcome.auth_expired:
                 stop.set()
