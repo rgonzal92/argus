@@ -1,0 +1,268 @@
+"""Jira over `acli` (spec section 7), against the fake acli in tests/synthetic_twin/bin."""
+
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from argus.core.enums import DraftAction, DraftStatus, Severity
+from argus.core.models import BugObservation, Draft, JsonValue
+from argus.integrations import jira
+from argus.integrations.jira import JiraError
+from argus.store import approvals, bugs, db, drafts
+from conftest import ROOT
+
+FAKE_BIN = ROOT / "tests" / "synthetic_twin" / "bin"
+PAYLOAD: dict[str, JsonValue] = {"projectKey": "DEMO", "type": "Bug", "summary": "Badge shows NaN"}
+
+
+@pytest.fixture
+def fake_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    base = tmp_path / "fake"
+    (base / "issues").mkdir(parents=True)
+    monkeypatch.setenv("ACLI_FAKE_DIR", str(base))
+    monkeypatch.setenv("PATH", f"{FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
+    return base
+
+
+def _writes(base: Path) -> list[dict[str, object]]:
+    f = base / "writes.jsonl"
+    return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+
+def _argv(write: dict[str, object]) -> list[str]:
+    argv = write["argv"]
+    assert isinstance(argv, list)
+    return [str(a) for a in argv]
+
+
+def _stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, name: str = "stub") -> None:
+    """A one-off `acli` that runs `script` as Python, placed first on PATH."""
+    stub_dir = tmp_path / name
+    stub_dir.mkdir()
+    acli = stub_dir / "acli"
+    acli.write_text(f"#!{sys.executable}\n{script}\n")
+    acli.chmod(acli.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def _staged(conn: sqlite3.Connection, tmp_path: Path, route: str = "/dashboard") -> tuple[Draft, Path, str]:
+    obs = BugObservation(route_pattern=route, title="Badge shows NaN", symptom="NaN", severity=Severity.MEDIUM)
+    with db.write(conn):
+        bug_id = bugs.insert_bug(conn, obs)
+        draft = drafts.stage(conn, DraftAction.CREATE_BUG, "DEMO", PAYLOAD, bug_id=bug_id)
+    directory = tmp_path / "approvals"
+    token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    return draft, directory, token.token_id
+
+
+def _draft(conn: sqlite3.Connection, draft_id: str) -> Draft:
+    got = drafts.get(conn, draft_id)
+    assert got is not None
+    return got
+
+
+# ---------------------------------------------------------------- reads
+
+
+def test_view_and_search_parse_json(fake_dir: Path) -> None:
+    (fake_dir / "issues" / "DEMO-1.json").write_text(json.dumps({"key": "DEMO-1", "fields": {"summary": "s"}}))
+    assert jira.view("DEMO-1") == {"key": "DEMO-1", "fields": {"summary": "s"}}
+    assert jira.search("project = DEMO") == [{"key": "DEMO-1", "fields": {"summary": "s"}}]
+
+
+def test_view_of_a_missing_key_is_an_error_even_though_acli_exits_zero(fake_dir: Path) -> None:
+    with pytest.raises(JiraError, match="DEMO-404"):
+        jira.view("DEMO-404")
+
+
+def test_view_rejects_a_malformed_key(fake_dir: Path) -> None:
+    for key in ("--help", "demo-1", "DEMO 1", "", "DEMO-1; rm"):
+        with pytest.raises(JiraError, match="ticket key"):
+            jira.view(key)
+    assert not (fake_dir / "writes.jsonl").exists()
+
+
+def test_non_json_output_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, "print('this is not json')")
+    with pytest.raises(JiraError, match="not JSON"):
+        jira.view("DEMO-1")
+
+
+def test_a_nonzero_exit_and_a_timeout_are_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(tmp_path, monkeypatch, "import sys; print('boom', file=sys.stderr); sys.exit(3)")
+    with pytest.raises(JiraError, match="boom"):
+        jira.search("project = DEMO")
+    _stub(tmp_path, monkeypatch, "import time; time.sleep(30)", name="slow")
+    with pytest.raises(JiraError, match="timed out"):
+        jira.view("DEMO-1", timeout_s=0.3)
+
+
+def test_a_missing_acli_binary_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(JiraError, match="acli"):
+        jira.view("DEMO-1")
+
+
+# ---------------------------------------------------------------- publish
+
+
+def test_one_token_gives_exactly_one_write(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    draft, directory, token_id = _staged(conn, tmp_path)
+    assert jira.publish(conn, directory, draft.draft_id, token_id) == "DEMO-100"
+    (write,) = _writes(fake_dir)
+    assert write["payload"] == PAYLOAD
+    assert _argv(write)[:4] == ["jira", "workitem", "create", "--from-json"]
+    got = _draft(conn, draft.draft_id)
+    assert (got.status, got.result_key) == (DraftStatus.PUBLISHED, "DEMO-100")
+    row = conn.execute("SELECT jira_key, status FROM bugs WHERE bug_id = ?", (draft.bug_id,)).fetchone()
+    assert (row["jira_key"], row["status"]) == ("DEMO-100", "FILED")
+    assert not (directory / f"{token_id}.json").exists()
+    assert not Path(_argv(write)[4]).exists()  # the temp payload file is removed
+
+
+def test_the_payload_file_is_private(conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "mode.txt"
+    _stub(
+        tmp_path,
+        monkeypatch,
+        "import os, sys, stat\n"
+        "path = sys.argv[sys.argv.index('--from-json') + 1]\n"
+        f"open({str(out)!r}, 'w').write(oct(stat.S_IMODE(os.stat(path).st_mode)))\n"
+        "print('Work item DEMO-5 created')",
+    )
+    draft, directory, token_id = _staged(conn, tmp_path)
+    assert jira.publish(conn, directory, draft.draft_id, token_id) == "DEMO-5"
+    assert out.read_text() == "0o600"
+
+
+def test_a_comment_is_published_to_its_ticket(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    with db.write(conn):
+        draft = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"body": "Verified on b2"})
+    directory = tmp_path / "approvals"
+    token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    assert jira.publish(conn, directory, draft.draft_id, token.token_id) == "DEMO-7"
+    (write,) = _writes(fake_dir)
+    assert write["payload"] == {"body": "Verified on b2"}
+    assert "DEMO-7" in _argv(write)
+    assert _draft(conn, draft.draft_id).status is DraftStatus.PUBLISHED
+
+
+def test_reusing_a_token_is_refused_and_runs_nothing(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    draft, directory, token_id = _staged(conn, tmp_path)
+    jira.publish(conn, directory, draft.draft_id, token_id)
+    with pytest.raises(approvals.ApprovalError):
+        jira.publish(conn, directory, draft.draft_id, token_id)
+    assert len(_writes(fake_dir)) == 1
+
+
+def test_two_threads_racing_one_token_write_once(tmp_path: Path, fake_dir: Path) -> None:
+    path = tmp_path / "race.db"
+    setup = db.connect(path)
+    draft, directory, token_id = _staged(setup, tmp_path)
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+
+    def run() -> None:
+        c = db.connect(path)
+        try:
+            barrier.wait()
+            outcomes.append(jira.publish(c, directory, draft.draft_id, token_id))
+        except (approvals.ApprovalError, JiraError) as e:
+            outcomes.append(e)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert len(_writes(fake_dir)) == 1
+    winners = [o for o in outcomes if o == "DEMO-100"]
+    losers = [o for o in outcomes if isinstance(o, (approvals.ApprovalError, JiraError))]
+    assert len(winners) == 1 and len(losers) == 1
+    assert _draft(setup, draft.draft_id).status is DraftStatus.PUBLISHED
+    setup.close()
+
+
+def test_a_tampered_payload_is_refused_and_the_token_stays(
+    conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path
+) -> None:
+    draft, directory, token_id = _staged(conn, tmp_path)
+    with db.write(conn):
+        conn.execute("UPDATE jira_drafts SET payload = ? WHERE draft_id = ?", ('{"summary":"edited"}', draft.draft_id))
+    with pytest.raises(approvals.ApprovalError, match="changed"):
+        jira.publish(conn, directory, draft.draft_id, token_id)
+    assert (directory / f"{token_id}.json").exists()
+    assert _writes(fake_dir) == []
+    assert _draft(conn, draft.draft_id).status is DraftStatus.STAGED
+
+
+def test_a_token_for_another_draft_is_refused(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    draft, directory, _ = _staged(conn, tmp_path)
+    _, _, other_token = _staged(conn, tmp_path, "/members")
+    with pytest.raises(approvals.ApprovalError):
+        jira.publish(conn, directory, draft.draft_id, other_token)
+    assert _writes(fake_dir) == []
+
+
+def test_only_a_staged_draft_is_published(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
+    draft, directory, token_id = _staged(conn, tmp_path)
+    with db.write(conn):
+        drafts.mark_failed(conn, draft.draft_id)
+    with pytest.raises(approvals.ApprovalError, match="STAGED"):
+        jira.publish(conn, directory, draft.draft_id, token_id)
+    with pytest.raises(JiraError, match="no such draft"):
+        jira.publish(conn, directory, "draft_missing", token_id)
+    assert (directory / f"{token_id}.json").exists()
+    assert _writes(fake_dir) == []
+
+
+def test_an_acli_error_body_fails_the_draft_and_the_token_is_spent(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub(tmp_path, monkeypatch, "print('Error: field customfield_1 is required')")
+    draft, directory, token_id = _staged(conn, tmp_path)
+    with pytest.raises(JiraError, match="customfield_1"):
+        jira.publish(conn, directory, draft.draft_id, token_id)
+    assert _draft(conn, draft.draft_id).status is DraftStatus.FAILED
+    assert not (directory / f"{token_id}.json").exists()
+    assert conn.execute("SELECT status FROM bugs WHERE bug_id = ?", (draft.bug_id,)).fetchone()["status"] != "FILED"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "import sys; print('nope', file=sys.stderr); sys.exit(1)",
+        "print('created, but no key in this text')",
+        "import time; time.sleep(30)",
+    ],
+)
+def test_other_acli_failures_also_fail_the_draft(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    _stub(tmp_path, monkeypatch, script)
+    draft, directory, token_id = _staged(conn, tmp_path)
+    with pytest.raises(JiraError):
+        jira.publish(conn, directory, draft.draft_id, token_id, timeout_s=1)
+    assert _draft(conn, draft.draft_id).status is DraftStatus.FAILED
+    assert not (directory / f"{token_id}.json").exists()
+
+
+# ---------------------------------------------------------------- hygiene
+
+
+def test_jira_and_vault_import_neither_asyncio_nor_playwright() -> None:
+    code = (
+        "import argus.integrations.jira, argus.integrations.vault, sys; "
+        "assert 'asyncio' not in sys.modules and 'playwright' not in sys.modules"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr

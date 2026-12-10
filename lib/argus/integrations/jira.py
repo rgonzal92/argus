@@ -1,0 +1,143 @@
+"""Jira through the `acli` binary (spec section 7): synchronous subprocess calls, no shell, no stored credential.
+
+Reads are automatic. A write happens only in `publish`, after an approval token for exactly this Draft's payload
+is consumed. This module runs on the no-daemon path: it imports neither asyncio nor playwright.
+"""
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+from pathlib import Path
+
+import msgspec
+
+from argus.core.enums import DraftAction, DraftStatus
+from argus.core.models import JsonValue
+from argus.store import approvals, db, drafts
+
+TIMEOUT_S = 60.0
+_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
+_FOUND_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]+-[0-9]+\b")
+
+
+class JiraError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- argv templates: the only place acli flags live
+
+
+def _view_argv(key: str) -> list[str]:
+    return ["jira", "workitem", "view", key, "--json"]
+
+
+def _search_argv(jql: str) -> list[str]:
+    return ["jira", "workitem", "search", "--jql", jql, "--json"]
+
+
+def _create_argv(payload_file: Path) -> list[str]:
+    return ["jira", "workitem", "create", "--from-json", str(payload_file)]
+
+
+def _comment_argv(key: str, payload_file: Path) -> list[str]:
+    # Gap Card 7: the real comment flags are unconfirmed. Change them here, and nowhere else.
+    return ["jira", "workitem", "comment", "--key", key, "--from-json", str(payload_file)]
+
+
+# ---------------------------------------------------------------- reads
+
+
+def view(key: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
+    if not _KEY_RE.fullmatch(key):
+        raise JiraError(f"not a ticket key: {key!r}")
+    return _parse_json(_run(_view_argv(key), timeout_s))
+
+
+def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
+    return _parse_json(_run(_search_argv(jql), timeout_s))
+
+
+# ---------------------------------------------------------------- the one write path
+
+
+def publish(
+    conn: sqlite3.Connection, approvals_dir: Path, draft_id: str, token_id: str, *, timeout_s: float = TIMEOUT_S
+) -> str:
+    """Spec section 7, step 5. Returns the Jira key (the created key, or the commented ticket's key).
+
+    Raises ApprovalError, with the token untouched, when the token is unusable or the Draft's payload no longer
+    matches it. Once the token is consumed, any acli failure marks the Draft FAILED and raises JiraError.
+    """
+    draft = drafts.get(conn, draft_id)
+    if draft is None:
+        raise JiraError(f"no such draft: {draft_id}")
+    if draft.status is not DraftStatus.STAGED:
+        raise approvals.ApprovalError(
+            f"draft {draft_id} is {draft.status}, not STAGED: it was already published or failed"
+        )
+    # consume() checks the token against this draft, action and target and compares the hash before it unlinks.
+    approvals.consume(
+        approvals_dir, token_id, draft_id, draft.action, draft.target_key, drafts.payload_sha256(draft.payload)
+    )
+    fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json")  # 0600
+    payload_file = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(msgspec.json.encode(draft.payload))
+        if draft.action is DraftAction.CREATE_BUG:
+            out = _run(_create_argv(payload_file), timeout_s)
+            found = _FOUND_KEY_RE.search(out)
+            if not found:
+                raise JiraError(f"acli printed no ticket key: {_clip(out)}")
+            key = found.group()
+        else:
+            _run(_comment_argv(draft.target_key, payload_file), timeout_s)
+            key = draft.target_key
+    except JiraError as e:
+        with db.write(conn):
+            drafts.mark_failed(conn, draft_id)
+        raise JiraError(f"{e}; the approval is spent, so stage a new draft to try again") from e
+    finally:
+        payload_file.unlink(missing_ok=True)
+    try:
+        with db.write(conn):
+            drafts.mark_published(conn, draft_id, key)
+    except (sqlite3.Error, ValueError) as e:
+        raise JiraError(f"{key} was written in Jira but draft {draft_id} could not be marked PUBLISHED: {e}") from e
+    return key
+
+
+# ---------------------------------------------------------------- internals
+
+
+def _run(argv: list[str], timeout_s: float) -> str:
+    """Run acli and return stdout. acli can print an error body and still exit 0, so that counts as failure too."""
+    try:
+        done = subprocess.run(
+            ["acli", *argv], capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL, check=False
+        )
+    except FileNotFoundError:
+        raise JiraError("the acli binary was not found on PATH") from None
+    except subprocess.TimeoutExpired:
+        raise JiraError(f"acli timed out after {timeout_s:g}s") from None
+    out = done.stdout.strip()
+    if done.returncode != 0:
+        raise JiraError(f"acli exited {done.returncode}: {_clip(done.stderr.strip() or out)}")
+    if out.startswith("Error"):
+        raise JiraError(f"acli reported an error: {_clip(out)}")
+    return out
+
+
+def _parse_json(out: str) -> JsonValue:
+    try:
+        parsed: JsonValue = json.loads(out)
+    except ValueError:
+        raise JiraError(f"acli output is not JSON: {_clip(out)}") from None
+    return parsed
+
+
+def _clip(text: str, limit: int = 300) -> str:
+    return text if len(text) <= limit else text[:limit] + "..."
