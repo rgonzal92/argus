@@ -240,12 +240,12 @@ async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_s
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/catalog")
     hub = browser.hub_for(ctx)
-    await hub.finish(lease, ["ac:DEMO-7:AC-2"], source_run="run_x")
-    macro = navigation.macro_by_name(ctx.db(), "ac:DEMO-7:AC-2")
+    await hub.finish(lease, [f"ac:DEMO-7:AC-{2}"], source_run="run_x")
+    macro = navigation.macro_by_name(ctx.db(), f"ac:DEMO-7:AC-{2}")
     assert macro is not None and [s.target for s in macro.steps] == ["/catalog"]
     assert lease not in hub.sessions and lease not in (await hub.pool()).leases()
-    await hub.finish("lease_never_used", ["ac:DEMO-7:AC-1"], source_run="run_x")  # no session: nothing to store
-    assert navigation.macro_by_name(ctx.db(), "ac:DEMO-7:AC-1") is None
+    await hub.finish("lease_never_used", [f"ac:DEMO-7:AC-{1}"], source_run="run_x")  # no session: nothing to store
+    assert navigation.macro_by_name(ctx.db(), f"ac:DEMO-7:AC-{1}") is None
 
 
 @BROWSER

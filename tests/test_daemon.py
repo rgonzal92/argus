@@ -113,7 +113,7 @@ def listening(path: str) -> bool:
 
 def recorded(ctx: Ctx, args: Args) -> Reply:
     args.finish(0, 0)
-    return Reply(out="recorded\n", meta={"lease": "L1", "run": "R1", "ac_macros": ["ac:DEMO-7:AC-1"]})
+    return Reply(out="recorded\n", meta={"lease": "L1", "run": "R1", "ac_macros": [f"ac:DEMO-7:AC-{1}"]})
 
 
 class FakeHub:
@@ -323,7 +323,7 @@ def test_a_recorded_lease_harvests_and_drops_its_session_and_the_hub_closes_on_e
     with running(ws, idle_s=0.4) as (d, _):  # the watchdog ticks every idle_s / 4
         reply = ask(d.path, request("test record"))
         assert reply and reply["out"] == "recorded\n"
-        assert ("finish", "L1", ["ac:DEMO-7:AC-1"], "R1") in hub.calls
+        assert ("finish", "L1", [f"ac:DEMO-7:AC-{1}"], "R1") in hub.calls
         wait_for(lambda: ("drop_dead",) in hub.calls)
     assert closed == [True]  # on the way out, after the drain
 
