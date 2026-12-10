@@ -229,6 +229,105 @@ def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
     assert "--answer" in call(ctx, cmd_run.run_plan, run_id, "stray", exit=2).err
 
 
+def _runs(ctx: Ctx) -> int:
+    return int(ctx.db().execute("SELECT count(*) FROM runs").fetchone()[0])
+
+
+def test_ask_parks_a_standalone_question_without_a_run(ctx: Ctx) -> None:
+    page = pages.page_id(ctx.db(), "/dashboard")
+    argv = ["--ask", "Is the overdue count per tenant?", "--page", "/dashboard", "--ticket", KEY, "--tenant", "acme"]
+    out = ok(ctx, cmd_run.run_plan, *argv, "--assumption", "yes, per tenant")
+    asked = int(out.split()[1])
+    assert out.splitlines()[0] == f"decision {asked} parked"
+    assert f'argus run plan --answer {asked} "<answer>"' in out
+    d = decisions.get(ctx.db(), asked)
+    assert d and (d.question, d.page_id, d.ticket_key, d.tenant) == (argv[1], page, KEY, "acme")
+    assert (d.assumption, d.answer, d.blocking, d.answered_ms) == ("yes, per tenant", None, False, None)
+    assert _runs(ctx) == 0 and decisions.open_blocking(ctx.db(), KEY, "run_x") == []
+    assert ok(ctx, cmd_run.run_plan, *argv).splitlines()[0] == f"decision {asked} parked"  # the same row again
+    assert ok(ctx, cmd_run.run_plan, "--ask", "A free question").splitlines()[0] != f"decision {asked} parked"
+
+
+def test_ask_refuses_an_unknown_route_and_creates_no_page(ctx: Ctx) -> None:
+    before = pages.listing(ctx.db())
+    err = call(ctx, cmd_run.run_plan, "--ask", "Q?", "--page", "/nowhere", exit=1).err
+    assert "/nowhere" in err and "argus map sync" in err
+    assert pages.listing(ctx.db()) == before
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--ask", "  "],
+        ["--ask", "Q?", "--ticket", "not a key"],
+        ["--ask", "Q?", "--ticket", "demo-7"],
+        ["--ask", "Q?", "--page", "/a", "--page", "/b"],
+        ["--ask", "Q?", "--approve"],
+        ["--ask", "Q?", "stray"],
+        ["--ask", "Q?", "--answer", "1", "text"],
+        ["--answer", "1"],
+        ["--answer", "1", "text", "--approve"],
+        ["--answer", "1", "text", "--page", "/a"],
+        ["--answer", "1", " "],
+        ["--answer", "one", "text"],
+        ["--tenant", "acme"],
+        [],
+    ],
+)
+def test_standalone_forms_reject_bad_arguments(ctx: Ctx, argv: list[str]) -> None:
+    call(ctx, cmd_run.run_plan, *argv, exit=2)
+
+
+def test_answer_sets_a_standalone_decision_and_refuses_an_unknown_one(ctx: Ctx) -> None:
+    asked = int(ok(ctx, cmd_run.run_plan, "--ask", "Which badge colour?").split()[1])
+    out = ok(ctx, cmd_run.run_plan, "--answer", str(asked), "red", "for", "overdue")
+    assert out.splitlines()[0] == f"decision {asked} answered"
+    d = decisions.get(ctx.db(), asked)
+    assert d and d.answer == "red for overdue" and d.answered_ms is not None
+    assert "no decision 999" in call(ctx, cmd_run.run_plan, "--answer", "999", "x", exit=1).err
+    assert _runs(ctx) == 0
+
+
+def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
+    """The first positional decides: a run id (run_...) makes it the Run's --answer; anything else is answer text."""
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    paste = b"Show the overdue count\nAC1: the overdue badge on /dashboard shows a number TBD\n"
+    ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
+    ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
+    blocking = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
+    free = int(ok(ctx, cmd_run.run_plan, "--ask", "Is the badge a link?").split()[1])
+    assert "no run run_zzz" in call(ctx, cmd_run.run_plan, "--answer", str(free), "run_zzz", "x", exit=1).err
+    out = ok(ctx, cmd_run.run_plan, "--answer", str(free), "run", "yes")  # "run" is no run id: standalone
+    assert out.splitlines()[0] == f"decision {free} answered"
+    got = decisions.get(ctx.db(), free)
+    assert got and got.answer == "run yes"
+    assert runs.get(ctx.db(), run_id).status is RunStatus.AWAITING_PLAN_APPROVAL  # type: ignore[union-attr]
+    out = ok(ctx, cmd_run.run_plan, run_id, "--answer", str(blocking), "a", "number")  # the Run's own: advances
+    assert f"run {run_id} PREPASS_RUNNING" in out
+
+
+def test_an_answered_standalone_decision_is_recalled_by_a_later_runs_dossier(ctx: Ctx) -> None:
+    asks = {
+        "page": ["--ask", "Does the badge count archived items?", "--page", "/dashboard"],
+        "ticket": ["--ask", "Who owns the stats call?", "--ticket", KEY],
+        "words": ["--ask", "Does the overdue badge count weekends?"],  # no page, no ticket: shares 3 words
+        "mine": ["--ask", "Is the dashboard tenant aware?", "--ticket", KEY, "--tenant", "acme"],
+        "other": ["--ask", "Is the dashboard cached?", "--ticket", KEY, "--tenant", "globex"],
+        "open": ["--ask", "Is the badge animated?", "--ticket", KEY],
+        "unrelated": ["--ask", "What is the colour of the sidebar?"],
+    }
+    ids = {k: int(ok(ctx, cmd_run.run_plan, *argv).split()[1]) for k, argv in asks.items()}
+    for k in ids.keys() - {"open"}:
+        ok(ctx, cmd_run.run_plan, "--answer", str(ids[k]), f"answer-{k}")
+    with db.write(ctx.db()):  # a Run's own question, answered: no other Run recalls it
+        own = decisions.ask(ctx.db(), decisions.run_question("run_old1", "Is the dashboard stale?"), ticket_key=KEY)
+        decisions.answer(ctx.db(), own, "answer-scoped")
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "acme"))
+    out = ok(ctx, cmd_run.plan_hydrate, run_id)
+    assert {k for k in (*ids, "scoped") if f"-> answer-{k}" in out} == {"page", "ticket", "words", "mine"}
+    assert "Decision: Who owns the stats call? -> answer-ticket" in out
+
+
 def test_a_jira_failure_is_refused_with_the_next_step(ctx: Ctx, acli: Path) -> None:
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     (acli / f"{KEY}.json").unlink()

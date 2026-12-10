@@ -1046,6 +1046,13 @@ All values below are fictional.
 | Sign-in | `auth login`, `auth status` |
 | Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
 
+`run plan` has two forms, told apart by its first positional. A run id (`run_` followed by lowercase letters and digits) names the Run whose plan Gate it is: `run plan <run> [--page <route>...]` plans, and `--approve`, `--replan` and `--answer <decision_id> <text>` (which advances the Run) are as in 6.4. Anything else is standalone and involves no Run, so it creates no `runs` row and is a coordinator operation (the guard's subagent fence denies `run plan` to `argus-explorer` and `argus-mapper`):
+
+- `run plan --ask "<question>" [--page <route_pattern>] [--ticket <key>] [--tenant <t>] [--assumption "<text>"]` parks a non-blocking Decision with no `[<run_id>]` prefix and prints `decision <id> parked` and the command that answers it. `--page` must equal the `route_pattern` of an existing `pages` row (a Section's is `<host route>#<section path>`); an unknown route is refused with `argus map sync` as the next step, and no page is created from free text. `--ticket` must be a ticket key. Asking the same question again (same page, question and tenant) returns the existing id and leaves its answer alone.
+- `run plan --answer <decision_id> "<answer>"` stores the answer for any Decision, whether or not it belongs to a Run. A blank answer or a non-numeric id is a usage error; an unknown id is refused.
+
+An answered standalone Decision is recalled by `plan hydrate` like any other answered Decision: for its ticket, for a page the Run reaches, or when it shares three words with the ticket's text, filtered by the Run's tenant.
+
 ### 12.4 Latency budgets
 
 Measured on the build PC on 2026-12-09, mean of 40 runs (Python 3.14 system interpreter; the msgspec row used a 3.15 virtual environment). The Phase 5 column is the real code on 2026-12-10, measured by `tests/test_latency_budgets.py`: the best of 3 batches of 20 calls, wall clock including process start, Python 3.12 virtual environment for the CLI and the system `python3` for the hook; the range spans a run of that file alone and one inside the full parallel suite.
