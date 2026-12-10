@@ -43,6 +43,12 @@ def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
     return int(row[0]) if row else None
 
 
+def page_id(conn: sqlite3.Connection, route_pattern: str) -> int | None:
+    """The page whose route pattern is exactly this one (a Section's is '<host route>#<section path>')."""
+    row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (route_pattern,)).fetchone()
+    return int(row[0]) if row else None
+
+
 def route(conn: sqlite3.Connection, page_id: int) -> str | None:
     row = conn.execute("SELECT route_pattern FROM pages WHERE page_id = ?", (page_id,)).fetchone()
     return str(row[0]) if row else None

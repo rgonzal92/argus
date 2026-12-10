@@ -185,6 +185,17 @@ def test_explorers_and_mappers_stay_in_their_lane(ws: Ws) -> None:
     assert ws.bash("argus run start PROJ-1") is None
 
 
+def test_standalone_decisions_are_the_coordinators_not_a_subagents(ws: Ws) -> None:
+    ask = 'run plan --ask "Is it per tenant?" --page /dashboard --ticket PROJ-1 --tenant acme --assumption "yes"'
+    answer = 'run plan --answer 3 "per tenant"'
+    for agent_type in ("argus-explorer", "argus:argus-explorer", "argus-mapper"):
+        who = {"agent_id": "a1", "agent_type": agent_type}
+        for command in (ask, answer, f"--no-daemon {ask}", "--lease L1 " + answer):
+            assert ws.bash(f"argus {command}", **who) == "deny", (agent_type, command)
+            assert ws.denials()[-1]["rule"] == "agent.scope"
+    assert ws.bash(f"argus {ask}") is None and ws.bash(f"argus {answer}") is None
+
+
 def test_python_may_not_reach_approvals_or_the_publisher(ws: Ws) -> None:
     assert ws.bash("python3 -c 'from argus.integrations.jira import publish'") == "deny"
     assert ws.bash("uv run python -c 'import argus.store.approvals as a; a.mint()'") == "deny"

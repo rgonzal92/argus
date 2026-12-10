@@ -2,6 +2,7 @@
 close / status / report / compile-spec, inbox. Drift (6.7) is checked at a Run's first claim-page here, and at close."""
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,13 +15,14 @@ from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, run_pages, runs
+from argus.store import bugs, db, decisions, pages, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, write_file
 from argus.surface.envcheck import env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 
+_RUN_ID, _TICKET = re.compile(r"run_[0-9a-z]+"), re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
 REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
 _drift_checked: set[str] = set()  # Runs whose ticket this process re-read at claim-page
 
@@ -90,9 +92,41 @@ def run_start(ctx: Ctx, args: Args) -> str:
         return view.status(conn, run.run_id, head=f"started {run.run_id}")
 
 
+def _park(ctx: Ctx, args: Args, question: str) -> str:
+    page, key, tenant, assumed = (args.opt(f"--{o}") for o in ("page", "ticket", "tenant", "assumption"))
+    args.finish(0, 0)
+    if not question or (key is not None and not _TICKET.fullmatch(key)):
+        raise Usage("--ask takes a question; --ticket takes a ticket key")
+    with _engine(ctx) as conn, db.write(conn):
+        page_id = None if page is None else pages.page_id(conn, page)
+        if page is not None and page_id is None:
+            raise Refused(f"no page with route pattern {page!r} in the code map", next_step="argus map sync")
+        asked = decisions.ask(conn, question, page_id=page_id, ticket_key=key, tenant=tenant, assumption=assumed)
+    return view.ended(f"decision {asked} parked", f'argus run plan --answer {asked} "<answer>"')
+
+
+def _answer(ctx: Ctx, decision: str, text: str) -> str:
+    if not decision.isdecimal() or not text.strip():
+        raise Usage("--answer takes a decision id and the answer's text")
+    with _engine(ctx) as conn, db.write(conn):
+        if not decisions.answer(conn, int(decision), text):
+            raise Refused(f"no decision {decision}")
+    return f"decision {decision} answered\n"
+
+
 def run_plan(ctx: Ctx, args: Args) -> str:
+    """Two forms, told apart by the first positional. A run id (`run_` and lowercase letters or numbers) names the
+    Run whose plan Gate this is: `<run> [--page <route>...]` plans, or `--approve`, `--replan`, `--answer <id>
+    <text>`. Anything else is standalone, with no Run: `--ask <question> [--page <route>] [--ticket <key>] [--tenant
+    <t>] [--assumption <text>]` parks a question, and `--answer <id> <text>` answers any decision."""
+    if (question := args.opt("--ask")) is not None:
+        return _park(ctx, args, question.strip())
     approve, replan, extra = args.flag("--approve"), args.flag("--replan"), args.many("--page")
     answer, (run_id, *text) = args.opt("--answer"), args.finish(1)
+    if answer is not None and not _RUN_ID.fullmatch(run_id):
+        if approve or replan or extra:
+            raise Usage("a standalone --answer takes no --approve, --replan or --page")
+        return _answer(ctx, answer, " ".join([run_id, *text]))
     if bool(text) != (answer is not None) or approve + replan + (answer is not None) > 1:
         raise Usage("give one of --approve, --replan or --answer <id> <answer>; only --answer takes text")
     with _engine(ctx, run_id) as conn:
