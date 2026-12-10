@@ -1,7 +1,7 @@
 """A VERIFY Run end to end on the synthetic twin, through the real engine, code map and integrations: temp git
 copies of the twin's sources with a commit naming the ticket that touches the dashboard, `map sync`, the fake
 `acli` serving the ticket, and the adapters a surface would wire (CodeFacts over codemap.impact, ReadTicket =
-jira.view, PageCheck over a Lease with monitors, audits.layout and macros.replay, EnvReport from /version).
+jira.view, PageCheck = surface.browser.page_check, EnvReport from /version).
 
 The Run goes CREATED -> ... -> CLOSED with QA Status FAILED (the dashboard's NaN badge is the ticket's own bug,
 confirmed on its second strike), then to REPORTED with the verification comment staged. A second case deploys
@@ -12,7 +12,6 @@ under ARGUS_REQUIRE_BROWSER=1."""
 import asyncio
 import json
 import os
-import re
 import secrets
 import shutil
 import sqlite3
@@ -41,11 +40,12 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, MonitorHit, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, prepass, triage
-from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageCheck, PageOutcome, PageTask
-from argus.integrations import audits, jira, macros, monitors
+from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
+from argus.integrations import jira
 from argus.integrations.browser_pool import Pool
-from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
+from argus.surface import browser
 from conftest import ROOT
 from synthetic_twin.app.server import Twin
 from synthetic_twin.grafana_stub import query_loki
@@ -264,50 +264,6 @@ def _env(twin: Twin) -> EnvReport:
     return EnvReport(build=build, healthy=healthy)
 
 
-def _browser_check(
-    pool: Pool, states: dict[str, StorageState], twin: Twin, conn: sqlite3.Connection, cas: CAS
-) -> PageCheck:
-    """The pre-pass check of one page: reach it (its macro, or its route), replay the criteria's macros, scan it
-    and audit its layout with the monitors attached, and report the hits and the trace ids the page sent."""
-
-    async def check(task: PageTask) -> PageOutcome:
-        assert not conn.in_transaction
-        lease = await pool.lease(f"prepass-{secrets.token_hex(4)}", states[task.persona], persona=task.persona)
-        try:
-            mon = monitors.attach(lease, conn, cas, run_id=task.run_id, build=task.build)
-            page = await lease.page()
-            macro = navigation.macro_by_name(conn, task.macro) if task.macro else None
-            if macro is not None:
-                await macros.replay(
-                    conn, lease, macro, base_url=app_url(twin, ""), build=task.build, run_id=task.run_id
-                )
-            else:
-                await page.goto(app_url(twin, re.sub(r":\w+", "1", task.route)))
-            await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-            passed = []
-            for name in task.ac_macros:
-                found = navigation.macro_by_name(conn, name)
-                if (
-                    found
-                    and (await macros.replay(conn, lease, found, base_url=app_url(twin, ""), run_id=task.run_id)).ok
-                ):
-                    passed.append(name.rsplit(":", 1)[-1])
-            await mon.scan(page)
-            await mon.report(page, await audits.layout(page))
-            await mon.settle()
-            hits = tuple(mon.drain())
-            traces = tuple(dict.fromkeys(c.trace_id for c in lease.network.calls if c.trace_id))
-            evidence = tuple(dict.fromkeys(c for h in hits for c in h.evidence_cas))
-            result = PrepassResult.ANOMALY if hits else PrepassResult.CLEAN
-            return PageOutcome(
-                result=result, hits=hits, ac_passed=tuple(passed), trace_ids=traces, evidence_cas=evidence
-            )
-        finally:
-            await pool.release(lease.lease_id)
-
-    return check
-
-
 def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Look:
     """An explorer's look in a fresh context: open the route and read the overdue badge once the stats load."""
 
@@ -337,7 +293,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
     conn, cas = store
     facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
-    check, look = _browser_check(pool, personas, twin, conn, cas), _browser_look(pool, personas, twin)
+    check, look = browser.page_check(pool, personas, app_url(twin, ""), conn, cas), _browser_look(pool, personas, twin)
 
     run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=2)
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "a")
@@ -360,7 +316,7 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     conn, cas = store
     facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
-    check = _browser_check(pool, personas, twin, conn, cas)
+    check = browser.page_check(pool, personas, app_url(twin, ""), conn, cas)
     assert prepass.apply_env(conn, run_id, _env(twin))  # the pre-pass starts on build a and is interrupted
     first, *rest = prepass.pending(conn, run_id)
     assert prepass.record(conn, run_id, first.page_id, await check(first), facts=facts)
