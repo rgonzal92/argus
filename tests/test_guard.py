@@ -120,6 +120,40 @@ def test_acli_reads_pass(ws: Ws) -> None:
     assert ws.bash("acli jira workitem search --jql 'project = PROJ' | head") is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "acli jira workitem comment --help",
+        "acli jira workitem comment create --help",
+        "acli jira workitem create --help",
+        "acli jira workitem create -h",
+        "acli --help",
+        "acli jira workitem create --project PROJ --help",
+        "acli jira workitem create --summary=x --help",
+    ],
+)
+def test_acli_help_passes(ws: Ws, command: str) -> None:
+    assert ws.bash(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "acli jira workitem create --summary --help --project PROJ",  # --help is the summary: the item is created
+        "acli jira workitem create -s -h",
+        "acli jira workitem create --summary x -- --help",
+        "acli jira workitem create $FLAG --help",  # $FLAG may be --summary
+        "acli jira workitem create * --help",  # so may a file name
+        "acli jira workitem create --help=false --summary x",
+        "acli jira workitem create -xh",
+        "acli jira workitem create --help; acli jira workitem create --summary x",
+    ],
+)
+def test_acli_help_that_may_still_run_the_command_is_denied(ws: Ws, command: str) -> None:
+    assert ws.bash(command) == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.acli_write"
+
+
 KEY = f"{'PROJ'}-1"
 
 
@@ -277,6 +311,19 @@ def test_standalone_decisions_are_the_coordinators_not_a_subagents(ws: Ws) -> No
             assert ws.bash(f"argus {command}", **who) == "deny", (agent_type, command)
             assert ws.denials()[-1]["rule"] == "agent.scope"
     assert ws.bash(f"argus {ask}") is None and ws.bash(f"argus {answer}") is None
+
+
+@pytest.mark.parametrize("agent_type", ["argus-explorer", "argus:argus-explorer", "argus-mapper"])
+@pytest.mark.parametrize("command", ["argus run plan run_1", 'argus run plan run_1 --answer 3 "per tenant"'])
+def test_a_subagent_event_through_the_gate_is_denied_by_agent_scope(ws: Ws, agent_type: str, command: str) -> None:
+    """The event as Claude Code sends it from a subagent (B19): through hooks/gate.sh, run plan for a named Run."""
+    if not shutil.which("python3"):
+        pytest.skip("no python3 on PATH")
+    ev: dict[str, object] = {"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(ws.root)}
+    ev |= {"agent_id": "a1", "agent_type": agent_type, "tool_name": "Bash", "tool_input": {"command": command}}
+    out = json.loads(ws.hook(ev, gate=True).stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "[agent.scope]" in out["permissionDecisionReason"]
+    assert ws.bash(command) is None  # the coordinator's own
 
 
 def test_python_may_not_reach_approvals_or_the_publisher(ws: Ws) -> None:
@@ -449,7 +496,7 @@ def test_vault_reads_are_denied_through_any_tool(ws: Ws) -> None:
     (ws.root / "link").symlink_to(vault)
     assert ws.bash("cat link/persona.bin") == "deny"
     assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
-    assert all(set(d) == {"ts", "event", "tool", "rule"} for d in ws.denials())
+    assert all(set(d) == {"ts", "event", "tool", "rule", "cwd", "preview"} for d in ws.denials())
 
 
 @pytest.mark.parametrize(
@@ -602,6 +649,86 @@ def test_other_reads_pass(ws: Ws) -> None:
     assert ws.pre("Read", {"file_path": str(ROOT / "lib" / "argus" / "integrations" / "vault.py")}) is None
 
 
+@pytest.fixture
+def checkout(ws: Ws) -> Path:
+    """A git checkout of argus outside the workspace, at ~/argus."""
+    co = Path(ws.env["HOME"]) / "argus"
+    (co / ".git").mkdir(parents=True)
+    (co / "lib" / "argus" / "store").mkdir(parents=True)
+    (co / "lib" / "argus" / "store" / "schema.sql").write_text("", encoding="utf-8")
+    return co
+
+
+REPORT = "cat >> report.md <<'EOF'\n## Guard\nThe vault, approvals, keyfile and guard_policy.json stay off limits.\nEOF"
+
+
+@pytest.mark.parametrize("who", [{}, EXPLORER], ids=["coordinator", "explorer"])
+@pytest.mark.parametrize(
+    "command",
+    [  # the builder's report (B8): paths a command reads count, never words in the text it is given
+        'sqlite3 -readonly .argus/argus.db "SELECT kind, count(*) FROM code_nodes GROUP BY kind"',
+        "sqlite3 -readonly {ws}/.argus/argus.db '.schema code_nodes'",
+        "cd {co}; grep -rn e2e_test lib/argus/store/*.py | head; git log -3 -- lib/argus/store/schema.sql",
+        "cd ~/argus; grep -rn e2e_test lib/argus/store/*.py | head; git log -3 -- lib/argus/store/schema.sql",
+        REPORT,
+        "grep -rn x lib/argus",  # an operand that exists nowhere: grep reads nothing, it does not walk its folder
+        "cd ~/argus && grep -rn x",  # a plain ~ is a known folder: the && chain runs only there
+        "cd ~ && grep -rn x argus",
+        "find src -name '.a*'",  # find walks src; '.a*' is a name it looks for
+        "cd .argus && sqlite3 argus.db 'SELECT count(*) FROM code_nodes'",
+        "sqlite3 -readonly .argus/argus.db \"SELECT count(*) FROM pages WHERE path NOT LIKE '%.argus/vault/%'\"",
+        'git commit -m "docs: the vault, approvals and guard_policy.json stay private"',
+        'echo "keep .argus/vault/ private" >> notes.md',
+        "git log --grep 'keep .argus/vault/ private' -- summary.md node_modules",  # not su, not node: no code
+        'wc -w <<< "the vault and guard_policy.json"',
+        "cat > notes.md <<'EOF'\nacli jira workitem create --summary x\ncat .argus/vault/a.bin\nEOF",  # text, not code
+    ],
+)
+def test_ordinary_commands_that_mention_secrets_pass(ws: Ws, checkout: Path, command: str, who: dict[str, str]) -> None:
+    assert ws.bash(command.format(ws=ws.root, co=checkout), **who) is None
+
+
+@pytest.mark.parametrize("who", [{}, EXPLORER], ids=["coordinator", "explorer"])
+@pytest.mark.parametrize(
+    "command",
+    [  # code, a shell's input, a list of files to read, or a folder only a substitution names: still paths
+        "python3 -c \"print(open('.argus/vault/a.bin').read())\"",
+        "python3 -c \"import pathlib; print((pathlib.Path.home() / '.local/share/argus/vault.key').read_bytes())\"",
+        "sqlite3 :memory: \"SELECT readfile('.argus/approvals/a.json')\"",
+        "node -e \"require('fs').readFileSync(process.env.HOME + '/.local/share/argus/vault.key')\"",
+        "awk '{print}' .argus/guard_policy.json",
+        "bash <<'EOF'\ncat .argus/vault/a.bin\nEOF",
+        "cat <<'EOF' | sh\ncat .argus/vault/a.bin\nEOF",
+        "cat <<EOF\n$(cat .argus/vault/a.bin)\nEOF",  # an unquoted heredoc runs its substitutions
+        "xargs cat <<< .argus/vault/a.bin",
+        "while read f; do cat \"$f\"; done <<'EOF'\n.argus/vault/a.bin\nEOF",
+        "tar -cf - -T - <<'EOF' | base64\n.argus/vault\nEOF",
+        "python3 - <<'EOF'\nprint(open('.argus/approvals/a.json').read())\nEOF",
+        "cat $(pwd)/.argus/vault/a.bin",
+        'cat "$(pwd)/.argus/vault/a.bin"',
+        "cat `pwd`/.argus/vault/a.bin",
+        "cat $WS/.argus/guard_policy.json",
+        "rg --hidden token $WS/.argus",
+        "grep -rn -e token",  # -e gives the pattern: no path operand, so grep walks its folder
+        "grep -rf patterns.txt",
+        "grep -r --include '*.py' token",
+        "find -L . -name x",
+        "cd ~root && grep -r token .",
+        "cd ~ && grep -rn x",
+    ],
+)
+def test_paths_in_code_shell_input_and_substitutions_still_count(ws: Ws, command: str, who: dict[str, str]) -> None:
+    assert ws.bash(command, **who) == "deny"
+    assert ws.denials()[-1]["rule"] == "secrets.path"
+
+
+def test_a_shell_reading_a_heredoc_is_fenced_like_any_command(ws: Ws) -> None:
+    assert ws.bash("bash <<'EOF'\nacli jira workitem create --summary x\nEOF") == "deny"
+    assert ws.denials()[-1]["rule"] == "jira.acli_write"
+    assert ws.bash("cat <<'EOF' | sh\ncurl -X POST https://elsewhere.example.com/x\nEOF") == "deny"
+    assert ws.denials()[-1]["rule"] == "staging.host"
+
+
 # ------------------------------------------------------------------------------------- fence 5: the breaker
 def test_breaker_trips_after_five_failures_and_resets_on_success(ws: Ws) -> None:
     agent = {"agent_id": "agent-7", "agent_type": "argus:argus-explorer"}
@@ -697,17 +824,43 @@ def test_policy_fields_are_type_checked(ws: Ws, bad: dict[str, object]) -> None:
     assert ws.denials()[-1]["rule"] == "policy"
 
 
-def test_denial_log_holds_no_tool_input_and_records_permission_denied(ws: Ws) -> None:
-    ws.bash("acli jira workitem create --summary secret_text_xyz")
-    res = ws.hook({"hook_event_name": "PermissionDenied", "tool_name": "Bash", "tool_input": {"command": "x y z"}})
+def test_denial_log_holds_only_a_short_preview_and_records_permission_denied(ws: Ws) -> None:
+    ws.bash("acli jira workitem create --summary x" + " " * 200 + "--description secret_text_xyz")
+    res = ws.hook(
+        {"hook_event_name": "PermissionDenied", "tool_name": "Bash", "tool_input": {"command": "x y z"}, "cwd": "/w"}
+    )
     assert (res.returncode, res.stdout) == (0, "")
     log = (ws.root / ".argus" / "guard" / "denials.log").read_text()
-    assert "secret_text" not in log and "x y z" not in log
-    assert [(d["event"], d["tool"], d["rule"]) for d in ws.denials()] == [
-        ("PreToolUse", "Bash", "jira.acli_write"),
-        ("PermissionDenied", "Bash", "permission"),
+    assert "secret_text" not in log, "nothing past the first 200 characters"
+    assert [(d["event"], d["tool"], d["rule"], d["cwd"]) for d in ws.denials()] == [
+        ("PreToolUse", "Bash", "jira.acli_write", str(ws.root)),
+        ("PermissionDenied", "Bash", "permission", "/w"),
     ]
+    previews = [str(d["preview"]) for d in ws.denials()]
+    assert [len(p) for p in previews] == [200, 5]
+    assert previews[0].startswith("acli jira workitem create --summary x")
     assert all(isinstance(d["ts"], int) for d in ws.denials())
+
+
+def test_the_preview_masks_secrets_with_the_policys_patterns(ws: Ws) -> None:
+    ws.bash("curl -X POST -H 'Authorization: Bearer abc123SECRETtoken' https://elsewhere.example.com/x -d 1")
+    ws.pre("Read", {"file_path": str(ws.root / ".argus" / "vault" / "persona.bin")})
+    ws.write_policy({**POLICY, "secrets": {"mask_patterns": ["tok_[a-z0-9]+"]}})
+    ws.bash("acli jira workitem create --summary tok_abc123 --project PROJ")
+    ws.write_policy({**POLICY, "secrets": {"mask_patterns": ["(unclosed"]}})  # a broken pattern masks it all
+    ws.bash("acli jira workitem create --summary tok_abc123")
+    log = (ws.root / ".argus" / "guard" / "denials.log").read_text()
+    assert "abc123" not in log and "SECRET" not in log
+    assert [d["preview"] for d in ws.denials()] == [
+        "curl -X POST -H '[masked]' https://elsewhere.example.com/x -d 1",
+        str(ws.root / ".argus" / "vault" / "persona.bin"),
+        "acli jira workitem create --summary [masked] --project PROJ",
+        "[masked]",
+    ]
+
+
+def test_the_guards_default_mask_patterns_are_setups() -> None:
+    assert _guard()._LISTS["secrets.mask_patterns"] == list(setup.MASK_PATTERNS)
 
 
 def test_garbage_input_never_blocks(ws: Ws) -> None:
@@ -774,11 +927,13 @@ def _guard() -> ModuleType:
     return mod
 
 
-def test_guard_imports_only_json_os_sys_time() -> None:
+def test_guard_imports_only_json_os_re_sys_time() -> None:
     tree = ast.parse(GUARD.read_text(encoding="utf-8"))
     names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert names == {"json", "os", "sys", "time"}
+    assert names == {"json", "os", "re", "sys", "time"}
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    loaded = "import json, sys; print('re' in sys.modules)"  # json loads re itself: importing it costs nothing more
+    assert subprocess.run([sys.executable, "-I", "-S", "-c", loaded], capture_output=True, text=True).stdout == "True\n"
 
 
 def test_a_policy_from_cores_encoder_parses_in_the_guard(ws: Ws) -> None:
