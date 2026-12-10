@@ -159,7 +159,7 @@ class Daemon:
             self.stop()
             return Reply(err="argus: the daemon runs another argus version; restarting it\n", exit=context.EXIT_RELOAD)
         try:
-            fn = cli.resolve(req.op)
+            fn = cli.resolve(req.op, daemon=True)
         except KeyError:
             return _refused(f"unknown command: {req.op}")
         except (ImportError, AttributeError, TypeError) as e:

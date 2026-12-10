@@ -104,9 +104,14 @@ class PageOutcome(Struct, frozen=True):
 PageCheck = Callable[[PageTask], Awaitable[PageOutcome]]
 
 
+ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
+
+
 class EnvReport(Struct, frozen=True):
-    """`env check`: the deployed Build and service health."""
+    """`env check`: the deployed Build and service health. Unhealthy holds a Run (T7, `detail` says why); a warning
+    does not (an unknown Build turns build tracking off)."""
 
     build: str | None
     healthy: bool
     detail: str = ""
+    warning: str = ""

@@ -2,6 +2,10 @@
 pending() lists the pages still without a result for the Run's Build, record() stores one page's outcome,
 finish() takes T6 with the dispatch policy. run() drives them, awaiting the injected check outside any write.
 
+Only an unhealthy app holds a Run (T7 on a run-scoped blocking question). An env check warning, such as a version
+path that holds no Build, does not: the pre-pass goes on with the Build unknown (build tracking off) and logs
+env.warning. A yes to an env hold lets the next check with the same failure on the same Build go on the same way.
+
 A Build change waits at the plan Gate on a run-scoped blocking question naming both Builds. Answering it is a
 human's call: a yes lets the Gate pass (fsm.answer advances), and the next apply_env with that Build is the hook
 that continues: every pre-pass result is discarded and every VERIFIED obligation reopens, in one write. Anything
@@ -20,7 +24,16 @@ import msgspec
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, ResolvedBy, RunStatus
 from argus.core.models import JsonValue, RunRecord
 from argus.engine import dispatcher, fsm, triage
-from argus.engine.ports import NET_TRACE, CodeFacts, EnvReport, PageCheck, PageOutcome, PageTask, ac_macro_name
+from argus.engine.ports import (
+    ENV_WARNING,
+    NET_TRACE,
+    CodeFacts,
+    EnvReport,
+    PageCheck,
+    PageOutcome,
+    PageTask,
+    ac_macro_name,
+)
 from argus.store import coverage, db, decisions, events, navigation, run_pages, runs
 from argus.store.db import now_ms
 
@@ -49,20 +62,54 @@ def build_question(run_id: str, old: str, new: str) -> str:
     )
 
 
+def _holds(conn: sqlite3.Connection, run_id: str) -> list[dict[str, JsonValue]]:
+    return [
+        e.payload
+        for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)
+        if e.payload.get("transition") == "T7"
+    ]
+
+
 def _hold(
-    conn: sqlite3.Connection, run: RunRecord, question: Callable[[int], str], build: str | None, now: int
+    conn: sqlite3.Connection,
+    run: RunRecord,
+    question: Callable[[int], str],
+    build: str | None,
+    now: int,
+    failure: str | None = None,
 ) -> None:
     """T7 with a new blocking question, numbered by the Run's T7s so that an earlier hold's answered question cannot
-    stand in for this one."""
-    moves = events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run.run_id)
-    n = 1 + sum(e.payload.get("transition") == "T7" for e in moves)
-    decisions.ask(conn, decisions.run_question(run.run_id, question(n)), blocking=True, ts_ms=now)
-    fsm.transition(conn, run.run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload={"build": build}, ts_ms=now)
+    stand in for this one. Its event names the Build, the question and the env failure, if any (_waved_on)."""
+    question_id = decisions.ask(
+        conn, decisions.run_question(run.run_id, question(1 + len(_holds(conn, run.run_id)))), blocking=True, ts_ms=now
+    )
+    body: dict[str, JsonValue] = {"build": build, "decision": question_id, "env": failure}
+    fsm.transition(conn, run.run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload=body, ts_ms=now)
 
 
 def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
-    why = f"{env.detail or 'unhealthy'}; answer when healthy."
-    _hold(conn, run, lambda n: f"env check {n} failed on build {env.build or 'unknown'}: {why}", env.build, now)
+    why = f"{env.detail or 'unhealthy'}. Answer `yes` to go on anyway (argus will not hold again on this failure for"
+    why += " this build), or fix it and answer anything else to check again."
+    build = env.build or "unknown"
+    _hold(
+        conn, run, lambda n: f"env check {n} failed on build {build}: {why}", env.build, now, env.detail or "unhealthy"
+    )
+
+
+def _waved_on(conn: sqlite3.Connection, run: RunRecord, env: EnvReport) -> bool:
+    """The human answered yes to the Run's last env hold, on this failure for this Build."""
+    last = (_holds(conn, run.run_id) or [{}])[-1]
+    asked = decisions.get(conn, held) if isinstance(held := last.get("decision"), int) else None
+    same = last.get("env") == (env.detail or "unhealthy") and last.get("build") == env.build
+    return same and asked is not None and asked.answer is not None and fsm.affirmative(asked.answer)
+
+
+def _warn(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
+    """Log what the pre-pass went on despite, once per change of it ('' once a check has nothing to warn of)."""
+    said = env.warning if env.healthy else "; ".join(filter(None, [env.detail, env.warning, "a human said go on"]))
+    last = events.of_type(conn, ENV_WARNING, run_id=run.run_id)[-1:]
+    if (said or last) and not (last and last[0].payload.get("warning") == said):
+        events.append(conn, run.run_id, ACTOR, ENV_WARNING, {"warning": said, "build": env.build}, ts_ms=now)
 
 
 def _signed_out(conn: sqlite3.Connection, run: RunRecord, now: int) -> None:
@@ -84,13 +131,15 @@ def _changed(conn: sqlite3.Connection, run: RunRecord, new: str, continued: bool
 
 def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int | None = None) -> bool:
     """Take `env check` in one write; True when the pre-pass may check pages. Outside PREPASS_RUNNING a Build
-    change is only logged. Unhealthy: T7. Another Build than the Run's: T7 until a human answers yes, then the
-    pre-pass starts over on it. Else the Build is set and prepass_started_ms stamped, once."""
+    change is only logged. Unhealthy: T7, unless a human said yes to the last hold on the same failure and Build.
+    Another Build than the Run's: T7 until a human answers yes, then the pre-pass starts over on it. Else the Build
+    is set (an unknown one leaves the Run's as it is) and prepass_started_ms stamped, once; a warning is logged."""
     now = now or now_ms()
     with db.write(conn):
         run = _run(conn, run_id)
         new = env.build if env.build and run.build and env.build != run.build else None
-        if run.status is not S.PREPASS_RUNNING or not env.healthy:
+        healthy = env.healthy or (run.status is S.PREPASS_RUNNING and _waved_on(conn, run, env))
+        if run.status is not S.PREPASS_RUNNING or not healthy:
             if run.status is S.PREPASS_RUNNING:
                 _env_failed(conn, run, env, now)
             elif new:
@@ -108,6 +157,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
             _changed(conn, run, new, True, now)
         elif signed_out := _left_in_error(conn, run_id):
             run_pages.reset_prepass(conn, run_id, signed_out)
+        _warn(conn, run, env, now)
         fields: dict[str, str | int | None] = {"build": env.build} if env.build else {}
         if run.prepass_started_ms is None:
             fields["prepass_started_ms"] = now

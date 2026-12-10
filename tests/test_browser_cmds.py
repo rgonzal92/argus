@@ -36,7 +36,7 @@ from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
-from argus.surface import browser
+from argus.surface import browser, cli
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
@@ -102,10 +102,10 @@ async def _dispatched(ctx: Ctx) -> tuple[str, dict[str, Claim]]:
 def test_env_report_reads_the_build_and_health_and_reports_a_failure(twin: Twin) -> None:
     assert env_report(twin.origin("app"), EnvConfig()) == EnvReport(build="a", healthy=True)
     down = env_report(twin.origin("members"), EnvConfig(health_path="/api/no-such-path"))
-    assert (down.build, down.healthy) == ("a", False) and "HTTP Error 401" in down.detail
+    assert (down.build, down.healthy) == ("a", False) and "HTTP 401" in down.detail
     html = env_report(twin.origin("app"), EnvConfig(build_key="build.id", health_path="/catalog"))
-    assert (html.build, html.healthy) == (None, False)  # build.id is not in the version JSON: no Build, unhealthy
-    assert "no 'build.id' in" in html.detail
+    assert (html.build, html.healthy) == (None, True)  # build.id is not in the version JSON: unknown, a warning
+    assert "no 'build.id' in" in html.warning and "/catalog: HTTP 302" in html.warning  # no session: not judged
 
 
 @BROWSER
@@ -192,6 +192,38 @@ async def test_run_prepass_reads_the_ticket_with_the_mapped_jira_fields(ctx: Ctx
     await _ok(browser.run_prepass, ctx, run_id, "--max-s", "0")
     drift = conn.execute("SELECT COUNT(*) FROM coverage_obligations WHERE run_id = ? AND kind = 'drift'", (run_id,))
     assert drift.fetchone()[0] == 0
+
+
+@BROWSER
+async def test_the_prepass_env_check_goes_through_the_run_personas_session(
+    ctx: Ctx, twin: Twin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A work PC's SSO app: /version without cookies redirected to sign-in, which held every Run."""
+    monkeypatch.setattr(twin, "env_gated", True)
+    bare = env_report(twin.origin("app"), EnvConfig())  # the cookie-less check: the redirect, not judged
+    assert (bare.build, bare.healthy) == (None, True) and "no session" in bare.warning
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    out = await _ok(browser.run_prepass, ctx, run_id, "--max-s", "0")
+    run = runs.get(conn, run_id)
+    assert run is not None and (run.status, run.build) == (RunStatus.PREPASS_RUNNING, "a"), out
+    assert (await _ok(browser.env_check, ctx)).startswith("env: build a, healthy\n")  # `env check` on the daemon
+    assert cli.resolve("env check", daemon=True) is browser.env_check and cli.resolve("env check") is not None
+
+
+@BROWSER
+@pytest.mark.parametrize("version_path", ["/no-such-version", "/"])  # signed in: a 404 page, a 302 to /catalog
+async def test_a_version_path_that_holds_no_build_lets_the_run_go_on_with_build_unknown(
+    ctx: Ctx, version_path: str
+) -> None:
+    _reconfigure(ctx, env=EnvConfig(version_path=version_path))
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    out = await _ok(browser.run_prepass, ctx, run_id)
+    run = runs.get(conn, run_id)
+    assert run is not None and (run.status, run.build) == (RunStatus.DISPATCHED, None), out
+    assert "build tracking (Build-change drift) is off for this Run" in out
+    assert "build tracking" in await _ok(browser.run_prepass, ctx, run_id)  # still said, in the Run's status
 
 
 @BROWSER
@@ -446,11 +478,15 @@ async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
     assert before.exit == EXIT_FAILED and "readonly: not signed in" in before.out
     assert "close the window when the app has loaded" in before.out  # the next step says how sign-in ends
     out = await _ok(browser.auth_login, ctx, "readonly")
-    assert out.index("visiting origins to capture sessions") < out.index("done") < out.index("signed in as readonly")
+    lines = out.splitlines()
+    assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
+    assert [f"readonly {o}: signed in (HTTP 200)" for o in ctx.config.auth.origins] == lines[2:4]  # checked, really
+    assert "cookies: 127.0.0.1 session only" in lines and "suggested" not in out
+    assert lines[-2].startswith("argus keeps the profile warm until ") and "headless" not in out
     assert "readonly" in ctx.vault.names() and (ctx.data_dir / "profiles" / "readonly" / "Default").is_dir()
     out = await _ok(browser.auth_status, ctx, "readonly")
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
-    assert "readonly: earliest cookie expiry: session cookie" in out and "kept warm until" in out
+    assert "readonly: cookies: 127.0.0.1 session only; argus keeps the profile warm until " in out
     log = capsys.readouterr().err  # the daemon's stderr is .argus/daemon.log
     assert "argusd: session readonly:" in log and "127.0.0.1" in log
     state = json.loads(ctx.vault.get("readonly"))
@@ -462,7 +498,7 @@ async def test_auth_status_exits_non_zero_for_a_signed_out_persona(ctx: Ctx) -> 
     ctx.vault.put("readonly", json.dumps({"cookies": [], "origins": []}).encode())
     r = await _call(browser.auth_status, ctx, "admin", "readonly")
     assert r.exit == EXIT_FAILED and "readonly" in r.out and "signed out (HTTP 302" in r.out
-    assert "readonly: earliest cookie expiry: no cookies" in r.out
+    assert "readonly: cookies: 127.0.0.1 none" in r.out
     assert (await _call(browser.auth_status, ctx, "admin")).exit == 0
 
 
@@ -493,6 +529,27 @@ async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx, monkeypatch: 
 
 
 @BROWSER
+async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, twin_ws: WorkspaceConfig
+) -> None:
+    """A work PC's SSO app: `auth login` said "signed in" without checking. Its check now runs; when it does not
+    say signed in, a GET the app made during sign-in that answers 2xx with the session and a redirect to sign-in
+    without one is suggested. config.toml is left alone."""
+    auth = msgspec.structs.replace(twin_ws.auth, check_path="/no-such-path")  # the twin answers it 404
+    (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(ctx.config, auth=auth)))
+    before = (ctx.argus_dir / "config.toml").read_bytes()
+    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
+    monkeypatch.setattr(browser, "human_signs_in", lambda _policy: click_sign_in("readonly"))
+    r = await _call(browser.auth_login, ctx, "readonly")
+    assert r.exit == EXIT_FAILED and f"readonly {auth.origins[0]}: check failed: 404" in r.out
+    assert 'suggested: [auth] check_path = "/catalog"' in r.out  # the shell: 200 signed in, 302 to sign-in without
+    assert (
+        r.out.splitlines()[-1] == "next: set [auth] check_path in .argus/config.toml, then argus auth status readonly"
+    )
+    assert (ctx.argus_dir / "config.toml").read_bytes() == before and "readonly" in ctx.vault.names()
+
+
+@BROWSER
 async def test_auth_login_names_the_hosts_it_refused_writes_to(
     ctx: Ctx, monkeypatch: pytest.MonkeyPatch, twin: Twin, twin_policy: GuardPolicy
 ) -> None:
@@ -502,6 +559,8 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(
     (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(policy))
 
     async def gives_up(page: Page) -> None:
+        beacon = "fetch('http://127.0.0.1:9/collect', {method: 'POST', body: 'x', mode: 'no-cors'}).catch(() => 0)"
+        await page.evaluate(beacon)  # a telemetry beacon: a background write, never a host to add
         await page.get_by_test_id("login-readonly").click()
         await page.wait_for_timeout(300)
         await page.close()
@@ -513,6 +572,8 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
     assert f"POST to {login} refused: add {login} to [app] auth_hosts" in r.err
     assert "/login" not in r.err  # the host only, never the path
+    assert "ignored: 1 background writes to 127.0.0.1:9 (telemetry and the like are never sent)" in r.err
+    assert "add 127.0.0.1:9" not in r.err
 
 
 @BROWSER

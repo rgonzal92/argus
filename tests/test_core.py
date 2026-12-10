@@ -552,6 +552,12 @@ def test_phase5_sections_default() -> None:
     assert cfg.deny.routes == () and cfg.deny.graphql_operations == () and cfg.deny.http == ()
 
 
+def test_an_empty_env_path_skips_that_request() -> None:
+    text = PHASE5.replace('version_path = "/api/version"', 'version_path = ""')
+    cfg = parse_config(text.replace('health_path = "/healthz"', 'health_path = ""'))
+    assert (cfg.env.version_path, cfg.env.health_path) == ("", "")
+
+
 def test_the_config_deny_entries_are_the_policy_deny_entries_without_the_review_stamp() -> None:
     """admin setup copies [deny] into guard_policy.json and keeps reviewed_ms only while the entries are equal."""
     cfg_deny = parse_config(PHASE5).deny

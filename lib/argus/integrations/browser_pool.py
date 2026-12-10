@@ -42,7 +42,17 @@ from playwright.async_api import (
 )
 
 from argus.core.config import ANON, AuthConfig, GuardPolicy
-from argus.integrations.netlayer import Block, Blocked, Net, NetConfig, Sink, install, is_auth_call
+from argus.integrations.netlayer import (
+    API_RESOURCE_TYPES,
+    Block,
+    Blocked,
+    Net,
+    NetConfig,
+    Sink,
+    install,
+    is_auth_call,
+    origin_of,
+)
 from argus.integrations.recorder import Recorder
 
 Channel = Literal["chrome", "msedge"]
@@ -60,6 +70,7 @@ WaitForHuman = Callable[[Page], Awaitable[None]]  # returns once the person (or 
 RouteHandler = Callable[[Route, Request], Awaitable[None]]
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # one folder name, as a vault entry's
 POLL_S = 1.0  # how often sign-in reads the cookies while the person signs in
+CANDIDATES = 5  # GETs seen during sign-in that suggest_check tries as a check, at most
 SIGNED_IN, SIGNED_OUT, CHECK_FAILED = "signed in", "signed out", "check failed"
 
 
@@ -420,14 +431,29 @@ ANCHOR = (
 
 
 async def _human(
-    ctx: BrowserContext, net: Net, first: str, wait: WaitForHuman, *, blocked: list[Block] | None
+    ctx: BrowserContext,
+    net: Net,
+    origins: Sequence[str],
+    wait: WaitForHuman,
+    *,
+    blocked: list[Block] | None,
+    seen: list[str] | None,
 ) -> StorageState:
-    """Open `first` in a page of its own, wait while the person signs in, and return the state. The context's other
-    page (a profile's first; ANCHOR in its window) stays open, as Chrome drops a profile's session cookies with its
-    last page. The cookies are also read every POLL_S and on each load meanwhile, so a browser that quits as its
-    window closes still leaves them (without local storage). The context is closed on the way out."""
+    """Open the first origin in a page of its own, wait while the person signs in, and return the state. The
+    context's other page (a profile's first; ANCHOR in its window) stays open, as Chrome drops a profile's session
+    cookies with its last page. The cookies are also read every POLL_S and on each load meanwhile, so a browser that
+    quits as its window closes still leaves them (without local storage). `seen` receives each GET to an origin
+    that answered 2xx meanwhile, as origin and path (no query, no body; no sign-in call), fetch and XHR first. The
+    context is closed on the way out."""
     jar: list[list[Cookie]] = []
     nudge, done = asyncio.Event(), asyncio.Event()
+    wanted, found = {origin_of(o) for o in origins}, dict[str, str]()  # URL -> resource type
+
+    def heard(resp: Response) -> None:
+        req, parts = resp.request, urlsplit(resp.url)
+        ours = req.method == "GET" and 200 <= resp.status < 300 and origin_of(resp.url) in wanted
+        if ours and not is_auth_call(net.cfg.policy, resp.url):
+            found.setdefault(f"{parts.scheme}://{parts.netloc}{parts.path or '/'}", req.resource_type)
 
     async def poll() -> None:
         while not done.is_set():
@@ -443,7 +469,8 @@ async def _human(
             await ctx.pages[0].set_content(ANCHOR)
         page = await ctx.new_page()
         page.on("load", lambda _: nudge.set())
-        await page.goto(first)
+        ctx.on("response", heard)
+        await page.goto(origins[0])
         await wait(page)
         try:
             return await ctx.storage_state()
@@ -457,6 +484,8 @@ async def _human(
         await poller
         if blocked is not None:
             blocked.extend(net.blocks)
+        if seen is not None:
+            seen.extend(sorted(found, key=lambda url: found[url] not in API_RESOURCE_TYPES))
         with contextlib.suppress(Error):
             await ctx.close()
 
@@ -470,12 +499,14 @@ async def sign_in(
     *,
     headless: bool = True,
     blocked: list[Block] | None = None,
+    seen: list[str] | None = None,
 ) -> StorageState:
     """The person signs in on the first origin: in a window on the persona's profile when the pool keeps profiles
     (headed unless `headless`), else in a fresh context. Then every origin is visited headless, in a signing-in
     lease of the persona (its profile reopened in the pool, and kept warm), so that each origin keeps its own
     session; the state is exported, handed to `save` (the vault) and returned. `blocked` receives the requests the
-    network layer refused meanwhile. Tests pass a sign-in callback for the person."""
+    network layer refused meanwhile, `seen` the GETs the app answered 2xx while the person signed in (_human).
+    Tests pass a sign-in callback for the person."""
     if not origins:
         raise ValueError("sign_in needs at least one origin (auth.origins)")
     if persona == ANON:
@@ -493,7 +524,7 @@ async def sign_in(
                 raise
         else:
             ctx, net = await pool.context(signing_in=True)
-        state = await _human(ctx, net, origins[0], wait_for_human, blocked=blocked)
+        state = await _human(ctx, net, origins, wait_for_human, blocked=blocked, seen=seen)
     finally:
         pool._signing.discard(persona)
     lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, persona=persona, signing_in=True)
@@ -592,3 +623,32 @@ async def check_sign_in(lease: Lease, auth: AuthConfig) -> list[AuthCheck]:
             await resp.dispose()
         out.append(AuthCheck(origin=origin, status=resp.status, verdict=v, detail=why))
     return out
+
+
+async def _answer(lease: Lease, url: str) -> tuple[int, str] | None:
+    """A GET's status and Location through the lease's network layer, redirects not followed; None for no reply."""
+    try:
+        resp = await lease.network.request("GET", url, max_redirects=0)
+    except (Blocked, Error):
+        return None
+    try:
+        return resp.status, resp.headers.get("location", "")
+    finally:
+        await resp.dispose()
+
+
+async def suggest_check(signed: Lease, bare: Lease, urls: Sequence[str]) -> str | None:
+    """A check_path for [auth]: the path of the first of up to CANDIDATES URLs (GETs seen during sign-in) that
+    answers 2xx with the session (`signed`) and, without one (`bare`, a context with no cookies), 401, 403 or a
+    redirect to a sign-in URL. None when none does."""
+    policy = signed.network.cfg.policy
+    for url in urls[:CANDIDATES]:
+        mine, theirs = await _answer(signed, url), await _answer(bare, url)
+        if mine is None or theirs is None or not 200 <= mine[0] < 300:
+            continue
+        status, location = theirs
+        if status in (401, 403) or (
+            300 <= status < 400 and bool(location) and is_auth_call(policy, urljoin(url, location))
+        ):
+            return urlsplit(url).path or "/"
+    return None

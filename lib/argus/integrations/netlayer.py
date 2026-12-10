@@ -62,6 +62,7 @@ class Block(msgspec.Struct, frozen=True, kw_only=True):
     entry: str
     method: str
     url: str  # masked
+    resource: str = ""  # the request's resource type, 'document' for a navigation or form submission; '' direct
 
     def __str__(self) -> str:
         why = " (writes only while signing in)" if self.rule == "auth_hosts" else ""
@@ -414,6 +415,8 @@ class Net:
         await route.fulfill(response=resp)
 
     def _record_block(self, block: Block, request: Request | None) -> None:
+        if request is not None:
+            block = msgspec.structs.replace(block, resource=_resource(request))
         self.blocks.append(block)
         if self.sink is not None:
             sink = self.sink
@@ -584,6 +587,14 @@ def _page_url(request: Request) -> str:
         return request.frame.page.url
     except Error:  # a request with no frame, e.g. from a worker
         return ""
+
+
+def _resource(request: Request) -> str:
+    """'document' for a navigation (a form submission is one), else the request's resource type."""
+    try:
+        return "document" if request.is_navigation_request() else request.resource_type
+    except Error:
+        return request.resource_type
 
 
 def _page_closed(request: Request) -> bool:

@@ -5,6 +5,7 @@ import asyncio
 import sqlite3
 from collections.abc import Collection, Sequence
 
+import msgspec
 import pytest
 
 from argus.core.enums import (
@@ -24,7 +25,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, RunRecord
 from argus.engine import fsm, prepass
-from argus.engine.ports import NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
+from argus.engine.ports import ENV_WARNING, NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
 from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
 from argus.store.pages import ensure_page
 
@@ -139,6 +140,70 @@ def test_an_unhealthy_env_takes_t7_with_a_blocking_question_each_time(conn: sqli
     assert not prepass.apply_env(conn, run_id, down)  # still down: a new question, T7 again
     assert _log(conn, run_id) == ["T7", "gate.auto_pass", "T5", "T7"]
     assert len(decisions.open_blocking(conn, KEY, run_id)) == 1
+
+
+UNKNOWN = "build unknown (https://app.staging.example.com/version: HTTP 404): build tracking is off"
+
+
+def test_an_unknown_build_is_a_warning_and_the_prepass_goes_on(conn: sqlite3.Connection) -> None:
+    """A work PC: /version was a 404 page signed in, and every Run held on it."""
+    run_id, _ = _run(conn, {"/dashboard": 1.0})
+    env = EnvReport(build=None, healthy=True, warning=UNKNOWN)
+    assert prepass.apply_env(conn, run_id, env, now=1_000)
+    assert prepass.apply_env(conn, run_id, env, now=2_000)  # a rerun: the same warning is logged once
+    run = _get(conn, run_id)
+    assert (run.status, run.build, run.prepass_started_ms) == (S.PREPASS_RUNNING, None, 1_000)
+    assert [e.payload["warning"] for e in events.of_type(conn, ENV_WARNING, run_id=run_id)] == [UNKNOWN]
+    assert not decisions.open_blocking(conn, KEY, run_id)
+    assert prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=True))  # known again: the warning is over
+    assert [e.payload["warning"] for e in events.of_type(conn, ENV_WARNING, run_id=run_id)] == [UNKNOWN, ""]
+    assert _get(conn, run_id).build == "a"
+
+
+@pytest.mark.asyncio
+async def test_a_version_404_or_302_no_longer_holds_the_run(conn: sqlite3.Connection) -> None:
+    """The user's loop: env check failed on build unknown, they answered yes and approved, it held again. Now the
+    Run goes on with build unknown."""
+    run_id, _ = _run(conn, {"/a": 1.0})
+
+    async def check(task: PageTask) -> PageOutcome:
+        return CLEAN
+
+    for why in ("HTTP 404", "HTTP 302 to https://app.staging.example.com/home"):
+        warning = f"build unknown (https://app.staging.example.com/version: {why}): build tracking is off"
+        run = await prepass.run(conn, run_id, EnvReport(build=None, healthy=True, warning=warning), check, facts=FACTS)
+        assert run.status is S.DISPATCHED and run.build is None, why
+        with db.write(conn):  # back to the pre-pass for the second answer
+            conn.execute("UPDATE runs SET status = 'PREPASS_RUNNING' WHERE run_id = ?", (run_id,))
+            conn.execute("UPDATE run_pages SET prepass = NULL WHERE run_id = ?", (run_id,))
+    assert "T7" not in _log(conn, run_id)
+
+
+def test_a_yes_to_a_held_env_failure_does_not_hold_again_on_it(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0})
+    with db.write(conn):  # `run start --review`: the plan Gate waits for an approval
+        conn.execute("UPDATE runs SET review = 1 WHERE run_id = ?", (run_id,))
+    down = EnvReport(build="a", healthy=False, detail="https://app.staging.example.com/health: HTTP 500")
+    assert not prepass.apply_env(conn, run_id, down)
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    assert "Answer `yes` to go on anyway" in asked.question
+    assert fsm.answer(conn, run_id, asked.decision_id, "yes, go on").status is S.AWAITING_PLAN_APPROVAL
+    assert fsm.approve(conn, run_id, fsm.HUMAN).status is S.PREPASS_RUNNING
+    assert prepass.apply_env(conn, run_id, down)  # the same failure on the same build: no second hold
+    assert _log(conn, run_id).count("T7") == 1
+    (said,) = events.of_type(conn, ENV_WARNING, run_id=run_id)
+    assert down.detail in str(said.payload["warning"])
+    assert not prepass.apply_env(conn, run_id, msgspec.structs.replace(down, build="b"))  # another build: holds
+    assert _log(conn, run_id).count("T7") == 2
+
+
+def test_a_yes_does_not_cover_another_failure(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0})
+    down = EnvReport(build="a", healthy=False, detail="health: HTTP 500")
+    assert not prepass.apply_env(conn, run_id, down)
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    fsm.answer(conn, run_id, asked.decision_id, "yes")
+    assert not prepass.apply_env(conn, run_id, msgspec.structs.replace(down, detail="health: HTTP 503"))
 
 
 def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3.Connection) -> None:

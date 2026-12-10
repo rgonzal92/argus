@@ -94,13 +94,17 @@ def test_plugin_manifest() -> None:
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "argus"
     assert isinstance(manifest["description"], str) and manifest["description"]
-    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.]+)?", manifest["version"])
+    # No version, here or in the marketplace entry: Claude Code keeps a GitHub-marketplace install on the cached
+    # copy of a pinned version however many commits follow; without one, users track the commits (Claude Code
+    # docs, plugins/loading and host-marketplace).
+    assert "version" not in manifest
 
 
 def test_marketplace_lists_the_plugin_at_the_repo_root() -> None:
     market = json.loads((PLUGIN / "marketplace.json").read_text(encoding="utf-8"))
     assert market["name"] and market["owner"]["name"]
     assert [(p["name"], p["source"]) for p in market["plugins"]] == [("argus", "./")]
+    assert not [p for p in market["plugins"] if "version" in p]  # see test_plugin_manifest
 
 
 def test_skills_are_the_planned_set_with_frontmatter() -> None:

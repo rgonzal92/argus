@@ -204,15 +204,16 @@ def _check_path(field: str, path: str) -> None:
 
 
 class EnvConfig(_Cfg, frozen=True):
-    """`env check`: GET these paths on app.base_url."""
+    """`env check`: GET these paths on app.base_url; an empty one is not requested."""
 
     version_path: str = "/version"
     build_key: str = "build"  # dotted path to the Build id in the version response's JSON
     health_path: str = "/health"
 
     def __post_init__(self) -> None:
-        _check_path("env.version_path", self.version_path)
-        _check_path("env.health_path", self.health_path)
+        for field, path in (("env.version_path", self.version_path), ("env.health_path", self.health_path)):
+            if path:
+                _check_path(field, path)
         if "" in self.build_key.split("."):
             raise ValueError(f"env.build_key: {self.build_key!r} is not a dotted path such as 'build'")
 
