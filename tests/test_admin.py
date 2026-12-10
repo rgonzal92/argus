@@ -543,6 +543,6 @@ def test_doctor_judges_the_newest_cached_copy(ctx: Ctx, home: Path) -> None:
     """Claude Code may keep an older version's folder beside the one it runs: the newest decides."""
     mine = (admin.CHECKOUT / "hooks" / "guard.py").read_bytes()
     old = _cached(home, "old", b"# stale\n")
-    new = _cached(home, "new", mine)
+    _cached(home, "new", mine)
     os.utime(old, (1, 1))
     assert _line(call(ctx, doctor=True).out, "plugin copy").startswith("PASS plugin copy: same as this checkout")

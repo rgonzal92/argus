@@ -30,6 +30,8 @@ from argus.engine import fsm, hydrator, leases, prepass, triage
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PageCheck, PageOutcome, PageTask
 from argus.integrations import audits, env_seed, jira, locators, macros, monitors, probes
 from argus.integrations.browser_pool import (
+    SIGNED_IN,
+    AuthCheck,
     Lease,
     Pool,
     ProfileError,
@@ -37,6 +39,7 @@ from argus.integrations.browser_pool import (
     check_sign_in,
     find_channel,
     sign_in,
+    suggest_check,
     summarize,
 )
 from argus.integrations.netlayer import Block, StoreSink, is_auth_call, net_config
@@ -605,14 +608,36 @@ def _clock(monotonic: float) -> str:
     return time.strftime("%H:%M", time.localtime(time.time() + monotonic - time.monotonic()))
 
 
-def _refused(blocked: Sequence[Block]) -> list[str]:
-    """The hosts sign-in's network layer refused, the host and method only (setup.refused_hosts)."""
-    return setup.refused_hosts([(b.rule, urlsplit(b.url).netloc, b.method) for b in blocked])
+def _refused(blocked: Sequence[Block], policy: GuardPolicy) -> list[str]:
+    """The hosts sign-in's network layer refused, the host and method only, and whether each refusal was a
+    navigation (a form submission is one) or a sign-in call: only those may name a host to add (setup.refused_hosts)."""
+    return setup.refused_hosts(
+        [
+            (b.rule, urlsplit(b.url).netloc, b.method, b.resource == "document" or is_auth_call(policy, b.url))
+            for b in blocked
+        ]
+    )
 
 
-async def auth_login(ctx: Ctx, args: Args) -> str:
+def _sign_in_row(ctx: Ctx, persona: str, checks: Sequence[AuthCheck], state: StorageState, warm: str) -> setup.SignIn:
+    """A persona's checks, and its cookies on the app's origins and sign-in hosts only (setup.cookie_hosts)."""
+    app = ctx.config.app
+    urls = [*ctx.config.auth.origins, app.base_url, *(f"//{h}" for h in app.auth_hosts)]
+    hosts = [h for h in (urlsplit(u).hostname for u in urls) if h]
+    jar = [(c.get("domain", ""), c.get("expires", -1)) for c in state.get("cookies", [])]
+    return setup.SignIn(
+        name=persona,
+        checks=tuple((c.origin, c.verdict, c.detail) for c in checks),
+        cookies=setup.cookie_hosts(jar, hosts, time.time()),
+        warm_until=warm,
+    )
+
+
+async def auth_login(ctx: Ctx, args: Args) -> Reply:
     """`auth login <persona>`: the person signs in, in a window on the persona's browser profile; argus visits every
-    origin headless, keeps the profile open (warm) in the daemon and puts the state in the vault."""
+    origin in the background, keeps the profile open (warm) in the daemon and puts the state in the vault. Then the
+    [auth] check runs as `auth status` makes it; when it does not say signed in, suggest_check tries the GETs the
+    app answered 2xx during sign-in with the session and without. Exits 1 unless every origin's check passes."""
     (persona,) = args.finish(1, 1)
     hub = hub_for(ctx)
     if persona in hub.signing_in:
@@ -623,6 +648,7 @@ async def auth_login(ctx: Ctx, args: Args) -> str:
 
     hub.signing_in.add(persona)
     blocked: list[Block] = []
+    seen: list[str] = []
     try:
         pool = await hub.pool()
         log(f"argusd: session {persona}: sign-in window open")
@@ -634,21 +660,30 @@ async def auth_login(ctx: Ctx, args: Args) -> str:
             save,
             headless=LOGIN_HEADLESS,
             blocked=blocked,
+            seen=seen,
         )
     except (Refused, ValueError, Error, ProfileError) as e:
         why = e.reason if isinstance(e, Refused) else f"auth login {persona}: {macros.first_line(e)}"
-        raise Refused("\n".join([why, *_refused(blocked)])) from None
+        raise Refused("\n".join([why, *_refused(blocked, ctx.policy)])) from None
     finally:
         hub.signing_in.discard(persona)
     hub.signed[persona] = hub.kept[persona] = time.monotonic()
     log(f"argusd: session {persona}: signed in; {session_text(state)}")
-    expiry = setup.expiry_text(summarize(state).cookies, time.time())
-    return setup.signed_in(persona, expiry, _clock(hub.warm_until(persona)), _refused(blocked)) + "\n"
+    suggested = None
+    async with hub.fresh(persona) as lease:
+        checks = await check_sign_in(lease, ctx.config.auth)
+        if not (ok := all(c.verdict == SIGNED_IN for c in checks)):
+            async with hub.fresh(ANON) as bare:  # a context with no cookies
+                suggested = await suggest_check(lease, bare, seen)
+    row = _sign_in_row(ctx, persona, checks, state, _clock(hub.warm_until(persona)))
+    text = setup.signed_in(row, _refused(blocked, ctx.policy), suggested)
+    return Reply(out=text + "\n", exit=0 if ok else EXIT_FAILED)
 
 
 async def auth_status(ctx: Ctx, args: Args) -> Reply:
     """`auth status [persona...]`: each origin's check per signed-in persona (auth.check_method on auth.check_path),
-    its earliest cookie expiry and how long it is kept warm. Exits 1 unless every persona is signed in everywhere."""
+    its cookies on the app's hosts and until when argus keeps it warm. Exits 1 unless every persona is signed in
+    everywhere."""
     hub, saved, rows = hub_for(ctx), ctx.vault.names(), []
     for p in args.finish() or [p.name for p in ctx.config.auth.personas]:
         if p in hub.signing_in or p not in saved:
@@ -658,14 +693,7 @@ async def auth_status(ctx: Ctx, args: Args) -> Reply:
             checks = await check_sign_in(lease, ctx.config.auth)
             state = await lease.context.storage_state()
         log(f"argusd: session {p}: checked; {session_text(state)}")
-        pool = await hub.pool()
-        rows.append(
-            setup.SignIn(
-                name=p,
-                checks=tuple((c.origin, c.verdict, c.detail) for c in checks),
-                expiry=setup.expiry_text(summarize(state).cookies, time.time()),
-                warm_until=_clock(hub.warm_until(p)) if p in pool.warm() else "",
-            )
-        )
+        warm = _clock(hub.warm_until(p)) if p in (await hub.pool()).warm() else ""
+        rows.append(_sign_in_row(ctx, p, checks, state, warm))
     text, ok = setup.auth_status(rows)
     return Reply(out=text, exit=0 if ok else EXIT_FAILED)

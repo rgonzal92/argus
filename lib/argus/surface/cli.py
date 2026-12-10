@@ -34,6 +34,8 @@ OPS: dict[str, tuple[str, int]] = {
     for module, flags, ops in _GROUPS
     for op in ops.split(",")
 }
+# `auth login` answers once its window is closed, so what to do in the window is printed before the request.
+LOGIN_HINT = "a browser window opens: sign in, wait for the app to load, then close the window\n"
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; the checkout is two folders up
 USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op> --help`; a test parses each synopsis
     "env check": ("", "GET the app's Build and health paths on staging"),
@@ -235,6 +237,9 @@ def main(argv: list[str] | None = None) -> int:
     if not local and os.path.isdir(os.path.join(ws, ".argus")) and (not os.path.lexists(folder) or private(folder)):
         text = None if stdin is None else stdin.decode("latin-1")  # JSON has no bytes; latin-1 maps each byte
         request = json.dumps({"v": version(), "op": op, "argv": rest, "cwd": os.getcwd(), "stdin": text}).encode()
+        if op == "auth login":
+            sys.stdout.write(LOGIN_HINT)
+            sys.stdout.flush()
         if (reply := ask(path, request)) is None and op == "admin daemon-stop":
             reply = "no argus daemon is running\n", "", 0
         elif reply is None or reply[2] == 75:  # none, or one on another version that now drains and exits

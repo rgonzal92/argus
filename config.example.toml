@@ -9,7 +9,8 @@ retention_days = 14   # how long `admin gc` keeps evidence
 staging_hosts = ["app.staging.example.com", "api.staging.example.com"]  # the only hosts argus may write to; "host" or "host:port"
 # Sign-in hosts; writes there are allowed only during `auth login` (and its keep-alive). A single sign-on chain
 # needs every host it passes through (the identity provider, a federation or MFA host): `auth login` names each
-# host it refused a write to.
+# host it refused a navigation, form submission or sign-in call to. Background writes it refused (telemetry
+# beacons, analytics) are only counted: they are never sent, and their hosts do not belong here.
 auth_hosts = ["login.example.com"]
 api_origins = ["https://api.staging.example.com"]  # first-party APIs: trace ids and fault injection apply here only
 base_url = "https://app.staging.example.com"       # where routes are opened; must be on a staging host
@@ -36,9 +37,16 @@ flag_accessors = ["useFeatureFlag"]
 guard_components = ["RequirePermission"]
 guard_hooks = ["usePermission"]
 
+# The check `auth login` and `auth status` make on each origin, redirects not followed: it must answer 2xx only
+# with a session. Pick an authenticated GET: a current-user endpoint (/api/me), or any page or asset the edge
+# gates (without a session it redirects to sign-in or answers 401/403). A page every visitor gets, such as "/" on
+# an app whose sign-in happens in the browser, is no check. When the check does not say signed in, `auth login`
+# tries the GETs the app made while you signed in and prints `suggested: [auth] check_path = "..."`; it never
+# edits this file. A GraphQL-only app: check_method = "POST", check_body = a trivial query the app answers only
+# signed in, check_expect = "data" (a reply whose data is missing or null, as with {"errors": [...]}, is not).
 [auth]
 origins = ["https://app.staging.example.com"]  # each is visited at `auth login` and checked by `auth status`
-check_path = "/api/me"                         # a cheap authenticated request, made on each origin
+check_path = "/api/me"                         # an authenticated GET that answers 2xx only with a session
 check_method = "GET"                           # GET | POST; a GraphQL-only API takes a POST of a read-only query
 # check_body = '{"query": "query Me { me { id } }"}'  # POST only: the body sent (JSON is sent as JSON)
 # check_expect = "data.me"                     # optional: a 2xx body must hold this dotted key (JSON) or this text

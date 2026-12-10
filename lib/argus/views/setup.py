@@ -228,12 +228,12 @@ def login_next(persona: str) -> str:
 
 
 class SignIn(msgspec.Struct, frozen=True, kw_only=True):
-    """One persona's `auth status`: its checks as (origin, verdict, detail), or `state` when it has none."""
+    """One persona's sign-in: its checks as (origin, verdict, detail), or `state` when it has none."""
 
     name: str
     checks: tuple[tuple[str, str, str], ...] = ()
-    expiry: str = ""  # expiry_text
-    warm_until: str = ""  # when its browser cools down, when it is kept warm
+    cookies: str = ""  # cookie_hosts
+    warm_until: str = ""  # until when argus keeps its browser profile warm, when it does
     state: str = ""  # IN_PROGRESS, or 'not signed in'
 
 
@@ -245,6 +245,33 @@ def expiry_text(cookies: Mapping[str, tuple[int, float | None]], now: float) -> 
     left = min(ends) - now
     when = datetime.fromtimestamp(min(ends)).astimezone().strftime("%Y-%m-%d %H:%M %Z")
     return f"{when} ({'expired' if left <= 0 else f'in {left // 3600:.0f} h {left % 3600 // 60:.0f} min'})"
+
+
+NONCE_S = 120  # a cookie ending this soon is a sign-in nonce, not the session
+
+
+def cookie_hosts(jar: Sequence[tuple[str, float]], hosts: Sequence[str], now: float) -> str:
+    """Per host of the app's origins and [app] auth_hosts, the earliest expiry of the cookies sent to it (jar: each
+    cookie's domain and expiry, -1 for a session cookie), local time. Cookies ending within NONCE_S are counted,
+    not shown; other hosts' cookies (telemetry, analytics) are left out."""
+
+    def sent(domain: str, host: str) -> bool:
+        d = domain.lstrip(".").lower()
+        return host == d or host.endswith(f".{d}")
+
+    def when(t: float) -> str:
+        day = datetime.fromtimestamp(t).date() != datetime.fromtimestamp(now).date()
+        return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M" if day else "%H:%M")
+
+    parts, nonces = [], set[int]()
+    for host in dict.fromkeys(h.lower() for h in hosts):
+        mine = [(i, e) for i, (d, e) in enumerate(jar) if sent(d, host)]
+        nonces |= {i for i, e in mine if 0 < e < now + NONCE_S}
+        ends = [e for i, e in mine if i not in nonces and e > 0]
+        kept = any(i not in nonces for i, _ in mine)
+        parts.append(f"{host} {f'earliest {when(min(ends))}' if ends else 'session only' if kept else 'none'}")
+    skipped = f" ({len(nonces)} cookies ending within 2 min skipped: sign-in nonces)" if nonces else ""
+    return f"cookies: {'; '.join(parts)}{skipped}"
 
 
 def session_text(cookies: Mapping[str, tuple[int, float | None]], storage: Mapping[str, int], now: float) -> str:
@@ -261,50 +288,72 @@ def session_text(cookies: Mapping[str, tuple[int, float | None]], storage: Mappi
     )
 
 
-def refused_hosts(blocked: Sequence[tuple[str, str, str]]) -> list[str]:
-    """What sign-in's network layer refused, as (rule, host, method): one line per host, the host only. A write
-    refused for not being on a staging host is a sign-in host missing from [app] auth_hosts (every host of a
-    single sign-on chain must be listed)."""
+def refused_hosts(blocked: Sequence[tuple[str, str, str, bool]]) -> list[str]:
+    """What sign-in's network layer refused, as (rule, host, method, whether it was a navigation, a form submission
+    or a sign-in call): one line per host, the host only. Such a write refused for not being on a staging host is
+    a sign-in host missing from [app] auth_hosts (every host of a single sign-on chain must be listed); the other
+    writes refused so (telemetry beacons and the like) are counted on one line."""
+    quiet = [h for r, h, _, nav in blocked if r == "staging_hosts" and not nav]
+    loud = [(r, h, m) for r, h, m, nav in blocked if r != "staging_hosts" or nav]
     lines = []
-    for host in dict.fromkeys(h for _, h, _ in blocked):
-        rules = {r for r, h, _ in blocked if h == host}
-        methods = ", ".join(sorted({m for _, h, m in blocked if h == host}))
+    for host in dict.fromkeys(h for _, h, _ in loud):
+        rules = {r for r, h, _ in loud if h == host}
+        methods = ", ".join(sorted({m for _, h, m in loud if h == host}))
         if "staging_hosts" in rules:
             lines.append(f"{methods} to {host} refused: add {host} to [app] auth_hosts")
         else:
             lines.append(f"{methods} to {host} refused by {', '.join(sorted(rules))}")
+    if quiet:
+        to = ", ".join(dict.fromkeys(quiet))
+        lines.append(f"ignored: {len(quiet)} background writes to {to} (telemetry and the like are never sent)")
     return lines
 
 
-def signed_in(persona: str, expiry: str, warm_until: str, refused: Sequence[str]) -> str:
-    """`auth login`'s reply, once the window is closed and every origin visited."""
-    kept = f", kept warm until {warm_until}" if warm_until else ""
+NO_SUGGESTION = (
+    "no check to suggest: no GET the app made while you signed in answered differently without a session. Pick an"
+    " authenticated GET that answers 2xx only signed in (a current-user endpoint); for a GraphQL-only app, a POST"
+    " check: check_method, check_body and check_expect (see [auth] in config.example.toml)"
+)
+
+
+def _checks(p: SignIn) -> list[str]:
+    return [f"{p.name} {o}: {v} ({d})" if v != CHECK_FAILED else f"{p.name} {o}: {v}: {d}" for o, v, d in p.checks]
+
+
+def signed_in(p: SignIn, refused: Sequence[str], suggested: str | None) -> str:
+    """`auth login`'s reply, once the window is closed and every origin visited: the [auth] check's real verdict per
+    origin and, when it is not signed in, a check_path that answers differently with and without the session."""
+    if all(v == SIGNED_IN for _, v, _ in p.checks):
+        hint, step = [], f"argus auth status {p.name}"
+    else:
+        hint = ["the [auth] check did not say signed in: check_path or check_method may not fit this app"]
+        hint += [f'suggested: [auth] check_path = "{suggested}"'] if suggested else [NO_SUGGESTION]
+        step = f"set [auth] check_path in .argus/config.toml, then argus auth status {p.name}"
     return "\n".join(
         [
-            "visiting origins to capture sessions (headless: no window opens)",
-            "done",
-            f"signed in as {persona}; the state is in the vault and the browser profile in argus's data folder{kept}",
-            f"earliest cookie expiry: {expiry}",
+            "window closed; visiting the app's origins in the background (no new window)",
+            f"saved {p.name}'s sign-in: the state is in the vault, the browser profile in argus's data folder",
+            *_checks(p),
+            p.cookies,
+            *([f"argus keeps the profile warm until {p.warm_until}"] if p.warm_until else []),
             *refused,
-            f"next: argus auth status {persona}",
+            *hint,
+            f"next: {step}",
         ]
     )
 
 
 def auth_status(rows: Sequence[SignIn]) -> tuple[str, bool]:
-    """`auth status`: per persona, each origin's check, its earliest cookie expiry and how long it is kept warm, or
-    why it has no check; and whether every persona is signed in on every origin."""
+    """`auth status`: per persona, each origin's check, its cookies per host and until when argus keeps its profile
+    warm, or why it has no check; and whether every persona is signed in on every origin."""
     lines, ok = [], True
     for p in rows:
         if p.state:
             lines += [f"{p.name}: {p.state}"] + ([] if p.state == IN_PROGRESS else [f"next: {login_next(p.name)}"])
             ok = False
             continue
-        lines += [
-            f"{p.name} {o}: {v} ({d})" if v != CHECK_FAILED else f"{p.name} {o}: {v}: {d}" for o, v, d in p.checks
-        ]
-        warm = f"; kept warm until {p.warm_until}" if p.warm_until else ""
-        lines.append(f"{p.name}: earliest cookie expiry: {p.expiry}{warm}")
+        warm = f"; argus keeps the profile warm until {p.warm_until}" if p.warm_until else ""
+        lines += [*_checks(p), f"{p.name}: {p.cookies}{warm}"]
         if any(v != SIGNED_IN for _, v, _ in p.checks):
             ok = False
             lines.append(f"next: {login_next(p.name)}, or check [auth] check_path and check_method if it is signed in")

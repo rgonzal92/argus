@@ -77,6 +77,18 @@ def test_a_running_daemon_serves_the_op(ws: Path, capsys: pytest.CaptureFixture[
     assert capsys.readouterr().out == "hi from ws\n"
 
 
+def test_auth_login_says_what_to_do_before_its_window_opens(
+    ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply comes once the window is closed: what to do in the window is printed before the request."""
+    monkeypatch.setitem(cli.OPS, "auth login", ("test_cli_client:echo", cli.DAEMON_ONLY))
+    with running(ws) as (d, _):
+        d.version = cli.version()
+        assert cli.main(["auth", "login", "admin"]) == 0
+    out = capsys.readouterr().out
+    assert out == "a browser window opens: sign in, wait for the app to load, then close the window\nadmin from ws\n"
+
+
 @pytest.mark.parametrize("via_daemon", [False, True])
 def test_stdin_is_forwarded_only_for_a_dash_on_a_stdin_op(
     ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, via_daemon: bool

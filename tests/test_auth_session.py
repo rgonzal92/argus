@@ -140,9 +140,9 @@ def test_the_earliest_expiry_reads_session_cookie_when_none_expires() -> None:
 
 def test_refused_hosts_name_each_host_once_and_what_to_add() -> None:
     blocked = [
-        ("staging_hosts", "sso.example.com", "POST"),
-        ("staging_hosts", "sso.example.com", "PUT"),
-        ("deny.graphql_operations", "app.staging.example.com", "POST"),
+        ("staging_hosts", "sso.example.com", "POST", True),
+        ("staging_hosts", "sso.example.com", "PUT", True),
+        ("deny.graphql_operations", "app.staging.example.com", "POST", False),
     ]
     assert setup.refused_hosts(blocked) == [
         "POST, PUT to sso.example.com refused: add sso.example.com to [app] auth_hosts",
@@ -150,15 +150,73 @@ def test_refused_hosts_name_each_host_once_and_what_to_add() -> None:
     ]
 
 
+def test_refused_background_writes_are_counted_on_one_line_never_suggested() -> None:
+    """A work PC's sign-in suggested auth_hosts for telemetry beacons: only a navigation, a form submission or a
+    sign-in call names a host to add."""
+    blocked = [
+        ("staging_hosts", "telemetry.example.com", "POST", False),
+        ("staging_hosts", "sso.example.com", "POST", True),
+        ("staging_hosts", "analytics.example.com", "POST", False),
+        ("staging_hosts", "telemetry.example.com", "POST", False),
+    ]
+    assert setup.refused_hosts(blocked) == [
+        "POST to sso.example.com refused: add sso.example.com to [app] auth_hosts",
+        "ignored: 3 background writes to telemetry.example.com, analytics.example.com"
+        " (telemetry and the like are never sent)",
+    ]
+    assert not [x for x in setup.refused_hosts(blocked[:1]) if "auth_hosts" in x]
+
+
+def test_cookies_show_only_the_apps_and_sign_in_hosts_and_skip_nonces() -> None:
+    """A work PC's login printed "earliest cookie expiry: 12:21 (in 0 h 0 min)": a sign-in nonce, or another
+    host's cookie. Per host of the app and its sign-in hosts, the earliest expiry; nonces counted, not shown."""
+    now = time.mktime((2026, 12, 10, 12, 20, 0, 0, 0, -1))
+    jar = [
+        ("app.staging.example.com", now + 9 * 3600 + 50 * 60),  # 22:10
+        (".staging.example.com", now + 30 * 3600),  # sent to the app too; later
+        ("app.staging.example.com", now + 60),  # a nonce: ends within 2 minutes
+        ("login.example.com", -1),
+        ("login.example.com", now + 30),  # a nonce
+        ("telemetry.example.com", now + 5),  # not the app's: never shown
+    ]
+    text = setup.cookie_hosts(jar, ["app.staging.example.com", "login.example.com"], now)
+    assert text == (
+        "cookies: app.staging.example.com earliest 22:10; login.example.com session only"
+        " (2 cookies ending within 2 min skipped: sign-in nonces)"
+    )
+    later = setup.cookie_hosts([("app.staging.example.com", now + 36 * 3600)], ["app.staging.example.com"], now)
+    assert later == "cookies: app.staging.example.com earliest 2026-12-12 00:20"
+    assert setup.cookie_hosts([], ["app.staging.example.com"], now) == "cookies: app.staging.example.com none"
+
+
 def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() -> None:
-    good = setup.SignIn(name="admin", checks=((APP, "signed in", "HTTP 200"),), expiry="no cookies")
+    good = setup.SignIn(name="admin", checks=((APP, "signed in", "HTTP 200"),), cookies="cookies: none")
     text, ok = setup.auth_status([good])
-    assert ok and text == f"admin {APP}: signed in (HTTP 200)\nadmin: earliest cookie expiry: no cookies\n"
-    failed = setup.SignIn(name="ops", checks=((APP, "check failed", "404"),), expiry="no cookies", warm_until="18:00")
+    assert ok and text == f"admin {APP}: signed in (HTTP 200)\nadmin: cookies: none\n"
+    failed = setup.SignIn(name="ops", checks=((APP, "check failed", "404"),), cookies="cookies: x", warm_until="18:00")
     text, ok = setup.auth_status([good, failed])
-    assert not ok and f"ops {APP}: check failed: 404" in text and "kept warm until 18:00" in text
+    assert not ok and f"ops {APP}: check failed: 404" in text
+    assert "ops: cookies: x; argus keeps the profile warm until 18:00" in text and "kept warm" not in text
     assert "next: argus auth login ops," in text
     assert setup.auth_status([]) == ("no personas: add [[auth.personas]] to .argus/config.toml\n", True)
+
+
+def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_verdict() -> None:
+    good = setup.SignIn(
+        name="admin", checks=((APP, "signed in", "HTTP 200"),), cookies="cookies: c", warm_until="22:21"
+    )
+    text = setup.signed_in(good, [], None)
+    lines = text.splitlines()
+    assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
+    assert f"admin {APP}: signed in (HTTP 200)" in lines and "cookies: c" in lines
+    assert "argus keeps the profile warm until 22:21" in lines and lines[-1] == "next: argus auth status admin"
+    assert "headless" not in text
+    bad = setup.SignIn(name="admin", checks=((APP, "check failed", "404"),), cookies="cookies: c")
+    text = setup.signed_in(bad, [], "/api/me")
+    assert f"admin {APP}: check failed: 404" in text and "signed in as" not in text
+    assert 'suggested: [auth] check_path = "/api/me"' in text
+    assert text.splitlines()[-1].startswith("next: set [auth] check_path")
+    assert "POST check" in setup.signed_in(bad, [], None)  # nothing to suggest: how to pick one by hand
 
 
 # ---------------------------------------------------------------- the profile folder
@@ -230,7 +288,7 @@ def test_doctor_checks_each_persona_live_through_the_daemon(ctx: Ctx, monkeypatc
     call(ctx)
     for p in ("admin", "ops"):
         ctx.vault.put(p, b"{}")
-    out = "ops http://127.0.0.1:8123: signed out (HTTP 302 to sign-in)\nops: earliest cookie expiry: no cookies\n"
+    out = "ops http://127.0.0.1:8123: signed out (HTTP 302 to sign-in)\nops: cookies: none\n"
     replies = {"admin": ("admin http://127.0.0.1:8123: signed in (HTTP 200)\n", "", 0), "ops": (out, "", 1)}
     monkeypatch.setattr(cli, "ask", _say(replies))
     r = call(ctx, doctor=True)

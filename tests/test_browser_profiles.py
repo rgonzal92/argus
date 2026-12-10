@@ -132,6 +132,7 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
     no_login = msgspec.structs.replace(net_cfg, policy=msgspec.structs.replace(twin_policy, auth_hosts=()))
 
     async def tries(page: Page) -> None:
+        await page.evaluate("fetch('http://127.0.0.1:9/collect', {method: 'POST', mode: 'no-cors'}).catch(() => 0)")
         await page.get_by_test_id("login-admin").click()
         await page.wait_for_timeout(300)
 
@@ -139,7 +140,21 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
     async with started(no_login, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, tries, blocked=blocked)
     login = f"127.0.0.1:{twin.ports['login']}"
-    assert ("staging_hosts", login, "POST") in {(b.rule, b.entry, b.method) for b in blocked}
+    found = {(b.rule, b.entry, b.method, b.resource) for b in blocked}
+    assert ("staging_hosts", login, "POST", "document") in found  # the sign-in form: a navigation
+    assert ("staging_hosts", "127.0.0.1:9", "POST", "fetch") in found  # a beacon: a background write
+
+
+@BROWSER
+async def test_sign_in_records_the_same_origin_gets_that_answered_2xx_path_only(
+    twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    seen: list[str] = []
+    async with started(net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"), seen=seen)
+    app = twin_ws.auth.origins[0]
+    assert seen[0] == f"{app}/catalog"  # the shell the person landed on
+    assert not [u for u in seen if "?" in u or "/auth/" in u or not u.startswith(app)]  # no query, no sign-in call
 
 
 # ---------------------------------------------------------------- the POST check ([auth] check_method)
