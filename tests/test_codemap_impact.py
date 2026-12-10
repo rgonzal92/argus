@@ -107,6 +107,15 @@ def test_only_the_planted_import_is_unresolved(twin: sqlite3.Connection) -> None
     assert len(rows) / edges < 0.05  # under the mapper threshold
 
 
+def test_unresolved_rows_name_their_source_for_the_mapper(twin: sqlite3.Connection) -> None:
+    (row,) = impact.unresolved_rows(twin)
+    src = twin.execute(
+        "SELECT n.repo_id, n.rel_path, n.line FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
+    ).fetchone()
+    assert row[1:] == (f"{src[0]}:{src[1]}:{src[2] or 0}", "imports", "@toolshed/legacy/RetiredWidget", "unknown_alias")
+    assert impact.unresolved_rows(twin, limit=0) == []
+
+
 def test_a_backend_validator_change_reaches_the_settings_page(twin: sqlite3.Connection) -> None:
     hits = impact.impact(twin, _ids(twin, "UpdateLoanLimitsValidator"))
     assert [h.route for h in hits] == ["/catalog/items/:itemId/settings"]

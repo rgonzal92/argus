@@ -219,6 +219,16 @@ class MapFacts:
         return found or None
 
 
+def unresolved_rows(conn: sqlite3.Connection, *, limit: int = 200) -> list[tuple[int, str, str, str, str]]:
+    """The rows the mapper answers (spec section 9.4): id, source '<repo_id>:<rel_path>:<line>', kind, the
+    target's text and why it did not resolve, oldest first."""
+    sql = (
+        "SELECT u.id, n.repo_id || ':' || n.rel_path || ':' || coalesce(n.line, 0), u.kind, u.target_text, u.reason"
+        " FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src ORDER BY u.id LIMIT ?"
+    )
+    return [(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (limit,))]
+
+
 class ResolvePair(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
     """The mapper's answer for one unresolved row (spec section 9.4), read by `map sync --resolve -`."""
 

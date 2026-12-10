@@ -9,7 +9,7 @@ from pathlib import Path
 import msgspec
 
 from argus.codemap import sync
-from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs
+from argus.codemap.impact import MapFacts, ResolvePair, resolve_pairs, unresolved_rows
 from argus.core.enums import BugStatus, DraftStatus
 from argus.core.sanitize import clean, mask_json
 from argus.engine import ci_triage as ci
@@ -21,10 +21,6 @@ from argus.views import dossier, tables
 from argus.views.setup import clean_diag_text
 
 DAY_MS = 86_400_000
-_UNRESOLVED = (  # the rows the mapper answers (spec 9.4); codemap has no reader for them yet
-    "SELECT u.id, n.repo_id || ':' || n.rel_path || ':' || coalesce(n.line, 0), u.kind, u.target_text, u.reason"
-    " FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src ORDER BY u.id LIMIT 200"
-)
 
 
 @contextmanager
@@ -57,7 +53,7 @@ def map_sync(ctx: Ctx, args: Args) -> str:
     status, drop, full, resolve = args.flag("--status"), args.flag("--drop"), args.flag("--full"), args.opt("--resolve")
     conn, _ = ctx.db(), args.finish(0, 0)
     if status:
-        return tables.map_status(pages.map_counts(conn), [tuple(r) for r in conn.execute(_UNRESOLVED)])
+        return tables.map_status(pages.map_counts(conn), unresolved_rows(conn))
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))
