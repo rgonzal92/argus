@@ -41,13 +41,17 @@ def _explorer(lease_id: str) -> str:
 
 
 def _expire(conn: sqlite3.Connection, now: int) -> None:
-    """Re-queue every expired lease; a page out of attempts is BLOCKED instead. Logs lease.expired for each."""
-    for p in run_pages.expire(conn, now):
+    """Re-queue every expired lease; a page out of attempts is BLOCKED instead. Logs lease.expired for each, then
+    advances each Run that lost a lease: a BLOCKED last page may end its exploring (T10)."""
+    expired = run_pages.expire(conn, now)
+    for p in expired:
         to = BLOCKED if p.attempts >= MAX_ATTEMPTS else Q
         if to is BLOCKED:
             run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED})
         payload: dict[str, JsonValue] = {"lease_id": p.lease_id, "attempts": p.attempts, "to": to.value}
         events.append(conn, p.run_id, "daemon", EXPIRED, payload, page_id=p.page_id, ts_ms=now)
+    for run_id in dict.fromkeys(p.run_id for p in expired):
+        fsm.advance(conn, run_id)
 
 
 def claim(
@@ -108,7 +112,8 @@ def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int | None = None
 
 def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None) -> PageQueueStatus | None:
     """Give a lease back without a result (the SubagentStop hook): the page returns to QUEUED, or is BLOCKED when
-    it has been claimed MAX_ATTEMPTS times. Returns the page's new status; None when the lease is not held."""
+    it has been claimed MAX_ATTEMPTS times, then the Run advances (T10 when that was its last page). Returns the
+    page's new status; None when the lease is not held."""
     now = now or now_ms()
     with db.write(conn):
         page = run_pages.release(conn, lease_id)
@@ -124,6 +129,7 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
             "reason": reason,
         }
         events.append(conn, page.run_id, _explorer(lease_id), RELEASED, payload, page_id=page.page_id, ts_ms=now)
+        fsm.advance(conn, page.run_id)
         return to
 
 

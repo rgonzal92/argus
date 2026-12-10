@@ -17,9 +17,10 @@ from argus.core.enums import (
     RunMode,
     RunStatus,
 )
-from argus.engine import leases
+from argus.engine import fsm, leases
 from argus.engine.leases import StaleLease
 from argus.store import coverage, db, events, run_pages, runs
+from argus.store.db import now_ms
 from argus.store.pages import ensure_page
 
 S, P = RunStatus, PageQueueStatus
@@ -214,6 +215,42 @@ def test_release_requeues_then_blocks_on_the_second_attempt(conn: sqlite3.Connec
         ("QUEUED", "SubagentStop"),
         ("BLOCKED", "SubagentStop"),
     ]
+
+
+def _odd(conn: sqlite3.Connection, run_id: str, page_id: int) -> int:
+    """An obligation left OPEN on the page, so the close Gate holds the Run once exploring ends."""
+    return coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd page", page_id=page_id)
+
+
+def test_a_release_that_blocks_the_last_page_ends_exploring(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    _odd(conn, run_id, ids["/a"])
+    leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_001)
+    assert (run := runs.get(conn, run_id)) and run.status is S.EXPLORING
+    leases.release(conn, _claim(conn, run_id, 1_002).lease_id, reason="SubagentStop", now=1_003)
+    assert (run := runs.get(conn, run_id)) and run.status is S.AWAITING_CLOSE_DECISION
+    assert fsm.next_step(conn, run_id) == f"argus run close --requeue {run_id}"
+
+
+def test_an_expiry_that_blocks_another_runs_last_page_ends_its_exploring(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    other, _ = _run(conn, {"/b": 1.0})
+    _odd(conn, run_id, ids["/a"])
+    _claim(conn, run_id, 1_000)
+    _claim(conn, run_id, 1_000 + TTL)  # the first lease expired: re-queued and claimed again
+    _claim(conn, other, 1_000 + 2 * TTL)  # the second expired: the page is BLOCKED, the Run's last one
+    assert _status(conn, run_id) == {ids["/a"]: P.BLOCKED}
+    assert (run := runs.get(conn, run_id)) and run.status is S.AWAITING_CLOSE_DECISION
+
+
+def test_next_step_claims_again_when_the_claimed_page_lease_expired(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0})
+    stale = _claim(conn, run_id, 1_000)  # expired long ago, though no claim has re-queued it yet
+    assert fsm.next_step(conn, run_id) == f"argus run claim-page {run_id}"
+    live_run, _ = _run(conn, {"/b": 1.0})
+    live = _claim(conn, live_run, now_ms())
+    assert fsm.next_step(conn, live_run) == f"argus run record-page {live.lease_id}"
+    assert stale.lease_id != live.lease_id
 
 
 # ---------------------------------------------------------------- record_page

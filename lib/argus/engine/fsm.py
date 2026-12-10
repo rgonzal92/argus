@@ -396,10 +396,12 @@ def next_step(conn: Conn, run_id: str) -> str:
     gate = s in (S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION)
     if gate and (asks := _questions(conn, run, run_only=s is S.AWAITING_CLOSE_DECISION)):
         return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
-    if s in (S.DISPATCHED, S.EXPLORING) and _pages(conn, r, Q.QUEUED):
+    claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
+    live = [p for p in claimed if (p.lease_expires_ms or 0) > now]  # a claim re-queues the expired ones
+    if s in (S.DISPATCHED, S.EXPLORING) and (_pages(conn, r, Q.QUEUED) or len(live) < len(claimed)):
         return f"argus run claim-page {r}"
-    if s is S.EXPLORING and (claimed := _pages(conn, r, Q.CLAIMED)):
-        return f"argus run record-page {claimed[0].lease_id}"
+    if s is S.EXPLORING and live:
+        return f"argus run record-page {live[0].lease_id}"
     if s is S.EXPLORING and (unchecked := _unchecked(conn, run)):
         return f"argus bug reverify {unchecked[0]}"
     if s is S.EXPLORING and any(o.kind is K.BACKEND_SWEEP for o in opened):

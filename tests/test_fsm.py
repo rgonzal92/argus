@@ -893,7 +893,7 @@ def test_next_step_while_exploring(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.EXPLORING)
     page = _page(conn, run_id, "/dashboard")
     with db.write(conn):
-        claimed = run_pages.claim_next(conn, run_id, now=1, ttl_ms=180_000)
+        claimed = run_pages.claim_next(conn, run_id, now=db.now_ms(), ttl_ms=180_000)
     assert claimed
     assert fsm.next_step(conn, run_id) == f"argus run record-page {claimed.lease_id}"
     run_pages.set_status_many(conn, run_id, {page: Q.DONE})
