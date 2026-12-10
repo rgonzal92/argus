@@ -1,0 +1,109 @@
+"""Coverage obligations: what a Run must show before it may close. One per (run, kind, ref); only an OPEN
+obligation is resolved, and a VERIFIED one goes back to OPEN only when its text changes or the Build does."""
+
+import sqlite3
+from collections.abc import Collection
+
+import msgspec
+
+from argus.core.enums import ObligationKind, ObligationStatus, ResolvedBy
+from argus.core.models import Obligation
+from argus.store.db import now_ms
+
+_COLS = (
+    "obligation_id, run_id, kind, ref, text, page_id, status, resolved_by, bug_id, evidence_cas, waiver_reason,"
+    " updated_ms"
+)
+_REOPEN = "status = 'OPEN', resolved_by = NULL, bug_id = NULL, evidence_cas = NULL, waiver_reason = NULL"
+# An upsert with the same text keeps the row's state; a new text reopens it. SET reads the row as it was.
+_SAME = "text = excluded.text"
+_UPSERT = ", ".join(
+    [f"status = CASE WHEN {_SAME} THEN status ELSE 'OPEN' END"]
+    + [f"{c} = CASE WHEN {_SAME} THEN {c} END" for c in ("resolved_by", "bug_id", "evidence_cas", "waiver_reason")]
+    + [f"updated_ms = CASE WHEN {_SAME} THEN updated_ms ELSE excluded.updated_ms END"]
+)
+
+
+def _obligation(row: sqlite3.Row) -> Obligation:
+    return msgspec.convert(dict(row), Obligation, strict=False)
+
+
+def add(
+    conn: sqlite3.Connection,
+    run_id: str,
+    kind: ObligationKind,
+    ref: str,
+    text: str,
+    *,
+    page_id: int | None = None,
+    ts_ms: int | None = None,
+) -> int:
+    """Insert an OPEN obligation and return its id. If (run, kind, ref) exists it is kept, with a new page id if
+    one is given; if its text changed it takes the new text and is OPEN again, whatever it was."""
+    row = conn.execute(
+        "INSERT INTO coverage_obligations(run_id, kind, ref, text, page_id, updated_ms) VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(run_id, kind, ref) DO UPDATE SET page_id = coalesce(excluded.page_id, page_id),"
+        f" {_UPSERT}, text = excluded.text RETURNING obligation_id",
+        (run_id, kind.value, ref, text, page_id, ts_ms or now_ms()),
+    ).fetchone()
+    return int(row[0])
+
+
+def for_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    status: ObligationStatus | None = None,
+    kind: ObligationKind | None = None,
+) -> list[Obligation]:
+    """The Run's obligations in creation order, optionally of one status and one kind."""
+    rows = conn.execute(
+        f"SELECT {_COLS} FROM coverage_obligations WHERE run_id = :run"
+        " AND (:status IS NULL OR status = :status) AND (:kind IS NULL OR kind = :kind) ORDER BY obligation_id",
+        {"run": run_id, "status": status.value if status else None, "kind": kind.value if kind else None},
+    )
+    return [_obligation(r) for r in rows]
+
+
+def resolve(
+    conn: sqlite3.Connection,
+    obligation_id: int,
+    status: ObligationStatus,
+    resolved_by: ResolvedBy,
+    *,
+    bug_id: str | None = None,
+    evidence_cas: str | None = None,
+    waiver_reason: str | None = None,
+    ts_ms: int | None = None,
+) -> bool:
+    """Move an OPEN obligation to VERIFIED, FAILED or WAIVED (a human, with a reason). False when it is not OPEN."""
+    if status is ObligationStatus.OPEN:
+        raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_verified or a new text")
+    if status is ObligationStatus.WAIVED and (resolved_by is not ResolvedBy.HUMAN or not waiver_reason):
+        raise ValueError("only a human waives an obligation, and gives a reason")
+    cur = conn.execute(
+        "UPDATE coverage_obligations SET status = ?, resolved_by = ?, bug_id = ?, evidence_cas = ?,"
+        " waiver_reason = ?, updated_ms = ? WHERE obligation_id = ? AND status = 'OPEN'",
+        (status.value, resolved_by.value, bug_id, evidence_cas, waiver_reason, ts_ms or now_ms(), obligation_id),
+    )
+    return cur.rowcount == 1
+
+
+def reopen_verified(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
+    """Every VERIFIED obligation of the Run back to OPEN (the Build changed). Returns how many."""
+    cur = conn.execute(
+        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND status = 'VERIFIED'",
+        (ts_ms or now_ms(), run_id),
+    )
+    return cur.rowcount
+
+
+def delete_open(conn: sqlite3.Connection, run_id: str, kind: ObligationKind, *, keep: Collection[str]) -> list[str]:
+    """Delete the Run's OPEN obligations of this kind whose ref is not in `keep` (an acceptance criterion that
+    left the ticket). Returns the deleted refs, for the ledger."""
+    rows = conn.execute(
+        "DELETE FROM coverage_obligations WHERE run_id = ? AND kind = ? AND status = 'OPEN'"
+        " AND ref NOT IN (SELECT value FROM json_each(?)) RETURNING ref",
+        (run_id, kind.value, msgspec.json.encode(sorted(keep)).decode()),
+    )
+    return sorted(r[0] for r in rows)

@@ -29,6 +29,24 @@ def get_locator(conn: sqlite3.Connection, page_id: int, intent: str) -> Locator 
     return Locator(page_id=page_id, intent=intent, **dict(row)) if row else None
 
 
+def locators_for_page(conn: sqlite3.Connection, page_id: int) -> list[Locator]:
+    """Every cached locator of the page, by intent."""
+    rows = conn.execute(
+        f"SELECT intent, {', '.join(_ANCHORS)} FROM locator_cache WHERE page_id = ? ORDER BY intent", (page_id,)
+    )
+    return [Locator(page_id=page_id, **dict(r)) for r in rows]
+
+
+def has_navigation(conn: sqlite3.Connection, page_id: int) -> bool:
+    """True when the page has a cached locator or a macro: something an explorer would not have to rediscover."""
+    row = conn.execute(
+        "SELECT EXISTS(SELECT 1 FROM locator_cache WHERE page_id = :p)"
+        " OR EXISTS(SELECT 1 FROM nav_macros WHERE target_page_id = :p)",
+        {"p": page_id},
+    ).fetchone()
+    return bool(row[0])
+
+
 def record_hit(conn: sqlite3.Connection, page_id: int, intent: str) -> None:
     conn.execute(
         "UPDATE locator_cache SET hit_count = hit_count + 1 WHERE page_id = ? AND intent = ?", (page_id, intent)
@@ -67,6 +85,13 @@ def macro_for_page(conn: sqlite3.Connection, page_id: int, *, verified_only: boo
     if not row:
         return None
     return NavMacro(name=row[0], target_page_id=page_id, steps=_decode_steps(row[1]), writes=bool(row[2]))
+
+
+def macro_by_name(conn: sqlite3.Connection, name: str) -> NavMacro | None:
+    row = conn.execute("SELECT target_page_id, steps, writes FROM nav_macros WHERE name = ?", (name,)).fetchone()
+    if not row:
+        return None
+    return NavMacro(name=name, target_page_id=row[0], steps=_decode_steps(row[1]), writes=bool(row[2]))
 
 
 def record_replay(conn: sqlite3.Connection, name: str, ok: bool, build: str | None) -> None:

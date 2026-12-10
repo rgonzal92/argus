@@ -80,6 +80,22 @@ def upsert_api_call(conn: sqlite3.Connection, call: ApiCall) -> int:
     return int(row[0])
 
 
+def _call(r: sqlite3.Row) -> ApiCall:
+    return ApiCall(
+        call_id=r["call_id"],
+        page_id=r["page_id"],
+        method=r["method"],
+        path_pattern=r["path_pattern"],
+        operation=r["operation"],
+        is_write=bool(r["is_write"]),
+        sensitive=bool(r["sensitive"]),
+        request_cas=r["request_cas"],
+        last_status=r["last_status"],
+        last_build=r["last_build"],
+        last_seen_ms=r["last_seen_ms"],
+    )
+
+
 def sensitive_calls(conn: sqlite3.Connection, page_id: int | None = None) -> list[ApiCall]:
     """The calls probe_auth_matrix replays, for one page or all, oldest first."""
     rows = conn.execute(
@@ -87,22 +103,13 @@ def sensitive_calls(conn: sqlite3.Connection, page_id: int | None = None) -> lis
         " ORDER BY call_id",
         {"page": page_id},
     )
-    return [
-        ApiCall(
-            call_id=r["call_id"],
-            page_id=r["page_id"],
-            method=r["method"],
-            path_pattern=r["path_pattern"],
-            operation=r["operation"],
-            is_write=bool(r["is_write"]),
-            sensitive=True,
-            request_cas=r["request_cas"],
-            last_status=r["last_status"],
-            last_build=r["last_build"],
-            last_seen_ms=r["last_seen_ms"],
-        )
-        for r in rows
-    ]
+    return [_call(r) for r in rows]
+
+
+def calls_for_page(conn: sqlite3.Connection, page_id: int) -> list[ApiCall]:
+    """Every request shape seen on the page, oldest first."""
+    rows = conn.execute(f"SELECT call_id, {_CALL_COLS} FROM api_calls WHERE page_id = ? ORDER BY call_id", (page_id,))
+    return [_call(r) for r in rows]
 
 
 def get_baseline(conn: sqlite3.Connection, page_id: int, viewport: Viewport, *, tenant: str = "") -> str | None:

@@ -121,3 +121,26 @@ class SignalKind(StrEnum):
     OVERFLOW = "overflow"
     SCHEMA_DRIFT = "schema_drift"
     VISUAL_DRIFT = "visual_drift"
+
+
+class PrepassResult(StrEnum):
+    CLEAN = "clean"
+    ANOMALY = "anomaly"
+    ERROR = "error"
+
+
+class PageReason(StrEnum):
+    """Why a page is in a Run's queue."""
+
+    TICKET = "ticket"
+    IMPACT = "impact"
+    DARK_FEATURE = "dark_feature"
+    TARGET = "target"
+    ANOMALY = "anomaly"
+
+
+class ResolvedBy(StrEnum):
+    PREPASS = "prepass"
+    EXPLORER = "explorer"
+    COORDINATOR = "coordinator"
+    HUMAN = "human"

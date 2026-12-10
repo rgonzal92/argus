@@ -44,6 +44,9 @@ def test_schema_matches_the_spec() -> None:
         (enums.TokenKind, "token_ledger", "kind"),
         (enums.SignalKind, "signals", "kind"),
         (enums.DraftStatus, "jira_drafts", "status"),
+        (enums.PrepassResult, "run_pages", "prepass"),
+        (enums.PageReason, "run_pages", "reason"),
+        (enums.ResolvedBy, "coverage_obligations", "resolved_by"),
     ],
 )
 def test_enums_match_schema_checks(conn: sqlite3.Connection, enum: type[enum.StrEnum], table: str, column: str) -> None:

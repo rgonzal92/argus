@@ -1,0 +1,86 @@
+"""Decisions: ambiguities and their answers, kept across Runs. One row per (page, question, tenant). A Run's
+own blocking question (an env check failure, a Build change, a bug the code map cannot place) is scoped to
+the Run by starting with '[<run_id>] '; see run_question."""
+
+import sqlite3
+
+import msgspec
+
+from argus.core.models import Decision
+from argus.store.db import now_ms
+
+_COLS = "decision_id, page_id, ticket_key, tenant, question, assumption, answer, blocking, asked_ms, answered_ms"
+
+
+def _decision(row: sqlite3.Row) -> Decision:
+    return msgspec.convert(dict(row), Decision, strict=False)
+
+
+def run_question(run_id: str, text: str) -> str:
+    return f"[{run_id}] {text}"
+
+
+def ask(
+    conn: sqlite3.Connection,
+    question: str,
+    *,
+    page_id: int | None = None,
+    ticket_key: str | None = None,
+    tenant: str | None = None,
+    assumption: str | None = None,
+    blocking: bool = False,
+    ts_ms: int | None = None,
+) -> int:
+    """Record an open question and return its id. Asking it again (same page, question and tenant) changes
+    nothing, so an earlier answer stands."""
+    conn.execute(
+        "INSERT INTO decisions(page_id, ticket_key, tenant, question, assumption, blocking, asked_ms)"
+        " VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+        (page_id, ticket_key, tenant, question, assumption, int(blocking), ts_ms or now_ms()),
+    )
+    row = conn.execute(
+        "SELECT decision_id FROM decisions WHERE coalesce(page_id, 0) = coalesce(?, 0) AND question = ?"
+        " AND coalesce(tenant, '') = coalesce(?, '')",
+        (page_id, question, tenant),
+    ).fetchone()
+    return int(row[0])
+
+
+def answer(conn: sqlite3.Connection, decision_id: int, text: str, *, ts_ms: int | None = None) -> bool:
+    """Answer (or re-answer) a question. False when there is no such decision."""
+    if not text.strip():
+        raise ValueError("an answer needs text")
+    cur = conn.execute(
+        "UPDATE decisions SET answer = ?, answered_ms = ? WHERE decision_id = ?",
+        (text, ts_ms or now_ms(), decision_id),
+    )
+    return cur.rowcount == 1
+
+
+def open_blocking(conn: sqlite3.Connection, ticket_key: str | None, run_id: str) -> list[Decision]:
+    """Unanswered blocking questions that hold the Run's plan Gate: the ticket's, and the Run's own."""
+    prefix = run_question(run_id, "")
+    rows = conn.execute(
+        f"SELECT {_COLS} FROM decisions WHERE answer IS NULL AND blocking = 1"
+        " AND (ticket_key = ? OR substr(question, 1, ?) = ?) ORDER BY decision_id",
+        (ticket_key, len(prefix), prefix),
+    )
+    return [_decision(r) for r in rows]
+
+
+def answered_for(
+    conn: sqlite3.Connection,
+    *,
+    ticket_key: str | None = None,
+    page_id: int | None = None,
+    tenant: str | None = None,
+) -> list[Decision]:
+    """Answered decisions about the ticket or the page; with neither, every answered one. With a tenant, those
+    for that tenant or for none."""
+    rows = conn.execute(
+        f"SELECT {_COLS} FROM decisions WHERE answer IS NOT NULL"
+        " AND ((:key IS NULL AND :page IS NULL) OR ticket_key = :key OR page_id = :page)"
+        " AND (:tenant IS NULL OR tenant IS NULL OR tenant = :tenant) ORDER BY decision_id",
+        {"key": ticket_key, "page": page_id, "tenant": tenant},
+    )
+    return [_decision(r) for r in rows]

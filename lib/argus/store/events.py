@@ -28,25 +28,67 @@ def append(
     return int(cur.lastrowid or 0)
 
 
+_EVENT_COLS = "seq, run_id, page_id, actor, event_type, payload, trace_id, ts_ms"
+
+
+def _event(r: sqlite3.Row) -> Event:
+    return Event(
+        seq=r["seq"],
+        run_id=r["run_id"],
+        page_id=r["page_id"],
+        actor=r["actor"],
+        event_type=r["event_type"],
+        payload=decode_json_object(r["payload"]),
+        trace_id=r["trace_id"],
+        ts_ms=r["ts_ms"],
+    )
+
+
 def for_run(conn: sqlite3.Connection, run_id: str, after_seq: int = 0) -> list[Event]:
     rows = conn.execute(
-        "SELECT seq, run_id, page_id, actor, event_type, payload, trace_id, ts_ms FROM run_events "
-        "WHERE run_id = ? AND seq > ? ORDER BY seq",
-        (run_id, after_seq),
+        f"SELECT {_EVENT_COLS} FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq", (run_id, after_seq)
     )
-    return [
-        Event(
-            seq=r["seq"],
-            run_id=r["run_id"],
-            page_id=r["page_id"],
-            actor=r["actor"],
-            event_type=r["event_type"],
-            payload=decode_json_object(r["payload"]),
-            trace_id=r["trace_id"],
-            ts_ms=r["ts_ms"],
-        )
-        for r in rows
-    ]
+    return [_event(r) for r in rows]
+
+
+def of_type(
+    conn: sqlite3.Connection,
+    event_type: str,
+    *,
+    run_id: str | None = None,
+    page_id: int | None = None,
+    since_ms: int = 0,
+    after_seq: int = 0,
+) -> list[Event]:
+    """Events of one type in ledger order, in one Run or all, optionally on one page, from `since_ms` on."""
+    rows = conn.execute(
+        f"SELECT {_EVENT_COLS} FROM run_events WHERE event_type = :type AND seq > :after AND ts_ms >= :since"
+        " AND (:run IS NULL OR run_id = :run) AND (:page IS NULL OR page_id = :page) ORDER BY seq",
+        {"type": event_type, "after": after_seq, "since": since_ms, "run": run_id, "page": page_id},
+    )
+    return [_event(r) for r in rows]
+
+
+def trace_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
+    """The distinct trace ids the Run's events carry, in the order first seen."""
+    rows = conn.execute(
+        "SELECT trace_id FROM run_events WHERE run_id = ? AND trace_id IS NOT NULL GROUP BY trace_id ORDER BY min(seq)",
+        (run_id,),
+    )
+    return [r[0] for r in rows]
+
+
+def explorer_page_costs(conn: sqlite3.Connection, *, last_runs: int = 20) -> list[int]:
+    """Estimated tokens spent on each explored page (claimed at least once) of the last `last_runs` Runs: the
+    brief, browser and CLI output rows of that page. The median values a page the pre-pass cleared (6.3)."""
+    rows = conn.execute(
+        "SELECT sum(t.est_tokens) FROM token_ledger t JOIN run_pages rp ON rp.run_id = t.run_id"
+        " AND rp.page_id = t.page_id WHERE rp.attempts > 0 AND t.kind IN ('brief', 'browser_output', 'cli_output')"
+        " AND t.run_id IN (SELECT run_id FROM runs ORDER BY created_ms DESC, id DESC LIMIT ?)"
+        " GROUP BY t.run_id, t.page_id",
+        (last_runs,),
+    )
+    return [int(r[0]) for r in rows]
 
 
 def record_tokens(

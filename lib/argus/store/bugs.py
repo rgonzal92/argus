@@ -6,12 +6,15 @@ reciprocal rank fusion. Tier 3: MinHash rerank of the fused top 50 (first on the
 
 import re
 import sqlite3
+from collections.abc import Collection
+
+import msgspec
 
 from argus.core import minhash
 from argus.core.enums import BugStatus
 from argus.core.fingerprint import bug_fingerprint, normalize_route
 from argus.core.ids import new_id
-from argus.core.models import BugHit, BugObservation
+from argus.core.models import Bug, BugHit, BugObservation, Sighting
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
 
@@ -97,6 +100,72 @@ def add_sighting(
 def rebind_fingerprint(conn: sqlite3.Connection, bug_id: str, fingerprint: str) -> None:
     """An imported bug ('v1:...') takes the argus fingerprint of its first accepted re-sighting."""
     conn.execute("UPDATE bugs SET fingerprint = ? WHERE bug_id = ?", (fingerprint, bug_id))
+
+
+_BUG_COLS = (
+    "bug_id, fingerprint, page_id, title, symptom, severity, status, strikes, http_status, error_class, top_frame,"
+    " endpoint, jira_key, first_build, last_build, fixed_build, regressed_count, first_seen_ms, last_seen_ms"
+)
+
+
+def _json_list(values: Collection[object]) -> str:
+    return msgspec.json.encode(list(values)).decode()
+
+
+def get(conn: sqlite3.Connection, bug_id: str) -> Bug | None:
+    row = conn.execute(f"SELECT {_BUG_COLS} FROM bugs WHERE bug_id = ?", (bug_id,)).fetchone()
+    return msgspec.convert(dict(row), Bug, strict=False) if row else None
+
+
+def set_status(conn: sqlite3.Connection, bug_id: str, to: BugStatus, *, frm: Collection[BugStatus] = ()) -> bool:
+    """Set the status, only from one of `frm` when given. CONFIRMED records the second strike."""
+    cur = conn.execute(
+        "UPDATE bugs SET status = :to, strikes = CASE WHEN :to = 'CONFIRMED' THEN max(strikes, 2) ELSE strikes END"
+        " WHERE bug_id = :bug AND (:any OR status IN (SELECT value FROM json_each(:frm)))",
+        {"to": to.value, "bug": bug_id, "any": not frm, "frm": _json_list([s.value for s in frm])},
+    )
+    return cur.rowcount == 1
+
+
+def mark_regressed(conn: sqlite3.Connection, bug_id: str, *, build: str | None = None) -> bool:
+    """A FIXED bug seen again: REGRESSED, counted. False when the bug is not FIXED."""
+    cur = conn.execute(
+        "UPDATE bugs SET status = 'REGRESSED', regressed_count = regressed_count + 1,"
+        " last_build = coalesce(?, last_build) WHERE bug_id = ? AND status = 'FIXED'",
+        (build, bug_id),
+    )
+    return cur.rowcount == 1
+
+
+def set_own_change(conn: sqlite3.Connection, bug_id: str, run_id: str, own_change: bool) -> int:
+    """Mark every sighting of the bug in this Run as caused, or not, by the Run's own ticket. Returns rows."""
+    cur = conn.execute(
+        "UPDATE bug_sightings SET own_change = ? WHERE bug_id = ? AND run_id = ?", (int(own_change), bug_id, run_id)
+    )
+    return cur.rowcount
+
+
+def for_pages(
+    conn: sqlite3.Connection, page_ids: Collection[int], *, statuses: Collection[BugStatus] = ()
+) -> list[Bug]:
+    """Bugs on these pages, optionally only in these statuses; most recently seen first."""
+    rows = conn.execute(
+        f"SELECT {_BUG_COLS} FROM bugs WHERE page_id IN (SELECT value FROM json_each(:pages))"
+        " AND (:any OR status IN (SELECT value FROM json_each(:st))) ORDER BY last_seen_ms DESC, id",
+        {"pages": _json_list(page_ids), "any": not statuses, "st": _json_list([s.value for s in statuses])},
+    )
+    return [msgspec.convert(dict(r), Bug, strict=False) for r in rows]
+
+
+def run_sightings(conn: sqlite3.Connection, run_id: str) -> list[Sighting]:
+    """The Run's sightings with each bug's current status, in the order they were made."""
+    rows = conn.execute(
+        "SELECT s.bug_id, s.run_id, s.strike, s.own_change, b.status AS bug_status, s.build, s.tenant, s.trace_id,"
+        " s.evidence_cas, s.ts_ms FROM bug_sightings s JOIN bugs b USING (bug_id) WHERE s.run_id = ?"
+        " ORDER BY s.ts_ms, s.bug_id, s.strike",
+        (run_id,),
+    )
+    return [msgspec.convert(dict(r), Sighting, strict=False) for r in rows]
 
 
 def _fts_query(terms: list[str]) -> str:

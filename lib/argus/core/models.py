@@ -5,11 +5,21 @@ from typing import Any, Literal
 import msgspec
 
 from argus.core.enums import (
+    BudgetMode,
     BugStatus,
     DraftAction,
     DraftStatus,
     FixtureStatus,
     MacroOp,
+    ObligationKind,
+    ObligationStatus,
+    PageQueueStatus,
+    PageReason,
+    PrepassResult,
+    QAStatus,
+    ResolvedBy,
+    RunMode,
+    RunStatus,
     Severity,
     SignalKind,
     TokenKind,
@@ -163,3 +173,112 @@ class Draft(Struct, frozen=True):
     bug_id: str | None = None
     result_key: str | None = None
     published_ms: int | None = None
+
+
+class RunRecord(Struct, frozen=True):
+    """A row of `runs`; the integer rowid is left out."""
+
+    run_id: str
+    mode: RunMode
+    status: RunStatus
+    budget: BudgetMode
+    review: bool
+    persona: str
+    created_ms: int
+    updated_ms: int
+    ticket_key: str | None = None
+    ticket_hash: str | None = None
+    tenant: str | None = None
+    build: str | None = None
+    qa_status: QAStatus | None = None
+    dossier_cas: str | None = None
+    abort_reason: str | None = None
+    prepass_started_ms: int | None = None
+    closed_ms: int | None = None
+
+
+class RunPage(Struct, frozen=True):
+    """A row of `run_pages`, plus the page's route pattern."""
+
+    run_id: str
+    page_id: int
+    route: str
+    reason: PageReason
+    priority: float
+    status: PageQueueStatus
+    attempts: int = 0
+    prepass: PrepassResult | None = None
+    lease_id: str | None = None
+    lease_expires_ms: int | None = None
+    result_cas: str | None = None
+
+
+class Obligation(Struct, frozen=True):
+    """A row of `coverage_obligations`."""
+
+    obligation_id: int
+    run_id: str
+    kind: ObligationKind
+    ref: str
+    text: str
+    status: ObligationStatus
+    updated_ms: int
+    page_id: int | None = None
+    resolved_by: ResolvedBy | None = None
+    bug_id: str | None = None
+    evidence_cas: str | None = None
+    waiver_reason: str | None = None
+
+
+class Decision(Struct, frozen=True):
+    """A row of `decisions`. No answer yet: an open ambiguity. A run-scoped one's question starts '[<run_id>] '."""
+
+    decision_id: int
+    question: str
+    blocking: bool
+    asked_ms: int
+    page_id: int | None = None
+    ticket_key: str | None = None
+    tenant: str | None = None
+    assumption: str | None = None
+    answer: str | None = None
+    answered_ms: int | None = None
+
+
+class Bug(Struct, frozen=True):
+    """A row of `bugs`, without the rowid and the MinHash signature."""
+
+    bug_id: str
+    fingerprint: str
+    page_id: int
+    title: str
+    symptom: str
+    severity: Severity
+    status: BugStatus
+    strikes: int
+    first_seen_ms: int
+    last_seen_ms: int
+    http_status: int | None = None
+    error_class: str | None = None
+    top_frame: str | None = None
+    endpoint: str | None = None
+    jira_key: str | None = None
+    first_build: str | None = None
+    last_build: str | None = None
+    fixed_build: str | None = None
+    regressed_count: int = 0
+
+
+class Sighting(Struct, frozen=True):
+    """A row of `bug_sightings`, plus the bug's current status."""
+
+    bug_id: str
+    run_id: str
+    strike: int
+    own_change: bool
+    bug_status: BugStatus
+    ts_ms: int
+    build: str | None = None
+    tenant: str | None = None
+    trace_id: str | None = None
+    evidence_cas: str | None = None

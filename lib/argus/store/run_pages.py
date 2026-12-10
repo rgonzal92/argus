@@ -1,0 +1,153 @@
+"""The run-page claim-lease queue (spec section 6.6). Each function is one or two statements with no
+transaction of its own, so a caller can compose them inside one BEGIN IMMEDIATE: expire, count the live
+leases, then claim_next. Attempts are only counted here; blocking a page claimed too often is the engine's
+decision."""
+
+import sqlite3
+from collections.abc import Iterable, Mapping
+
+import msgspec
+
+from argus.core.enums import PageQueueStatus, PageReason, PrepassResult
+from argus.core.ids import new_id
+from argus.core.models import RunPage
+
+_SELECT = (
+    "SELECT rp.run_id, rp.page_id, p.route_pattern AS route, rp.reason, rp.priority, rp.status, rp.attempts,"
+    " rp.prepass, rp.lease_id, rp.lease_expires_ms, rp.result_cas FROM run_pages rp JOIN pages p USING (page_id)"
+)
+_ORDER = " ORDER BY rp.priority DESC, rp.page_id"
+_CLEAR_LEASE = "lease_id = NULL, lease_expires_ms = NULL"
+
+
+def _page(row: sqlite3.Row) -> RunPage:
+    return msgspec.convert(dict(row), RunPage, strict=False)
+
+
+def _get(conn: sqlite3.Connection, run_id: str, page_id: int) -> RunPage:
+    return _page(conn.execute(f"{_SELECT} WHERE rp.run_id = ? AND rp.page_id = ?", (run_id, page_id)).fetchone())
+
+
+def add(conn: sqlite3.Connection, run_id: str, page_id: int, reason: PageReason, priority: float) -> None:
+    """Queue a page, or raise its priority: a page already queued keeps the higher priority and that one's reason."""
+    conn.execute(
+        "INSERT INTO run_pages(run_id, page_id, reason, priority) VALUES (?,?,?,?)"
+        " ON CONFLICT(run_id, page_id) DO UPDATE SET"
+        "  reason = CASE WHEN excluded.priority > priority THEN excluded.reason ELSE reason END,"
+        "  priority = max(priority, excluded.priority)",
+        (run_id, page_id, reason.value, priority),
+    )
+
+
+def for_run(conn: sqlite3.Connection, run_id: str, *, status: PageQueueStatus | None = None) -> list[RunPage]:
+    """The Run's pages, highest priority first (ties by page id), optionally of one status."""
+    rows = conn.execute(
+        f"{_SELECT} WHERE rp.run_id = :run AND (:status IS NULL OR rp.status = :status){_ORDER}",
+        {"run": run_id, "status": status.value if status else None},
+    )
+    return [_page(r) for r in rows]
+
+
+def set_prepass(conn: sqlite3.Connection, run_id: str, page_id: int, result: PrepassResult) -> bool:
+    cur = conn.execute(
+        "UPDATE run_pages SET prepass = ? WHERE run_id = ? AND page_id = ?", (result.value, run_id, page_id)
+    )
+    return cur.rowcount == 1
+
+
+def reset_prepass(conn: sqlite3.Connection, run_id: str) -> int:
+    """Discard every pre-pass result of the Run (a Build change, a re-plan) and put all its pages back in the
+    queue: QUEUED, no lease, no attempts. Explorer results (result_cas) stay. Returns the number of pages."""
+    cur = conn.execute(
+        f"UPDATE run_pages SET prepass = NULL, status = 'QUEUED', attempts = 0, {_CLEAR_LEASE} WHERE run_id = ?",
+        (run_id,),
+    )
+    return cur.rowcount
+
+
+def set_status_many(conn: sqlite3.Connection, run_id: str, statuses: Mapping[int, PageQueueStatus]) -> int:
+    """Set each page's status, as the dispatch policy decided ({page_id: QUEUED | CLEARED}). Returns rows changed."""
+    cur = conn.executemany(
+        "UPDATE run_pages SET status = ? WHERE run_id = ? AND page_id = ?",
+        [(s.value, run_id, page_id) for page_id, s in statuses.items()],
+    )
+    return cur.rowcount
+
+
+def expire(conn: sqlite3.Connection, now: int) -> list[RunPage]:
+    """Re-queue every page whose lease expired at or before `now`, in every Run. Returns those pages as they were
+    (CLAIMED, with their lease ids and attempts), so the caller can block the ones claimed too often and log
+    each expiry. Reads then updates, so it must run inside a write transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("expire reads and re-queues the expired leases inside one write transaction")
+    where = "status = 'CLAIMED' AND lease_expires_ms <= ?"
+    expired = [_page(r) for r in conn.execute(f"{_SELECT} WHERE rp.{where} ORDER BY rp.lease_expires_ms", (now,))]
+    conn.execute(f"UPDATE run_pages SET status = 'QUEUED', {_CLEAR_LEASE} WHERE {where}", (now,))
+    return expired
+
+
+def live_leases(conn: sqlite3.Connection, now: int) -> list[RunPage]:
+    """Claimed pages whose lease runs past `now`, in every Run (max_explorers is global)."""
+    rows = conn.execute(
+        f"{_SELECT} WHERE rp.status = 'CLAIMED' AND rp.lease_expires_ms > ? ORDER BY rp.lease_expires_ms", (now,)
+    )
+    return [_page(r) for r in rows]
+
+
+def claim_next(conn: sqlite3.Connection, run_id: str, *, now: int, ttl_ms: int) -> RunPage | None:
+    """Claim the Run's highest-priority QUEUED page (ties by page id) with a new lease expiring at now + ttl_ms,
+    counting the attempt. None when nothing is QUEUED. One UPDATE, so two claimers never take the same page."""
+    row = conn.execute(
+        "UPDATE run_pages SET status = 'CLAIMED', lease_id = ?, lease_expires_ms = ?, attempts = attempts + 1"
+        " WHERE run_id = ? AND status = 'QUEUED' AND page_id = (SELECT page_id FROM run_pages"
+        "  WHERE run_id = ? AND status = 'QUEUED' ORDER BY priority DESC, page_id LIMIT 1)"
+        " RETURNING page_id",
+        (new_id("lease", now), now + ttl_ms, run_id, run_id),
+    ).fetchone()
+    return _get(conn, run_id, row[0]) if row else None
+
+
+def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int, ttl_ms: int) -> bool:
+    """Push the lease's expiry to now + ttl_ms. False when the lease is no longer held (expired and re-queued,
+    finished or released)."""
+    cur = conn.execute(
+        "UPDATE run_pages SET lease_expires_ms = ? WHERE lease_id = ? AND status = 'CLAIMED'", (now + ttl_ms, lease_id)
+    )
+    return cur.rowcount == 1
+
+
+def _end_lease(
+    conn: sqlite3.Connection, lease_id: str, status: PageQueueStatus, result_cas: str | None
+) -> RunPage | None:
+    row = conn.execute(
+        f"UPDATE run_pages SET status = ?, result_cas = coalesce(?, result_cas), {_CLEAR_LEASE}"
+        " WHERE lease_id = ? AND status = 'CLAIMED' RETURNING run_id, page_id",
+        (status.value, result_cas, lease_id),
+    ).fetchone()
+    return _get(conn, row[0], row[1]) if row else None
+
+
+def finish(
+    conn: sqlite3.Connection, lease_id: str, status: PageQueueStatus, *, result_cas: str | None = None
+) -> RunPage | None:
+    """An explorer's result: the page becomes DONE or BLOCKED and the lease ends. None when the lease is not held."""
+    if status not in (PageQueueStatus.DONE, PageQueueStatus.BLOCKED):
+        raise ValueError("a finished page is DONE or BLOCKED")
+    return _end_lease(conn, lease_id, status, result_cas)
+
+
+def release(conn: sqlite3.Connection, lease_id: str, *, to: PageQueueStatus = PageQueueStatus.QUEUED) -> RunPage | None:
+    """Give a lease back without a result: the page returns to QUEUED, or BLOCKED. None when the lease is not
+    held. Attempts stay counted."""
+    if to not in (PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED):
+        raise ValueError("a released page is QUEUED or BLOCKED")
+    return _end_lease(conn, lease_id, to, None)
+
+
+def requeue(conn: sqlite3.Connection, run_id: str, page_ids: Iterable[int]) -> int:
+    """Put pages back in the queue with their attempts reset (the close Gate's re-queue, T12). Returns rows changed."""
+    cur = conn.executemany(
+        f"UPDATE run_pages SET status = 'QUEUED', attempts = 0, {_CLEAR_LEASE} WHERE run_id = ? AND page_id = ?",
+        [(run_id, p) for p in page_ids],
+    )
+    return cur.rowcount
