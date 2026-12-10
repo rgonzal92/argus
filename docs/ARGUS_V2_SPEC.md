@@ -722,7 +722,7 @@ Decided once, at T11, for a VERIFY Run. An EXPLORE Run has none; its report list
 2. Otherwise `BLOCKED` when any obligation is not `VERIFIED`: it was waived, or it failed for a bug that is only `SUSPECTED` or is not the ticket's own.
 3. Otherwise `PASSED`.
 
-A bug is the ticket's own when the code map connects it (its page, endpoint or top stack frame) to a file the ticket's change touched. When the code map cannot place it, the close Gate waits and the human decides. A bug that is not the ticket's own is listed in the report and never makes the Run `FAILED`. A Signal never changes QA Status.
+A bug is the ticket's own when the code map connects it to a file the ticket's change touched. A bug with an endpoint or a top stack frame is connected only to the files those name: the endpoint's operation (or its REST client and controller nodes), everything they lead to across repos, and the page code that calls them; and the page's file the frame names, by function or file name. A bug with neither is connected to the components its page is built from. When the code map cannot place it (nothing is found), the close Gate waits and the human decides. A bug that is not the ticket's own is listed in the report and never makes the Run `FAILED`. A Signal never changes QA Status.
 
 ### 6.6 Leases, strikes and recovery
 

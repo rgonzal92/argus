@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+import twin_workspace as tw
 from argus.codemap import graphql, impact, sync
 from argus.core.config import RepoConfig, parse_config
 from argus.core.enums import Severity
@@ -22,6 +23,7 @@ TWIN_SRC = TWIN / "src"
 CONFIG = parse_config((TWIN / "config.toml").read_text())
 NAMES = CONFIG.codemap.names
 REPOS = list(CONFIG.source_repos)
+mapped = tw.mapped  # the twin's sources in one repo each, with a commit, synced into a store
 
 
 @pytest.fixture(scope="module")
@@ -709,3 +711,60 @@ def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
     conn.close()
+
+
+# ---------------------------------------------------------------- placing a bug (own_change)
+
+
+@pytest.fixture
+def placed(mapped: tw.Mapped, tmp_path: Path) -> sqlite3.Connection:
+    shutil.copy(mapped.store, tmp_path / "store.db")
+    return db.connect(tmp_path / "store.db")
+
+
+def _place(
+    conn: sqlite3.Connection, route: str, *, endpoint: str | None = None, top_frame: str | None = None
+) -> set[str] | None:
+    obs = BugObservation(
+        route_pattern=route, title="t", symptom="s", severity=Severity.HIGH, endpoint=endpoint, top_frame=top_frame
+    )
+    return impact.MapFacts(conn).place(_page(conn, route), obs)
+
+
+def test_a_graphql_endpoint_places_the_bug_on_its_operation_chain_and_its_caller(placed: sqlite3.Connection) -> None:
+    found = _place(placed, "/catalog/items/:itemId/settings", endpoint="POST /graphql UpdateLoanLimits")
+    assert found is not None
+    assert {
+        "web:src/catalog/ItemSettingsPage.tsx",  # the page code that sends it
+        "web:src/graphql/catalog.graphql",
+        "gateway:Resolvers/CatalogMutations.cs",
+        "gateway:Clients/LendingClient.cs",
+        "services:Controllers/ItemsController.cs",
+        "services:Handlers/UpdateLoanLimitsHandler.cs",
+    } <= found
+    assert not {"web:src/shared/Button.tsx", "web:src/App.tsx", "web:src/shell/Shell.tsx"} & found
+
+
+def test_a_rest_endpoint_places_the_bug_on_its_client_and_controller(placed: sqlite3.Connection) -> None:
+    found = _place(placed, "/members", endpoint="DELETE /api/members/:id")
+    assert found == {
+        "web:src/members/MembersPage.tsx",
+        "web:src/members/api.ts",
+        "services:Controllers/MembersController.cs",
+    }
+
+
+def test_a_top_frame_places_the_bug_on_its_file_among_the_pages(placed: sqlite3.Connection) -> None:
+    frame = "at Badge (https://app.example.com/assets/Badge-3f9a1c2b.js:5:3)"
+    assert _place(placed, "/dashboard", top_frame=frame) == {"web:src/shared/Badge.tsx"}
+    by_name = _place(placed, "/dashboard", top_frame="DashboardPage@https://app.example.com/assets/index.js:1:9")
+    assert by_name == {"web:src/dashboard/DashboardPage.tsx"}
+    both = _place(placed, "/dashboard", top_frame=frame, endpoint="POST /graphql DashboardStats")
+    assert both and {"web:src/shared/Badge.tsx", "web:src/graphql/catalog.graphql"} <= both
+
+
+def test_an_endpoint_or_frame_the_map_does_not_know_cannot_be_placed(placed: sqlite3.Connection) -> None:
+    assert _place(placed, "/dashboard", endpoint="GET /favicon.ico") is None
+    assert _place(placed, "/dashboard", top_frame="at vendorFn (https://cdn.example.com/lib.js:1:2)") is None
+    without = _place(placed, "/dashboard")  # neither: the components the page is built from
+    assert without and {"web:src/dashboard/DashboardPage.tsx", "web:src/shared/Badge.tsx"} <= without

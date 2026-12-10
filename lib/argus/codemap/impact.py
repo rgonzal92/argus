@@ -13,7 +13,8 @@ from pathlib import Path
 
 import msgspec
 
-from argus.codemap.facts import file_key
+from argus.codemap.facts import file_key, rest_key
+from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation
 
 MAX_DEPTH = 12
@@ -24,6 +25,9 @@ DARK_KINDS = ("flag", "query_param", "guard", "storage_key", "overlay")
 RRF_K = 60  # reciprocal rank fusion of the two code FTS rankings
 SEARCH_CANDIDATES = 50  # nodes taken from each FTS ranking
 _WORD = re.compile(r"\w+")
+_ENDPOINT = re.compile(r"^\s*(?:([A-Za-z]+)\s+)?(/\S*)(?:\s+(\w+))?")  # 'POST /graphql Op', 'DELETE /api/x/:id'
+_FRAME = re.compile(r"(?:at\s+)?(?:async\s+)?(?:([\w$.<>]+)\s*[@(]\s*)?([^\s()@]*)\)?\s*$")  # Chrome and Firefox
+_ENTRY_STEMS = frozenset({"", "index", "main"})  # a bundle's entry file names no source file
 
 _BACKWARD = f"""
 WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
@@ -39,6 +43,8 @@ SELECT r.seed, pn.page_id, p.route_pattern, min(r.depth), r.variant, p.risk
 _FORWARD = f"""
 WITH RECURSIVE reach(node_id, depth) AS (
   SELECT node_id, 0 FROM page_nodes WHERE page_id = :page
+  UNION
+  SELECT value, 0 FROM json_each(:seeds)
   UNION
   SELECT e.dst, r.depth + 1 FROM code_edges e JOIN reach r ON e.src = r.node_id WHERE r.depth < {MAX_DEPTH}
 )
@@ -130,9 +136,44 @@ def _covering_set(hits: list[tuple[int, str, int, str, float]]) -> list[tuple[in
     return sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1]))[:COVER_GROUPS]
 
 
-def dependencies(conn: sqlite3.Connection, page_id: int) -> list[tuple[int, str, str, str, str]]:
-    """(node_id, repo_id, rel_path, kind, name) of everything the page depends on, across repos."""
-    return [tuple(r) for r in conn.execute(_FORWARD, {"page": page_id})]
+Deps = list[tuple[int, str, str, str, str]]
+
+
+def dependencies(conn: sqlite3.Connection, page_id: int | None, seeds: Collection[int] = ()) -> Deps:
+    """(node_id, repo_id, rel_path, kind, name) of everything the page, or the seed nodes, depend on, across repos."""
+    args = {"page": page_id, "seeds": msgspec.json.encode(list(seeds)).decode()}
+    return [tuple(r) for r in conn.execute(_FORWARD, args)]
+
+
+def _endpoint_files(conn: sqlite3.Connection, endpoint: str, deps: Deps) -> set[str]:
+    """The files of the endpoint's operation, or of its REST client and handler nodes, of everything they lead to,
+    and of the page's code (deps) that calls them."""
+    if (m := _ENDPOINT.match(endpoint)) is None:
+        return set()
+    method, path, op = m.groups()
+    rest = "" if op else rest_key(method or "GET", path)
+    seeds = [
+        r[0]
+        for r in conn.execute(
+            "SELECT node_id FROM code_nodes WHERE (kind = 'operation' AND name = ?) OR (kind = 'api_client' AND"
+            " name = ?) OR (kind = 'handler' AND json_extract(attrs, '$.rest') = ?)",
+            (op or "", rest, rest),
+        )
+    ]
+    sql = "SELECT src FROM code_edges WHERE dst IN (SELECT value FROM json_each(?))"
+    callers = {r[0] for r in conn.execute(sql, (msgspec.json.encode(seeds).decode(),))} if seeds else set()
+    reached = dependencies(conn, None, seeds) if seeds else []
+    return {file_key(d[1], d[2]) for d in deps if d[0] in callers} | {file_key(d[1], d[2]) for d in reached}
+
+
+def _frame_files(frame: str, deps: Deps) -> set[str]:
+    """The page's files (deps) the stack frame names: by its function or component, or by its file name."""
+    m = _FRAME.match(normalize_frame(frame))
+    names = set((m.group(1) or "").split(".")) - {""} if m else set()
+    stem = Path(m.group(2)).stem.split(".")[0] if m else ""
+    return {
+        file_key(d[1], d[2]) for d in deps if d[4] in names or (stem not in _ENTRY_STEMS and Path(d[2]).stem == stem)
+    }
 
 
 def dark_features(conn: sqlite3.Connection, page_id: int) -> dict[str, list[str]]:
@@ -247,9 +288,14 @@ class MapFacts:
         return services(self.conn, page_id)
 
     def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
-        """The component files the page is built from; None when the map knows none."""
-        found = {file_key(d[1], d[2]) for d in dependencies(self.conn, page_id) if d[3] == "component"}
-        return found or None
+        """With an endpoint or a top frame, only the files they connect the bug to (_endpoint_files, _frame_files);
+        with neither, the component files the page is built from. None when that finds nothing: the map cannot
+        place the bug, and the human decides at the close Gate."""
+        deps = dependencies(self.conn, page_id)
+        if not (obs.endpoint or obs.top_frame):
+            return {file_key(d[1], d[2]) for d in deps if d[3] == "component"} or None
+        found = _endpoint_files(self.conn, obs.endpoint, deps) if obs.endpoint else set()
+        return (found | (_frame_files(obs.top_frame, deps) if obs.top_frame else set())) or None
 
 
 def unresolved_rows(conn: sqlite3.Connection, *, limit: int = 200) -> list[tuple[int, str, str, str, str]]:

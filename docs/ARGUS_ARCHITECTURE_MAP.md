@@ -89,7 +89,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.graphql`: A small GraphQL reader (ast-grep has no GraphQL grammar): operations from documents, and input and enum types from SDL.
   - public: `Operation`, `InputType`, `GraphQLFile`, `parse`
 - `argus.codemap.impact`: map impact: which pages a change can reach, ranked, plus what a page depends on.
-  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `unresolved_rows`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `reapply_pairs`
+  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `Deps`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `unresolved_rows`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `reapply_pairs`
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
   - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `SyncReport`, `ts_context`, `sync`, `resolve_all`, `sync_pages`, `churn`
 - `argus.codemap.typescript`: TypeScript and TSX extraction (spec 9.2, dimensions 1-4).
@@ -192,7 +192,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | Module | Imports |
 |---|---|
 | `argus.codemap.csharp` | `argus.codemap.facts` |
-| `argus.codemap.impact` | `argus.codemap.facts`, `argus.core.models` |
+| `argus.codemap.impact` | `argus.codemap.facts`, `argus.core.fingerprint`, `argus.core.models` |
 | `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.typescript`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
 | `argus.core.config` | `argus.core.enums`, `argus.core.models` |
