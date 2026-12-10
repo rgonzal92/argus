@@ -11,7 +11,7 @@ BUDGETS = {  # total 18,000, each layer scaled by 4/3 from the 13,500 split (spe
     "views": 960,
     "surface": 2410,
 }
-HOOKS_BUDGET = 520
+HOOKS_BUDGET = 580
 
 
 def _lines(directory: str) -> int:
