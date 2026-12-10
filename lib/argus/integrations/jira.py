@@ -24,7 +24,9 @@ _FOUND_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]+-[0-9]+\b")
 
 
 class JiraError(Exception):
-    pass
+    def __init__(self, message: str, *, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output  # all acli printed, when it ran and failed
 
 
 # ---------------------------------------------------------------- argv templates: the only place acli flags live
@@ -108,7 +110,9 @@ def publish(
     except JiraError as e:
         with db.write(conn):
             drafts.mark_failed(conn, draft_id)
-        raise JiraError(f"{e}; the approval is spent, so stage a new draft to try again") from e
+        named = sorted(set(_FOUND_KEY_RE.findall(e.output)) - {draft.target_key})  # e.g. created before a later error
+        seen = f"; acli printed {', '.join(named)}: check Jira for it by hand" if named else ""
+        raise JiraError(f"{e}{seen}; the approval is spent, so stage a new draft to try again") from e
     finally:
         payload_file.unlink(missing_ok=True)
     try:
@@ -132,11 +136,11 @@ def _run(argv: list[str], timeout_s: float) -> str:
         raise JiraError("the acli binary was not found on PATH") from None
     except subprocess.TimeoutExpired:
         raise JiraError(f"acli timed out after {timeout_s:g}s") from None
-    out = done.stdout.strip()
+    out, printed = done.stdout.strip(), f"{done.stdout}\n{done.stderr}"
     if done.returncode != 0:
-        raise JiraError(f"acli exited {done.returncode}: {_clip(done.stderr.strip() or out)}")
+        raise JiraError(f"acli exited {done.returncode}: {_clip(done.stderr.strip() or out)}", output=printed)
     if out.startswith("Error"):
-        raise JiraError(f"acli reported an error: {_clip(out)}")
+        raise JiraError(f"acli reported an error: {_clip(out)}", output=printed)
     return out
 
 

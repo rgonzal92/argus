@@ -276,6 +276,18 @@ def test_an_acli_error_body_fails_the_draft_and_the_token_is_spent(
     assert conn.execute("SELECT status FROM bugs WHERE bug_id = ?", (draft.bug_id,)).fetchone()["status"] != "FILED"
 
 
+def test_a_failure_after_a_create_names_the_created_key(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """acli made the ticket, then failed (here on a later step): the error names the key for a by-hand check."""
+    script = "import sys; print('Work item DEMO-123 created'); print('upload failed: ' + 'x' * 400, file=sys.stderr)"
+    _stub(tmp_path, monkeypatch, f"{script}; sys.exit(1)")
+    draft, directory, token_id = _staged(conn, tmp_path)
+    with pytest.raises(JiraError, match="DEMO-123") as raised:
+        jira.publish(conn, directory, draft.draft_id, token_id)
+    assert "check Jira" in str(raised.value) and _draft(conn, draft.draft_id).status is DraftStatus.FAILED
+
+
 @pytest.mark.parametrize(
     "script",
     [
