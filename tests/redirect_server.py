@@ -1,0 +1,69 @@
+"""A recording HTTP server on 127.0.0.1, for the network layer's redirect tests. `/r<code>?to=<url>` answers with
+that redirect status and Location, `/html?fetch=<url>` with a page that fetches the URL; anything else answers 200
+'ok'. Every request it receives is kept in `hits`. Its origin uses the host name it is given, so one named
+'127.0.0.1' and one named 'localhost' are two origins, one of which can be staging and the other not."""
+
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+@dataclass(frozen=True)
+class Hit:
+    method: str
+    path: str
+    headers: dict[str, str]
+    body: bytes
+
+
+@dataclass
+class Server:
+    origin: str
+    hits: list[Hit] = field(default_factory=list)
+
+    def url(self, path: str) -> str:
+        return self.origin + path
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: "_Http"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _answer(self) -> None:
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        self.server.record.hits.append(Hit(self.command, self.path, headers, body))
+        status, extra, payload = 200, {"content-type": "text/plain"}, b"ok"
+        if self.path.startswith("/r") and "?to=" in self.path:
+            status, extra, payload = int(self.path[2:5]), {"location": self.path.split("?to=", 1)[1]}, b""
+        elif self.path.startswith("/html?fetch="):  # a page that calls the given URL as soon as it loads
+            extra, payload = {"content-type": "text/html"}, f"<script>fetch({self.path[12:]!r})</script>".encode()
+        self.send_response(status)
+        for k, v in {**extra, "access-control-allow-origin": "*", "access-control-allow-headers": "*"}.items():
+            self.send_header(k, v)
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = _answer
+
+
+class _Http(ThreadingHTTPServer):
+    record: Server
+
+
+@contextmanager
+def serving(host: str) -> Iterator[Server]:
+    httpd = _Http(("127.0.0.1", 0), _Handler)
+    httpd.record = Server(f"http://{host}:{httpd.server_address[1]}")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield httpd.record
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -78,10 +78,18 @@ def _statements(script: str) -> Iterator[str]:
 
 
 @contextmanager
-def write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+def write(conn: sqlite3.Connection, *, wait: bool = True) -> Iterator[sqlite3.Connection]:
     """BEGIN IMMEDIATE ... COMMIT, or ROLLBACK on any error. Every state change and the run_events row
-    describing it go through one of these."""
-    conn.execute("BEGIN IMMEDIATE")
+    describing it go through one of these. With wait=False a write lock held by another connection raises
+    sqlite3.OperationalError ('database is locked') at once, instead of after the busy timeout."""
+    if wait:
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        finally:
+            conn.execute(PRAGMAS[0])
     try:
         yield conn
     except BaseException:

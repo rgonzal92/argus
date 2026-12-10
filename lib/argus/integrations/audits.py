@@ -17,7 +17,7 @@ from argus.core.fingerprint import normalize_route
 from argus.core.models import Viewport
 from argus.store import db
 from argus.store.cas import CAS
-from argus.store.signals import get_baseline, put_baseline
+from argus.store.signals import add_baseline, get_baseline
 
 VIEWPORTS: tuple[Viewport, ...] = ("390x844", "1440x900")
 LIMIT = 50  # findings per frame and check
@@ -222,9 +222,10 @@ def perceptual_diff(
     stored as the baseline. A drift never replaces the baseline; accepting a new look is the caller's decision."""
     image_cas = cas.put(png)
     baseline = get_baseline(conn, page_id, viewport, tenant=tenant)
-    if baseline is None:
+    if baseline is None:  # another process may store one meanwhile: the insert decides which one is the baseline
         with db.write(conn):
-            put_baseline(conn, page_id, viewport, image_cas, tenant=tenant, build=build)
+            baseline = add_baseline(conn, page_id, viewport, image_cas, tenant=tenant, build=build)
+    if baseline is None:
         return DiffResult(ratio=0.0, drifted=False, baseline_created=True, image_cas=image_cas)
     ratio = 0.0 if baseline == image_cas else changed_ratio(cas.get(baseline), png)
     return DiffResult(ratio=ratio, drifted=ratio > DRIFT_RATIO, baseline_created=False, image_cas=image_cas)

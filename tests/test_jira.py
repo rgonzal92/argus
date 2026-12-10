@@ -192,6 +192,43 @@ def test_two_threads_racing_one_token_write_once(tmp_path: Path, fake_dir: Path)
     setup.close()
 
 
+def test_two_tokens_for_one_draft_publish_it_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    creates = tmp_path / "creates.txt"
+    _stub(
+        tmp_path,
+        monkeypatch,
+        f"import time\nopen({str(creates)!r}, 'a').write('x')\ntime.sleep(1)\nprint('Work item DEMO-9 created')",
+    )
+    path = tmp_path / "race.db"
+    setup = db.connect(path)
+    draft, directory, first = _staged(setup, tmp_path)
+    second = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256).token_id
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+
+    def run(token_id: str) -> None:
+        c = db.connect(path)
+        try:
+            barrier.wait()
+            outcomes.append(jira.publish(c, directory, draft.draft_id, token_id))
+        except (approvals.ApprovalError, JiraError) as e:
+            outcomes.append(e)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=run, args=(t,)) for t in (first, second)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert creates.read_text() == "x", "acli created the ticket twice"
+    assert outcomes.count("DEMO-9") == 1
+    assert [type(o) for o in outcomes if o != "DEMO-9"] == [approvals.ApprovalError]
+    assert len(list(directory.glob("*.json"))) == 1  # the losing token was not spent
+    assert _draft(setup, draft.draft_id).status is DraftStatus.PUBLISHED
+    setup.close()
+
+
 def test_a_tampered_payload_is_refused_and_the_token_stays(
     conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path
 ) -> None:
@@ -206,11 +243,13 @@ def test_a_tampered_payload_is_refused_and_the_token_stays(
 
 
 def test_a_token_for_another_draft_is_refused(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
-    draft, directory, _ = _staged(conn, tmp_path)
+    draft, directory, token_id = _staged(conn, tmp_path)
     _, _, other_token = _staged(conn, tmp_path, "/members")
     with pytest.raises(approvals.ApprovalError):
         jira.publish(conn, directory, draft.draft_id, other_token)
     assert _writes(fake_dir) == []
+    assert _draft(conn, draft.draft_id).published_ms is None  # a refused token leaves the draft publishable
+    assert jira.publish(conn, directory, draft.draft_id, token_id) == "DEMO-100"
 
 
 def test_only_a_staged_draft_is_published(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:

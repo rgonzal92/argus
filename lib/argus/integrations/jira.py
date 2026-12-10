@@ -78,10 +78,19 @@ def publish(
         raise approvals.ApprovalError(
             f"draft {draft_id} is {draft.status}, not STAGED: it was already published or failed"
         )
+    with db.write(conn):  # one claim per draft: a second approval for it cannot run acli again
+        claimed = drafts.claim(conn, draft_id)
+    if not claimed:
+        raise approvals.ApprovalError(f"draft {draft_id} is being published, or a publish of it was cut short")
     # consume() checks the token against this draft, action and target and compares the hash before it unlinks.
-    approvals.consume(
-        approvals_dir, token_id, draft_id, draft.action, draft.target_key, drafts.payload_sha256(draft.payload)
-    )
+    try:
+        approvals.consume(
+            approvals_dir, token_id, draft_id, draft.action, draft.target_key, drafts.payload_sha256(draft.payload)
+        )
+    except BaseException:
+        with db.write(conn):
+            drafts.release(conn, draft_id)
+        raise
     fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json")  # 0600
     payload_file = Path(name)
     try:

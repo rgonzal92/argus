@@ -9,7 +9,7 @@ from collections import deque
 from playwright.async_api import BrowserContext, ConsoleMessage, Error, Page, Request
 
 from argus.core.models import JsonValue, encode_json
-from argus.core.sanitize import MASK, mask
+from argus.core.sanitize import MASK, mask, mask_json
 from argus.integrations.netlayer import API_RESOURCE_TYPES, NetConfig, classify
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -37,7 +37,7 @@ def _url(url: str, auth: bool) -> str:
 def _json_body(data: bytes | None, content_type: str) -> str | None:
     if not data or len(data) > BODY_CAP or "json" not in content_type.lower():
         return None
-    return mask(data.decode(errors="replace"))
+    return mask_json(data.decode(errors="replace"))
 
 
 class Recorder:
@@ -86,7 +86,8 @@ class Recorder:
         if not shape.auth and request.resource_type in API_RESOURCE_TYPES:
             entry["headers"] = _headers(response.headers)
             ctype = response.headers.get("content-type", "")
-            if shape.first_party and "json" in ctype.lower():
+            size = response.headers.get("content-length", "")  # none when chunked: read, then capped
+            if shape.first_party and "json" in ctype.lower() and not (size.isdigit() and int(size) > BODY_CAP):
                 with contextlib.suppress(Error):  # a redirect has no body; a closed page keeps none
                     entry["body"] = _json_body(await response.body(), ctype)
         self._add(entry)

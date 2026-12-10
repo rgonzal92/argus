@@ -32,6 +32,7 @@ from argus.store import db
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page, page_for_path
 from argus.store.signals import record_signal
+from argus.store.write_queue import WriteQueue
 
 SLOW_MS = 3000
 JSON_CAP = 256 * 1024  # bytes of a GraphQL response read for errors[]
@@ -134,9 +135,10 @@ class Monitor:
         self.lease, self.conn, self.cas = lease, conn, cas
         self.run_id, self.build, self.slow_ms = run_id, build, slow_ms
         self.error = ""  # the last store, CAS or recorder error swallowed so the page never stalls
+        self.writes = WriteQueue(conn)  # signals rows are queued: a store held elsewhere never stalls the page
         self._hits: list[MonitorHit] = []
         self._seen: set[tuple[str, SignalKind, str]] = set()
-        self._pages: dict[str, int | None] = {}
+        self._pages: dict[str, int | None] = {}  # normalized route -> page; None: added on the first signal
         self._started: dict[Request, float] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -148,6 +150,7 @@ class Monitor:
     async def settle(self) -> None:
         while self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.writes.flush()
 
     async def scan(self, page: Page) -> list[MonitorHit]:
         """Look for bad visible text and broken images in every frame; returns the new hits (also drained)."""
@@ -156,25 +159,25 @@ class Monitor:
     async def report(self, page: Page, findings: Iterable[Finding]) -> list[MonitorHit]:
         """Record DOM findings (a scan's, or an audit's) as hits on the page, sharing one evidence flush."""
         url = page.url
-        new: list[tuple[Finding, int | None]] = []
+        new: list[tuple[Finding, str | None]] = []
         for f in findings:
-            fresh, page_id = self._claim(url, f.kind, f.sig_key)
+            fresh, route = self._claim(url, f.kind, f.sig_key)
             if fresh:
-                new.append((f, page_id))
+                new.append((f, route))
         if not new:
             return []
         evidence = await self._flush(page, f"{len(new)} finding(s), the first {new[0][0].kind}")
         return [
             self._store(
                 url,
-                page_id,
+                route,
                 f.kind,
                 f.sig_key,
                 f"{f.rule}: {f.message} at {f.selector}",
                 evidence,
                 f.frame_url if f.frame_url != url else "",
             )
-            for f, page_id in new
+            for f, route in new
         ]
 
     # -------------------------------------------------- recording
@@ -183,31 +186,29 @@ class Monitor:
         cfg = self.lease.network.cfg
         return origin_of(url) in cfg.api_origins or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
 
-    def _page_id(self, url: str) -> int | None:
-        """The page a first-party URL is on, added under its normalized route when the code map lacks it."""
+    def _route(self, url: str) -> str | None:
+        """The normalized route of a first-party URL (None otherwise), its page looked up once."""
         path = urlsplit(url).path or "/"
+        route = normalize_route(path)
         if not self._first_party(url):
             return None
-        if path not in self._pages:
+        if route not in self._pages:
             try:
-                found = page_for_path(self.conn, path)
-                if found is None:
-                    with db.write(self.conn):
-                        found = ensure_page(self.conn, normalize_route(path))
-                self._pages[path] = found
+                self._pages[route] = page_for_path(self.conn, path)
             except sqlite3.Error as e:
                 self.error = f"{type(e).__name__}: {e}"
                 return None
-        return self._pages[path]
+        return route
 
-    def _claim(self, url: str, kind: SignalKind, sig_key: str) -> tuple[bool, int | None]:
-        """Whether the hit is new on its page, and the page id (None: the page gets no signals row)."""
-        page_id = self._page_id(url)
-        key = (str(page_id) if page_id is not None else normalize_route(url), kind, sig_key)
+    def _claim(self, url: str, kind: SignalKind, sig_key: str) -> tuple[bool, str | None]:
+        """Whether the hit is new on its page, and the page's route (None: the page gets no signals row)."""
+        route = self._route(url)
+        page_id = self._pages.get(route) if route else None
+        key = (str(page_id) if page_id is not None else route or normalize_route(url), kind, sig_key)
         if key in self._seen:
-            return False, page_id
+            return False, route
         self._seen.add(key)
-        return True, page_id
+        return True, route
 
     async def _flush(self, page: Page | None, reason: str) -> tuple[str, ...]:
         try:
@@ -219,7 +220,7 @@ class Monitor:
     def _store(
         self,
         url: str,
-        page_id: int | None,
+        route: str | None,
         kind: SignalKind,
         sig_key: str,
         message: str,
@@ -235,26 +236,26 @@ class Monitor:
             frame_url=mask(frame_url),
             evidence_cas=evidence,
         )
-        if page_id is not None:
-            try:
-                with db.write(self.conn):
-                    record_signal(
-                        self.conn, page_id, kind, sig_key, sample=hit.message, build=self.build, run_id=self.run_id
-                    )
-            except sqlite3.Error as e:
-                self.error = f"{type(e).__name__}: {e}"
+        if route is not None:
+            found, build, run_id = self._pages.get(route), self.build, self.run_id
+
+            def write(conn: sqlite3.Connection) -> None:
+                page_id = found if found is not None else ensure_page(conn, route)
+                record_signal(conn, page_id, kind, sig_key, sample=hit.message, build=build, run_id=run_id)
+
+            self.writes.put(write)
         self._hits.append(hit)
         return hit
 
     def _hit(self, page: Page | None, kind: SignalKind, sig_key: str, message: str, frame_url: str = "") -> None:
         url = page.url if page is not None else ""
-        fresh, page_id = self._claim(url, kind, sig_key)
+        fresh, route = self._claim(url, kind, sig_key)
         if not fresh:
             return
 
         async def record() -> None:
             evidence = await self._flush(page, f"{kind}: {message}")
-            self._store(url, page_id, kind, sig_key, message, evidence, frame_url)
+            self._store(url, route, kind, sig_key, message, evidence, frame_url)
 
         self._spawn(record())
 
