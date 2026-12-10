@@ -14,7 +14,6 @@ from playwright.async_api import Error as PlaywrightError
 
 from argus.core.config import SeedCall, SeedRecipe
 from argus.core.enums import FixtureStatus
-from argus.core.models import JsonValue
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import SeedError, call_matches, enter, seed, teardown, value_at, watch_creates
 from argus.integrations.netlayer import Block, Blocked, Net
@@ -100,7 +99,7 @@ def test_a_create_that_may_have_landed_without_an_id_is_logged_orphaned(conn: sq
     undo = SeedCall(method="POST", url="/graphql", body={"operationName": "DeleteItem", "variables": {"id": "{id}"}})
     recipe = SeedRecipe(kind="item", create=create, id_path="data.createItem.id", teardown=undo, persona="admin")
 
-    def orphaned_after(net: _FakeNet) -> list[JsonValue]:
+    def orphaned_after(net: _FakeNet) -> list[str]:
         run_id = f"run_{type(net).__name__}_{net.status}"
         with db.write(conn):
             conn.execute(
@@ -111,12 +110,12 @@ def test_a_create_that_may_have_landed_without_an_id_is_logged_orphaned(conn: sq
         with pytest.raises(SeedError):
             asyncio.run(seed(conn, lease, recipe, base_url="http://app.example.com", run_id=run_id))
         assert not fixtures.live(conn, run_id)
-        return [e.payload["missed"] for e in events.for_run(conn, run_id) if e.event_type == "fixture.orphaned"]
+        return [str(e.payload["missed"]) for e in events.for_run(conn, run_id) if e.event_type == "fixture.orphaned"]
 
-    [[timed_out]] = orphaned_after(_TimedOut(0))
-    assert "item: POST /graphql" in str(timed_out) and "Timeout" in str(timed_out)
-    [[no_id]] = orphaned_after(_FakeNet(200, b'{"data": {"createItem": {}}}'))
-    assert "no id" in str(no_id)
+    [timed_out] = orphaned_after(_TimedOut(0))
+    assert "item: POST /graphql got no response" in timed_out and "Timeout" in timed_out
+    [no_id] = orphaned_after(_FakeNet(200, b'{"data": {"createItem": {}}}'))
+    assert "item: POST /graphql returned no id" in no_id
     assert orphaned_after(_FakeNet(403, b'{"error": "forbidden"}')) == []  # refused: nothing was created
     assert orphaned_after(_Blocking(0)) == []  # never sent
 

@@ -27,7 +27,7 @@ MIN_TOKENS, MAX_TOKENS = 250, 600
 SNAPSHOT_TIMEOUT_MS = 10_000
 NO_CHANGE = "(no change in the page structure)"
 _REF = re.compile(r" \[ref=(?:f\d+)?e\d+\]")
-PASSWORD_INPUTS = "input[type=password i], input[autocomplete*=password i]"
+MASKED_INPUTS = "input[type=password i], input[autocomplete*=password i]"
 
 
 async def snapshot(page: Page, scope: Locator | None = None, depth: int | None = None) -> str:
@@ -44,7 +44,7 @@ async def password_values(page: Page) -> set[str]:
     values: set[str] = set()
     for frame in page.frames:
         try:
-            values.update(await frame.locator(PASSWORD_INPUTS).evaluate_all("els => els.map(e => e.value)"))
+            values.update(await frame.locator(MASKED_INPUTS).evaluate_all("els => els.map(e => e.value)"))
         except Error:
             continue
     return values - {""}
