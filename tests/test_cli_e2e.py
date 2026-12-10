@@ -164,7 +164,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
 
     assert "wrote " in ws.out("admin", "setup")  # guard_policy.json from config.toml; starts the daemon
     assert daemons(ws.root), "the first command did not start a daemon"
-    assert f"loki {LOKI_UID}" in ws.out("admin", "setup", "--grafana", "-", stdin=json.dumps(DATASOURCES))
+    assert f"loki 'Loki' (uid {LOKI_UID})" in ws.out("admin", "setup", "--grafana", "-", stdin=json.dumps(DATASOURCES))
     ws.out("map", "sync")
 
     out = ws.out("run", "start", KEY, "--persona", "admin")
