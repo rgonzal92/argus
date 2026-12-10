@@ -51,7 +51,7 @@ Decisions 1–24 were made by the user on 2026-12-09. Defaults D1–D16 are mine
 | D9 | Coordinator mints the token after approval "in chat" | The mint command always raises a permission prompt, so approval is a click the harness records, not something the model infers from chat (section 7). | default |
 | D10 | (deny list) | Probes that can write do not run until the deny list is marked reviewed once. | default |
 | D11 | `ast-grep` for all extraction | ast-grep has no GraphQL grammar (inspected). GraphQL documents and SDL are read by a small standard-library tokenizer. | inspected |
-| D12 | Enforce `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` | The variable is not documented for the Python package (inspected). It is still set, harmlessly. The rule that matters: `playwright install` is never run, and `admin doctor` fails if a downloaded-browser cache exists. | inspected |
+| D12 | Enforce `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` | The variable is not documented for the Python package (inspected). It is still set, harmlessly. The rule that matters: `playwright install` is never run, and argus points `PLAYWRIGHT_BROWSERS_PATH` at an empty folder it owns. `admin doctor` fails if that folder is not empty and warns (does not fail) when the user's own `~/.cache/ms-playwright` exists, which argus never reads (user decision, 2026-12-09). | inspected |
 | D13 | 3–5 concurrent explorers | Default 3, configurable. Known risk: server-side edit locks between parallel explorers. | default |
 | D14 | Chaos probes listed under `lean` | Deterministic probes cost no tokens, so they run in every budget. | default |
 | D15 | A token may cover a direct Jira MCP write | Raw `acli` write verbs and Jira MCP write tools are denied outright. `bug publish` is the only write path (section 7). | default |
@@ -770,7 +770,7 @@ Rules:
 - One browser per daemon: `chromium.launch(channel="chrome" | "msedge", headless=True)`. The channel values are documented by Playwright (inspected). Gap Card 4 says which one the laptop has.
 - One isolated `BrowserContext` per lease and per pre-pass worker: `browser.new_context(storage_state=<the persona's state>)`. `launch_persistent_context` is not used, because it returns the only context of its browser (inspected) and argus needs several.
 - **Sign-in.** `auth login --persona <name>` launches the same channel headed. The human signs in. Argus then visits every origin listed in `auth.origins`, so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault. `anon` is a built-in persona with empty state.
-- **Vault.** `.argus/vault/`, encrypted with ChaCha20-Poly1305; the key is derived with Scrypt and kept in a `0600` keyfile under the user's data directory. The OS keyring is not used when the session bus is absent or WSL2 is detected, and is otherwise probed with a 100 ms timeout.
+- **Vault.** `.argus/vault/`, encrypted with ChaCha20-Poly1305; the key is derived with Scrypt and kept in a `0600` keyfile under the user's data directory. The OS keyring is never used (user decision, 2026-12-09): the laptop is WSL2, no keyring package is an allowed dependency, and a keyring call can hang.
 - **Expiry.** `auth status` makes one cheap authenticated request per origin. A sign-in that expires mid-Run ends the page as `error` and the Run waits at a Gate until the human signs in again.
 - **Tenant.** Switching tenant is a macro, recorded once on the laptop.
 
@@ -810,7 +810,8 @@ Applied to every context by route interception, for the pre-pass and for explore
 | Rule | Behaviour |
 |---|---|
 | Deny list | A request matching the deny list is aborted. The caller is told which rule matched. An event is recorded. |
-| Staging only | A request that is not `GET`, `HEAD` or `OPTIONS` to a host outside `staging_hosts` is aborted. The sign-in hosts are allowed during `auth login` only. |
+| Staging only | A request that is not `GET`, `HEAD` or `OPTIONS` to a host outside `staging_hosts` is aborted. The sign-in hosts are allowed during `auth login` only. An entry may name a port (`host:port`), which then must match exactly; without one any port matches. |
+| Not covered | WebSocket traffic is neither filtered nor recorded. |
 | Trace capture | On allowlisted first-party API origins: read the request's `traceparent`; if there is none, add one. Never replace one. Record the trace id with the response's correlation headers. |
 | Flight recorder | A 15-second ring buffer of requests, responses and console lines per context, flushed with a screenshot when a monitor fires. Credentials are scrubbed. The body of a sign-in, session or token call is never kept (D2). |
 | Fault injection | `probe_network_fault` may replace a response on an allowlisted first-party API origin with a 500, a 429 or a timeout. Nothing else rewrites responses. |
@@ -1109,7 +1110,7 @@ A fictional tool-lending library, "Toolshed". The domain is unrelated to the wor
 | Sections | An item's settings page shows several screens from a tree without changing the URL. |
 | Tenants | A branch switcher in the shell header; each branch has its own data. |
 | Sign-in | A login page on a third port that sets a session cookie per origin. Personas: `admin`, `readonly`, and `anon`. |
-| API | A GraphQL endpoint with queries and mutations for the main module; a small REST API with a bearer token for the second. |
+| API | A GraphQL endpoint with queries and mutations for the main module, including admin-only `CreateItem` and `DeleteItem` so write probes have a seed recipe; a small REST API with a bearer token for the second. |
 | Builds | The server takes `--build a` or `--build b` and reports it at a version endpoint. |
 | Telemetry | The pages send a `traceparent` on some API calls and none on others, so both capture paths are exercised. |
 
@@ -1220,10 +1221,10 @@ Nothing here blocks approving this spec. Each is proved, or the design changed, 
 | The eight wheels install on the laptop. | ADR 0002 | Proved: Gap Card 1 answered A |
 | SQLite on the laptop is 3.38 or newer. | Section 5.1 | Phase 1, by `admin doctor` |
 | v1's `bugs.classification` distinguishes confirmed from suspected bugs. | Section 5.4 | Proved in Phase 1: v1 writes `CONFIRMED` or `SUSPECTED` |
-| An `ai`-mode snapshot includes the content of iframes, cross-origin ones too, with usable references. | Sections 8.3 and 14 | Phase 3, against the twin's cross-origin module |
-| A new context is created in under 25 ms. | Section 8.1 | Phase 3, measured |
+| An `ai`-mode snapshot includes the content of iframes, cross-origin ones too, with usable references. | Sections 8.3 and 14 | Proved in Phase 3: refs inside the out-of-process members frame (`f1e8`) resolve with `get_by_ref`. Origins that differ only by port also need `--enable-features=StrictOriginIsolation`, which argus adds. Any `aria_snapshot` call, in either mode, resets the frame's refs, so argus calls it only for the model's own snapshot. |
+| A new context is created in under 25 ms. | Section 8.1 | Proved in Phase 3: 2.6–3.1 ms with the network layer installed (median of 20, build PC) |
 | A headed browser window can be shown from WSL2 for sign-in, as v1's sign-in does today. | Section 8.1 | Phase 5, on the laptop |
-| Installing the Playwright wheel downloads no browser unless `playwright install` is run. | D12 | Phase 3, by inspecting a fresh environment |
+| Installing the Playwright wheel downloads no browser unless `playwright install` is run. | D12 | Proved in Phase 3: the wheel's file list holds no browser and no install hook, and argus's browser folder stays empty through the browser tests |
 | The Chrome 136 profile rule, the loopback limit under NAT, and a dedicated profile starting signed out. | Section 8.2 | Only if `cdp_attach` is built |
 | Tool names and argument keys of the Grafana MCP server. | Section 10.3 | Gap Card 5, then the host's MCP listing |
 | A hook can answer "ask" for one command even when the session auto-approves others; a hook cannot rewrite a tool's output; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
