@@ -3,6 +3,7 @@ codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on t
 
 import os
 import sqlite3
+import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from functools import cached_property
 from pathlib import Path
@@ -182,6 +183,19 @@ class Ctx:
         return Vault(self.argus_dir / "vault", self.data_dir)
 
 
+def write_file(path: Path, text: str) -> Path:
+    """Write a file whole or not at all (a 0600 temp file renamed over it), making its folder; returns its path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return path
+
+
 Handler = Callable[[Ctx, Args], Reply | str]
 AsyncHandler = Callable[[Ctx, Args], Awaitable[Reply | str]]
 
@@ -197,23 +211,19 @@ def _done(result: Reply | str) -> Reply:
     return msgspec.structs.replace(r, out=mask(out), err=mask(r.err))
 
 
-def _crashed(e: Exception) -> Reply:
-    return reply_for(Failure(f"internal error: {type(e).__name__}: {e}"))
+def _failed(e: Exception) -> Reply:
+    return reply_for(e if isinstance(e, Failure) else Failure(f"internal error: {type(e).__name__}: {e}"))
 
 
 def invoke(handler: Handler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None) -> Reply:
     try:
         return _done(handler(ctx, Args(argv, stdin=stdin)))
-    except Failure as e:
-        return reply_for(e)
     except Exception as e:
-        return _crashed(e)
+        return _failed(e)
 
 
 async def ainvoke(handler: AsyncHandler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None) -> Reply:
     try:
         return _done(await handler(ctx, Args(argv, stdin=stdin)))
-    except Failure as e:
-        return reply_for(e)
     except Exception as e:
-        return _crashed(e)
+        return _failed(e)

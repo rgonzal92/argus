@@ -8,7 +8,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -20,7 +19,7 @@ from argus.core.config import parse_policy
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, grafana, navigation, pages
 from argus.surface import cli, context
-from argus.surface.context import Args, Ctx, Failure, Refused, Reply
+from argus.surface.context import Args, Ctx, Failure, Refused, Reply, write_file
 from argus.views import setup
 
 WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography")
@@ -29,17 +28,6 @@ CHANNELS = {
     "chrome": ("/opt/google/chrome/chrome", "google-chrome"),
     "msedge": ("/opt/microsoft/msedge/msedge", "microsoft-edge"),
 }
-
-
-def _write_private(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")  # 0600; the rename is the only visible step
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
 
 
 def admin_setup(ctx: Ctx, args: Args) -> str:
@@ -61,7 +49,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
     except (OSError, ValueError):
         previous = None
     text, reviewed_ms = setup.guard_policy(cfg, previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None)
-    _write_private(path, text)
+    write_file(path, text)
     if write:
         try:
             merged = setup.merge_settings(
@@ -70,7 +58,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
             )
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
-        _write_private(settings, json.dumps(merged, indent=2) + "\n")
+        write_file(settings, json.dumps(merged, indent=2) + "\n")
     return setup.setup_report(path, reviewed_ms, setup.settings_rules(cfg), settings, write)
 
 

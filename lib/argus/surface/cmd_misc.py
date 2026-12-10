@@ -16,7 +16,7 @@ from argus.engine import ci_triage as ci
 from argus.engine import feedback, triage
 from argus.integrations import jira
 from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
-from argus.surface.context import Args, Ctx, Refused, Usage
+from argus.surface.context import Args, Ctx, Refused, Usage, write_file
 from argus.views import dossier, tables
 from argus.views.setup import clean_diag_text
 
@@ -44,9 +44,7 @@ def _status(value: str) -> BugStatus:
 
 
 def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
-    ctx.views_dir.mkdir(parents=True, exist_ok=True)
-    (ctx.views_dir / name).write_text(text, encoding="utf-8")
-    return f"wrote {ctx.views_dir / name}: {summary}"
+    return f"wrote {write_file(ctx.views_dir / name, text)}: {summary}"
 
 
 def map_sync(ctx: Ctx, args: Args) -> str:

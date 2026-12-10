@@ -195,3 +195,10 @@ def test_ainvoke_awaits_a_coroutine_handler(ws: Path) -> None:
 
     assert asyncio.run(context.ainvoke(handler, Ctx(ws), ["--lease", "L1"])) == Reply(out="L1\n")
     assert asyncio.run(context.ainvoke(bad, Ctx(ws), [])).exit == 2
+
+
+def test_write_file_replaces_a_file_whole_and_keeps_it_private(tmp_path: Path) -> None:
+    path = context.write_file(tmp_path / "views" / "INBOX.md", "one")
+    assert path.read_text() == "one" and path.stat().st_mode & 0o777 == 0o600
+    context.write_file(path, "two")
+    assert path.read_text() == "two" and [p.name for p in path.parent.iterdir()] == ["INBOX.md"]  # no temp left

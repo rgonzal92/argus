@@ -5,7 +5,6 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from argus.codemap.impact import MapFacts
@@ -17,7 +16,7 @@ from argus.integrations import jira
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, pages, run_pages, runs
 from argus.store.db import now_ms
-from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage
+from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, write_file
 from argus.surface.envcheck import env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
@@ -191,17 +190,11 @@ def run_status(ctx: Ctx, args: Args) -> str:
         return view.status(conn, (ids or newest or ["(no open run)"])[0], with_events=with_events)
 
 
-def _write(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
 def run_report(ctx: Ctx, args: Args) -> str:
     (run_id,) = args.finish(1, 1)
     with _engine(ctx, run_id) as conn:
         run, draft = fsm.report(conn, run_id, fsm.HUMAN)
-        path = _write(ctx.views_dir / f"REPORT-{run_id}.md", view.report_md(conn, run, draft))
+        path = write_file(ctx.views_dir / f"REPORT-{run_id}.md", view.report_md(conn, run, draft))
         return view.reported(path, draft, conn, run_id)
 
 
@@ -213,7 +206,7 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
         b = spec_compiler.compile(conn, ctx.cas, base_url=ctx.config.app.base_url, run_id=run_id, macros=macros)
         name, out = run_id or "macros", ctx.views_dir / "specs"
         files = {".spec.ts": b.playwright, ".curl.sh": b.curl, ".har": json.dumps(b.har, indent=1), ".py": b.pytest}
-        paths = [_write(out / f"{'test_' * (k == '.py')}{name}{k}", t) for k, t in files.items() if t is not None]
+        paths = [write_file(out / f"{'test_' * (k == '.py')}{name}{k}", t) for k, t in files.items() if t is not None]
         return view.written(paths, fsm.next_step(conn, run_id) if run_id else "argus run status")
 
 
@@ -229,4 +222,4 @@ def inbox(ctx: Ctx, args: Args) -> str:
             fixed = [keyed[t.key] for t in done if t.done and t.key in keyed]
             fixed = [b for b in fixed if bugs.set_status(conn, b.bug_id, BugStatus.FIXED, frm=[BugStatus.FILED])]
         text, summary = inbox_view.inbox(conn, assigned, fixed)
-        return f"inbox: {_write(ctx.views_dir / 'INBOX.md', text)}\n{summary}\n"
+        return f"inbox: {write_file(ctx.views_dir / 'INBOX.md', text)}\n{summary}\n"
