@@ -91,11 +91,11 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.graphql`: A small GraphQL reader (ast-grep has no GraphQL grammar): operations from documents, and input and enum types from SDL.
   - public: `Operation`, `InputType`, `GraphQLFile`, `parse`
 - `argus.codemap.impact`: map impact: which pages a change can reach, ranked, plus what a page depends on.
-  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `Deps`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `unresolved_rows`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `reapply_pairs`
+  - public: `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `ImpactHit`, `Constraint`, `seeds_for_files`, `files_for_ticket`, `impact`, `Deps`, `dependencies`, `dark_features`, `constraints`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`, `unresolved_rows`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `pair_sources`, `rekey_pairs`, `reapply_pairs`
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
   - public: `SPEC_SUFFIXES`, `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `Key`, `Ref`, `is_spec`, `extract`, `best_route`, `e2e_tests_for`
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
-  - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `SyncReport`, `ts_context`, `sync`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`
+  - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `RULES_VERSION`, `SyncReport`, `ts_context`, `sync`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`
 - `argus.codemap.typescript`: TypeScript and TSX extraction (spec 9.2, dimensions 1-4).
   - public: `GQL_HOOKS`, `GENERATED_HOOK`, `HTTP_VERBS`, `OVERLAYS`, `OPEN_PROPS`, `STORE_INIT`, `STORAGE`, `RESOLVE_EXTS`, `JSX`, `TsContext`, `Imported`, `resolve_spec`, `add_operation`, `extract`
 
@@ -175,7 +175,7 @@ A layer imports only from layers of a lower level, and surface also from views
 ### views (level 3)
 
 - `argus.views.dossier`: `map dossier`: one page's dossier (what an explorer should know before it looks), and the app dossier, the dark features of every page as APP_DOSSIER.md.
-  - public: `DOSSIER_TOKENS`, `MAX_DEPS`, `page_dossier`, `app_dossier`
+  - public: `DOSSIER_TOKENS`, `MAX_DEPS`, `MAX_LOCATORS`, `page_dossier`, `app_dossier`
 - `argus.views.explain`: `map explain`'s text (docs/EXPLAIN_SKILL_SPEC.md): the packet as compact sections with file:line anchors, in at most 1,000 estimated tokens.
   - public: `MAX_TOKENS`, `LINE`, `PART`, `TEXT`, `ROWS`, `SCALES`, `FENCE_TOKENS`, `render`
 - `argus.views.inbox`: INBOX.md (`inbox`, spec 4.1): the tickets assigned in Jira, the open Runs with their next step, STAGED Drafts, open blocking questions, and the bug status changes this read of Jira made.
