@@ -1,15 +1,62 @@
-"""Workspace configuration, parsed from the text of `.argus/config.toml`. Reading the file is the caller's job."""
+"""Workspace configuration, parsed from the text of `.argus/config.toml`, and the network sections of
+`guard_policy.json` (spec section 11.3). Reading either file is the caller's job."""
 
 import tomllib
 from typing import Literal
+from urllib.parse import urlsplit
 
 import msgspec
 
 from argus.core.enums import BudgetMode
+from argus.core.models import JsonValue, encode_json
+
+HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
+ANON = "anon"  # the built-in persona with empty sign-in state
 
 
 class _Cfg(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
     pass
+
+
+def _split_host(text: str) -> tuple[str, int | None]:
+    """'host', 'host:port' or '[v6]:port', with any user info dropped. Raises ValueError when malformed."""
+    parts = urlsplit("//" + text)
+    host = (parts.hostname or "").rstrip(".")
+    port = parts.port  # raises ValueError for a port that is not a number in range
+    if not host or parts.path or parts.query or parts.fragment:
+        raise ValueError(f"not a host or host:port: {text!r}")
+    return host, port
+
+
+def host_allowed(entry: str, netloc: str) -> bool:
+    """Does a staging_hosts or auth_hosts entry admit a URL's netloc? Hosts compare case-insensitively and
+    exactly (no implied subdomains). An entry without a port admits any port; one with a port admits only it.
+    Anything malformed is refused."""
+    try:
+        want_host, want_port = _split_host(entry)
+        host, port = _split_host(netloc)
+    except ValueError:
+        return False
+    return "@" not in entry and host == want_host and (want_port is None or port == want_port)
+
+
+def _check_hosts(field: str, entries: tuple[str, ...]) -> None:
+    for e in entries:
+        try:
+            _split_host(e)
+        except ValueError:
+            raise ValueError(f"{field}: {e!r} is not a host or host:port") from None
+        if "@" in e:
+            raise ValueError(f"{field}: {e!r} is not a host or host:port")
+
+
+def _check_url(field: str, url: str, staging_hosts: tuple[str, ...]) -> None:
+    """An absolute http(s) URL whose host a staging_hosts entry admits."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"{field}: {url!r} is not an http(s) URL")
+    if not any(host_allowed(e, parts.netloc) for e in staging_hosts):
+        raise ValueError(f"{field}: {parts.netloc!r} is not in app.staging_hosts")
 
 
 class RepoConfig(_Cfg, frozen=True):
@@ -20,9 +67,87 @@ class RepoConfig(_Cfg, frozen=True):
 
 
 class AppConfig(_Cfg, frozen=True):
-    staging_hosts: tuple[str, ...]
+    staging_hosts: tuple[str, ...]  # 'host' or 'host:port' (see host_allowed)
     auth_hosts: tuple[str, ...] = ()
     api_origins: tuple[str, ...] = ()  # first-party API origins: trace capture and fault injection apply here only
+    base_url: str = ""  # where routes are opened, e.g. 'https://app.staging.example.com'
+
+    def __post_init__(self) -> None:
+        _check_hosts("app.staging_hosts", self.staging_hosts)
+        _check_hosts("app.auth_hosts", self.auth_hosts)
+        if self.base_url:
+            _check_url("app.base_url", self.base_url, self.staging_hosts)
+
+
+class Persona(_Cfg, frozen=True):
+    name: str
+    roles: tuple[str, ...] = ()  # the app roles this persona holds; the auth matrix compares them
+
+
+class AuthConfig(_Cfg, frozen=True):
+    origins: tuple[str, ...] = ()  # every origin signed into at `auth login`, each checked by `auth status`
+    check_path: str = "/"  # a cheap authenticated GET, requested on each origin by `auth status`
+    personas: tuple[Persona, ...] = ()
+
+    def __post_init__(self) -> None:
+        names = [p.name for p in self.personas]
+        if len(names) != len(set(names)) or not all(names) or ANON in names:
+            raise ValueError(f"auth.personas: names must be unique, non-empty and not {ANON!r} (built in)")
+        if not self.check_path.startswith("/"):
+            raise ValueError("auth.check_path: must start with '/'")
+        for o in self.origins:
+            parts = urlsplit(o)
+            if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):
+                raise ValueError(f"auth.origins: {o!r} is not an origin")
+
+
+class SeedCall(_Cfg, frozen=True):
+    method: str
+    url: str  # a path on app.base_url, or an absolute URL on a staging host
+    body: JsonValue = None  # JSON request body; none when absent
+
+    def __post_init__(self) -> None:
+        if self.method not in HTTP_METHODS:
+            raise ValueError(f"seed.recipes: method {self.method!r} is not an upper-case HTTP method")
+        if not self.url:
+            raise ValueError("seed.recipes: url is empty")
+
+
+class SeedRecipe(_Cfg, frozen=True):
+    """How to create one kind of fixture and remove it again (spec section 8.6). App-specific: it lives in the
+    untracked `.argus/config.toml` only."""
+
+    kind: str  # fixtures_ledger.kind, e.g. 'item'
+    create: SeedCall
+    id_path: str  # dotted path to the new record's id in the create response's JSON, e.g. 'data.createItem.id'
+    teardown: SeedCall  # '{id}' in its url or body is replaced by the created id
+    persona: str  # the configured persona that creates and removes it
+    warm_route: str = ""  # a route to open before creating, so the session is fresh
+    created_by: tuple[str, ...] = ()  # operation names or 'METHOD /path' that create this kind from the UI
+    stands_in_for: tuple[str, ...] = ()  # operation names or 'METHOD /path' a write probe may aim at this record
+    bind_route: str = ""  # a route pattern whose parameter takes the created id, e.g. '/items/:itemId/settings'
+    bind_var: str = ""  # that parameter, e.g. 'itemId'
+
+    def __post_init__(self) -> None:
+        if not self.kind:
+            raise ValueError("seed.recipes: kind is empty")
+        if not self.id_path or "" in self.id_path.split("."):
+            raise ValueError(f"seed.recipes[{self.kind}]: id_path must be a dotted path such as 'data.x.id'")
+        if "{id}" not in self.teardown.url and b"{id}" not in encode_json(self.teardown.body):
+            raise ValueError(f"seed.recipes[{self.kind}]: teardown must name the record with '{{id}}'")
+        if bool(self.bind_route) != bool(self.bind_var) or (
+            self.bind_var and f":{self.bind_var}" not in self.bind_route.split("/")
+        ):
+            raise ValueError(f"seed.recipes[{self.kind}]: bind_route must contain ':<bind_var>'; set both or neither")
+
+
+class SeedConfig(_Cfg, frozen=True):
+    recipes: tuple[SeedRecipe, ...] = ()
+
+    def __post_init__(self) -> None:
+        kinds = [r.kind for r in self.recipes]
+        if len(kinds) != len(set(kinds)):
+            raise ValueError("seed.recipes: each kind may have one recipe")
 
 
 class BrowserConfig(_Cfg, frozen=True):
@@ -48,6 +173,8 @@ class WorkspaceConfig(_Cfg, frozen=True):
     source_repos: tuple[RepoConfig, ...] = ()
     browser: BrowserConfig = BrowserConfig()
     codemap: CodemapConfig = CodemapConfig()
+    auth: AuthConfig = AuthConfig()
+    seed: SeedConfig = SeedConfig()
     budget: BudgetMode = BudgetMode.STANDARD
     retention_days: int = 14
 
@@ -61,6 +188,13 @@ class WorkspaceConfig(_Cfg, frozen=True):
             raise ValueError("browser.max_explorers: must be 1 to 8")
         if self.retention_days < 1:
             raise ValueError("retention_days: must be at least 1")
+        personas = {p.name for p in self.auth.personas}
+        for r in self.seed.recipes:
+            if r.persona not in personas:
+                raise ValueError(f"seed.recipes[{r.kind}]: persona {r.persona!r} is not in auth.personas")
+            for call in (r.create, r.teardown):
+                if not call.url.startswith("/"):
+                    _check_url(f"seed.recipes[{r.kind}]", call.url, self.app.staging_hosts)
 
 
 def parse_config(text: str) -> WorkspaceConfig:
@@ -69,3 +203,49 @@ def parse_config(text: str) -> WorkspaceConfig:
         return msgspec.convert(tomllib.loads(text), WorkspaceConfig)
     except (tomllib.TOMLDecodeError, msgspec.ValidationError) as e:
         raise ValueError(f"config.toml: {e}") from None
+
+
+# ---------------------------------------------------------------- guard_policy.json (network sections)
+
+
+class HttpDeny(_Cfg, frozen=True):
+    method: str  # upper case, or '*' for any
+    path: str  # '*' matches any run of characters
+
+
+class DenyPolicy(_Cfg, frozen=True):
+    reviewed_ms: int = 0  # 0 until `admin setup --deny-reviewed`; probes that can write wait for it (D10)
+    routes: tuple[str, ...] = ()  # route patterns with '*'
+    graphql_operations: tuple[str, ...] = ()  # exact operation names
+    http: tuple[HttpDeny, ...] = ()
+
+    def __post_init__(self) -> None:
+        for h in self.http:
+            if h.method != "*" and h.method not in HTTP_METHODS:
+                raise ValueError(f"deny.http: method {h.method!r} is not '*' or an upper-case HTTP method")
+
+
+class GuardPolicy(msgspec.Struct, frozen=True, kw_only=True):
+    """Only the sections the network layer reads. The other sections belong to the guard and are ignored here,
+    so unknown top-level keys are allowed; inside `deny` a typo is an error, never a silently dropped rule."""
+
+    version: int
+    staging_hosts: tuple[str, ...]
+    auth_hosts: tuple[str, ...] = ()
+    deny: DenyPolicy = DenyPolicy()
+
+    def __post_init__(self) -> None:
+        if self.version != 1:
+            raise ValueError(f"version: {self.version} is not supported (expected 1)")
+        if not self.staging_hosts:
+            raise ValueError("staging_hosts: at least one host is required")
+        _check_hosts("staging_hosts", self.staging_hosts)
+        _check_hosts("auth_hosts", self.auth_hosts)
+
+
+def parse_policy(text: str) -> GuardPolicy:
+    """Raises ValueError naming the first bad field."""
+    try:
+        return msgspec.json.decode(text, type=GuardPolicy)
+    except msgspec.DecodeError as e:  # ValidationError included
+        raise ValueError(f"guard_policy.json: {e}") from None

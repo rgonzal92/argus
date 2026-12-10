@@ -1,14 +1,16 @@
 import re
 
+import msgspec
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from argus.core import minhash, observability, sanitize, traceparent
-from argus.core.config import parse_config
-from argus.core.enums import BudgetMode
+from argus.core.config import host_allowed, parse_config, parse_policy
+from argus.core.enums import BudgetMode, SignalKind
 from argus.core.fingerprint import bug_fingerprint, normalize_error_class, normalize_frame, normalize_route
 from argus.core.ids import new_id
+from argus.core.models import MonitorHit, ProbeResult
 
 # ---------------------------------------------------------------- fingerprint
 
@@ -259,3 +261,185 @@ def test_ids_sort_by_creation_time() -> None:
     a, b = new_id("run", 1_000), new_id("run", 2_000_000)
     assert a.startswith("run_") and len({new_id("run", 5) for _ in range(100)}) == 100
     assert len(a) <= len(b)
+
+
+# ---------------------------------------------------------------- Phase 3 config: auth, seed recipes, guard policy
+
+PHASE3 = """
+[app]
+staging_hosts = ["app.staging.example.com", "127.0.0.1:8123"]
+base_url = "http://127.0.0.1:8123"
+[auth]
+origins = ["http://127.0.0.1:8123", "http://127.0.0.1:8124"]
+check_path = "/api/me"
+[[auth.personas]]
+name = "admin"
+roles = ["admin"]
+[[auth.personas]]
+name = "readonly"
+roles = ["viewer"]
+[[seed.recipes]]
+kind = "item"
+id_path = "data.createItem.id"
+persona = "admin"
+warm_route = "/catalog"
+created_by = ["CreateItem", "POST /api/items"]
+stands_in_for = ["UpdateLoanLimits"]
+bind_route = "/items/:itemId/settings"
+bind_var = "itemId"
+[seed.recipes.create]
+method = "POST"
+url = "/graphql"
+body = { operationName = "CreateItem", query = "mutation CreateItem { createItem { id } }" }
+[seed.recipes.teardown]
+method = "DELETE"
+url = "/api/items/{id}"
+"""
+
+
+def test_config_reads_auth_and_seed_recipes() -> None:
+    cfg = parse_config(PHASE3)
+    assert cfg.app.base_url == "http://127.0.0.1:8123"
+    assert cfg.auth.check_path == "/api/me" and len(cfg.auth.origins) == 2
+    assert [(p.name, p.roles) for p in cfg.auth.personas] == [("admin", ("admin",)), ("readonly", ("viewer",))]
+    (r,) = cfg.seed.recipes
+    assert r.kind == "item" and r.id_path == "data.createItem.id" and r.persona == "admin"
+    assert r.create.method == "POST" and r.create.body == {
+        "operationName": "CreateItem",
+        "query": "mutation CreateItem { createItem { id } }",
+    }
+    assert (r.teardown.method, r.teardown.url, r.teardown.body) == ("DELETE", "/api/items/{id}", None)
+    assert r.created_by == ("CreateItem", "POST /api/items") and r.stands_in_for == ("UpdateLoanLimits",)
+    assert (r.bind_route, r.bind_var, r.warm_route) == ("/items/:itemId/settings", "itemId", "/catalog")
+
+
+def test_teardown_id_may_sit_in_the_body() -> None:
+    text = PHASE3.replace(
+        'method = "DELETE"\nurl = "/api/items/{id}"',
+        'method = "POST"\nurl = "/graphql"\nbody = { operationName = "DeleteItem", variables = { id = "{id}" } }',
+    )
+    assert parse_config(text).seed.recipes[0].teardown.body == {
+        "operationName": "DeleteItem",
+        "variables": {"id": "{id}"},
+    }
+
+
+def test_config_defaults_leave_auth_and_seed_empty() -> None:
+    cfg = parse_config(CONFIG)
+    assert cfg.app.base_url == "" and cfg.auth.personas == () and cfg.auth.check_path == "/"
+    assert cfg.seed.recipes == ()
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('name = "readonly"', 'name = "admin"'),  # duplicate persona
+        ('persona = "admin"', 'persona = "nobody"'),  # recipe persona not configured
+        ('url = "/api/items/{id}"', 'url = "/api/items/1"'),  # teardown cannot name the record
+        ('bind_var = "itemId"', 'bind_var = ""'),  # bind_route without bind_var
+        ('id_path = "data.createItem.id"', 'id_path = ""'),
+        ('method = "POST"', 'method = "post"'),
+        ('base_url = "http://127.0.0.1:8123"', 'base_url = "http://127.0.0.1:9999"'),  # not a staging host
+        ('base_url = "http://127.0.0.1:8123"', 'base_url = "127.0.0.1:8123"'),  # no scheme
+        ('"app.staging.example.com",', '"app.staging.example.com:port",'),  # malformed host entry
+        ('"app.staging.example.com",', '"ops@app.staging.example.com",'),
+        ('check_path = "/api/me"', 'check_path = "api/me"'),
+    ],
+)
+def test_phase3_config_rejects(old: str, new: str) -> None:
+    assert old in PHASE3
+    with pytest.raises(ValueError):
+        parse_config(PHASE3.replace(old, new, 1))
+
+
+def test_duplicate_recipe_kinds_are_rejected() -> None:
+    recipe = PHASE3[PHASE3.index("[[seed.recipes]]") :]
+    with pytest.raises(ValueError, match="kind"):
+        parse_config(PHASE3 + recipe)
+
+
+@pytest.mark.parametrize(
+    ("entry", "netloc", "ok"),
+    [
+        ("app.example.com", "app.example.com", True),
+        ("app.example.com", "app.example.com:8443", True),  # no port in the entry: any port
+        ("APP.example.com.", "app.EXAMPLE.com", True),
+        ("app.example.com", "user@app.example.com", True),
+        ("127.0.0.1:8123", "127.0.0.1:8123", True),
+        ("127.0.0.1:8123", "127.0.0.1:9999", False),
+        ("127.0.0.1:8123", "127.0.0.1", False),  # a port in the entry must be matched exactly
+        ("[::1]:8123", "[::1]:8123", True),
+        ("app.example.com", "evil.example.com", False),
+        ("app.example.com", "app.example.com.evil.example.com", False),
+        ("example.com", "app.example.com", False),  # no implicit subdomains
+        ("127.0.0.1:8123", "127.0.0.1:notaport", False),
+        ("127.0.0.1:notaport", "127.0.0.1:8123", False),
+        ("app.example.com", "", False),
+    ],
+)
+def test_host_allowed(entry: str, netloc: str, ok: bool) -> None:
+    assert host_allowed(entry, netloc) is ok
+
+
+POLICY = """{
+  "version": 1,
+  "staging_hosts": ["app.staging.example.com", "api.staging.example.com", "127.0.0.1:8123"],
+  "auth_hosts": ["login.example.com"],
+  "deny": {
+    "reviewed_ms": 0,
+    "routes": ["/settings/danger/*"],
+    "graphql_operations": ["PurgeAllRecords"],
+    "http": [{"method": "POST", "path": "/api/commands/*"}]
+  },
+  "jira": {"acli_write_verbs": ["create"], "mcp_tool_patterns": ["mcp__*jira*"], "mcp_read_tools": []},
+  "grafana": {"mcp_tool_patterns": ["mcp__*grafana*"], "read_tools": [], "limit_key": "limit", "max_limit": 50},
+  "secrets": {"deny_paths": [".argus/vault/"], "mask_patterns": []},
+  "approvals": {"dir": ".argus/approvals", "ttl_s": 300},
+  "breaker": {"max_consecutive_failures": 5}
+}"""
+
+
+def test_parse_policy_reads_the_network_sections_only() -> None:
+    p = parse_policy(POLICY)
+    assert p.version == 1 and p.staging_hosts[-1] == "127.0.0.1:8123" and p.auth_hosts == ("login.example.com",)
+    assert p.deny.reviewed_ms == 0 and p.deny.routes == ("/settings/danger/*",)
+    assert p.deny.graphql_operations == ("PurgeAllRecords",)
+    assert [(h.method, h.path) for h in p.deny.http] == [("POST", "/api/commands/*")]
+
+
+def test_parse_policy_defaults() -> None:
+    p = parse_policy('{"version": 1, "staging_hosts": ["127.0.0.1:8123"]}')
+    assert p.auth_hosts == () and p.deny.reviewed_ms == 0 and p.deny.routes == () and p.deny.http == ()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not json",
+        POLICY.replace('"version": 1', '"version": 2'),
+        POLICY.replace('"routes"', '"route"'),  # a typo inside deny must not silently drop a rule
+        POLICY.replace('"path": "/api/commands/*"', '"paht": "/api/commands/*"'),
+        POLICY.replace('"method": "POST"', '"method": "post"'),
+        POLICY.replace('"127.0.0.1:8123"', '"127.0.0.1:port"'),
+        '{"version": 1, "staging_hosts": []}',
+        '{"version": 1}',
+        "[]",
+    ],
+)
+def test_parse_policy_rejects(bad: str) -> None:
+    with pytest.raises(ValueError, match="guard_policy"):
+        parse_policy(bad)
+
+
+def test_phase3_models_round_trip() -> None:
+    hit = MonitorHit(
+        kind=SignalKind.HYDRATION,
+        sig_key="hydration|/items/:id",
+        message="Hydration failed",
+        url="http://127.0.0.1:8123/items/1",
+        ts_ms=5,
+        evidence_cas=("ab" * 32,),
+    )
+    assert msgspec.json.decode(msgspec.json.encode(hit), type=MonitorHit) == hit
+    res = ProbeResult(probe="double_submit", ran=False, reason="deny list not reviewed")
+    assert res.findings == () and res.created_ids == ()

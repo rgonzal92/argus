@@ -99,3 +99,25 @@ class TokenKind(StrEnum):
     BROWSER_OUTPUT = "browser_output"
     CLI_OUTPUT = "cli_output"
     PREPASS_SAVED = "prepass_saved"
+
+
+class DraftStatus(StrEnum):
+    STAGED = "STAGED"
+    PUBLISHED = "PUBLISHED"
+    DISCARDED = "DISCARDED"
+    FAILED = "FAILED"
+
+
+class SignalKind(StrEnum):
+    JS_ERROR = "js_error"
+    CONSOLE_ERROR = "console_error"
+    HTTP_ERROR = "http_error"
+    GRAPHQL_ERROR = "graphql_error"
+    SLOW_CALL = "slow_call"
+    BROKEN_IMAGE = "broken_image"
+    BAD_TEXT = "bad_text"
+    HYDRATION = "hydration"
+    WCAG = "wcag"
+    OVERFLOW = "overflow"
+    SCHEMA_DRIFT = "schema_drift"
+    VISUAL_DRIFT = "visual_drift"

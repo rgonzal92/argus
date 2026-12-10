@@ -1,10 +1,19 @@
 """Structs that cross layer boundaries."""
 
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 
-from argus.core.enums import BugStatus, DraftAction, FixtureStatus, MacroOp, Severity, TokenKind
+from argus.core.enums import (
+    BugStatus,
+    DraftAction,
+    DraftStatus,
+    FixtureStatus,
+    MacroOp,
+    Severity,
+    SignalKind,
+    TokenKind,
+)
 
 # msgspec cannot decode recursive aliases, so nesting below the first level is Any.
 JsonValue = str | int | float | bool | None | list[Any] | dict[str, Any]
@@ -99,3 +108,58 @@ class ApprovalToken(Struct, frozen=True):
     target_key: str
     payload_sha256: str
     expires_ms: int
+
+
+Viewport = Literal["1440x900", "390x844"]
+
+
+class ApiCall(Struct, frozen=True):
+    """A request shape seen on a page; scrubbed of credentials. `sensitive` ones are replayed by the auth matrix."""
+
+    page_id: int
+    method: str
+    path_pattern: str
+    is_write: bool
+    operation: str = ""  # GraphQL operation name
+    sensitive: bool = False
+    request_cas: str | None = None
+    last_status: int | None = None
+    last_build: str | None = None
+    last_seen_ms: int = 0  # 0: now, when upserted
+    call_id: int = 0
+
+
+class MonitorHit(Struct, frozen=True):
+    """One passive monitor or audit hit. `sig_key` is what makes two hits the same Signal."""
+
+    kind: SignalKind
+    sig_key: str
+    message: str  # masked, one line
+    url: str
+    ts_ms: int
+    frame_url: str = ""  # set when the hit came from an iframe
+    evidence_cas: tuple[str, ...] = ()  # recorder flush, screenshot
+
+
+class ProbeResult(Struct, frozen=True):
+    probe: str
+    ran: bool
+    reason: str = ""  # why it did not run, or a one-line summary
+    findings: tuple[BugObservation, ...] = ()
+    created_ids: tuple[str, ...] = ()  # remote ids of records it created; each one is in fixtures_ledger
+
+
+class Draft(Struct, frozen=True):
+    """A staged Jira write (spec section 7). `payload_sha256` is what an approval token must carry."""
+
+    draft_id: str
+    action: DraftAction
+    target_key: str  # project key for create_bug, ticket key for comment
+    payload: dict[str, JsonValue]
+    payload_sha256: str
+    created_ms: int
+    status: DraftStatus = DraftStatus.STAGED
+    run_id: str | None = None
+    bug_id: str | None = None
+    result_key: str | None = None
+    published_ms: int | None = None
