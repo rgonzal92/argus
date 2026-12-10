@@ -9,6 +9,7 @@ from argus.store import bugs, decisions, navigation, pages, signals
 
 DOSSIER_TOKENS = 2_000
 MAX_DEPS = 40
+MAX_LOCATORS = 20  # last and capped: a page with many cached locators must not push its bugs out of the cap
 
 
 def _section(title: str, rows: list[str], cap: int = 200) -> list[str]:
@@ -21,7 +22,7 @@ def _anchors(*parts: tuple[str, str | None]) -> str:
 
 
 def page_dossier(conn: sqlite3.Connection, page_id: int) -> str:
-    """Locators, bugs, signals, decisions, dependencies, constraints and dark features of one page."""
+    """Bugs, signals, decisions, constraints, dark features, dependencies and locators of one page."""
     risk = next((p[3] for p in pages.listing(conn) if p[0] == page_id), 0.0)
     locators = [
         f"{loc.intent}: "
@@ -37,13 +38,13 @@ def page_dossier(conn: sqlite3.Connection, page_id: int) -> str:
     rules = [f"{c.node}.{c.field} {c.rule} {c.value}" for c in impact.constraints(conn, page_id)]
     dark = [f"{kind}: {', '.join(names)}" for kind, names in impact.dark_features(conn, page_id).items()]
     body = [
-        *_section("locators", locators),
         *_section("bugs", found),
         *_section("signals", sigs),
         *_section("decisions", ruled),
         *_section("constraints", rules),
         *_section("dark features", dark),
         *_section("depends on", deps, MAX_DEPS),
+        *_section("locators", locators, MAX_LOCATORS),
     ]
     head = f"dossier of {pages.route(conn, page_id)} (page {page_id}, risk {risk:.3f})"
     return head + "\n" + for_model("\n".join(body), DOSSIER_TOKENS)

@@ -153,6 +153,21 @@ def test_map_dossier_of_a_page(ctx: Ctx) -> None:
     assert missing.exit == 1
 
 
+def test_many_locators_never_push_the_bugs_out_of_a_page_dossier(ctx: Ctx) -> None:
+    bug_id = _bug(ctx)
+    conn, page = ctx.db(), _page(ctx, "/dashboard")
+    with db.write(conn):
+        for i in range(300):
+            loc = Locator(page_id=page, intent=f"intent number {i:03}", test_id=f"a-rather-long-test-id-{i:03}")
+            navigation.save_locator(conn, loc, "b1")
+    r = call(ctx, cmd_misc.map_dossier, "--route", "/dashboard")
+    assert r.exit == 0, r.err
+    assert bug_id in r.out and "depends on" in r.out
+    assert "locators (300):" in r.out and "... 280 more" in r.out
+    assert r.out.count("a-rather-long-test-id-") == 20
+    assert r.out.index("depends on") < r.out.index("locators (300):")
+
+
 def test_map_dossier_of_the_app_is_a_file(ctx: Ctx) -> None:
     r = call(ctx, cmd_misc.map_dossier)
     assert r.exit == 0, r.err
