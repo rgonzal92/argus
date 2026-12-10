@@ -18,7 +18,7 @@ from argus.integrations import jira
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, decisions, pages, run_pages, runs
 from argus.store.db import now_ms
-from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, write_file
+from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
@@ -89,6 +89,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
     explore, review, tg = args.flag("--explore"), args.flag("--review"), args.many("--target")
     p, budget, tn = args.opt("--persona"), args.opt("--budget", ctx.config.budget), args.opt("--tenant")
     keys, names = args.finish(int(not explore), int(not explore)), [n.name for n in ctx.config.auth.personas]
+    keys = [ticket_key(k) for k in keys]
     p = p or next(iter(names), ANON)
     if p not in (*names, ANON) or budget not in tuple(BudgetMode):
         raise Usage(f"--persona {p} is not in auth.personas, or --budget {budget} is not lean, standard or deep")

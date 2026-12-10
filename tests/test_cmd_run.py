@@ -220,6 +220,15 @@ def test_a_persona_without_a_vault_entry_is_sent_to_sign_in(ctx: Ctx) -> None:
     assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started run_")  # built in, no state
 
 
+@pytest.mark.parametrize("key", ["10248", KEY.lower(), f"{KEY} "])
+def test_run_start_refuses_what_is_not_a_ticket_key_before_writing(ctx: Ctx, key: str) -> None:
+    """`run start 10248 --review` made a Run that only plan hydrate refused (a work PC, e5ca044)."""
+    before = _runs(ctx)
+    r = call(ctx, cmd_run.run_start, key, "--review", exit=2)
+    assert r.err.startswith(f"argus: not a ticket key: {key!r} (expected PROJ-123)")
+    assert _runs(ctx) == before
+
+
 def test_an_explore_run_takes_targets_and_no_ticket(ctx: Ctx) -> None:
     run_id = _run_id(ok(ctx, cmd_run.run_start, "--explore", "--target", "/catalog,/dashboard"))
     run = runs.get(ctx.db(), run_id)

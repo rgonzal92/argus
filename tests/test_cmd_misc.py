@@ -187,6 +187,11 @@ def test_map_impact_of_a_ticket_reaches_the_dashboard(ctx: Ctx) -> None:
     assert "/dashboard" in r.out and r.out.splitlines()[0].startswith("impact of")
 
 
+def test_map_impact_refuses_what_is_not_a_ticket_key(ctx: Ctx) -> None:
+    r = call(ctx, cmd_misc.map_impact, "10248")
+    assert r.exit == 2 and r.err.startswith("argus: not a ticket key: '10248' (expected PROJ-123)")
+
+
 def test_map_impact_top_pages_by_risk(ctx: Ctx) -> None:
     top = call(ctx, cmd_misc.map_impact, "--top", "2")
     assert top.exit == 0 and len([line for line in top.out.splitlines() if line.startswith("  ")]) == 2

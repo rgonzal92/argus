@@ -16,7 +16,7 @@ from argus.engine import ci_triage as ci
 from argus.engine import feedback, hydrator, triage
 from argus.integrations import jira
 from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
-from argus.surface.context import Args, Ctx, Refused, Usage, write_file
+from argus.surface.context import Args, Ctx, Refused, Usage, ticket_key, write_file
 from argus.views import dossier, tables
 from argus.views import explain as explain_view
 from argus.views import inbox as inbox_view
@@ -78,7 +78,7 @@ def map_impact(ctx: Ctx, args: Args) -> str:
     facts = MapFacts(ctx.db())
     if top > 0 or not keys:
         return tables.top_pages(pages.listing(facts.conn), top or 10)
-    files = sorted(facts.touched_files(keys[0]))
+    files = sorted(facts.touched_files(ticket_key(keys[0])))
     return tables.impact_hits(keys[0], files, facts.impact_of_files(files))
 
 

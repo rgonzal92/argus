@@ -13,6 +13,7 @@ from typing import cast
 import msgspec
 
 from argus.core.config import GuardPolicy, WorkspaceConfig, parse_config, parse_policy
+from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue
 from argus.core.sanitize import mask
 from argus.integrations.vault import Vault
@@ -43,6 +44,13 @@ class Usage(Failure):
 
 class Unavailable(Failure):
     exit = EXIT_UNAVAILABLE
+
+
+def ticket_key(value: str) -> str:
+    """A command's ticket key argument, checked before anything is written; Usage when it is not one."""
+    if not TICKET_KEY_RE.fullmatch(value):
+        raise Usage(f"not a ticket key: {value!r} (expected PROJ-123)")
+    return value
 
 
 class Reply(msgspec.Struct, frozen=True, kw_only=True):
