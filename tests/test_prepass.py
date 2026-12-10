@@ -147,6 +147,10 @@ def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3
     assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.CLEAN, None]  # kept until a yes
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
     assert "from a to b" in asked.question
+    assert asked.question == (
+        f"[{run_id}] The Build changed from a to b since the Run was planned. Answer `yes` to re-check every page on b"
+        f" and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
+    )
     fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
     assert prepass.apply_env(conn, run_id, b)
     run = _get(conn, run_id)
