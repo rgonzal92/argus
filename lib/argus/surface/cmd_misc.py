@@ -72,7 +72,8 @@ def map_sync(ctx: Ctx, args: Args) -> str:
         raise Usage("--kind, --repo and --after narrow the batch of --status")
     conn = ctx.db()
     if status:
-        batch = mapper_batch(conn, kind=kind, repo=repo, after=after)
+        generated = sync.generated_imports(conn, ctx.config.source_repos, ctx.workspace, ctx.config.codemap.names)
+        batch = mapper_batch(conn, kind=kind, repo=repo, after=after)._replace(generated=generated)
         return tables.map_status(pages.map_counts(conn), unresolved_by_repo_kind(conn), batch)
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):

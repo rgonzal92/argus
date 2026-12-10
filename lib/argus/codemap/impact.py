@@ -322,6 +322,7 @@ class MapperBatch(NamedTuple):
     total: int
     reasons: list[tuple[str, str, str, int]]  # repo, kind, reason, rows: by repo, kind, then the most rows
     scope: str  # '' when no filter was given
+    generated: tuple[tuple[str, int], ...] = ()  # (repo, imports of git-ignored files): sync.generated_imports
 
 
 def _where(kind: str | None, repo: str | None, after: int | None) -> tuple[str, list[str | int]]:

@@ -343,6 +343,42 @@ def _imports_found_now(conn: Any, contexts: dict[str, typescript.TsContext]) -> 
     return any(r in contexts and typescript.resolve_spec(spec, rel, contexts[r], set())[0] for r, rel, spec in rows)
 
 
+def _ignored(root: Path, paths: Sequence[str]) -> set[str]:
+    """Those of `paths` git ignores, whether or not they exist; none outside git or when git fails."""
+    try:
+        run = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
+            input="\0".join(paths),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(run.stdout.split("\0")) - {""} if run.returncode in (0, 1) else set()
+
+
+def generated_imports(
+    conn: Any, repos: Sequence[RepoConfig], base: Path, names: CodemapNames | None = None
+) -> tuple[tuple[str, int], ...]:
+    """(repo, count) of the unresolved imports whose file would be git-ignored: generated code not generated yet, which
+    the app's code generation and a sync resolve. Asked of git when shown; the stored reason stays."""
+    out: list[tuple[str, int]] = []
+    for repo in repos:
+        root = (base / repo.root).resolve()
+        ctx = ts_context(root, repo.id, names or CodemapNames())
+        rows = conn.execute(
+            "SELECT n.rel_path, u.target_text FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
+            " WHERE n.repo_id = ? AND u.kind = 'imports' AND u.reason IN ('missing_file', 'unknown_alias')",
+            (repo.id,),
+        ).fetchall()
+        tried = [[p for p in typescript.spec_paths(spec, rel, ctx) if not p.startswith("..")] for rel, spec in rows]
+        ignored = _ignored(root, sorted({p for paths in tried for p in paths})) if rows else set()
+        if n := sum(bool(ignored.intersection(paths)) for paths in tried):
+            out.append((repo.id, n))
+    return tuple(out)
+
+
 def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -> None:
     """One indexed_files row (repo, path, hash, lang, time) with its import data, then its nodes."""
     repo_id, rel = file[:2]

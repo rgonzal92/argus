@@ -451,14 +451,16 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     (repo / "tsconfig.json").write_text('{"compilerOptions": {"paths": {"@gen/*": ["src/__generated__/*"]}}}')
     (repo / ".gitignore").write_text("__generated__/\n")  # codegen output: never indexed
     (repo / "src/Page.tsx").write_text(
-        "import { Thing } from '@gen/graphql';\nexport function Page() { return <p>{Thing}</p>; }\n"
+        "import { Thing } from '@gen/graphql';\nimport { Gone } from './gone';\n"
+        "export function Page() { return <p>{Thing}{Gone}</p>; }\n"
     )
     _git(repo, "init", "-q")
     _commit(repo, "init")
     cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, cfg, tmp_path, NAMES)
-    assert _unresolved(conn) == {("@gen/graphql", "unknown_alias")}
+    assert _unresolved(conn) == {("@gen/graphql", "unknown_alias"), ("./gone", "missing_file")}
+    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == (("web", 1),)  # the ignored one, not ./gone
     calls: list[int] = []
     real = sync.resolve_all
 
@@ -473,9 +475,10 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     (repo / "src/__generated__").mkdir()
     (repo / "src/__generated__/graphql.ts").write_text("export const Thing = 1;\n")  # codegen ran
     assert sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
-    assert calls == [1] and not _unresolved(conn)
+    assert calls == [1] and _unresolved(conn) == {("./gone", "missing_file")}
+    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == ()
     sync.sync(conn, cfg, tmp_path, NAMES)
-    assert calls == [1]  # no failed spec left: no rebuild
+    assert calls == [1]  # ./gone still finds nothing: no rebuild
 
 
 def _add_links(repo: Path, outside: Path) -> None:

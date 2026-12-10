@@ -53,11 +53,9 @@ def _args(call: SgNode) -> list[SgNode]:
     return [c for c in a.children() if c.is_named()] if a else []
 
 
-def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> tuple[str | None, str | None]:
-    """(repo-relative file, None) when found, (None, reason) when it should exist and does not,
-    (None, None) for an external package. Indexed `files` are checked first; the disk only for files
-    the map does not index (JSON, styles, assets, a git-ignored generated client). A bundler query
-    (`./icon.svg?raw`) names the file before it."""
+def spec_paths(spec: str, rel_path: str, ctx: TsContext) -> list[str]:
+    """The repo-relative files an import spec may name, in the order tried; [] for an external package.
+    A bundler query (`./icon.svg?raw`) names the file before it."""
     spec = spec.split("?", 1)[0]
     candidates: list[str] = []
     if spec.startswith("."):
@@ -68,9 +66,16 @@ def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> t
             if spec == pattern or (pattern.endswith("*") and spec.startswith(prefix)):
                 rest = spec[len(prefix) :] if pattern.endswith("*") else ""
                 candidates += [os.path.normpath(os.path.join(ctx.base_url, t.replace("*", rest))) for t in targets]
-        if not candidates:
-            return None, None
-    paths = [c + ext for c in candidates for ext in ("", *RESOLVE_EXTS) if ext or os.path.splitext(c)[1]]
+    return [c + ext for c in candidates for ext in ("", *RESOLVE_EXTS) if ext or os.path.splitext(c)[1]]
+
+
+def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> tuple[str | None, str | None]:
+    """(repo-relative file, None) when found, (None, reason) when it should exist and does not,
+    (None, None) for an external package. Indexed `files` are checked first; the disk only for files
+    the map does not index (JSON, styles, assets, a git-ignored generated client)."""
+    paths = spec_paths(spec, rel_path, ctx)
+    if not paths:
+        return None, None
     found = next((p for p in paths if p in files), None)
     found = found or next((p for p in paths if os.path.isfile(os.path.join(ctx.root, p))), None)
     if found:

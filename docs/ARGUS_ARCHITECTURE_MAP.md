@@ -95,9 +95,9 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
   - public: `SPEC_SUFFIXES`, `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `Key`, `Ref`, `is_spec`, `extract`, `best_route`, `e2e_tests_for`
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
-  - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `RULES_VERSION`, `SyncReport`, `ts_context`, `sync`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`
+  - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `RULES_VERSION`, `SyncReport`, `ts_context`, `sync`, `generated_imports`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`
 - `argus.codemap.typescript`: TypeScript and TSX extraction (spec 9.2, dimensions 1-4).
-  - public: `GQL_HOOKS`, `GENERATED_HOOK`, `HTTP_VERBS`, `OVERLAYS`, `OPEN_PROPS`, `STORE_INIT`, `STORAGE`, `RESOLVE_EXTS`, `JSX`, `TsContext`, `Imported`, `resolve_spec`, `add_operation`, `extract`
+  - public: `GQL_HOOKS`, `GENERATED_HOOK`, `HTTP_VERBS`, `OVERLAYS`, `OPEN_PROPS`, `STORE_INIT`, `STORAGE`, `RESOLVE_EXTS`, `JSX`, `TsContext`, `Imported`, `spec_paths`, `resolve_spec`, `add_operation`, `extract`
 
 ### engine (level 2)
 

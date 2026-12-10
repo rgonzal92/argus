@@ -31,3 +31,9 @@ def test_a_batch_under_the_cap_prints_every_row() -> None:
     out = tables.map_status(TOTALS, [], MapperBatch([_row(i) for i in range(100)], 500, [], ""))
     assert len(_printed(out)) == 100 and "mapper batch: 100 of 500 rows" in out
     assert "token cap" not in out
+
+
+def test_imports_of_git_ignored_files_say_to_run_code_generation() -> None:
+    out = tables.map_status(TOTALS, [], MapperBatch([], 0, [], "", (("web", 300),)))
+    assert "web imports: 300 imports of git-ignored files" in out and "run the app's code generation" in out
+    assert "git-ignored" not in tables.map_status(TOTALS, [], MapperBatch([], 0, [], ""))
