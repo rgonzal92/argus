@@ -35,7 +35,7 @@ from argus.core.enums import (
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery
 from argus.engine import prepass, triage
-from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
+from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
 from argus.store import bugs, coverage, db, decisions, drafts, events, grafana, pages, run_pages, runs
 from argus.store.grafana import GrafanaSource
@@ -275,10 +275,16 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
     ids = ",".join(f"#{i}" for i in mine(conn, run_id, page_id))
-    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--verified", ids)
+    r = call(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--verified", ids)
+    out = r.out
     assert out.startswith(f"lease {lease}: ") and " DONE" in out.splitlines()[0]
     assert {o.status for o in coverage.for_run(conn, run_id) if o.page_id == page_id} == {ObligationStatus.VERIFIED}
     assert last(out) == f"next: argus run claim-page {run_id}"
+    acs = [
+        o.ref for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION) if o.page_id == page_id
+    ]
+    assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": [ac_macro_name(KEY, ref) for ref in acs]}
 
 
 def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
@@ -323,8 +329,9 @@ def test_record_page_refuses_bad_input_before_writing(ctx: Ctx) -> None:
 def test_release_puts_the_page_back(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
-    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--release")
-    assert out.startswith(f"lease {lease}: released, page QUEUED")
+    r = call(ctx, cmd_run.run_record_page, "--lease", lease, "--release")
+    assert r.out.startswith(f"lease {lease}: released, page QUEUED")
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": []}
     assert next(p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id).status is PageQueueStatus.QUEUED
     assert "is not held" in call(ctx, cmd_run.run_record_page, lease, "--release", exit=1).err
 

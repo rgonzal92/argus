@@ -11,12 +11,14 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Awaitable
 from contextlib import suppress
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import msgspec
 
+from argus.store.db import now_ms
 from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Reply
 
@@ -46,6 +48,20 @@ def admin_daemon_stop(ctx: Ctx, args: Args) -> Reply:
 
 def _refused(reason: str) -> Reply:
     return context.reply_for(context.Failure(reason))
+
+
+def _browser() -> Any:
+    """surface/browser.py once a browser op has loaded it (through cli.resolve), else None: the daemon imports it
+    never itself, so it starts without playwright and a daemon that ran no browser op has no hub to tend."""
+    return sys.modules.get(cli.OPS["browser goto"][0].partition(":")[0])
+
+
+async def _tend(chore: str, call: Awaitable[object]) -> None:
+    """A browser-hub chore. Its failure goes to the log (.argus/daemon.log), never into a reply or the daemon."""
+    try:
+        await call
+    except Exception as e:
+        print(f"argusd: {chore}: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 class Daemon:
@@ -94,10 +110,14 @@ class Daemon:
             while not self._stopping.is_set():  # the watchdog
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), min(30.0, self.idle_s / 4))
+                if (browser := _browser()) is not None:
+                    await _tend("drop dead sessions", browser.hub_for(self.ctx).drop_dead(now_ms()))
                 if not self.busy and time.monotonic() - self.last > self.idle_s:
                     self.stop()
             while self.busy:
                 await asyncio.sleep(0.02)
+            if (browser := _browser()) is not None:
+                await _tend("shutdown", browser.shutdown())  # sessions, then the pool
         finally:
             os.close(lock)
         return 0
@@ -143,6 +163,10 @@ class Daemon:
             reply = await asyncio.to_thread(context.invoke, cast(context.Handler, fn), self.ctx, req.argv, stdin=stdin)
         if reply.meta.get("stop"):
             self.stop()
+        if isinstance(lease := reply.meta.get("lease"), str) and (browser := _browser()) is not None:
+            names, run = reply.meta.get("ac_macros"), str(reply.meta.get("run"))
+            done = browser.hub_for(self.ctx).finish(lease, names if isinstance(names, list) else [], source_run=run)
+            await _tend(f"finish lease {lease}", done)
         return reply
 
 

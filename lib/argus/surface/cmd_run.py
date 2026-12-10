@@ -10,11 +10,11 @@ from urllib.parse import urlsplit
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON, host_allowed
-from argus.core.enums import BudgetMode, BugStatus, ObligationStatus, RunMode, Severity
+from argus.core.enums import BudgetMode, BugStatus, ObligationKind, ObligationStatus, RunMode, Severity
 from argus.core.models import BugObservation, JsonValue, RunRecord
 from argus.core.sanitize import mask
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
-from argus.engine.ports import BROWSER_STEP
+from argus.engine.ports import BROWSER_STEP, ac_macro_name
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
 from argus.store import bugs, coverage, db, events, pages, run_pages, runs
@@ -123,7 +123,9 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
         return view.claimed(conn, run_id, got, note)
 
 
-def run_record_page(ctx: Ctx, args: Args) -> str:
+def run_record_page(ctx: Ctx, args: Args) -> Reply:
+    """meta tells the daemon to store the lease's steps as the macros of the criteria it verified, then close its
+    browser session."""
     lease, outcome = args.opt("--lease"), [f[2:] for f in ("--done", "--blocked", "--release") if args.flag(f)]
     verified, failed = args.many("--verified"), args.many("--failed")
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
@@ -138,11 +140,12 @@ def run_record_page(ctx: Ctx, args: Args) -> str:
         held = run_pages.live_leases(conn, 0 if outcome == ["release"] else now_ms())
         if (page := next((p for p in held if p.lease_id == lease), None)) is None:
             raise Refused(f"lease {lease} is {'not held' if outcome == ['release'] else 'not live'}")
+        meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": []}
         if outcome == ["release"]:
             to = leases.release(conn, lease, reason="released")
-            return view.status(conn, page.run_id, head=f"lease {lease}: released, page {to}")
-        mine = {o.obligation_id for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
-        if bad := set(ids) - mine:
+            return Reply(out=view.status(conn, page.run_id, head=f"lease {lease}: released, page {to}"), meta=meta)
+        mine = {o.obligation_id: o for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
+        if bad := set(ids) - set(mine):
             raise Refused(f"#{min(bad)} is not an obligation of lease {lease} (page {page.route})")
         bug_id, own, actor = None, None, f"{triage.EXPLORER_ACTOR}{lease}"
         if title and symptom:
@@ -156,7 +159,14 @@ def run_record_page(ctx: Ctx, args: Args) -> str:
                 bug_id = triage.observe(conn, page.run_id, obs, own_change=own, page_id=page.page_id, actor=actor)
         res = {i: (s, bug_id if s is ObligationStatus.FAILED else None, None) for i, s in ids.items()}
         done = leases.record_page(conn, lease, outcome="blocked" if outcome == ["blocked"] else "done", resolutions=res)
-        return view.status(conn, page.run_id, head=view.recorded(lease, done, bugs.get(conn, bug_id or ""), own))
+        key, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
+        meta["ac_macros"] = [
+            ac_macro_name(key.ticket_key, mine[i].ref)
+            for i, s in ids.items()
+            if key and key.ticket_key and s is ObligationStatus.VERIFIED and mine[i].kind is ac
+        ]
+        head = view.recorded(lease, done, bugs.get(conn, bug_id or ""), own)
+        return Reply(out=view.status(conn, page.run_id, head=head), meta=meta)
 
 
 def run_close(ctx: Ctx, args: Args) -> str:

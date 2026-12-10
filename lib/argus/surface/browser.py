@@ -256,6 +256,15 @@ class BrowserHub:
             hit = bool(keys) and any(all(k in f"{h.sig_key} {h.message}" for k in keys) for h in mon.drain())
         return (bool(texts) and shown) or hit
 
+    async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
+        """A recorded or released lease (the daemon, from record-page's reply): its steps since the last goto become
+        the macro of each criterion it verified, then its session and context close."""
+        async with self._locks.setdefault(lease_id, asyncio.Lock()):  # after a browser command in flight
+            if (s := self.sessions.get(lease_id)) is not None:
+                for name in ac_macros:
+                    s.harvest(name, source_run=source_run)
+            await self.drop(lease_id)
+
     async def drop(self, lease_id: str) -> None:
         """Close the lease's session and context (the daemon, once the page is recorded)."""
         self.sessions.pop(lease_id, None)

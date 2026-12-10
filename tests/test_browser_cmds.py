@@ -28,7 +28,7 @@ from argus.core.sanitize import MASK
 from argus.engine import leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
-from argus.store import bugs, db, events, fixtures, runs
+from argus.store import bugs, db, events, fixtures, navigation, runs
 from argus.store.db import now_ms
 from argus.surface import browser
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
@@ -234,6 +234,20 @@ async def test_drop_dead_closes_the_sessions_of_dead_leases(ctx: Ctx) -> None:
     leases.release(ctx.db(), dead, reason="test")
     assert await hub.drop_dead(now_ms()) == [dead]
     assert sorted(hub.sessions) == [live] and dead not in (await hub.pool()).leases()
+
+
+@BROWSER
+async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_session(ctx: Ctx) -> None:
+    _, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    hub = browser.hub_for(ctx)
+    await hub.finish(lease, ["ac:DEMO-7:AC-2"], source_run="run_x")
+    macro = navigation.macro_by_name(ctx.db(), "ac:DEMO-7:AC-2")
+    assert macro is not None and [s.target for s in macro.steps] == ["/catalog"]
+    assert lease not in hub.sessions and lease not in (await hub.pool()).leases()
+    await hub.finish("lease_never_used", ["ac:DEMO-7:AC-1"], source_run="run_x")  # no session: nothing to store
+    assert navigation.macro_by_name(ctx.db(), "ac:DEMO-7:AC-1") is None
 
 
 @BROWSER
