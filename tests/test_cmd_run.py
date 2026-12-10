@@ -662,11 +662,12 @@ def test_inbox_checks_filed_keys_in_batches_and_a_failing_batch_spares_the_other
     run_id, first, _, _ = _inbox_work(ctx, acli)  # FILED_KEY, done in Jira
     gone, later = (f"DEMO-{n}" for n in (101, 102))  # sorted after FILED_KEY: batches [FILED_KEY, gone], [later]
     conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
+    assert page is not None
     filed = {}
     with db.write(conn):
-        for key, status in ((gone, 502), (later, 503)):  # a status of its own: a bug of its own (tier 1)
+        for key, http in ((gone, 502), (later, 503)):  # a status of its own: a bug of its own (tier 1)
             obs = BugObservation(
-                route_pattern="/dashboard", title=key, symptom="x", severity=Severity.LOW, http_status=status
+                route_pattern="/dashboard", title=key, symptom="x", severity=Severity.LOW, http_status=http
             )
             filed[key] = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
             bugs.set_status(conn, filed[key], BugStatus.CONFIRMED)
