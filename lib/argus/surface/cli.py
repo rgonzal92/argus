@@ -3,63 +3,37 @@ sys, zlib, time, importlib; a test pins the list) and nothing else of argus, so 
 fast. Without a daemon it loads the op's handler named in OPS through importlib, the one place that is allowed."""
 
 import importlib
+import json
+import os
+import socket
+import struct
+import sys
+import time
+import zlib
 
 DAEMON_ONLY = 1  # needs the daemon's browser: refused, exit 3, when no daemon can serve it
 READS_STDIN = 2  # can read standard input (the `-` value of --results, --resolve, --paste, --grafana, or the body)
-
-_RUN, _MISC, _BROWSER = "argus.surface.cmd_run:", "argus.surface.cmd_misc:", "argus.surface.browser:"
-_ADMIN, _DAEMON = "argus.surface.admin:", "argus.surface.daemon:"
-
+_VERBS = "goto snapshot click fill select press wait eval screenshot"
+_GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.<module>:a_b_c
+    ("cmd_run", 0, "env check,run start,run plan,run claim-page,run record-page,run status,run report"),
+    ("cmd_run", 0, "run compile-spec,inbox"),
+    ("cmd_run", READS_STDIN, "plan hydrate,run close"),
+    ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify,nav heal"),
+    ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split())),
+    ("cmd_misc", 0, "map impact,map dossier,bug search,bug update,bug publish,nav stats,feedback analyze,ping"),
+    ("cmd_misc", 0, "admin quota,admin gc,admin migrate-v1,admin clean-diag"),
+    ("cmd_misc", READS_STDIN, "map sync,bug attach-logs,ci triage"),
+    ("admin", 0, "admin doctor"),
+    ("admin", READS_STDIN, "admin setup"),
+    ("daemon", DAEMON_ONLY, "admin daemon-stop"),
+)
 # op -> ("module:function", flags). An op is one or two words of argv; `run close --abort` is the op `run abort`.
 OPS: dict[str, tuple[str, int]] = {
-    "env check": (_RUN + "env_check", 0),
-    "seed setup": (_BROWSER + "seed_setup", DAEMON_ONLY),
-    "seed teardown": (_BROWSER + "seed_teardown", DAEMON_ONLY),
-    "plan hydrate": (_RUN + "plan_hydrate", READS_STDIN),
-    "run start": (_RUN + "run_start", 0),
-    "run plan": (_RUN + "run_plan", 0),
-    "run prepass": (_BROWSER + "run_prepass", DAEMON_ONLY),
-    "run claim-page": (_RUN + "run_claim_page", 0),
-    "run record-page": (_RUN + "run_record_page", 0),
-    "run close": (_RUN + "run_close", READS_STDIN),
-    "run abort": (_BROWSER + "run_abort", DAEMON_ONLY),
-    "run status": (_RUN + "run_status", 0),
-    "run report": (_RUN + "run_report", 0),
-    "run compile-spec": (_RUN + "run_compile_spec", 0),
-    "inbox": (_RUN + "inbox", 0),
-    "browser goto": (_BROWSER + "browser_goto", DAEMON_ONLY),
-    "browser snapshot": (_BROWSER + "browser_snapshot", DAEMON_ONLY),
-    "browser click": (_BROWSER + "browser_click", DAEMON_ONLY),
-    "browser fill": (_BROWSER + "browser_fill", DAEMON_ONLY),
-    "browser select": (_BROWSER + "browser_select", DAEMON_ONLY),
-    "browser press": (_BROWSER + "browser_press", DAEMON_ONLY),
-    "browser wait": (_BROWSER + "browser_wait", DAEMON_ONLY),
-    "browser eval": (_BROWSER + "browser_eval", DAEMON_ONLY),
-    "browser screenshot": (_BROWSER + "browser_screenshot", DAEMON_ONLY),
-    "probe": (_BROWSER + "probe", DAEMON_ONLY),
-    "map sync": (_MISC + "map_sync", READS_STDIN),
-    "map impact": (_MISC + "map_impact", 0),
-    "map dossier": (_MISC + "map_dossier", 0),
-    "bug search": (_MISC + "bug_search", 0),
-    "bug attach-logs": (_MISC + "bug_attach_logs", READS_STDIN),
-    "bug reverify": (_BROWSER + "bug_reverify", DAEMON_ONLY),
-    "bug update": (_MISC + "bug_update", 0),
-    "bug publish": (_MISC + "bug_publish", 0),
-    "ci triage": (_MISC + "ci_triage", READS_STDIN),
-    "nav stats": (_MISC + "nav_stats", 0),
-    "nav heal": (_BROWSER + "nav_heal", DAEMON_ONLY),
-    "auth login": (_BROWSER + "auth_login", DAEMON_ONLY),
-    "auth status": (_BROWSER + "auth_status", DAEMON_ONLY),
-    "feedback analyze": (_MISC + "feedback_analyze", 0),
-    "admin quota": (_MISC + "admin_quota", 0),
-    "admin gc": (_MISC + "admin_gc", 0),
-    "admin migrate-v1": (_MISC + "admin_migrate_v1", 0),
-    "admin clean-diag": (_MISC + "admin_clean_diag", 0),
-    "admin setup": (_ADMIN + "admin_setup", READS_STDIN),
-    "admin doctor": (_ADMIN + "admin_doctor", 0),
-    "admin daemon-stop": (_DAEMON + "daemon_stop", DAEMON_ONLY),
-    "ping": (_MISC + "ping", 0),
+    op: (f"argus.surface.{module}:{op.replace(' ', '_').replace('-', '_')}", flags)
+    for module, flags, ops in _GROUPS
+    for op in ops.split(",")
 }
+PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; the checkout is two folders up
 
 
 def daemon_only(op: str) -> bool:
@@ -78,8 +52,7 @@ def split(argv: list[str]) -> tuple[str, list[str]]:
         op, rest = f"{argv[0]} {argv[1]}", argv[2:]
     else:
         raise ValueError(f"unknown command: {' '.join(argv[:2]) or '(none)'}")
-    options = rest[: rest.index("--")] if "--" in rest else rest
-    if op == "run close" and "--abort" in options:
+    if op == "run close" and "--abort" in (rest[: rest.index("--")] if "--" in rest else rest):
         rest.remove("--abort")
         op = "run abort"
     return op, rest
@@ -87,9 +60,103 @@ def split(argv: list[str]) -> tuple[str, list[str]]:
 
 def resolve(op: str) -> object:
     """The op's handler, imported now. KeyError for an unknown op; callers narrow the result with callable()."""
-    target = OPS[op][0]
-    module, _, name = target.partition(":")
-    fn = getattr(importlib.import_module(module), name)
-    if not callable(fn):
-        raise TypeError(f"{target} is not callable")
+    module, _, name = OPS[op][0].partition(":")
+    if not callable(fn := getattr(importlib.import_module(module), name)):
+        raise TypeError(f"{OPS[op][0]} is not callable")
     return fn
+
+
+def socket_path(workspace: str) -> str:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    folder = os.path.join(runtime, "argus") if runtime else f"/tmp/argus-{os.getuid()}"  # noqa: S108 (see private)
+    return os.path.join(folder, f"argusd-{zlib.crc32(workspace.encode()):08x}.sock")
+
+
+def private(folder: str) -> bool:
+    """A real folder (no symlink), ours, mode 0700: nobody else can plant or reach a socket in it."""
+    st = os.lstat(folder)
+    return st.st_uid == os.getuid() and st.st_mode & 0o170777 == 0o040700
+
+
+def _text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def head(root: str) -> str:
+    """The checkout's commit id read from .git, no subprocess: a worktree's `.git` file names its git folder."""
+    git = os.path.join(root, ".git")
+    git = os.path.join(root, _text(git).removeprefix("gitdir: ")) if os.path.isfile(git) else git
+    common, ref = os.path.join(git, _text(os.path.join(git, "commondir"))), _text(os.path.join(git, "HEAD"))
+    packed = [ln.split()[0] for ln in _text(os.path.join(common, "packed-refs")).splitlines() if ln.endswith(ref[4:])]
+    return _text(os.path.join(common, ref[5:])) or "".join(packed[:1]) if ref.startswith("ref: ") else ref
+
+
+def version() -> str:
+    """The code version (spec 12.1): the commit id and schema.sql's size and mtime. A daemon on another one reloads."""
+    st = os.stat(os.path.join(PKG, "store", "schema.sql"))
+    return f"{zlib.crc32(f'{head(os.path.dirname(os.path.dirname(PKG)))}:{st.st_size}:{st.st_mtime_ns}'.encode()):08x}"
+
+
+def _ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | None:
+    """One request and its reply, connecting every 20 ms for up to `tries`; None when no daemon listens."""
+    for i in range(tries):
+        with socket.socket(socket.AF_UNIX) as s:
+            try:
+                s.connect(path)
+                s.sendall(struct.pack(">I", len(request)) + request)
+                f = s.makefile("rb")
+                r = json.loads(f.read(struct.unpack(">I", f.read(4))[0]))  # 4-byte big-endian length, then JSON
+                return str(r["out"]), str(r["err"]), int(r["exit"])
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.02 if i + 1 < tries else 0)
+            except (OSError, ValueError, KeyError, struct.error):
+                return "", "argus: the daemon dropped the request\nnext: see .argus/daemon.log\n", 3
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    cut = args.index("--") if "--" in args else len(args)
+    local = "--no-daemon" in args[:cut] or os.environ.get("ARGUS_NO_DAEMON") == "1"
+    try:
+        op, rest = split([a for i, a in enumerate(args) if i >= cut or a != "--no-daemon"])
+    except ValueError as e:
+        sys.stderr.write(f"argus: {e}\n")
+        return 2
+    stdin = sys.stdin.buffer.read() if reads_stdin(op) and "-" in rest else None
+    ws, reply = os.getcwd(), None
+    while not os.path.isdir(os.path.join(ws, ".argus")) and ws != os.path.dirname(ws):
+        ws = os.path.dirname(ws)
+    folder = os.path.dirname(path := socket_path(ws))
+    if not local and os.path.isdir(os.path.join(ws, ".argus")) and (not os.path.lexists(folder) or private(folder)):
+        text = None if stdin is None else stdin.decode("latin-1")  # JSON has no bytes; latin-1 maps each byte
+        request = json.dumps({"v": version(), "op": op, "argv": rest, "cwd": os.getcwd(), "stdin": text}).encode()
+        if (reply := _ask(path, request)) is None and op == "admin daemon-stop":
+            reply = "no argus daemon is running\n", "", 0
+        elif reply is None or reply[2] == 75:  # none, or one on another version that now drains and exits
+            log = (os.POSIX_SPAWN_OPEN, 1, f"{ws}/.argus/daemon.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            files = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0), log, (os.POSIX_SPAWN_DUP2, 1, 2)]
+            cmd = [sys.executable, "-I", "-m", "argus.surface.daemon", ws]  # -I: nothing importable from the cwd
+            os.posix_spawn(cmd[0], cmd, os.environ, file_actions=files)
+            reply = _ask(path, request, tries=250)  # up to 5 s
+    if reply is None and daemon_only(op):
+        why = f"argus: {op} runs on the daemon only, and no daemon could serve it\n"
+        reply = "", why + "next: drop --no-daemon, or see .argus/daemon.log\n", 3
+    elif reply is None:  # in this process; the handler's module is imported only now
+        context = importlib.import_module("argus.surface.context")
+        try:
+            r = context.invoke(resolve(op), context.Ctx.find(context.Path.cwd()), rest, stdin=stdin)
+        except context.Failure as e:
+            r = context.reply_for(e)
+        reply = r.out, r.err, r.exit
+    sys.stdout.write(reply[0])
+    sys.stderr.write(reply[1])
+    return reply[2]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
