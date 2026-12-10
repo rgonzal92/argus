@@ -1,9 +1,27 @@
 """Pages and Sections. A Section's route is '<host route>#<section path>'."""
 
 import sqlite3
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 from argus.core.fingerprint import normalize_route
+
+
+def best_route(path: str, patterns: Iterable[str]) -> str | None:
+    """The route pattern a visited path is on: segment by segment, a ':param' taking any one segment, the most
+    literal segments winning (ties by earliest literal). Splat routes ('*') are containers, skipped."""
+    segs = [s for s in path.split("/") if s]
+    best: tuple[int, tuple[bool, ...], str] | None = None
+    for pattern in patterns:
+        pat = [s for s in pattern.split("/") if s]
+        if "*" in pattern or len(pat) != len(segs):
+            continue
+        if any(p != s and not p.startswith(":") for p, s in zip(pat, segs, strict=True)):
+            continue
+        literal = tuple(not p.startswith(":") for p in pat)
+        if best is None or (sum(literal), literal) > best[:2]:
+            best = (sum(literal), literal, pattern)
+    return best[2] if best else None
 
 
 def section_route(host_route: str, section_path: str) -> str:
@@ -23,24 +41,30 @@ def ensure_page(conn: sqlite3.Connection, route_pattern: str) -> int:
 
 
 def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
-    """The page a URL or path is on. Stored route patterns are matched segment by segment, a ':param' segment
-    taking any one segment ('/items/42' is on '/items/:itemId', the code map's name for it); the most specific
-    pattern wins: most literal segments, then the earliest literal. A URL fragment is ignored, since a Section's
-    path is a click path, not a URL. Failing that, the normalized route is looked up exactly."""
-    segs = [s for s in urlsplit(path).path.split("/") if s]
-    best: tuple[tuple[int, tuple[bool, ...]], int] | None = None
-    for page_id, pattern in conn.execute("SELECT page_id, route_pattern FROM pages WHERE host_route IS NULL"):
-        pat = [s for s in pattern.split("/") if s]
-        if len(pat) != len(segs) or any(p != s and not p.startswith(":") for p, s in zip(pat, segs, strict=True)):
-            continue
-        literal = tuple(not p.startswith(":") for p in pat)
-        rank = (sum(literal), literal)
-        if best is None or rank > best[0]:
-            best = (rank, page_id)
-    if best:
-        return best[1]
+    """The page a URL or path is on. Stored host route patterns are matched segment by segment (':param' takes any
+    segment, most literal segments winning, earliest literal on a tie); if none fits, the normalized route is looked
+    up exactly."""
+    clean = urlsplit(path).path
+    hosts = {
+        str(pat): int(pid)
+        for pid, pat in conn.execute("SELECT page_id, route_pattern FROM pages WHERE host_route IS NULL")
+    }
+    if (matched := best_route(clean, hosts)) is not None:
+        return hosts[matched]
     row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (normalize_route(path),)).fetchone()
     return int(row[0]) if row else None
+
+
+def resolve_page(conn: sqlite3.Connection, target: str) -> int | None:
+    """A route pattern or Section ('<host>#<section>') exactly, else the page a path is on; a '#<section>' suffix
+    resolves against the matched host route when that Section exists."""
+    if (found := page_id(conn, target)) is not None:
+        return found
+    path, _, section = target.partition("#")
+    host = page_for_path(conn, path)
+    if host is None or not section:
+        return host
+    return page_id(conn, section_route(route(conn, host) or path, section)) or host
 
 
 def page_id(conn: sqlite3.Connection, route_pattern: str) -> int | None:

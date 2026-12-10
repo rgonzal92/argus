@@ -152,7 +152,8 @@ def check(policy: GuardPolicy, method: str, url: str, body: bytes | None, *, sig
 
     if ambiguous_url(url):
         return block("url", "ambiguous")
-    paths = (path, unquote(path))  # '/api/%63ommands' is '/api/commands' to the server
+    raw_paths = (path, unquote(path))  # '/api/%63ommands' is '/api/commands' to the server; collapse '//' too
+    paths = tuple(dict.fromkeys(p for raw in raw_paths for p in (raw, re.sub(r"/+", "/", raw))))
     for pattern in policy.deny.routes:
         if any(_glob(pattern).fullmatch(p) for p in paths):
             return block("deny.routes", pattern)
@@ -167,11 +168,11 @@ def check(policy: GuardPolicy, method: str, url: str, body: bytes | None, *, sig
             return block("deny.http", f"{h.method} {h.path}")
     if m in READ_METHODS:
         return None
+    if any(host_allowed(e, netloc) for e in policy.staging_hosts):
+        return None
     if any(host_allowed(e, netloc) for e in policy.auth_hosts):
         return None if signing_in else block("auth_hosts", netloc)
-    if not any(host_allowed(e, netloc) for e in policy.staging_hosts):
-        return block("staging_hosts", netloc)
-    return None
+    return block("staging_hosts", netloc)
 
 
 class Shape(msgspec.Struct, frozen=True, kw_only=True):
@@ -229,6 +230,8 @@ class Sink(Protocol):
 
     def record_block(self, block: Block, page_id: int | None) -> None: ...
 
+    def record_trace(self, trace_id: str, page_id: int | None) -> None: ...
+
     async def flush(self) -> None: ...
 
 
@@ -248,6 +251,7 @@ class StoreSink:
     ) -> None:
         self.conn, self.cas, self.run_id, self.actor, self.build = conn, cas, run_id, actor, build
         self._pages: dict[str, int | None] = {}  # normalized route -> page, misses included
+        self._traces: set[tuple[int | None, str]] = set()
         self.writes = WriteQueue(conn)
 
     def page_id(self, page_url: str) -> int | None:
@@ -267,6 +271,15 @@ class StoreSink:
             return
         payload = {"rule": block.rule, "entry": block.entry, "method": block.method, "url": block.url}
         self.writes.put(lambda c: events.append(c, run_id, self.actor, "net.blocked", dict(payload), page_id=page_id))
+
+    def record_trace(self, trace_id: str, page_id: int | None) -> None:
+        run_id = self.run_id
+        if run_id is None or not trace_id or (page_id, trace_id) in self._traces:
+            return
+        self._traces.add((page_id, trace_id))
+        self.writes.put(
+            lambda c: events.append(c, run_id, self.actor, "net.trace", {}, page_id=page_id, trace_id=trace_id)
+        )
 
     async def flush(self) -> None:
         await self.writes.flush()
@@ -395,7 +408,10 @@ class Net:
                 return
             if own is None and tp is not None:
                 headers = {**request.headers, "traceparent": tp.header()}
-        if headers is None and method in READ_METHODS:
+        deny = self.cfg.policy.deny
+        read_deny = bool(deny.routes or any(h.method in ("*", method) for h in deny.http))
+        check_redirect = read_deny and request.resource_type in (*API_RESOURCE_TYPES, "document")
+        if headers is None and method in READ_METHODS and not check_redirect:
             await route.continue_()
             return
         # Sent from here, without following redirects: the browser would send headers set by continue_() on to any
@@ -563,11 +579,16 @@ class Net:
                 sensitive=shape.sensitive,
             )
         )
+        if self.sink is not None and trace is not None:
+            sink, tid = self.sink, trace.trace_id
+            self._to_sink(lambda: sink.record_trace(tid, None))
         return resp
 
 
 def _record_call(sink: Sink, p: _Pending, status: int | None) -> None:
     page_id = sink.page_id(p.page_url)
+    if p.trace_id:
+        sink.record_trace(p.trace_id, page_id)
     if page_id is not None:
         s = p.shape
         call = ApiCall(

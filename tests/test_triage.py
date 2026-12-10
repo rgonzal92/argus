@@ -172,6 +172,19 @@ def test_a_near_match_on_a_native_bug_is_a_new_bug(conn: sqlite3.Connection) -> 
     assert second != first
 
 
+def test_distinct_explorer_bugs_without_technical_signature_do_not_collide(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    a = BugObservation(route_pattern="/items/:itemId", title="Badge shows NaN", symptom="NaN", severity=Severity.HIGH)
+    b = BugObservation(
+        route_pattern="/items/:itemId", title="Export button does nothing", symptom="no click", severity=Severity.MEDIUM
+    )
+    first = _observe(conn, run.run_id, a)
+    second = _observe(conn, run.run_id, b)
+    repeat = _observe(conn, run.run_id, replace(a, title="  badge shows NaN "))
+    assert first != second
+    assert repeat == first
+
+
 def test_an_unrelated_v1_bug_is_not_rebound(conn: sqlite3.Connection) -> None:
     other = replace(OBS, title="Members table is empty", symptom="No rows after paging to the end")
     with db.write(conn):

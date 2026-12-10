@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from argus.core.config import GrafanaConfig, GrafanaTools
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -23,7 +24,7 @@ from argus.core.sanitize import est_tokens
 from argus.engine import dispatcher
 from argus.engine.dispatcher import BRIEF_CAP, PageRow
 from argus.engine.ports import NET_TRACE
-from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, grafana, navigation, run_pages, runs
 from argus.store.pages import ensure_page
 
 B = BudgetMode
@@ -264,3 +265,32 @@ def test_a_known_bug_that_is_fixed_is_not_listed(conn: sqlite3.Connection) -> No
     with db.write(conn):
         text = dispatcher.brief(conn, run, page, cap=1200)
     assert "Known broken badge" not in text
+
+
+def test_lean_brief_falls_back_to_open_obligations_when_no_open_acs_remain(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.LEAN)
+    ac = coverage.for_run(conn, run.run_id, status=ObligationStatus.OPEN, kind=ObligationKind.ACCEPTANCE_CRITERION)[0]
+    with db.write(conn):
+        coverage.resolve(conn, ac.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.EXPLORER)
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN], service_label="app")
+    assert "Open obligations:" in text
+    assert "Impacted page check" in text
+    assert "Anomaly number 0" in text
+
+
+def test_brief_uses_grafana_config_and_stored_loki_datasource(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    cfg = GrafanaConfig(
+        server="obs",
+        service_label="fallback_svc",
+        tools=GrafanaTools(query_loki="loki_run", datasource="uid", logql="expr", start="from", end="to"),
+    )
+    with db.write(conn):
+        no_source = dispatcher.brief(conn, run, page, cap=1200, grafana=cfg)
+        grafana.put_sources(conn, [grafana.GrafanaSource(kind="loki", datasource_uid="loki-1", service_label="svc")])
+        with_source = dispatcher.brief(conn, run, page, cap=1200, grafana=cfg)
+    assert TRACE in no_source and "loki_run" not in no_source
+    assert "mcp__obs__loki_run" in with_source
+    assert '"uid":"loki-1"' in with_source
+    assert '"expr":"{svc=\\"lending\\"}' in with_source
+    assert '"from":"' in with_source and '"to":"' in with_source

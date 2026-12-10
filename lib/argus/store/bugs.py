@@ -49,7 +49,8 @@ def insert_bug(
         " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             bug_id,
-            fingerprint or bug_fingerprint(obs.route_pattern, obs.http_status, obs.top_frame, obs.error_class),
+            fingerprint
+            or bug_fingerprint(obs.route_pattern, obs.http_status, obs.top_frame, obs.error_class, title=obs.title),
             page_id if page_id is not None else ensure_page(conn, normalize_route(obs.route_pattern)),
             obs.title,
             obs.symptom,

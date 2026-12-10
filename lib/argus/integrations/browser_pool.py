@@ -203,6 +203,7 @@ class Warm:
     context: BrowserContext
     shares: list[Share] = field(default_factory=list)
     keep: tuple[Share, Net] | None = None  # the keep-alive's pages and their network layer
+    rest_net: Net | None = None  # the network layer of `rest`
     rest: Share = field(init=False)
 
     def __post_init__(self) -> None:
@@ -276,6 +277,20 @@ class Pool:
     def _cfg(self, signing_in: bool) -> NetConfig:
         return msgspec.structs.replace(self.net_cfg, signing_in=True) if signing_in else self.net_cfg
 
+    def update_net_cfg(self, net_cfg: NetConfig) -> None:
+        """Apply a refreshed NetConfig to future leases and to every open lease and warm context."""
+        if net_cfg == self.net_cfg:
+            return
+        self.net_cfg = net_cfg
+        for lease in self._leases.values():
+            lease.network.cfg = self._cfg(lease.network.cfg.signing_in)
+            lease.recorder.cfg = lease.network.cfg
+        for warm in self._warm.values():
+            if warm.rest_net is not None:
+                warm.rest_net.cfg = self.net_cfg
+            if warm.keep is not None:
+                warm.keep[1].cfg = self._cfg(True)
+
     async def context(
         self, state: StorageState | None = None, *, signing_in: bool = False, sink: Sink | None = None
     ) -> tuple[BrowserContext, Net]:
@@ -325,7 +340,7 @@ class Pool:
             ctx = await self.launch_profile(persona)
             try:
                 warm = Warm(persona, ctx)
-                await install(cast(BrowserContext, warm.rest), self.net_cfg, self.sink)
+                warm.rest_net = await install(cast(BrowserContext, warm.rest), self.net_cfg, self.sink)
                 await ctx.route("**/*", warm.route)
                 have = {(c.get("name"), c.get("domain"), c.get("path")) for c in await ctx.cookies()}
                 saved = state.get("cookies", []) if state else []

@@ -96,10 +96,14 @@ def test_a_denied_http_method_and_path_glob_is_blocked() -> None:
     assert any_method is not None and any_method.entry == "* /admin/wipe"
 
 
-@pytest.mark.parametrize("path", ["/API/Commands/run", "/api/%63ommands/run", "/api/commands%2Frun"])
+@pytest.mark.parametrize(
+    "path",
+    ["/API/Commands/run", "/api/%63ommands/run", "/api/commands%2Frun", "//api/commands/run", "/api//commands/run"],
+)
 def test_a_deny_glob_holds_against_case_and_percent_encoding(path: str) -> None:
     block = check(POLICY, "POST", f"{API}{path}", b"{}", signing_in=False)
     assert block is not None and block.rule == "deny.http"
+    assert check(POLICY, "GET", f"{APP}//settings/danger/reset", None, signing_in=False) is not None
 
 
 def test_the_deny_list_applies_while_signing_in_too() -> None:
@@ -125,6 +129,8 @@ def test_sign_in_hosts_take_writes_only_while_signing_in() -> None:
     assert "signing in" in str(block)
     assert check(POLICY, "POST", "https://login.example.com/login", b"user=a", signing_in=True) is None
     assert check(POLICY, "GET", "https://login.example.com/authorize", None, signing_in=False) is None
+    shared = GuardPolicy(version=1, staging_hosts=("app.staging.example.com",), auth_hosts=("app.staging.example.com",))
+    assert check(shared, "POST", f"{APP}/api/items", b"{}", signing_in=False) is None
 
 
 def test_a_blocked_url_is_masked() -> None:
@@ -682,6 +688,26 @@ async def test_a_page_a_write_returned_may_still_call_a_loopback_origin(
         await _settle(net)
     assert [h.method for h in staging.hits if h.path.startswith("/html?fetch=") and "after-4" in h.path] == ["POST"]
     assert [h.method for h in other.hits if h.path == "/after-4"] == ["GET"]
+
+
+@BROWSER
+async def test_a_get_redirect_onto_a_denied_route_is_aborted(pool: Pool, origins: tuple[Server, Server]) -> None:
+    staging, _ = origins
+    policy = GuardPolicy(
+        version=1,
+        staging_hosts=(staging.origin.removeprefix("http://"),),
+        deny=DenyPolicy(routes=("/settings/danger/*",)),
+    )
+    ctx = await pool.browser.new_context(service_workers="block")
+    try:
+        net = await install(ctx, NetConfig(policy=policy))
+        page = await ctx.new_page()
+        with pytest.raises(PlaywrightError):
+            await page.goto(staging.url(f"/r302?to={staging.url('/settings/danger/wipe')}"))
+        assert not [h for h in staging.hits if h.path == "/settings/danger/wipe"]
+        assert [(b.rule, b.method) for b in net.drain_blocks()] == [("deny.routes", "GET")]
+    finally:
+        await ctx.close()
 
 
 @BROWSER

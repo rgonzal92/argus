@@ -6,7 +6,6 @@ import threading
 import time
 from pathlib import Path
 
-import msgspec
 import pytest
 import zstandard
 
@@ -231,46 +230,9 @@ def test_cas_round_trip_and_dedupe(tmp_path: Path) -> None:
         cas.get(h)
 
 
-def test_cas_dictionary_versions(tmp_path: Path) -> None:
-    cas = CAS(tmp_path / "cas")
-    plain = cas.put(b'{"role":"button","name":"Save"}' * 3)
-    with pytest.raises(ValueError):
-        cas.train_dictionary([b"x"] * 99)
-    samples = [
-        msgspec.json.encode({"role": "button", "name": f"Item {i}", "ref": f"e{i}", "children": list(range(i % 7))})
-        for i in range(400)
-    ]
-    assert cas.train_dictionary(samples) == 1
-    with_dict = cas.put(samples[3] + b" new")
-    fresh = CAS(tmp_path / "cas")  # a new process loads the dictionaries from disk
-    assert fresh.get(plain) == b'{"role":"button","name":"Save"}' * 3
-    assert fresh.get(with_dict) == samples[3] + b" new"
-    assert zstandard.get_frame_parameters(fresh.path(with_dict).read_bytes()).dict_id != 0
-    assert cas.train_dictionary(samples) == 2
-
-
-def _samples(tag: str) -> list[bytes]:
-    return [msgspec.json.encode({"kind": tag, "name": f"{tag} {i}", "n": list(range(i % 5))}) for i in range(200)]
-
-
-def test_racing_trainers_keep_both_dictionaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    a, b = CAS(tmp_path / "cas"), CAS(tmp_path / "cas")
-    assert a.train_dictionary(_samples("alpha")) == 1
-    with monkeypatch.context() as m:
-        m.setattr(Path, "iterdir", lambda self: iter(()))  # b listed the folder before a published dict_v1
-        assert b.train_dictionary(_samples("beta")) == 2
-    h = a.put(_samples("alpha")[7] + b" more")
-    assert CAS(tmp_path / "cas").get(h) == _samples("alpha")[7] + b" more"
-
-
-def test_get_names_a_missing_dictionary(tmp_path: Path) -> None:
-    cas = CAS(tmp_path / "cas")
-    cas.train_dictionary(_samples("alpha"))
-    h = cas.put(_samples("alpha")[3] + b" more")
-    for p in cas.dict_dir.iterdir():
-        p.unlink()
-    with pytest.raises(ValueError, match="dictionary"):
-        CAS(tmp_path / "cas").get(h)
+def test_cas_gc_handles_missing_root(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    r = CAS(tmp_path / "missing").gc(conn, retention_days=14)
+    assert (r.kept, r.removed, r.bytes_freed) == (0, 0, 0)
 
 
 def test_put_of_existing_bytes_refreshes_the_gc_grace(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -402,6 +364,11 @@ def test_token_refused_when_loosened_or_expired(tmp_path: Path, monkeypatch: pyt
     with pytest.raises(approvals.ApprovalError, match="private"):
         approvals.check(d, t.token_id, "draft_1", DraftAction.CREATE_BUG, "DEMO")
     os.chmod(d / f"{t.token_id}.json", 0o600)
+    link_id = "e" * 32
+    os.symlink(d / f"{t.token_id}.json", d / f"{link_id}.json")
+    with pytest.raises(approvals.ApprovalError, match="private"):
+        approvals.check(d, link_id, "draft_1", DraftAction.CREATE_BUG, "DEMO")
+    (d / f"{link_id}.json").unlink()
     monkeypatch.setattr(approvals, "now_ms", lambda: t.expires_ms)
     with pytest.raises(approvals.ApprovalError, match="expired"):
         approvals.check(d, t.token_id, "draft_1", DraftAction.CREATE_BUG, "DEMO")

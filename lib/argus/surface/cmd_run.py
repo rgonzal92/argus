@@ -163,8 +163,8 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         note = "" if run_id in _drift_checked else _drift(ctx, view.run_of(conn, run_id))
         _drift_checked.add(run_id)
-        most, label = _most(ctx), ctx.config.grafana.service_label
-        got = leases.claim(conn, run_id, max_explorers=most, service_label=label)
+        most, g = _most(ctx), ctx.config.grafana
+        got = leases.claim(conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g)
         return view.claimed(conn, run_id, got, note, most)
 
 

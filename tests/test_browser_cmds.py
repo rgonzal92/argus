@@ -30,7 +30,7 @@ from argus.core.models import MacroStep, NavMacro
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
-from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask, ac_macro_name
+from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, env_seed, jira, monitors, probes
 from argus.integrations.browser_pool import WaitForHuman
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
@@ -743,3 +743,40 @@ async def test_auth_login_gives_up_when_the_window_stays_open(ctx: Ctx, monkeypa
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and "not closed within 0.5 s" in r.err
     assert "readonly" not in ctx.vault.names()
+
+
+@BROWSER
+async def test_policy_reload_and_unsigned_personas_on_a_running_hub(ctx: Ctx) -> None:
+    run_id, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    # Update guard_policy.json on disk while the pool and session are already open: next command enforces it.
+    pol_path = ctx.argus_dir / "guard_policy.json"
+    pol = json.loads(pol_path.read_text(encoding="utf-8"))
+    pol["deny"]["routes"] = [*pol["deny"]["routes"], "/members"]
+    pol_path.write_text(json.dumps(pol), encoding="utf-8")
+    out = await _ok(browser.browser_goto, ctx, lease, "/members")
+    assert "blocked" in out.lower() and "/members" in out
+    # Remove one configured persona from the vault: auth_matrix skips unsigned personas rather than crashing.
+    ctx.vault.delete("readonly")
+    probe_out = await _ok(browser.probe, ctx, lease, "auth_matrix")
+    assert "probe auth_matrix:" in probe_out
+    # Explorer API traffic during the session recorded net.trace events for the Run's backend sweep.
+    await browser.hub_for(ctx).drop(lease)
+    assert events.of_type(ctx.db(), NET_TRACE, run_id=run_id)
+
+
+@BROWSER
+async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselining(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    with db.write(conn):
+        section = pages.ensure_page(conn, "/catalog#broken-tab")
+        step = MacroStep(op=MacroOp.CLICK, target="no such intent")
+        navigation.save_macro(conn, NavMacro(name="open-broken", target_page_id=section, steps=(step,)))
+    task = PageTask(
+        run_id=run_id, page_id=section, route="/catalog#broken-tab", build="a", persona="admin", macro="open-broken"
+    )
+    outcome = await browser.hub_for(ctx).page_check(task)
+    assert outcome.result is PrepassResult.ERROR and "open-broken" in outcome.error
+    assert get_baseline(conn, section, "1440x900", tenant="|admin") is None

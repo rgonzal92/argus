@@ -200,22 +200,3 @@ def add_baseline(
         (page_id, viewport, tenant, image_cas, build, ts_ms or now_ms()),
     )
     return None if cur.rowcount == 1 else get_baseline(conn, page_id, viewport, tenant=tenant)
-
-
-def put_baseline(
-    conn: sqlite3.Connection,
-    page_id: int,
-    viewport: Viewport,
-    image_cas: str,
-    *,
-    tenant: str = "",
-    build: str | None = None,
-    ts_ms: int | None = None,
-) -> None:
-    """Set or replace the baseline. The CAS keeps any blob a baseline references (cas.referenced)."""
-    conn.execute(
-        "INSERT INTO visual_baselines(page_id, viewport, tenant, image_cas, build, ts_ms) VALUES (?,?,?,?,?,?)"
-        " ON CONFLICT(page_id, viewport, tenant) DO UPDATE SET"
-        "  image_cas = excluded.image_cas, build = excluded.build, ts_ms = excluded.ts_ms",
-        (page_id, viewport, tenant, image_cas, build, ts_ms or now_ms()),
-    )

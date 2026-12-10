@@ -124,7 +124,7 @@ def observe(
     run, route = _run(conn, run_id), pages.route(conn, page_id)
     if route is None:
         raise ValueError(f"no page {page_id}")
-    fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class)  # the page's, not the finding's
+    fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class, title=obs.title)
     tier, bug_id = 1, bugs.find_by_fingerprint(conn, fp)
     if bug_id is None:
         tier, bug_id = 2, _near_v1(conn, obs, page_id)

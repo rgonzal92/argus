@@ -57,12 +57,16 @@ def check(directory: Path, token_id: str, draft_id: str, action: DraftAction, ta
     """Raises ApprovalError unless the token exists, is private, unexpired and names this draft, action and target."""
     p = _path(directory, token_id)
     try:
-        st = p.lstat()
-        data = p.read_bytes()
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         raise ApprovalError("no such token: it was never minted, already used, or swept") from None
-    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
-        raise ApprovalError("token file is not a private regular file owned by this user")
+    except OSError:
+        raise ApprovalError("token file is not a private regular file owned by this user") from None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
+            raise ApprovalError("token file is not a private regular file owned by this user")
+        data = f.read(65536)
     try:
         token = _decode(data)
     except msgspec.DecodeError:  # ValidationError included

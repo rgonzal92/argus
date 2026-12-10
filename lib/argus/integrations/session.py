@@ -29,9 +29,10 @@ from argus.store import db
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page, save_locator
-from argus.store.pages import page_for_path
+from argus.store.pages import resolve_page
 
 Drain = Callable[[], list[MonitorHit]]  # the monitor hits since the last call
+Settle = Callable[[], Awaitable[None]]  # finish pending monitor flushes before draining or closing
 Probe = Callable[["Session", str | None], Awaitable[str]]  # (session, form intent) -> the findings, as text
 PROBES: dict[str, Probe] = {}  # probe name -> handler, registered by the probes module
 Found = tuple[Target, Resolved | None, Locator | None]  # an element, its resolved intent, or the anchors of its ref
@@ -58,10 +59,12 @@ class Session:
         build: str | None = None,
         actor: str = "explorer",
         drain: Drain | None = None,
+        settle: Settle | None = None,
         timeout_ms: int = ACTION_TIMEOUT_MS,
     ) -> None:
         self.lease, self.conn, self.cas, self.base_url = lease, conn, cas, base_url
-        self.run_id, self.build, self.actor, self.drain, self.timeout_ms = run_id, build, actor, drain, timeout_ms
+        self.run_id, self.build, self.actor = run_id, build, actor
+        self.drain, self.settle, self.timeout_ms = drain, settle, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
@@ -97,20 +100,20 @@ class Session:
             notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
-        return self._output(page, await self._full(page), notes)
+        return await self._output(page, await self._full(page), notes)
 
     async def snapshot(self, scope: str | None = None, depth: int | None = None) -> str:
         """The page, or the subtree of one element (ref or intent), with refs. A scoped or shallow snapshot
         replaces the refs of the frames it covers."""
         page = await self.lease.page()
         if scope is None and depth is None:
-            return self._output(page, await self._full(page), [])
+            return await self._output(page, await self._full(page), [])
         target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
             self._scoped = await snapshot(page, target, depth)
         except Error as e:
             raise SessionError(f"snapshot: {first_line(e)}") from None
-        return self._output(page, self._scoped, [])
+        return await self._output(page, self._scoped, [])
 
     async def click(self, element: str) -> str:
         return await self._act(MacroOp.CLICK, element)
@@ -144,7 +147,7 @@ class Session:
             except TimeoutError as e:
                 raise SessionError(str(e)) from None
         self.steps.append(Taken(MacroStep(op=MacroOp.WAIT, value=what), started))
-        return self._output(page, await self._full(page), notes)
+        return await self._output(page, await self._full(page), notes)
 
     async def eval(self, expression: str) -> str:
         """Evaluate a JavaScript expression in the page; its JSON value, capped."""
@@ -157,7 +160,7 @@ class Session:
             body = encode_json(value).decode()
         except TypeError:
             body = repr(value)
-        return self._output(page, body, [])
+        return await self._output(page, body, [])
 
     async def screenshot(self, scope: str | None = None) -> str:
         """Store a screenshot of the page, or of one element, in the CAS; the output names its hash."""
@@ -167,14 +170,14 @@ class Session:
             data = await (target.screenshot(timeout=self.timeout_ms) if target else page.screenshot())
         except Error as e:
             raise SessionError(f"screenshot: {first_line(e)}") from None
-        return self._output(page, f"evidence {self.cas.put(data)}", [])
+        return await self._output(page, f"evidence {self.cas.put(data)}", [])
 
     async def probe(self, name: str, form: str | None = None) -> str:
         handler = PROBES.get(name)
         if handler is None:
             raise SessionError(f"unknown probe {name!r}; registered: {', '.join(sorted(PROBES)) or 'none'}")
         body = await handler(self, form)
-        return self._output(await self.lease.page(), body, [])
+        return await self._output(await self.lease.page(), body, [])
 
     def harvest(self, name: str, *, source_run: str | None = None) -> NavMacro | None:
         """Store the steps since the last goto as an unverified macro for the current page."""
@@ -187,12 +190,13 @@ class Session:
     def _macro_for(self, route: str) -> NavMacro | None:
         """The page's verified macro that never writes, when it opens this very route (or the route is the page's
         pattern)."""
-        page_id = page_for_path(self.conn, route)
+        page_id = resolve_page(self.conn, route)
         macro = macro_for_page(self.conn, page_id, verified_only=True) if page_id is not None else None
         if macro is None or macro.writes or not macro.steps:
             return None
         first = macro.steps[0]
-        return macro if ":" in route or (first.op is MacroOp.GOTO and first.target == route) else None
+        host = route.partition("#")[0]
+        return macro if ":" in route or (first.op is MacroOp.GOTO and first.target == host) else None
 
     def _relative(self, url: str) -> str:
         if origin_of(url) != origin_of(self.base_url):
@@ -270,9 +274,11 @@ class Session:
     async def _changes(self, page: Page, before: str, notes: list[str]) -> str:
         """What changed since `before`; snapshot() has masked every password value."""
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
-        return self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
+        return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
-    def _output(self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS) -> str:
+    async def _output(self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS) -> str:
+        if self.settle is not None:
+            await self.settle()
         self.page_id = page_id_of(self.conn, page)
         lines = [
             f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "")

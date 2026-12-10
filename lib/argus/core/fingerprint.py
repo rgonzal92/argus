@@ -44,13 +44,18 @@ def normalize_error_class(text: str) -> str:
     return head if re.fullmatch(r"[\w.$]+", head) else ""
 
 
-def bug_fingerprint(route_pattern: str, http_status: int | None, top_frame: str | None, error_class: str | None) -> str:
-    key = "|".join(
-        (
-            normalize_route(route_pattern),
-            str(http_status or ""),
-            normalize_frame(top_frame or ""),
-            normalize_error_class(error_class or ""),
-        )
-    )
-    return content_hash(key.encode())
+def bug_fingerprint(
+    route_pattern: str,
+    http_status: int | None,
+    top_frame: str | None,
+    error_class: str | None,
+    *,
+    title: str | None = None,
+) -> str:
+    status = str(http_status or "")
+    frame = normalize_frame(top_frame or "")
+    err = normalize_error_class(error_class or "")
+    parts: tuple[str, ...] = (normalize_route(route_pattern), status, frame, err)
+    if not (status or frame or err) and title:
+        parts = (*parts, " ".join(ID_IN_TEXT.sub(":id", title).lower().split()))
+    return content_hash("|".join(parts).encode())

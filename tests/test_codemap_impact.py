@@ -1124,7 +1124,9 @@ def test_code_search_takes_any_ticket_text(twin: sqlite3.Connection, text: str) 
     assert twin.execute("SELECT count(*) FROM code_nodes").fetchone()[0] > 0
 
 
-def test_map_facts_touched_files_come_from_commits_naming_the_ticket(tmp_path: Path) -> None:
+def test_map_facts_touched_files_come_from_commits_naming_the_ticket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = tmp_path / "web"
     (repo / "src").mkdir(parents=True)
     (repo / "src/A.tsx").write_text("export function A() { return <p />; }\n")
@@ -1133,12 +1135,50 @@ def test_map_facts_touched_files_come_from_commits_naming_the_ticket(tmp_path: P
     _commit(repo, "init")
     (repo / "src/A.tsx").write_text("export function A() { return <b />; }\n")
     _commit(repo, "DEMO-3 bold A")
+    # Merge commit whose message names the ticket (not the branch commit): must still report branch files.
+    _git(repo, "checkout", "-qb", "feat")
+    (repo / "src/B.tsx").write_text("export function B() { return <em />; }\n")
+    _commit(repo, "tweak B")
+    _git(repo, "checkout", "-q", "-")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "merge", "--no-ff", "-m", "Merge DEMO-4", "feat")
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, [RepoConfig(id="web", root="web", role="frontend")], tmp_path, NAMES)
     facts = impact.MapFacts(conn)
     assert facts.touched_files("DEMO-3") == {"web:src/A.tsx"}
+    assert facts.touched_files("DEMO-4") == {"web:src/B.tsx"}
     assert facts.touched_files("DEMO-30") == set()
+    # Second lookup for the same ticket hits the per-instance cache rather than spawning git again.
+    calls = 0
+    real = impact.files_for_ticket
+
+    def counted(root: Path, key: str) -> set[str]:
+        nonlocal calls
+        calls += 1
+        return real(root, key)
+
+    monkeypatch.setattr(impact, "files_for_ticket", counted)
+    assert facts.touched_files("DEMO-3") == {"web:src/A.tsx"} and calls == 0
+    assert facts.touched_files("DEMO-5") == set() and calls == 1
     conn.close()
+
+
+def test_recompute_risk_incorporates_bugs_and_locator_heals(twin: sqlite3.Connection) -> None:
+    dash = _page(twin, "/dashboard")
+    catalog = _page(twin, "/catalog")
+    twin.execute(
+        "INSERT INTO bugs(bug_id, fingerprint, page_id, title, symptom, severity, status, first_seen_ms, last_seen_ms)"
+        " VALUES ('b1', 'fp1', ?, 'Broken', '500', 'HIGH', 'CONFIRMED', 1, 1),"
+        "        ('b2', 'fp2', ?, 'Invalid', 'nope', 'LOW', 'INVALID', 1, 1)",
+        (dash, catalog),
+    )
+    twin.execute(
+        "INSERT INTO locator_cache(page_id, intent, hit_count, heal_count) VALUES (?, 'save', 1, 3)",
+        (catalog,),
+    )
+    impact.recompute_risk(twin, {})
+    rows = {r[0]: (r[1], r[2], r[3]) for r in twin.execute("SELECT page_id, bug_ewma, heal_ewma, risk FROM pages")}
+    assert rows[dash] == (1.0, 0.0, 0.5)
+    assert rows[catalog] == (0.0, 0.75, 0.2)
 
 
 def _copy(conn: sqlite3.Connection, path: Path) -> sqlite3.Connection:

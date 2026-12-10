@@ -88,7 +88,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "set a bug's status, stage its Jira draft, or ignore a signal",
     ),
     "bug publish": (
-        "<draft> --preview | <draft> --mint | <draft> --approve-token <token>",
+        "--preview <draft> | --mint <draft> | <draft> --approve-token <token>",
         "publish a staged draft to Jira: preview, the human's approval, then the publish",
     ),
     "nav stats": ("", "how well locators and navigation hold up, per page"),

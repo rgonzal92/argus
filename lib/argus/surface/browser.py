@@ -42,7 +42,7 @@ from argus.integrations.browser_pool import (
     suggest_check,
     summarize,
 )
-from argus.integrations.netlayer import Block, Blocked, StoreSink, is_auth_call, net_config
+from argus.integrations.netlayer import Block, Blocked, NetConfig, StoreSink, is_auth_call, net_config
 from argus.integrations.session import Session, SessionError
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, events, fixtures, navigation, pages, run_pages, runs
@@ -136,7 +136,11 @@ def page_check(
             if macro is None:
                 await page.goto(urljoin(base, _path(task.route)))
             else:
-                await macros.replay(conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id)
+                replayed = await macros.replay(conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id)
+                if not replayed.ok:
+                    if pages.is_section(conn, task.page_id):
+                        return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}")
+                    await page.goto(urljoin(base, _path(task.route)))
             await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
             shot = await page.screenshot()
             if task.persona != ANON and is_auth_call(pool.net_cfg.policy, page.url):
@@ -189,15 +193,20 @@ class BrowserHub:
         self.signed: dict[str, float] = {}  # persona -> time.monotonic() of its last sign-in
         self.kept: dict[str, float] = {}  # persona -> time.monotonic() of its last keep-alive (or sign-in)
 
+    def _net_cfg(self) -> NetConfig:
+        cfg = net_config(self.ctx.config, self.ctx.policy, frozenset(pages.mutation_names(self.ctx.db())))
+        if self._pool is not None:
+            self._pool.update_net_cfg(cfg)
+        return cfg
+
     async def start_pool(self) -> Pool:
         """A new headless pool on the configured system channel, or the other one, keeping persona profiles in
         `<data dir>/profiles`; the caller stops it."""
         cfg, conn = self.ctx.config, self.ctx.db()
         if (channel := find_channel(cfg.browser.channel)) is None:
             raise Unavailable("no system Chrome or Edge is installed", next_step="argus admin doctor")
-        mutations = frozenset(pages.mutation_names(conn))
         sink, profiles = StoreSink(conn, cas=self.ctx.cas), self.ctx.data_dir / "profiles"
-        pool = Pool(net_config(cfg, self.ctx.policy, mutations), sink, profiles=profiles)
+        pool = Pool(self._net_cfg(), sink, profiles=profiles)
         await pool.start(channel, self.ctx.data_dir / "browsers")
         return pool
 
@@ -219,6 +228,7 @@ class BrowserHub:
         one's origins (a silent sign-on or token refresh runs) and export its state to the vault."""
         if (pool := self._pool) is None:
             return
+        self._net_cfg()
         warm = self.warm(now)
         for p in pool.warm():
             if p not in warm:
@@ -230,20 +240,25 @@ class BrowserHub:
                 self.ctx.vault.put(p, json.dumps(state).encode())
                 log(f"argusd: session {p}: kept alive; {session_text(state)}")
 
+    def _signed_personas(self) -> tuple[str, ...]:
+        saved = self.ctx.vault.names()
+        return (ANON, *(p.name for p in self.ctx.config.auth.personas if p.name in saved))
+
     async def pool(self) -> Pool:
         async with self._starting:
             if self._pool is None:
                 self._pool = await self.start_pool()
-                cfg = self.ctx.config
                 env = probes.ProbeEnv(
-                    cfg.seed.recipes,
+                    recipes=lambda: self.ctx.config.seed.recipes,
                     oracles=lambda page_id: oracles(self.ctx.db(), page_id, self.ctx.config.auth.personas),
                     constraints=lambda page_id: impact.constraints(self.ctx.db(), page_id),
-                    personas=(ANON, *(p.name for p in cfg.auth.personas)),
+                    personas=self._signed_personas,
                     lease_for=self.lease_for,
                     release=self.release,
                 )
                 probes.register(env)
+            else:
+                self._net_cfg()
             return self._pool
 
     def state(self, persona: str) -> StorageState | None:
@@ -270,15 +285,14 @@ class BrowserHub:
 
     async def page_check(self, task: PageTask) -> PageOutcome:
         """engine.ports.PageCheck for `run prepass`, as every signed-in persona and anon."""
-        cfg, saved = self.ctx.config, {ANON, *self.ctx.vault.names()}
-        states = {p: self.state(p) for p in (ANON, *(p.name for p in cfg.auth.personas)) if p in saved}
+        cfg, states = self.ctx.config, {p: self.state(p) for p in self._signed_personas()}
         pool, conn, base = await self.pool(), self.ctx.db(), cfg.app.base_url
-        check = page_check(pool, states, base, conn, self.ctx.cas, cfg.seed.recipes, cfg.auth.personas)
-        return await check(task)
+        return await page_check(pool, states, base, conn, self.ctx.cas, cfg.seed.recipes, cfg.auth.personas)(task)
 
     async def session(self, lease_id: str) -> Session:
         """The lease's session, opened on its first command as the Run's persona, monitors attached."""
         if (s := self.sessions.get(lease_id)) is not None:
+            self._net_cfg()
             return s
         if self.stopping:
             raise Refused("the argus daemon is stopping; run the command again")
@@ -287,12 +301,13 @@ class BrowserHub:
         if page is None or (run := runs.get(conn, page.run_id)) is None:
             raise Refused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
         actor, base, pool = f"explorer:{lease_id}", self.ctx.config.app.base_url, await self.pool()
-        sink = StoreSink(conn, cas=cas, run_id=run.run_id, actor=actor, build=run.build)
+        rid, bld = run.run_id, run.build
+        sink = StoreSink(conn, cas=cas, run_id=rid, actor=actor, build=bld)
         lease = await pool.lease(lease_id, self.state(run.persona), persona=run.persona, sink=sink)
         try:
-            mon = monitors.attach(lease, conn, cas, run_id=run.run_id, build=run.build)
-            drain = mon.drain
-            s = Session(lease, conn, cas, base_url=base, run_id=run.run_id, build=run.build, actor=actor, drain=drain)
+            mon = monitors.attach(lease, conn, cas, run_id=rid, build=bld)
+            s = Session(lease, conn, cas, base_url=base, run_id=rid, build=bld, actor=actor, drain=mon.drain)
+            s.settle = mon.settle
         except BaseException:
             await pool.release(lease_id)
             raise
@@ -374,9 +389,12 @@ class BrowserHub:
 
     async def drop(self, lease_id: str) -> None:
         """Close the lease's session and context (the daemon, once the page is recorded)."""
-        self.sessions.pop(lease_id, None)
+        s = self.sessions.pop(lease_id, None)
         self._locks.pop(lease_id, None)
         self.fails.pop(lease_id, None)
+        if s is not None and s.settle is not None:
+            with contextlib.suppress(Exception):
+                await s.settle()
         if self._pool is not None:
             await self._pool.release(lease_id)
 

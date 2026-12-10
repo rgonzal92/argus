@@ -11,7 +11,8 @@ _TOKEN = re.compile(
     r"|(?P<punct>[!$&()\:=@\[\]{|}])|(?P<nl>\n)|(?P<skip>[^\S\n]+|.)"  # a newline inside a run of blanks still counts
 )
 _OPS = {"query", "mutation", "subscription"}
-_SKIPPED_DEFS = {"type", "interface", "schema", "extend", "fragment"}
+_SKIPPED_DEFS = {"type", "interface", "schema", "fragment"}
+_TOP_KEYWORDS = _OPS | _SKIPPED_DEFS | {"input", "enum", "scalar", "union", "directive", "extend"}
 
 
 class Operation(msgspec.Struct, frozen=True):
@@ -135,8 +136,13 @@ def parse(text: str, first_line: int = 1) -> GraphQLFile:
         elif tok == "input" or tok == "enum":
             r.take()
             name = r.take()
-            while r.peek() not in ("{", ""):
-                r.take()
+            while r.peek() not in ("{", "") and r.peek() not in _TOP_KEYWORDS:
+                if r.peek() == "(":
+                    r.skip_group("(", ")")
+                else:
+                    r.take()
+            if r.peek() != "{":
+                continue
             r.take()
             if tok == "enum":
                 values = []
@@ -148,7 +154,7 @@ def parse(text: str, first_line: int = 1) -> GraphQLFile:
                             r.skip_group("(", ")")
                     elif re.fullmatch(r"[_A-Za-z]\w*", v):
                         values.append(v)
-                enums[name] = tuple(values)
+                enums[name] = tuple(dict.fromkeys((*enums.get(name, ()), *values)))
                 r.take()
             else:
                 fields: dict[str, str] = {}
@@ -163,11 +169,19 @@ def parse(text: str, first_line: int = 1) -> GraphQLFile:
                             r.skip_group("(", ")")
                 r.take()
                 inputs.append(InputType(name=name, line=line, fields=fields))
-        elif tok in _SKIPPED_DEFS:  # type, interface, fragment...: bodies are not needed
+        elif tok in _SKIPPED_DEFS:  # type, interface, schema, fragment: bodies are not needed
             r.take()
-            while r.peek() not in ("{", ""):
+            if tok != "schema" and r.peek():
                 r.take()
-            r.skip_group("{", "}")
+            while r.peek() not in ("{", "") and r.peek() not in _TOP_KEYWORDS:
+                if r.peek() == "(":
+                    r.skip_group("(", ")")
+                else:
+                    r.take()
+            if r.peek() == "{":
+                r.skip_group("{", "}")
+        elif tok == "(":
+            r.skip_group("(", ")")
         else:
             r.take()
     return GraphQLFile(operations=tuple(ops), inputs=tuple(inputs), enums=enums)

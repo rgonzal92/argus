@@ -24,7 +24,7 @@ K = ObligationKind
 OBLIGATION_DELETED = "obligation.deleted"
 BACKEND_REF = "backend"
 GATES = (RunStatus.AWAITING_PLAN_APPROVAL, RunStatus.AWAITING_CLOSE_DECISION)
-_PATH = re.compile(r"(?<![\w/])/[\w:/.-]*")
+_PATH = re.compile(r"(?<![\w/])/[\w:/#.-]*")
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
 _STOP = frozenset({"the", "and", "for", "with", "that", "this", "when", "then", "should", "page", "user", "from"})
 
@@ -61,7 +61,7 @@ def _ac_page(
     """A route in the criterion's text; else the page sharing most words with it (planned pages first on a tie);
     else the top impact hit."""
     for path in _PATH.findall(ac.text):
-        if (found := pages.page_for_path(conn, path.rstrip(".-"))) is not None:
+        if (found := pages.resolve_page(conn, path.rstrip(".-"))) is not None:
             return found
     words = _words(ac.text)
     rank = {p: i for i, p in enumerate(ranked)}
@@ -76,7 +76,7 @@ def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: Cod
     table = _page_table(conn)
     named: dict[int, PageReason] = {}
     for route in extra:
-        if (page_id := pages.page_for_path(conn, route)) is None:
+        if (page_id := pages.resolve_page(conn, route)) is None:
             raise PlanError(f"no page for {route}; sync the map or fix the route")
         named[page_id] = PageReason.TARGET if run.mode is RunMode.EXPLORE else PageReason.TICKET
     named |= {t.page_id: PageReason.TARGET for t in dossier.targets}

@@ -11,7 +11,7 @@ from msgspec.structs import replace
 from argus.core.enums import DraftAction, DraftStatus, Severity, SignalKind
 from argus.core.models import ApiCall, BugObservation, JsonValue
 from argus.store import approvals, bugs, db, drafts, signals
-from argus.store.pages import ensure_page, mutation_names, page_for_path
+from argus.store.pages import ensure_page, mutation_names, page_for_path, resolve_page
 from argus.store.write_queue import WriteQueue
 
 # ---------------------------------------------------------------- signals
@@ -107,10 +107,10 @@ async def test_a_queued_write_that_fails_is_dropped_alone(conn: sqlite3.Connecti
 def test_visual_baselines(conn: sqlite3.Connection) -> None:
     pid = ensure_page(conn, "/reports")
     assert signals.get_baseline(conn, pid, "390x844") is None
-    signals.put_baseline(conn, pid, "390x844", "aa" * 32, build="b1")
-    signals.put_baseline(conn, pid, "390x844", "bb" * 32, tenant="north", build="b1")
-    signals.put_baseline(conn, pid, "390x844", "cc" * 32, build="b2")
-    assert signals.get_baseline(conn, pid, "390x844") == "cc" * 32
+    assert signals.add_baseline(conn, pid, "390x844", "aa" * 32, build="b1") is None
+    assert signals.add_baseline(conn, pid, "390x844", "bb" * 32, tenant="north", build="b1") is None
+    assert signals.add_baseline(conn, pid, "390x844", "cc" * 32, build="b2") == "aa" * 32
+    assert signals.get_baseline(conn, pid, "390x844") == "aa" * 32
     assert signals.get_baseline(conn, pid, "390x844", tenant="north") == "bb" * 32
     assert signals.get_baseline(conn, pid, "1440x900") is None
 
@@ -255,6 +255,15 @@ def test_page_for_path(conn: sqlite3.Connection, routes: dict[str, int], path: s
 def test_page_for_path_falls_back_to_the_normalized_route(conn: sqlite3.Connection) -> None:
     pid = ensure_page(conn, "/legacy/:id#tab")  # imported from v1: only an exact normalized match finds it
     assert page_for_path(conn, "/legacy/42#tab") == pid
+
+
+def test_resolve_page_finds_sections_by_pattern_and_instance_path(
+    conn: sqlite3.Connection, routes: dict[str, int]
+) -> None:
+    fees = ensure_page(conn, "/items/:itemId#fees")
+    assert resolve_page(conn, "/members#invite") == routes["section"]
+    assert resolve_page(conn, "/items/42#fees") == fees
+    assert resolve_page(conn, "/items/42#unknown") == routes["/items/:itemId"]
 
 
 def test_mutation_names(conn: sqlite3.Connection) -> None:

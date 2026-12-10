@@ -378,9 +378,14 @@ class _File:
             if obj.kind() == "identifier" and obj.text().endswith("Store") and obj.text() != "Store":
                 comp.refs.append(("reads_store", f"?store:{obj.text()[0].upper()}{obj.text()[1:]}", ""))
                 self.facts.tally("store-read")
-            elif obj.text() in names.flag_accessors and (
-                (up := member.parent()) is None or up.kind() != "call_expression"
-            ):
+            elif (
+                obj.text() in names.flag_accessors
+                or (
+                    obj.kind() == "call_expression"
+                    and (f := obj.field("function")) is not None
+                    and f.text() in names.flag_accessors
+                )
+            ) and ((up := member.parent()) is None or up.kind() != "call_expression"):
                 flag = self.facts.node("flag", prop.text(), self.line(member))
                 comp.refs.append(("guards", f"node:{self.key}#flag#{flag.name}", ""))
                 self.facts.tally("flag-read")
@@ -420,6 +425,14 @@ class _File:
         if text in self.ctx.names.guard_hooks and lit:
             guard = self.facts.node("guard", f"{text}:{lit}", self.line(call))
             comp.refs.append(("guards", f"node:{self.key}#guard#{guard.name}", ""))
+            return
+        if text in self.ctx.names.flag_accessors:
+            if not args and (up := call.parent()) is not None and up.kind() == "member_expression":
+                return
+            self.facts.tally("flag-read", bool(lit))
+            if lit:
+                flag = self.facts.node("flag", lit, self.line(call))
+                comp.refs.append(("guards", f"node:{self.key}#flag#{flag.name}", ""))
             return
         if fn.kind() == "member_expression" and args:
             obj, prop = fn.field("object"), fn.field("property")

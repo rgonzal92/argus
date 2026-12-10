@@ -6,6 +6,7 @@ import sqlite3
 import statistics
 from collections.abc import Iterable
 
+from argus.core.config import GrafanaConfig, GrafanaTools
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -20,6 +21,7 @@ from argus.core.observability import logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine.ports import NET_TRACE
 from argus.store import bugs, coverage, decisions, events, navigation, run_pages, runs
+from argus.store import grafana as store_grafana
 
 Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
 BRIEF_CAP = {BudgetMode.LEAN: 600, BudgetMode.STANDARD: 1200, BudgetMode.DEEP: 1200}
@@ -91,9 +93,20 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
     return decided
 
 
-def _trace_lines(conn: sqlite3.Connection, run: RunRecord, page: RunPage, service_label: str | None) -> list[str]:
-    """Each trace id the pre-pass saw on the page, with the query_loki_logs arguments when the event names
-    its service and a service label is configured."""
+def _trace_lines(
+    conn: sqlite3.Connection,
+    run: RunRecord,
+    page: RunPage,
+    service_label: str | None,
+    grafana: GrafanaConfig | None,
+) -> list[str]:
+    """Each trace id the pre-pass saw on the page, with the configured Grafana Loki query arguments when a Loki
+    datasource (or explicit service_label) and service name are available."""
+    loki = store_grafana.source(conn, "loki")
+    label = (loki.service_label if loki else None) or service_label or (grafana.service_label if grafana else None)
+    t = grafana.tools if grafana else GrafanaTools()
+    tool = grafana.mcp_name(t.query_loki) if grafana else t.query_loki
+    emit_query = loki is not None or (grafana is None and bool(service_label))
     lines: list[str] = []
     seen: set[str] = set()
     for e in events.of_type(conn, NET_TRACE, run_id=run.run_id, page_id=page.page_id):
@@ -102,44 +115,52 @@ def _trace_lines(conn: sqlite3.Connection, run: RunRecord, page: RunPage, servic
             continue
         seen.add(trace)
         service = e.payload.get("service")
-        if service_label and isinstance(service, str):
+        if emit_query and label and isinstance(service, str):
             try:
-                q = logs_for_trace(service_label, service, trace, e.ts_ms)
+                q = logs_for_trace(label, service, trace, e.ts_ms)
             except ValueError:
                 pass
             else:
-                args: dict[str, JsonValue] = {
-                    "logql": q.logql,
-                    "startRfc3339": q.start_rfc3339,
-                    "endRfc3339": q.end_rfc3339,
+                args: dict[str, JsonValue] = {t.datasource: loki.datasource_uid} if loki else {}
+                args |= {
+                    t.logql: q.logql,
+                    t.start: q.start_rfc3339,
+                    t.end: q.end_rfc3339,
+                    t.limit: q.limit,
+                    t.direction: q.direction,
                 }
-                args |= {"limit": q.limit, "direction": q.direction}
-                lines.append(f"- {trace}: query_loki_logs {encode_json(args).decode()}")
+                lines.append(f"- {trace}: {tool} {encode_json(args).decode()}")
                 continue
         lines.append(f"- {trace} at {rfc3339(e.ts_ms)}")
     return lines
 
 
 def brief(
-    conn: sqlite3.Connection, run: RunRecord, page: RunPage, *, cap: int, service_label: str | None = None
+    conn: sqlite3.Connection,
+    run: RunRecord,
+    page: RunPage,
+    *,
+    cap: int,
+    service_label: str | None = None,
+    grafana: GrafanaConfig | None = None,
 ) -> str:
-    """The explorer's brief for a claimed page: open obligations (lean: open acceptance criteria only), known
-    bugs on the page, answered Decisions, cached intents and macro, the page's trace ids with log-query
-    arguments (standard and deep), and how to record the result. Masked, capped at `cap` tokens and fenced;
-    records a 'brief' token row inside the caller's write."""
+    """The explorer's brief for a claimed page: open obligations (lean: open acceptance criteria when any exist on
+    the page, else all open obligations), known bugs on the page, answered Decisions, cached intents and macro, the
+    page's trace ids with log-query arguments (standard and deep), and how to record the result. Masked, capped at
+    `cap` tokens and fenced; records a 'brief' token row inside the caller's write."""
     lean = run.budget is BudgetMode.LEAN
-    kind = ObligationKind.ACCEPTANCE_CRITERION if lean else None
     obligations = [
-        o
-        for o in coverage.for_run(conn, run.run_id, status=ObligationStatus.OPEN, kind=kind)
-        if o.page_id == page.page_id
+        o for o in coverage.for_run(conn, run.run_id, status=ObligationStatus.OPEN) if o.page_id == page.page_id
     ]
+    ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in obligations)
+    if ac_only:
+        obligations = [o for o in obligations if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
     lines = [
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
         f" (page {page.page_id}), lease {page.lease_id}, pre-pass {page.prepass.value if page.prepass else 'none'}",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id",
         f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
-        "Open acceptance criteria:" if lean else "Open obligations:",
+        "Open acceptance criteria:" if ac_only else "Open obligations:",
         *(f"- #{o.obligation_id} {o.kind.value} {o.ref}: {o.text}" for o in obligations),
     ]
     known = bugs.for_pages(conn, [page.page_id], statuses=_KNOWN)
@@ -158,7 +179,7 @@ def brief(
     if intents:
         lines.append("Cached intents: " + "; ".join(intents))
     if not lean:
-        traces = _trace_lines(conn, run, page, service_label)
+        traces = _trace_lines(conn, run, page, service_label, grafana)
         if traces:
             lines += ["Trace ids the pre-pass saw:", *traces]
     text = for_model("\n".join(lines), cap - _FENCE_TOKENS)

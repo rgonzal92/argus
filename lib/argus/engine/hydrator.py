@@ -125,12 +125,6 @@ def _numbered(found: Sequence[tuple[int, str]]) -> tuple[AcceptanceCriterion, ..
     return tuple(AcceptanceCriterion(id=f"AC-{n}", text=body) for n, (_, body) in zip(taken, found, strict=True))
 
 
-def extract_acs(text: str) -> tuple[AcceptanceCriterion, ...]:
-    """Lines that define a criterion ('AC1: ...', '- AC 2) ...'); failing those, the list under an 'Acceptance
-    criteria' heading. A number already taken gets the next free one."""
-    return _numbered(_found(text))
-
-
 def field_text(value: JsonValue) -> str:
     """A Jira field's value as text: ADF flattened, an option, version or user by its value or name, a list
     joined with ', '; nothing for an empty or unknown shape."""
@@ -222,7 +216,7 @@ def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
     raw = started[-1].payload.get("targets") if started else None
     if not isinstance(raw, list) or not raw:
         raise HydrateError(f"{run_id}: an EXPLORE run needs target pages (run.started names none)")
-    ids = {t: pages.page_for_path(conn, t) for t in map(str, raw)}
+    ids = {t: pages.resolve_page(conn, t) for t in map(str, raw)}
     if missing := [t for t, p in ids.items() if p is None]:
         raise HydrateError(f"{run_id}: no page for target(s) {', '.join(missing)}; sync the map or fix the route")
     return tuple(

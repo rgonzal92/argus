@@ -19,13 +19,14 @@ nested test keeps the rest of its path.
 
 import re
 import sqlite3
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 
 import msgspec
 from ast_grep_py import SgNode, SgRoot
 
 from argus.codemap.facts import FileFacts
 from argus.codemap.typescript import _args, _str
+from argus.store.pages import best_route as best_route
 
 SPEC_SUFFIXES = (".spec.ts", ".test.ts")
 TEST_MODIFIERS = {"only", "skip", "fixme", "fail", "slow"}
@@ -127,23 +128,6 @@ def extract(text: str, rel_path: str) -> FileFacts:
         node.refs += [("covers", f"?url:{v}", "") for v in attrs["routes"]]
         node.refs += [("covers", f"?op:{v}", "") for v in operations]
     return facts
-
-
-def best_route(path: str, patterns: Iterable[str]) -> str | None:
-    """The route pattern a visited path is on: segment by segment, a ':param' taking any one segment (a template's
-    ':p' too), the most literal segments winning, as store.pages.page_for_path does. Splat routes are containers."""
-    segs = [s for s in path.split("/") if s]
-    best: tuple[int, tuple[bool, ...], str] | None = None
-    for pattern in patterns:
-        pat = [s for s in pattern.split("/") if s]
-        if "*" in pattern or len(pat) != len(segs):
-            continue
-        if any(p != s and not p.startswith(":") for p, s in zip(pat, segs, strict=True)):
-            continue
-        literal = tuple(not p.startswith(":") for p in pat)
-        if best is None or (sum(literal), literal) > best[:2]:
-            best = (sum(literal), literal, pattern)
-    return best[2] if best else None
 
 
 _TESTS_FOR = """

@@ -28,8 +28,7 @@ role = "backend"
 service_name = "orders-api"          # the service label its logs carry in Loki
 
 [browser]
-backend = "system_channel"           # the system Chrome/Edge; argus never downloads a browser
-channel = "chrome"                   # chrome | msedge
+channel = "chrome"                   # chrome | msedge (argus uses the system browser, never downloads one)
 max_explorers = 3                    # 1 to 8 explorer leases at once
 
 [codemap.names]                      # app identifiers the rule catalog (spec 9.2) takes as parameters

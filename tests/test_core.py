@@ -326,7 +326,6 @@ persona = "admin"
 warm_route = "/catalog"
 created_by = ["CreateItem", "POST /api/items"]
 stands_in_for = ["UpdateLoanLimits"]
-bind_route = "/items/:itemId/settings"
 bind_var = "itemId"
 [seed.recipes.create]
 method = "POST"
@@ -351,7 +350,7 @@ def test_config_reads_auth_and_seed_recipes() -> None:
     }
     assert (r.teardown.method, r.teardown.url, r.teardown.body) == ("DELETE", "/api/items/{id}", None)
     assert r.created_by == ("CreateItem", "POST /api/items") and r.stands_in_for == ("UpdateLoanLimits",)
-    assert (r.bind_route, r.bind_var, r.warm_route) == ("/items/:itemId/settings", "itemId", "/catalog")
+    assert (r.bind_var, r.warm_route) == ("itemId", "/catalog")
 
 
 def test_teardown_id_may_sit_in_the_body() -> None:
@@ -377,7 +376,6 @@ def test_config_defaults_leave_auth_and_seed_empty() -> None:
         ('name = "readonly"', 'name = "admin"'),  # duplicate persona
         ('persona = "admin"', 'persona = "nobody"'),  # recipe persona not configured
         ('url = "/api/items/{id}"', 'url = "/api/items/1"'),  # teardown cannot name the record
-        ('bind_var = "itemId"', 'bind_var = ""'),  # bind_route without bind_var
         ('id_path = "data.createItem.id"', 'id_path = ""'),
         ('method = "POST"', 'method = "post"'),
         ('base_url = "http://127.0.0.1:8123"', 'base_url = "http://127.0.0.1:9999"'),  # not a staging host

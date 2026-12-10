@@ -3,7 +3,6 @@ codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on t
 
 import os
 import sqlite3
-import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from functools import cached_property
 from pathlib import Path
@@ -18,7 +17,7 @@ from argus.core.models import JsonValue
 from argus.core.sanitize import mask
 from argus.integrations.vault import Vault
 from argus.store import db
-from argus.store.cas import CAS
+from argus.store.cas import CAS, atomic_write
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
 STORE_FILE = "argus.db"
@@ -206,15 +205,7 @@ class Ctx:
 
 def write_file(path: Path, text: str) -> Path:
     """Write a file whole or not at all (a 0600 temp file renamed over it), making its folder; returns its path."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
-    return path
+    return atomic_write(path, text.encode("utf-8"))
 
 
 Handler = Callable[[Ctx, Args], Reply | str]

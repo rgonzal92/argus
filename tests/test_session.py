@@ -292,3 +292,19 @@ async def test_a_scoped_snapshot_by_ref_does_not_build_an_intent(
     monkeypatch.setattr(session_module, "anchors_from_ref", never)
     assert 'link "Catalog"' in await s.snapshot(_ref(out, "navigation"), depth=2)
     assert "evidence" in await s.screenshot(_ref(out, "navigation"))
+
+
+@BROWSER
+async def test_session_settles_monitors_before_draining(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    order: list[str] = []
+
+    async def settle() -> None:
+        order.append("settle")
+
+    def drain() -> list[MonitorHit]:
+        order.append("drain")
+        return []
+
+    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), drain=drain, settle=settle)
+    await s.goto("/catalog")
+    assert order == ["settle", "drain"]

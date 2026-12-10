@@ -155,8 +155,7 @@ class SeedRecipe(_Cfg, frozen=True):
     warm_route: str = ""  # a route to open before creating, so the session is fresh
     created_by: tuple[str, ...] = ()  # operation names or 'METHOD /path' that create this kind from the UI
     stands_in_for: tuple[str, ...] = ()  # operation names or 'METHOD /path' a write probe may aim at this record
-    bind_route: str = ""  # a route pattern whose parameter takes the created id, e.g. '/items/:itemId/settings'
-    bind_var: str = ""  # that parameter, e.g. 'itemId'
+    bind_var: str = ""  # body key holding the created id, e.g. 'itemId'
 
     def __post_init__(self) -> None:
         if not self.kind:
@@ -165,10 +164,6 @@ class SeedRecipe(_Cfg, frozen=True):
             raise ValueError(f"seed.recipes[{self.kind}]: id_path must be a dotted path such as 'data.x.id'")
         if "{id}" not in self.teardown.url and b"{id}" not in encode_json(self.teardown.body):
             raise ValueError(f"seed.recipes[{self.kind}]: teardown must name the record with '{{id}}'")
-        if bool(self.bind_route) != bool(self.bind_var) or (
-            self.bind_var and f":{self.bind_var}" not in self.bind_route.split("/")
-        ):
-            raise ValueError(f"seed.recipes[{self.kind}]: bind_route must contain ':<bind_var>'; set both or neither")
 
 
 class SeedConfig(_Cfg, frozen=True):
@@ -181,7 +176,6 @@ class SeedConfig(_Cfg, frozen=True):
 
 
 class BrowserConfig(_Cfg, frozen=True):
-    backend: Literal["system_channel", "cdp_attach"] = "system_channel"
     channel: Literal["chrome", "msedge"] = "chrome"
     max_explorers: int = 3
 

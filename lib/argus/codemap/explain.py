@@ -139,17 +139,6 @@ def _json(values: Collection[object]) -> str:
     return msgspec.json.encode(list(values)).decode()
 
 
-def _resolve(conn: sqlite3.Connection, target: str) -> int | None:
-    """A route pattern exactly, else the page a path is on; a path's '#<section path>' names a Section of it."""
-    if (found := pages.page_id(conn, target)) is not None:
-        return found
-    path, _, section = target.partition("#")
-    host = pages.page_for_path(conn, path)
-    if host is None or not section:
-        return host
-    return pages.page_id(conn, pages.section_route(pages.route(conn, host) or path, section)) or host
-
-
 def _host(conn: sqlite3.Connection, page_id: int) -> int:
     """The page whose route nodes are the code of this one: a Section's host page, else the page itself."""
     sql = "SELECT h.page_id FROM pages p JOIN pages h ON h.route_pattern = p.host_route WHERE p.page_id = ?"
@@ -254,7 +243,7 @@ def build(
     files = sorted((commits_for or MapFacts(conn).touched_files)(target)) if mode == "ticket" else []
     text = " ".join(ticket or ())
     if mode == "page":
-        page = _resolve(conn, target)
+        page = pages.resolve_page(conn, target)
         page_ids = [page] if page is not None else []
         nodes = _reached(conn, [], [_host(conn, page)]) if page is not None else {}
     else:

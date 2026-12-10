@@ -14,8 +14,7 @@ PASS: Hit = ("pass", "", "")
 
 # ----------------------------------------------- hook I/O: the only code that knows Claude Code's JSON shapes
 def field(d: object, key: str) -> str:
-    v = d.get(key) if isinstance(d, dict) else None
-    return v if isinstance(v, str) else ""
+    return v if isinstance(d, dict) and isinstance(v := d.get(key), str) else ""
 
 
 def emit(decision: str, reason: str) -> None:
@@ -245,7 +244,8 @@ _VALUED += "--write-out --max-time --proxy --range --cert --key --cacert --dump-
 _VALUED += "--output-document --output-file --auth --auth-type --session --timeout --tries --password --print -O -o "
 _VALUED += "-a -t -T -w -U -e -P -i -B -A -p -s "  # options of curl (long), wget, httpie and xh that take a value
 _DATA = " --json --form --form-string --upload-file --post-data --post-file --body-data --body-file --raw "
-_LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report")} | {("bug", "update")}
+_LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report", "abort", "claim-page")}
+_LEAD_ONLY |= {("bug", "update"), ("plan", "hydrate")}
 _METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
 _WALKS = ("grep", "egrep", "fgrep", "rg", "ag", "find")  # with no path operand they read the folder they run in
@@ -313,7 +313,7 @@ class Call:
             nf, token = [w for w in a if w[:1] != "-"], opt(a, "--approve-token")
             ops = {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)}
             publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2])  # or the op is hidden
-            if lane and ({"admin", "auth", "seed"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
+            if lane and ({"admin", "auth", "seed", "plan"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
                 return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is for the coordinator, not this agent"
             if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
                 return "deny" if self.agent else "ask", "policy.setup", "`argus admin setup` rewrites the guard policy"

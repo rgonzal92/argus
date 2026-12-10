@@ -336,7 +336,15 @@ def test_bug_search_by_text_status_and_signals(ctx: Ctx) -> None:
     assert bug_id not in call(ctx, cmd_misc.bug_search, "--status", "FILED").out
     sigs = call(ctx, cmd_misc.bug_search, "--signals")
     assert "js_error" in sigs.out and "/dashboard" in sigs.out
+    # --route filters --status results, and conflicting filter combos are usage errors.
+    on_dash = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--route", "/dashboard")
+    on_cat = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--route", "/catalog")
+    assert bug_id in on_dash.out and bug_id not in on_cat.out
     assert call(ctx, cmd_misc.bug_search, "--status", "BOGUS").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "overdue", "--status", "SUSPECTED").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "overdue", "--route", "/dashboard").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--signals").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "--jira", "overdue", "--route", "/dashboard").exit == 2
     assert call(ctx, cmd_misc.bug_search).exit == 2
 
 
@@ -498,6 +506,11 @@ def test_ci_triage_reads_tests_root_from_the_callers_folder(ctx: Ctx, monkeypatc
     r = invoke(cmd_misc.ci_triage, ctx, ["--tests-root", "e2e", "-"], stdin=b"", cwd=there)
     assert r.exit == 0, r.err
     assert seen == [there / "e2e"]
+    # Without --tests-root, default to the workspace's configured 'tests' repo.
+    r2 = invoke(cmd_misc.ci_triage, ctx, ["-"], stdin=b"", cwd=there)
+    assert r2.exit == 0, r2.err
+    tests_repo = next(repo for repo in ctx.config.source_repos if repo.role == "tests")
+    assert seen[-1] == ctx.workspace / tests_repo.root
 
 
 def test_nav_stats(ctx: Ctx) -> None:

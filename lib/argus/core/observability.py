@@ -65,11 +65,6 @@ def logs_for_trace(service_label: str, service: str, trace_id: str, at_ms: int, 
     return LogQuery(q, at_ms - window_s * 1000, at_ms + window_s * 1000, 40)
 
 
-def logs_for_error(service_label: str, service: str, at_ms: int, window_s: int = 15) -> LogQuery:
-    q = f"{stream_selector(service_label, [service])} |~ {_quote(ERROR_PATTERN)}"
-    return LogQuery(q, at_ms - window_s * 1000, at_ms + window_s * 1000, 40)
-
-
 def sweep(service_label: str, services: list[str], ids: list[str], start_ms: int, end_ms: int) -> list[LogQuery]:
     """The pre-close sweep: error lines mentioning any of the Run's trace or fixture ids, split into
     one-hour windows and batches of at most 50 ids."""

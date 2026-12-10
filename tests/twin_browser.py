@@ -120,7 +120,6 @@ def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
             teardown=_gql("DeleteItem", branch="north", id="{id}"),
             persona="admin",
             stands_in_for=("UpdateLoanLimits",),
-            bind_route="/catalog/items/:itemId/settings",
             bind_var="itemId",
         ),
         "reservation": SeedRecipe(
@@ -139,7 +138,6 @@ def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
             persona="admin",
             warm_route="/members",
             stands_in_for=("DELETE /api/members/:memberId",),
-            bind_route="/members/:memberId",
             bind_var="memberId",
         ),
     }

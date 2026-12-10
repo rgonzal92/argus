@@ -210,7 +210,7 @@ def test_line_start_definitions_are_acceptance_criteria() -> None:
             "Acceptance criterion 5: the badge is announced",
         ]
     )
-    assert hydrator.extract_acs(text) == (
+    assert hydrator.ticket_from_paste(f"Summary\n{text}", KEY).acs == (
         AcceptanceCriterion(id=AC1, text="the badge shows the count"),
         AcceptanceCriterion(id=AC2, text="the badge hides at zero"),
         AcceptanceCriterion(id=AC3, text="the badge links to /inbox"),
@@ -219,13 +219,13 @@ def test_line_start_definitions_are_acceptance_criteria() -> None:
 
 
 def test_a_repeated_number_takes_the_next_free_id() -> None:
-    acs = hydrator.extract_acs("AC1: one\nAC1: two")
+    acs = hydrator.ticket_from_paste("Summary\nAC1: one\nAC1: two", KEY).acs
     assert [a.id for a in acs] == [AC1, AC2]
 
 
 def test_without_definitions_the_list_under_an_acceptance_criteria_heading_is_used() -> None:
     text = "Intro\nAcceptance criteria:\n- the badge shows the count\n* it hides at zero\n\nNotes\n- not a criterion"
-    assert hydrator.extract_acs(text) == (
+    assert hydrator.ticket_from_paste(f"Summary\n{text}", KEY).acs == (
         AcceptanceCriterion(id=AC1, text="the badge shows the count"),
         AcceptanceCriterion(id=AC2, text="it hides at zero"),
     )

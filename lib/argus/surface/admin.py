@@ -23,7 +23,7 @@ from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Failure, Refused, Reply, Usage, write_file
 from argus.views import setup
 
-WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography")
+WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore")
 LOCAL_SETTINGS = Path(".claude", "settings.json").with_suffix(".local.json")  # spelled so as not to read as a host
 CHANNELS = {
     "chrome": ("/opt/google/chrome/chrome", "google-chrome"),
@@ -233,7 +233,7 @@ def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
     missing = [w for w in WHEELS if find_spec(w) is None]
     sock = Path(cli.socket_path(str(ctx.workspace))).parent
     mounts = [m.split()[1:3] for m in Path("/proc/mounts").read_text(encoding="utf-8").splitlines()]
-    under = [m for m in mounts if f"{ctx.workspace}/".startswith(m[0].rstrip("/") + "/")]
+    under = [m for m in mounts if f"{ctx.workspace.resolve()}/".startswith(m[0].rstrip("/") + "/")]
     fs = max(under, key=lambda m: len(m[0]))[1]  # the type of the deepest mount holding the workspace
     browsers = ctx.data_dir / "browsers"
     cache = Path.home() / ".cache" / "ms-playwright"

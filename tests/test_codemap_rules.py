@@ -160,6 +160,36 @@ def test_graphql_files_count_documents_and_inputs() -> None:
     assert _counts(facts.counts, "gql-input") == (1, 0)
 
 
+def test_graphql_bodyless_extensions_do_not_swallow_following_inputs() -> None:
+    sdl = (
+        'extend scalar DateTime @specifiedBy(url: "https://example.com")\n'
+        "extend union SearchResult = Item | Member\n"
+        'extend schema @link(url: "https://example.com/fed")\n'
+        "enum Status { OPEN }\n"
+        "extend enum Status { CLOSED }\n"
+        "input FilterInput { status: Status! }\n"
+    )
+    facts = sync._graphql_facts(sdl)
+    assert [(n.kind, n.name, n.constraints) for n in facts.nodes] == [
+        ("validator", "FilterInput", [("status", "required", ""), ("status", "enum", "OPEN|CLOSED")]),
+    ]
+
+
+def test_typescript_reads_call_style_flag_accessors() -> None:
+    src = """
+export function Banner() {
+  const on = useFeatureFlag('dark_mode');
+  const dyn = useFeatureFlag(flagName);
+  const prop = useFeatureFlag().betaBanner;
+  return <div>{on}{dyn}{prop}</div>;
+}
+"""
+    ctx = typescript.TsContext(repo_id="web", root="/nowhere", names=CodemapNames(flag_accessors=("useFeatureFlag",)))
+    facts = typescript.extract(src, "src/Banner.tsx", ctx)
+    assert {n.name for n in facts.nodes if n.kind == "flag"} == {"dark_mode", "betaBanner"}
+    assert _counts(facts.counts, "flag-read") == (2, 1)
+
+
 def _copy(tmp_path: Path) -> sqlite3.Connection:
     shutil.copytree(TWIN / "src", tmp_path / "src")
     conn = db.connect(tmp_path / "s.db")

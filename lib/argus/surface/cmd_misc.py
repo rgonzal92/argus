@@ -3,7 +3,7 @@ asyncio, no playwright. bug_publish is the one caller of approvals.mint and jira
 
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import msgspec
 
@@ -16,7 +16,7 @@ from argus.engine import ci_triage as ci
 from argus.engine import feedback, hydrator, triage
 from argus.integrations import jira
 from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
-from argus.surface.context import Args, Ctx, Refused, Usage, ticket_key, write_file
+from argus.surface.context import Args, Ctx, Failure, Refused, Usage, ticket_key, write_file
 from argus.views import dossier, tables
 from argus.views import explain as explain_view
 from argus.views import inbox as inbox_view
@@ -35,7 +35,7 @@ def _refused(next_step: str = "") -> Iterator[None]:
 
 
 def _page(conn: sqlite3.Connection, route: str) -> int:
-    if (page_id := pages.page_for_path(conn, route)) is None:
+    if (page_id := pages.resolve_page(conn, route)) is None:
         raise Refused(f"no page matches {route}", next_step="argus map sync")
     return page_id
 
@@ -134,22 +134,23 @@ def bug_search(ctx: Ctx, args: Args) -> str:
     status, route = args.opt("--status"), args.opt("--route")
     sigs, in_jira = args.flag("--signals"), args.flag("--jira")
     words = " ".join(args.finish())
+    modes = sum((bool(words and not in_jira), in_jira, sigs, status is not None))
+    if modes != 1 or (in_jira and (not words or route)) or (route and not (sigs or status)):
+        raise Usage("give search words (Jira's with --jira), --status STATUS [--route R], or --signals [--route R]")
     conn = ctx.db()
-    keys = list(dict.fromkeys(words.replace(",", " ").split()))
-    if in_jira and words:
+    if in_jira:
+        keys = list(dict.fromkeys(words.replace(",", " ").split()))
         with _refused():
             if all(TICKET_KEY_RE.fullmatch(k) for k in keys):
                 issues, missing = jira.search_keys(keys)
                 return inbox_view.not_found(missing) + tables.jira_hits(words, tickets(issues))
             return tables.jira_hits(words, tickets(jira.search(_text_jql(ctx, words))))
-    if words and not (status or sigs or in_jira):
+    if words:
         return tables.bug_hits(words, bugs.search(conn, words))
     if sigs:
         return tables.signal_rows(signals.active(conn, _page(conn, route) if route else None))
-    if not status:
-        raise Usage("give search words (Jira's with --jira), --status STATUS or --signals")
-    found = bugs.for_pages(conn, [p[0] for p in pages.listing(conn)], statuses=[_status(status)])
-    return tables.bug_list(conn, status.upper(), found)
+    pids = [_page(conn, route)] if route else [p[0] for p in pages.listing(conn)]
+    return tables.bug_list(conn, (status or "").upper(), bugs.for_pages(conn, pids, statuses=[_status(status or "")]))
 
 
 def bug_attach_logs(ctx: Ctx, args: Args) -> str:
@@ -213,7 +214,11 @@ def ci_triage(ctx: Ctx, args: Args) -> str:
     root = args.opt("--tests-root")
     args.finish(1, 1)
     log = args.stdin().decode("utf-8", errors="replace")
-    return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=args.path(root) if root else None))
+    tests_root = args.path(root) if root else None
+    if tests_root is None:
+        with suppress(Failure):
+            tests_root = next((ctx.workspace / r.root for r in ctx.config.source_repos if r.role == "tests"), None)
+    return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=tests_root))
 
 
 def nav_stats(ctx: Ctx, args: Args) -> str:

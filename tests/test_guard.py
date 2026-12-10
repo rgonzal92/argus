@@ -307,6 +307,10 @@ def test_explorers_and_mappers_stay_in_their_lane(ws: Ws) -> None:
             "run close",
             "run report",
             "bug update B1 --stage",
+            "run abort run_1 oops",
+            "run claim-page run_1",
+            "plan hydrate run_1",
+            "--lease L1 plan hydrate run_1",
             "admin gc",
             "seed setup",
         ):

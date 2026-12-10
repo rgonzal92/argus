@@ -19,7 +19,7 @@ from argus.integrations.netlayer import Net
 from argus.store import db
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
-from argus.store.signals import get_baseline, put_baseline
+from argus.store.signals import add_baseline, get_baseline
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, members_frame
@@ -72,7 +72,7 @@ def test_a_baseline_another_process_stores_first_is_kept(tmp_path: Path, monkeyp
     def racing(c: sqlite3.Connection, pid: int, viewport: Viewport, *, tenant: str = "") -> str | None:
         found = read(c, pid, viewport, tenant=tenant)
         with db.write(other):  # another process stores its first screenshot right after this read
-            put_baseline(other, pid, viewport, theirs, tenant=tenant)
+            add_baseline(other, pid, viewport, theirs, tenant=tenant)
         return found
 
     monkeypatch.setattr(audits, "get_baseline", racing)

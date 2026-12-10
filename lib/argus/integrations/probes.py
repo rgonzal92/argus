@@ -439,10 +439,10 @@ class ProbeEnv:
     """What the `probe` command needs beyond its session: the recipes, a page's oracles and constraints, the
     personas to replay as (anon included), a lease for each, and how to give that lease back after the probe."""
 
-    recipes: Sequence[SeedRecipe] = ()
+    recipes: Sequence[SeedRecipe] | Callable[[], Sequence[SeedRecipe]] = ()
     oracles: Callable[[int], Oracles] = lambda _page_id: {}
     constraints: Callable[[int], Sequence[Bound]] = lambda _page_id: ()
-    personas: Sequence[str] = (ANON,)
+    personas: Sequence[str] | Callable[[], Sequence[str]] = (ANON,)
     lease_for: Callable[[str], Awaitable[Lease]] | None = None
     release: Callable[[Lease], Awaitable[None]] | None = None
 
@@ -456,7 +456,8 @@ def register(env: ProbeEnv) -> None:
         return urlsplit((await s.lease.page()).url).path or "/"
 
     def writes(s: Session) -> Writes:
-        return Writes(s.conn, s.cas, s.lease.network.cfg.policy, env.recipes, s.base_url, s.run_id)
+        recipes = env.recipes() if callable(env.recipes) else env.recipes
+        return Writes(s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id)
 
     async def nav(s: Session, form: str | None) -> str:
         return render(await nav_resilience(s.lease, base_url=s.base_url, route=form or await here(s)))
@@ -468,8 +469,9 @@ def register(env: ProbeEnv) -> None:
 
     async def matrix(s: Session, _form: str | None) -> str:
         leases, me = {s.lease.persona: s.lease}, s.lease.persona
+        personas = env.personas() if callable(env.personas) else env.personas
         try:
-            for p in env.personas:
+            for p in personas:
                 if p not in leases and env.lease_for is not None:
                     leases[p] = await env.lease_for(p)
             due = env.oracles(s.page_id) if s.page_id is not None else {}

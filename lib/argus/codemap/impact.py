@@ -75,11 +75,30 @@ def seeds_for_files(conn: sqlite3.Connection, repo_id: str, rel_paths: set[str])
     ]
 
 
+def _ere_escape(text: str) -> str:
+    return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", text)
+
+
 def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
-    """Files changed by commits whose message names the ticket key as a whole word."""
+    """Files changed by commits (including merges) whose message names the ticket key as a whole word."""
+    if not ticket_key:
+        return set()
+    pattern = rf"(^|[^[:alnum:]_-]){_ere_escape(ticket_key)}($|[^[:alnum:]_-])"
     try:
-        log = subprocess.run(
-            ["git", "-C", str(root), "log", "--format=%H%x00%B%x01"],
+        out = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "log",
+                "--diff-merges=first-parent",
+                "-i",
+                "--extended-regexp",
+                f"--grep={pattern}",
+                "--name-only",
+                "--relative",
+                "--format=",
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -87,19 +106,7 @@ def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return set()
-    word = re.compile(rf"(?<![\w-]){re.escape(ticket_key)}(?![\w-])", re.I)
-    files: set[str] = set()
-    for entry in log.split("\x01"):
-        sha, _, msg = entry.strip().partition("\x00")
-        if sha and word.search(msg):
-            out = subprocess.run(
-                ["git", "-C", str(root), "show", "--name-only", "--relative", "--format=", sha],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            ).stdout
-            files |= {f for f in out.splitlines() if f}
-    return files
+    return {f for f in out.splitlines() if f}
 
 
 def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) -> list[ImpactHit]:
@@ -214,20 +221,35 @@ def services(conn: sqlite3.Connection, page_id: int) -> list[str]:
 
 def recompute_risk(conn: sqlite3.Connection, churn_by_file: dict[tuple[str, str], int]) -> None:
     """risk = 0.5 bug density + 0.3 churn + 0.2 heal rate, each scaled to 0..1 across pages."""
-    pages = conn.execute("SELECT page_id, bug_ewma, heal_ewma FROM pages").fetchall()
-    churn = {}
-    for page_id, _, _ in pages:
-        files = {(r[1], r[2]) for r in dependencies(conn, page_id)}
-        churn[page_id] = sum(churn_by_file.get(f, 0) for f in files)
+    page_ids = [int(r[0]) for r in conn.execute("SELECT page_id FROM pages")]
+    bugs = {
+        int(r[0]): float(r[1])
+        for r in conn.execute("SELECT page_id, count(*) FROM bugs WHERE status <> 'INVALID' GROUP BY page_id")
+    }
+    heals = {
+        int(r[0]): float(r[1])
+        for r in conn.execute(
+            "SELECT page_id, sum(heal_count) * 1.0 / (sum(hit_count) + sum(heal_count))"
+            " FROM locator_cache GROUP BY page_id HAVING sum(hit_count) + sum(heal_count) > 0"
+        )
+    }
+    churn = {p: sum(churn_by_file.get((r[1], r[2]), 0) for r in dependencies(conn, p)) for p in page_ids}
     top = (
-        max((p[1] for p in pages), default=0) or 1,
+        max(bugs.values(), default=0.0) or 1.0,
         max(churn.values(), default=0) or 1,
-        max((p[2] for p in pages), default=0) or 1,
+        max(heals.values(), default=0.0) or 1.0,
     )
-    conn.executemany(
-        "UPDATE pages SET churn_30d = ?, risk = ? WHERE page_id = ?",
-        [(churn[p], round(0.5 * b / top[0] + 0.3 * churn[p] / top[1] + 0.2 * h / top[2], 4), p) for p, b, h in pages],
-    )
+    rows = [
+        (
+            bugs.get(p, 0.0),
+            round(heals.get(p, 0.0), 4),
+            churn[p],
+            round(0.5 * bugs.get(p, 0.0) / top[0] + 0.3 * churn[p] / top[1] + 0.2 * heals.get(p, 0.0) / top[2], 4),
+            p,
+        )
+        for p in page_ids
+    ]
+    conn.executemany("UPDATE pages SET bug_ewma = ?, heal_ewma = ?, churn_30d = ?, risk = ? WHERE page_id = ?", rows)
 
 
 def _fts(conn: sqlite3.Connection, table: str, terms: list[str]) -> list[int]:
@@ -261,10 +283,17 @@ class MapFacts:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
+        self._touched: dict[str, set[str]] = {}
 
     def touched_files(self, ticket_key: str) -> set[str]:
-        repos = self.conn.execute("SELECT repo_id, root FROM repos ORDER BY repo_id").fetchall()
-        return {file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)}
+        if not ticket_key:
+            return set()
+        if ticket_key not in self._touched:
+            repos = self.conn.execute("SELECT repo_id, root FROM repos ORDER BY repo_id").fetchall()
+            self._touched[ticket_key] = {
+                file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)
+            }
+        return set(self._touched[ticket_key])
 
     def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
         by_repo: dict[str, set[str]] = {}

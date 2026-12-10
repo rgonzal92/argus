@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Literal
 
+from argus.core.config import GrafanaConfig
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
 from argus.core.models import BugObservation, JsonValue, RunPage, Struct
 from argus.core.sanitize import mask
@@ -79,6 +80,7 @@ def claim(
     now: int | None = None,
     ttl_ms: int = LEASE_TTL_MS,
     service_label: str | None = None,
+    grafana: GrafanaConfig | None = None,
 ) -> Claim | None:
     """Claim the Run's highest-priority QUEUED page and return the lease with its brief. None when the Run is
     not dispatched, nothing is QUEUED, max_explorers leases are live across all Runs, or a lean Run already
@@ -109,7 +111,9 @@ def claim(
             "expires_ms": page.lease_expires_ms,
         }
         events.append(conn, run_id, "coordinator", CLAIMED, payload, page_id=page.page_id, ts_ms=now)
-        text = dispatcher.brief(conn, run, page, cap=dispatcher.BRIEF_CAP[run.budget], service_label=service_label)
+        text = dispatcher.brief(
+            conn, run, page, cap=dispatcher.BRIEF_CAP[run.budget], service_label=service_label, grafana=grafana
+        )
         return Claim(
             lease_id=page.lease_id, page_id=page.page_id, route=page.route, expires_ms=page.lease_expires_ms, brief=text
         )

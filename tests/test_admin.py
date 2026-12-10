@@ -546,3 +546,22 @@ def test_doctor_judges_the_newest_cached_copy(ctx: Ctx, home: Path) -> None:
     _cached(home, "new", mine)
     os.utime(old, (1, 1))
     assert _line(call(ctx, doctor=True).out, "plugin copy").startswith("PASS plugin copy: same as this checkout")
+
+
+def test_doctor_checks_truststore_and_resolves_symlinked_workspace_mounts(
+    ctx: Ctx, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "truststore" in admin.WHEELS
+    link = tmp_path / "ws_link"
+    link.symlink_to(ctx.workspace)
+    resolved = str(ctx.workspace.resolve())
+    real_read = Path.read_text
+
+    def fake_mounts(self: Path, *a: object, **kw: object) -> str:
+        if str(self) == "/proc/mounts":
+            return f"none / ext4 rw 0 0\nC: {resolved} 9p rw 0 0\n"
+        return real_read(self, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", fake_mounts)
+    c = Ctx(link, data_dir=ctx.data_dir)
+    assert _line(call(c, doctor=True).out, "workspace").startswith("FAIL workspace: 9p")
