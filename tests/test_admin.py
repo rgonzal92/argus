@@ -155,7 +155,7 @@ def test_write_settings_merges_and_never_removes(ctx: Ctx) -> None:
 
 
 def test_write_settings_writes_through_a_symlinked_settings_file(ctx: Ctx, tmp_path: Path) -> None:
-    target = tmp_path / "dotfiles" / "settings.local.json"
+    target = tmp_path / "dotfiles" / "claude-settings.json"
     target.parent.mkdir()
     target.write_text('{"x": 1}')
     path = _settings(ctx)
