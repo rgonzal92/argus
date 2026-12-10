@@ -2,9 +2,10 @@
 real ones (codemap.impact, integrations.jira) must fit; mypy checks the fit."""
 
 import asyncio
+import sqlite3
 from collections.abc import Collection, Sequence
 
-from argus.codemap.impact import ImpactHit
+from argus.codemap.impact import ImpactHit, MapFacts
 from argus.core.enums import PrepassResult, Severity, SignalKind
 from argus.core.models import BugObservation, MonitorHit
 from argus.engine import ports
@@ -40,6 +41,14 @@ def test_adapters_fit_the_ports() -> None:
     assert facts.place(1, obs) is None
     read: ReadTicket = jira.view
     assert callable(read)
+
+
+def test_the_code_map_fits_the_code_facts_port(conn: sqlite3.Connection) -> None:
+    """codemap.impact.MapFacts cannot import the engine (the layer DAG), so mypy checks the fit here."""
+    facts: CodeFacts = MapFacts(conn)
+    assert facts.impact_of_files({"web:src/a.ts"}) == [] and facts.touched_files("DEMO-1") == set()
+    obs = BugObservation(route_pattern="/dashboard", title="t", symptom="s", severity=Severity.LOW)
+    assert facts.place(1, obs) is None and facts.dark_features(1) == {} and facts.services(1) == []
 
 
 def test_a_page_check_is_awaited_with_a_task() -> None:

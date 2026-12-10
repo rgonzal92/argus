@@ -18,14 +18,14 @@ import shutil
 import sqlite3
 import subprocess
 import urllib.request
-from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
 from playwright.async_api import StorageState
 
-from argus.codemap import impact, sync
-from argus.codemap.impact import ImpactHit
+from argus.codemap import sync
+from argus.codemap.impact import MapFacts
 from argus.core.config import RepoConfig, WorkspaceConfig, parse_config
 from argus.core.enums import (
     BudgetMode,
@@ -129,43 +129,6 @@ def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", f"{FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
 
 
-class MapFacts:
-    """CodeFacts over codemap.impact and git, the way the surface wires it. It opens no write, and the engine asks
-    it before opening its own."""
-
-    def __init__(self, conn: sqlite3.Connection, mapped: Mapped) -> None:
-        self.conn, self.mapped = conn, mapped
-
-    def touched_files(self, ticket_key: str) -> set[str]:
-        return {
-            f"{r.id}:{rel}"
-            for r in self.mapped.repos
-            for rel in impact.files_for_ticket(self.mapped.base / r.root, ticket_key)
-        }
-
-    def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
-        by_repo: dict[str, set[str]] = {}
-        for key in files:
-            repo, _, rel = key.partition(":")
-            by_repo.setdefault(repo, set()).add(rel)
-        seeds = [n for repo, rels in by_repo.items() for n in impact.seeds_for_files(self.conn, repo, rels)]
-        return impact.impact(self.conn, seeds)
-
-    def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
-        return impact.impact(self.conn, [d[0] for p in page_ids for d in impact.dependencies(self.conn, p)])
-
-    def dark_features(self, page_id: int) -> dict[str, list[str]]:
-        return impact.dark_features(self.conn, page_id)
-
-    def services(self, page_id: int) -> list[str]:
-        return impact.services(self.conn, page_id)
-
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
-        """The components the page is built from; None when the map knows none."""
-        found = {f"{d[1]}:{d[2]}" for d in impact.dependencies(self.conn, page_id) if d[3] == "component"}
-        return found or None
-
-
 # ---------------------------------------------------------------- the Run, as a surface and an explorer drive it
 
 
@@ -262,7 +225,7 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
     store: tuple[sqlite3.Connection, CAS], mapped: Mapped, acli: None
 ) -> None:
     conn, cas = store
-    facts = MapFacts(conn, mapped)
+    facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
     seen: list[str] = []
 
@@ -372,7 +335,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
     twin: Twin,
 ) -> None:
     conn, cas = store
-    facts = MapFacts(conn, mapped)
+    facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
     check, look = _browser_check(pool, personas, twin, conn, cas), _browser_look(pool, personas, twin)
 
@@ -395,7 +358,7 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     twin: Twin,
 ) -> None:
     conn, cas = store
-    facts = MapFacts(conn, mapped)
+    facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
     check = _browser_check(pool, personas, twin, conn, cas)
     assert prepass.apply_env(conn, run_id, _env(twin))  # the pre-pass starts on build a and is interrupted

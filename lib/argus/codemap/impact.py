@@ -8,15 +8,20 @@ import math
 import re
 import sqlite3
 import subprocess
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 import msgspec
+
+from argus.codemap.facts import file_key
+from argus.core.models import BugObservation
 
 MAX_DEPTH = 12
 DECAY = 0.7
 COVER_ABOVE = 8  # a seed reaching more routes than this is reduced to a covering set
 COVER_GROUPS = 3
 DARK_KINDS = ("flag", "query_param", "guard", "storage_key", "overlay")
+_WORD = re.compile(r"\w+")
 
 _BACKWARD = f"""
 WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
@@ -179,3 +184,106 @@ def recompute_risk(conn: sqlite3.Connection, churn_by_file: dict[tuple[str, str]
         "UPDATE pages SET churn_30d = ?, risk = ? WHERE page_id = ?",
         [(churn[p], round(0.5 * b / top[0] + 0.3 * churn[p] / top[1] + 0.2 * h / top[2], 4), p) for p, b, h in pages],
     )
+
+
+class MapFacts:
+    """engine.ports.CodeFacts over the code map and git; a file is '<repo_id>:<rel_path>'. Read-only: it opens no
+    write, and the engine asks it before opening its own. Repo roots are the ones the last `map sync` recorded."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def touched_files(self, ticket_key: str) -> set[str]:
+        repos = self.conn.execute("SELECT repo_id, root FROM repos ORDER BY repo_id").fetchall()
+        return {file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)}
+
+    def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
+        by_repo: dict[str, set[str]] = {}
+        for key in files:
+            repo, _, rel = key.partition(":")
+            by_repo.setdefault(repo, set()).add(rel)
+        return impact(self.conn, [n for repo, rels in by_repo.items() for n in seeds_for_files(self.conn, repo, rels)])
+
+    def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
+        return impact(self.conn, [d[0] for p in page_ids for d in dependencies(self.conn, p)])
+
+    def dark_features(self, page_id: int) -> dict[str, list[str]]:
+        return dark_features(self.conn, page_id)
+
+    def services(self, page_id: int) -> list[str]:
+        return services(self.conn, page_id)
+
+    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+        """The component files the page is built from; None when the map knows none."""
+        found = {file_key(d[1], d[2]) for d in dependencies(self.conn, page_id) if d[3] == "component"}
+        return found or None
+
+
+class ResolvePair(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
+    """The mapper's answer for one unresolved row (spec section 9.4), read by `map sync --resolve -`."""
+
+    id: int  # unresolved_edges.id
+    file: str  # the target's file key, '<repo_id>:<rel_path>'
+    name: str = ""  # the target node's name in that file; empty: every node the file declares
+
+
+def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tuple[int, list[int]]:
+    """Store the mapper's pairs inside the caller's write: each one adds edges, of the row's kind, from the row's
+    source node to the target nodes, and deletes the row. Returns (edges added, ids of the pairs refused because
+    the row or the target is unknown). The next `map sync` that re-resolves rebuilds edges without them."""
+    added, refused = 0, []
+    for p in pairs:
+        row = conn.execute("SELECT src, kind FROM unresolved_edges WHERE id = ?", (p.id,)).fetchone()
+        repo, colon, rel = p.file.partition(":")
+        dsts = (
+            [
+                r[0]
+                for r in conn.execute(
+                    "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND ? IN ('', name)"
+                    " AND node_id != ?",
+                    (repo, rel, p.name, row[0]),
+                )
+            ]
+            if row and colon
+            else []
+        )
+        if not dsts:
+            refused.append(p.id)
+            continue
+        cur = conn.executemany(
+            "INSERT OR IGNORE INTO code_edges(src, dst, kind) VALUES (?,?,?)", [(row[0], d, row[1]) for d in dsts]
+        )
+        conn.execute("DELETE FROM unresolved_edges WHERE id = ?", (p.id,))
+        added += cur.rowcount
+    return added, refused
+
+
+class CodeNode(msgspec.Struct, frozen=True):
+    node_id: int
+    repo_id: str
+    rel_path: str
+    kind: str
+    name: str
+    line: int | None
+
+
+def find_nodes(conn: sqlite3.Connection, query: str, *, limit: int = 20) -> list[CodeNode]:
+    """`map impact --query`: code nodes whose name holds every word of the query (stemmed), or the whole query as
+    a substring when it has 3 characters or more. The exact name first, then routes, then shorter names."""
+    words, text = _WORD.findall(query), query.strip()
+    if not words:
+        return []
+    where = "node_id IN (SELECT rowid FROM code_fts_stem WHERE code_fts_stem MATCH :stem)"
+    if len(text) >= 3:
+        where += " OR node_id IN (SELECT rowid FROM code_fts_tri WHERE code_fts_tri MATCH :tri)"
+    rows = conn.execute(
+        f"SELECT node_id, repo_id, rel_path, kind, name, line FROM code_nodes WHERE {where}"
+        " ORDER BY name = :text DESC, kind != 'route', length(name), name, node_id LIMIT :limit",
+        {
+            "stem": " ".join(f'"{w}"' for w in words),
+            "tri": '"' + text.replace('"', '""') + '"',
+            "text": text,
+            "limit": limit,
+        },
+    )
+    return [CodeNode(*r) for r in rows]

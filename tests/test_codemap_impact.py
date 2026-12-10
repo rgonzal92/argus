@@ -12,6 +12,8 @@ import pytest
 
 from argus.codemap import graphql, impact, sync
 from argus.core.config import RepoConfig, parse_config
+from argus.core.enums import Severity
+from argus.core.models import BugObservation
 from argus.store import db
 from conftest import ROOT
 
@@ -528,3 +530,106 @@ def test_graphql_reader() -> None:
     assert (q.name, q.variables, q.root_fields) == ("Q", {"a": "[ID!]!", "b": "In"}, ("real", "other"))
     assert doc.inputs[0].fields == {"a": "Int!", "b": "E"} and doc.enums == {"E": ("ONE", "TWO")}
     assert doc.operations[1].name == "" and len(doc.operations) == 2
+
+
+# ---------------------------------------------------------------- MapFacts, the mapper's pairs, node search
+
+
+def _file_of(conn: sqlite3.Connection, name: str) -> str:
+    row = conn.execute("SELECT repo_id, rel_path FROM code_nodes WHERE name = ?", (name,)).fetchone()
+    return f"{row[0]}:{row[1]}"
+
+
+def test_map_facts_answer_from_the_map(twin: sqlite3.Connection) -> None:
+    facts = impact.MapFacts(twin)
+    assert [h.route for h in facts.impact_of_files({_file_of(twin, "CatalogStore")})] == ["/catalog"]
+    assert facts.impact_of_files(set()) == [] and facts.impact_of_files({"web:src/nowhere.ts"}) == []
+    settings = _page(twin, "/catalog/items/:itemId/settings")
+    assert "/catalog/items/:itemId/settings" in [h.route for h in facts.impact_of_pages([settings])]
+    assert facts.dark_features(settings) == impact.dark_features(twin, settings)
+    assert facts.services(settings) == ["toolshed-gateway", "toolshed-lending"]
+    obs = BugObservation(route_pattern="/dashboard", title="t", symptom="s", severity=Severity.LOW)
+    placed = facts.place(_page(twin, "/dashboard"), obs)
+    assert placed is not None and _file_of(twin, "DashboardPage") in placed
+    assert all(f.startswith("web:") for f in placed)
+    assert facts.place(9999, obs) is None
+
+
+def test_map_facts_touched_files_come_from_commits_naming_the_ticket(tmp_path: Path) -> None:
+    repo = tmp_path / "web"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/A.tsx").write_text("export function A() { return <p />; }\n")
+    (repo / "src/B.tsx").write_text("export function B() { return <p />; }\n")
+    _git(repo, "init", "-q")
+    _commit(repo, "init")
+    (repo / "src/A.tsx").write_text("export function A() { return <b />; }\n")
+    _commit(repo, "DEMO-3 bold A")
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, [RepoConfig(id="web", root="web", role="frontend")], tmp_path, NAMES)
+    facts = impact.MapFacts(conn)
+    assert facts.touched_files("DEMO-3") == {"web:src/A.tsx"}
+    assert facts.touched_files("DEMO-30") == set()
+    conn.close()
+
+
+def _copy(conn: sqlite3.Connection, path: Path) -> sqlite3.Connection:
+    copy = db.connect(path)
+    conn.backup(copy)
+    return copy
+
+
+def test_resolve_pairs_turn_unresolved_rows_into_edges(twin: sqlite3.Connection, tmp_path: Path) -> None:
+    conn = _copy(twin, tmp_path / "s.db")
+    (row,) = conn.execute("SELECT id, src, kind FROM unresolved_edges").fetchall()
+    target = _file_of(conn, "CatalogStore")
+    pairs = [
+        impact.ResolvePair(id=row["id"], file=target, name="CatalogStore"),
+        impact.ResolvePair(id=row["id"], file=target, name="CatalogStore"),  # already resolved
+        impact.ResolvePair(id=999, file=target),  # no such row
+    ]
+    with db.write(conn):
+        assert impact.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
+    dst = conn.execute("SELECT node_id FROM code_nodes WHERE name = 'CatalogStore'").fetchone()[0]
+    edge = conn.execute(
+        "SELECT 1 FROM code_edges WHERE src = ? AND dst = ? AND kind = ?", (row["src"], dst, row["kind"])
+    ).fetchone()
+    assert edge is not None
+    conn.close()
+
+
+def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path: Path) -> None:
+    conn = _copy(twin, tmp_path / "s.db")
+    (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
+    target = _file_of(conn, "CatalogStore")
+    bad = [
+        impact.ResolvePair(id=uid, file=target, name="NoSuchNode"),
+        impact.ResolvePair(id=uid, file="web:src/nowhere.ts"),
+        impact.ResolvePair(id=uid, file="no-colon"),
+    ]
+    with db.write(conn):
+        assert impact.resolve_pairs(conn, bad) == (0, [uid, uid, uid])
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1
+    repo, _, rel = target.partition(":")
+    n = conn.execute("SELECT count(*) FROM code_nodes WHERE repo_id = ? AND rel_path = ?", (repo, rel)).fetchone()[0]
+    with db.write(conn):  # no name: every node the file declares
+        assert impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=target)]) == (n, [])
+    conn.close()
+
+
+def test_find_nodes_by_words_or_substring(twin: sqlite3.Connection) -> None:
+    exact = impact.find_nodes(twin, "UpdateLoanLimits")
+    assert exact[0].name == "UpdateLoanLimits" and exact[0].kind == "operation"
+    assert "UpdateLoanLimitsValidator" in [n.name for n in exact]
+    words = [n.name for n in impact.find_nodes(twin, "loan limits")]
+    assert "UpdateLoanLimitsValidator" in words and "CatalogStore" not in words
+    assert "DashboardPage" in [n.name for n in impact.find_nodes(twin, "boardPa")]  # trigram substring
+    dash = impact.find_nodes(twin, "dashboard")
+    assert dash[0].kind == "route" and dash[0].name == "/dashboard"
+    assert dash[0].repo_id == "web" and dash[0].line is not None and dash[0].node_id > 0
+    assert len(impact.find_nodes(twin, "loan", limit=2)) == 2
+
+
+@pytest.mark.parametrize("query", ["", "  ", '"', "zzzqqq", 'a" OR NEAR(b', "*", "x"])
+def test_find_nodes_takes_any_text(twin: sqlite3.Connection, query: str) -> None:
+    assert impact.find_nodes(twin, query) == []
