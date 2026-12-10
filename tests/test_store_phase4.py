@@ -350,6 +350,13 @@ def test_open_blocking_covers_the_ticket_and_the_run(conn: sqlite3.Connection) -
     assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a")} == {ticket}
 
 
+def test_a_run_scoped_question_is_told_apart_by_its_prefix() -> None:
+    assert decisions.is_run_scoped(decisions.run_question("run_mxhj5ftdb03b2c4c", "env check 1 failed"))
+    assert decisions.is_run_scoped("[run_a] x")
+    for text in ("DEMO-7 AC-1 is not settled: [run_a] x", "[DEMO-7] which count", "[run_a]x", "run_a x"):
+        assert not decisions.is_run_scoped(text)
+
+
 def test_answered_for_filters_by_ticket_page_and_tenant(conn: sqlite3.Connection) -> None:
     p, q = _pages(conn, "/a", "/b")
     ids = {

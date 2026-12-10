@@ -255,6 +255,22 @@ def test_hydrate_stores_the_dossier_and_moves_to_hydrated(conn: sqlite3.Connecti
     assert ev.payload["transition"] == "T2"
 
 
+def test_hydrate_recalls_no_other_runs_own_questions(conn: sqlite3.Connection, cas: CAS) -> None:
+    dash, _ = _seed(conn)
+    with db.write(conn):
+        q = decisions.run_question("run_old", "The code map cannot place the badge count bug: the ticket's own?")
+        for asked in (
+            decisions.ask(conn, q, page_id=dash, ts_ms=7),
+            decisions.ask(conn, decisions.run_question("run_old", "badge count check"), ticket_key=KEY, ts_ms=7),
+        ):
+            decisions.answer(conn, asked, "yes", ts_ms=8)
+        run = _verify_run(conn)
+    facts = FakeFacts({"web:src/Dashboard.tsx"}, [ImpactHit(page_id=dash, route="/dashboard", score=3.0, depth=0)])
+    t = hydrator.ticket_from_paste("Badge count\nAC1: the badge count shows the unread count", KEY)
+    d = _dossier(cas, hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"]))
+    assert [x.question for x in d.decisions] == [f"{KEY}: which count does the badge show"]
+
+
 def test_hydrate_twice_is_refused_and_a_verify_run_needs_its_ticket(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
         run = _verify_run(conn)

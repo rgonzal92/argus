@@ -191,9 +191,10 @@ def _words(text: str) -> set[str]:
 
 
 def _answered(conn: sqlite3.Connection, run: RunRecord, t: Ticket | None, ids: Collection[int]) -> list[Decision]:
-    """Answered Decisions about the ticket or its pages, or sharing three words with the ticket's text."""
+    """Answered Decisions about the ticket or its pages, or sharing three words with the ticket's text; never another
+    Run's own question (an env failure, a Build change, an unplaced bug), whose answer held for that Run only."""
     words = _words(" ".join([t.summary, *(a.text for a in t.acs)])) if t else set()
-    found = decisions.answered_for(conn, tenant=run.tenant)
+    found = [d for d in decisions.answered_for(conn, tenant=run.tenant) if not decisions.is_run_scoped(d.question)]
     return [
         d for d in found if (t and d.ticket_key == t.key) or d.page_id in ids or len(words & _words(d.question)) > 2
     ]
