@@ -187,4 +187,3 @@ def reported(path: Path, draft: Draft | None, conn: sqlite3.Connection, run_id: 
 
 def written(paths: Sequence[Path], step: str) -> str:
     return ended("\n".join(f"wrote {p}" for p in paths), step)
-
