@@ -18,7 +18,6 @@ CURRENT = (ROOT / "lib" / "argus" / "store" / "schema.sql").read_text(encoding="
 BEFORE_PW_TEST = CURRENT.replace("'overlay','e2e_test'", "'overlay'").replace(",'guards','covers'", ",'guards'")
 # The first schema (14084b6): also no indexed_files.module column.
 FIRST = "\n".join(line for line in BEFORE_PW_TEST.splitlines() if not line.lstrip().startswith("module "))
-mapped = tw.mapped
 
 
 def _old_store(path: Path, schema: str) -> None:

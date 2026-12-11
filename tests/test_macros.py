@@ -15,7 +15,6 @@ from argus.store import db, events
 from argus.store.navigation import macro_for_page, save_locator, save_macro
 from argus.store.pages import ensure_page, page_for_path
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore
 
 GOTO, CLICK, FILL, PRESS = MacroOp.GOTO, MacroOp.CLICK, MacroOp.FILL, MacroOp.PRESS

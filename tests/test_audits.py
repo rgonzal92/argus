@@ -21,7 +21,6 @@ from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 from argus.store.signals import add_baseline, get_baseline
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, members_frame
 
 # ---------------------------------------------------------------- perceptual diff (no browser)

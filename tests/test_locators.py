@@ -26,7 +26,6 @@ from argus.store import db, events
 from argus.store.navigation import get_locator, save_locator
 from argus.store.pages import ensure_page, page_for_path
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore, app_url, members_frame
 
 V1 = '<main><h1>Form</h1><button data-testid="save-v1" id="save" data-component="SaveButton">Save</button></main>'

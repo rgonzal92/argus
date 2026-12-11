@@ -43,9 +43,9 @@ from argus.surface.context import Ctx, Handler, Reply, invoke
 from argus.views import run as view
 from argus.views import tables
 from conftest import ROOT
-from synthetic_twin.app.server import Twin, running
+from synthetic_twin.app.server import Twin
 
-mapped, acli = tw.mapped, tw.acli  # the twin's code map over git copies with a commit naming KEY; the fake acli
+acli = tw.acli  # the fake acli, serving the ticket KEY
 KEY, TICKET = tw.KEY, tw.TICKET
 FILED_KEY = "DEMO-100"
 UID = "loki-uid-1"
@@ -53,12 +53,6 @@ AC1, AC9 = f"AC-{1}", f"AC-{9}"  # spelled so no ticket-key-shaped literal sits 
 
 
 # ---------------------------------------------------------------- the workspace
-
-
-@pytest.fixture(scope="module")
-def twin() -> Iterator[Twin]:
-    with running("a") as t:
-        yield t
 
 
 def _config(base_url: str, **env: str) -> str:
@@ -72,15 +66,22 @@ def _policy(*hosts: str) -> str:
     return json.dumps({"version": 1, "staging_hosts": list(hosts or ("127.0.0.1",))})
 
 
+@pytest.fixture(scope="module")
+def vault_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tw.seed_vault(tmp_path_factory.mktemp("vault"), {"admin": b'{"cookies": [], "origins": []}'})
+
+
 @pytest.fixture
-def ctx(mapped: tw.Mapped, twin: Twin, acli: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ctx]:
+def ctx(
+    mapped: tw.Mapped, twin: Twin, acli: Path, vault_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Ctx]:
     root = tmp_path / "app"
     (root / ".argus").mkdir(parents=True)
     (root / ".argus" / "config.toml").write_text(_config(twin.origin("app")), encoding="utf-8")
     (root / ".argus" / "guard_policy.json").write_text(_policy(), encoding="utf-8")
     shutil.copy(mapped.store, root / ".argus" / "argus.db")
+    tw.copy_vault(vault_seed, root / ".argus", tmp_path / "data")  # the admin persona, signed in
     c = Ctx(root, data_dir=tmp_path / "data")
-    c.vault.put("admin", b'{"cookies": [], "origins": []}')
     yield c
     c.close()
 

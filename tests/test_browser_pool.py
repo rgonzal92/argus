@@ -22,7 +22,6 @@ from argus.integrations.browser_pool import Lease, Pool, launch_args
 from argus.integrations.netlayer import NetConfig
 from redirect_server import serving
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, click_sign_in, members_frame
 
 # ---------------------------------------------------------------- without a browser

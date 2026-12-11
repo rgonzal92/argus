@@ -44,12 +44,11 @@ from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
 from synthetic_twin.app.server import Twin
 from synthetic_twin.grafana_stub import query_loki
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, members_frame
 
 KEY = tw.KEY
 SERVICE_LABEL = "service_name"
-mapped, acli = tw.mapped, tw.acli  # the code map over git copies of the twin, the fake acli (twin_workspace)
+acli = tw.acli  # the fake acli, serving the ticket KEY
 NAN = BugObservation(
     route_pattern="/dashboard",
     title="Overdue badge shows NaN",
@@ -89,25 +88,27 @@ def _plan(conn: sqlite3.Connection, cas: CAS, facts: MapFacts) -> str:
 
 async def _explore(conn: sqlite3.Connection, run_id: str, facts: MapFacts, look: Look) -> list[str]:
     """Claim every queued page and record it: an explorer that finds the NaN badge observes a bug and fails the
-    page's obligations with it, else verifies them. Returns the briefs."""
+    page's obligations with it, else verifies them. Pages are claimed in waves (as many as may be live at once)
+    and looked at concurrently; the store writes stay sequential. Returns the briefs."""
     briefs = []
-    while (claim := leases.claim(conn, run_id, service_label=SERVICE_LABEL)) is not None:
-        briefs.append(claim.brief)
-        actor = f"explorer:{claim.lease_id}"
-        step = {"lease_id": claim.lease_id, "op": MacroOp.GOTO.value, "target": claim.route, "value": ""}
-        broken = await look(claim.route)
-        own = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else None
-        with db.write(conn):
-            events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
-            bug = (
-                triage.observe(conn, run_id, NAN, own_change=own, page_id=claim.page_id, actor=actor)
-                if broken
-                else None
-            )
-        mine = [o for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == claim.page_id]
-        verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
-        leases.record_page(conn, claim.lease_id, outcome="done", resolutions={o.obligation_id: verdict for o in mine})
+    while wave := list(iter(lambda: leases.claim(conn, run_id, service_label=SERVICE_LABEL), None)):
+        found = await asyncio.gather(*(look(c.route) for c in wave))
+        for claim, broken in zip(wave, found, strict=True):
+            briefs.append(claim.brief)
+            _record(conn, run_id, facts, claim, broken)
     return briefs
+
+
+def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: leases.Claim, broken: bool) -> None:
+    actor = f"explorer:{claim.lease_id}"
+    step = {"lease_id": claim.lease_id, "op": MacroOp.GOTO.value, "target": claim.route, "value": ""}
+    own = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else None
+    with db.write(conn):
+        events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
+        bug = triage.observe(conn, run_id, NAN, own_change=own, page_id=claim.page_id, actor=actor) if broken else None
+    mine = [o for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == claim.page_id]
+    verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
+    leases.record_page(conn, claim.lease_id, outcome="done", resolutions={o.obligation_id: verdict for o in mine})
 
 
 async def _close(
@@ -227,7 +228,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
     run_id = _plan(conn, cas, facts)
     check, look = runtime.page_check(pool, personas, app_url(twin, ""), conn, cas), _browser_look(pool, personas, twin)
 
-    run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=2)
+    run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=3)
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "a")
     results = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
     assert results["/dashboard"] is PrepassResult.ANOMALY  # the NaN badge, the hydration warning, the overflow
@@ -256,7 +257,7 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
 
     twin.build = "b"
     try:
-        run = await prepass.run(conn, run_id, _env(twin), check, facts=facts)
+        run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=3)
         assert (run.status, run.build) == (RunStatus.AWAITING_PLAN_APPROVAL, "a")
         reasons = fsm.plan_gate(conn, run)
         assert len(reasons) == 1 and "from a to b" in reasons[0]
@@ -264,7 +265,7 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
         (asked,) = decisions.open_blocking(conn, KEY, run_id)
 
         assert fsm.answer(conn, run_id, asked.decision_id, "yes").status is RunStatus.PREPASS_RUNNING
-        run = await prepass.run(conn, run_id, _env(twin), check, facts=facts)
+        run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=3)
     finally:
         twin.build = "a"
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "b")

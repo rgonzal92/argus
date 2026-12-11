@@ -1,35 +1,36 @@
-"""Shared fixtures for tests that drive the synthetic twin in a real browser through argus's integrations.
+"""Helpers for tests that drive the synthetic twin in a real browser through argus's integrations. The fixtures
+live in conftest.py, so pytest shares them across modules; import only the helpers a module uses:
 
-Use them from a test module with
+    from twin_browser import BROWSER, app_url
 
-    from twin_browser import *  # noqa: F403  (the fixtures: pytest finds them in the module's namespace)
-    from twin_browser import BROWSER, app_url  # the helpers the module uses, named so linters can see them
+and mark each async test `@BROWSER` (= pytest.mark.asyncio(loop_scope="session")): the browser and the sign-in
+states are session-scoped, so every browser test and fixture runs on the session's event loop.
 
-and mark each async test `@BROWSER` (= pytest.mark.asyncio(loop_scope="module")). A star import, rather than
-`pytest_plugins`, keeps the fixtures scoped to the modules that ask for them and avoids pytest's warning about a
-plugin module imported before assertion rewriting. The browser and the sign-in states are module-scoped, so every
-test and fixture of a module runs on that module's event loop. Under xdist each worker builds its own set per module.
-
-Fixtures (scope):
-  twin        (module)    the served twin, build a, on dynamic ports
-  twin_ws     (module)    WorkspaceConfig: tests/synthetic_twin/config.toml plus the twin's ports. Staging hosts and
-                          API origins are the app and members origins, the sign-in host is the login origin,
-                          auth.origins are app and members (checked on /me), personas are admin and readonly.
-  twin_policy (module)    GuardPolicy with the same hosts and the fictional deny entries DENY_ROUTE, DENY_OPERATION
-                          and DENY_HTTP; `deny.reviewed_ms` is 0 (replace it in a test that needs reviewed)
-  twin_store  (module)    TwinStore(conn, cas, run_id): a store holding the twin's code map (pages, mutations)
-  net_cfg     (module)    NetConfig for the twin, mutations taken from the code map
-  pool        (module)    a started headless Pool on the system channel, the members origin isolated so its
-                          iframe runs out of process, sink StoreSink(twin_store, actor 'prepass'). Its own browsers
-                          folder is asserted empty at teardown. Skips when no system Chrome or Edge is installed,
-                          and fails instead when ARGUS_REQUIRE_BROWSER=1.
-  personas    (module)    {'admin': StorageState, 'readonly': StorageState}, each signed in once through sign_in
+Fixtures (scope), all lazy: a test that asks for none of them starts no twin and no browser.
+  twin        (session)   the served twin, build a, on dynamic ports
+  twin_ws     (session)   WorkspaceConfig (build_twin_ws): tests/synthetic_twin/config.toml plus the twin's ports.
+                          Staging hosts and API origins are the app and members origins, the sign-in host is the
+                          login origin, auth.origins are app and members (checked on /me), personas are admin and
+                          readonly.
+  twin_policy (session)   GuardPolicy (build_twin_policy) with the same hosts and the fictional deny entries
+                          DENY_ROUTE, DENY_OPERATION and DENY_HTTP; `deny.reviewed_ms` is 0 (replace it in a test
+                          that needs reviewed)
+  twin_store  (module)    TwinStore(conn, cas, run_id): a private copy of a store holding the twin's code map (pages,
+                          mutations), built once per pytest run (load_or_build_twin_db)
+  net_cfg     (session)   NetConfig for the twin, mutations taken from the code map
+  pool        (session)   a started headless Pool on the system channel, the members origin isolated so its
+                          iframe runs out of process, no sink of its own (a lease fixture passes its module's).
+                          Its own browsers folder is asserted empty at teardown. Skips when no system Chrome or
+                          Edge is installed, and fails instead when ARGUS_REQUIRE_BROWSER=1.
+  personas    (session)   {'admin': StorageState, 'readonly': StorageState}, signed in concurrently through sign_in
                           with a callback that clicks `login-<persona>`
-  admin, readonly, anon (function)  a fresh Lease per test with that persona's state, released afterwards
+  admin, readonly, anon (function)  a fresh Lease per test with that persona's state, its events written to the
+                          module's twin_store as actor 'prepass', released afterwards
 
 Helpers: `click_sign_in(persona)` is the sign-in callback; `app_url(twin, path)` and `members_frame(page)`;
 `seed_recipes(twin)` (item, reservation and member recipes, as an untracked config would hold them) and
-`new_run(store)`, a fresh `runs` row for the fixtures ledger to hang on.
+`new_run(store)`, a fresh `runs` row for the fixtures ledger to hang on. `BorrowedPool` is a Pool of its own
+(leases, profiles, sink, net config) on the session's already-started browser.
 
 No tracked file holds the twin's ports: every host and origin above is built at run time."""
 
@@ -37,20 +38,22 @@ import os
 import re
 import secrets
 import sqlite3
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import msgspec
 import pytest
-import pytest_asyncio
 from playwright.async_api import FrameLocator, Page, StorageState
 
 from argus.codemap import sync
 from argus.core.config import (
+    CHANNELS,
+    SYSTEM_CLOCK,
     AppConfig,
     AuthConfig,
     Channel,
+    Clock,
     DenyPolicy,
     GuardPolicy,
     HttpDeny,
@@ -61,34 +64,22 @@ from argus.core.config import (
     find_channel,
     parse_config,
 )
-from argus.integrations.auth import WaitForHuman, sign_in
-from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.netlayer import NetConfig, StoreSink, net_config
+from argus.integrations.auth import WaitForHuman
+from argus.integrations.browser_pool import Lease, NetConfigSource, Pool, launch_args
+from argus.integrations.netlayer import Sink, StoreSink
 from argus.store import db
 from argus.store.cas import CAS
 from argus.store.db import now_ms
-from argus.store.pages import mutation_names
 from conftest import ROOT
-from synthetic_twin.app.server import PERSONAS, Twin, running
+from synthetic_twin.app.server import PERSONAS, Twin
+from twin_workspace import built_once
 
 TWIN_DIR = ROOT / "tests" / "synthetic_twin"
-BROWSER = pytest.mark.asyncio(loop_scope="module")
+BROWSER = pytest.mark.asyncio(loop_scope="session")
 DENY_ROUTE = "/settings/danger/*"
 DENY_OPERATION = "PurgeAllRecords"
 DENY_HTTP = HttpDeny(method="POST", path="/api/commands/*")
 RUN_ID = "run_twin"
-__all__ = [  # the fixtures; helpers are imported by name
-    "admin",
-    "anon",
-    "net_cfg",
-    "personas",
-    "pool",
-    "readonly",
-    "twin",
-    "twin_policy",
-    "twin_store",
-    "twin_ws",
-]
 
 
 @dataclass
@@ -176,14 +167,7 @@ def require_channel() -> Channel:
     return channel
 
 
-@pytest.fixture(scope="module")
-def twin() -> Iterator[Twin]:
-    with running("a") as t:
-        yield t
-
-
-@pytest.fixture(scope="module")
-def twin_ws(twin: Twin) -> WorkspaceConfig:
+def build_twin_ws(twin: Twin) -> WorkspaceConfig:
     base = parse_config((TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
     app, members = twin.origin("app"), twin.origin("members")
     return msgspec.structs.replace(
@@ -198,8 +182,7 @@ def twin_ws(twin: Twin) -> WorkspaceConfig:
     )
 
 
-@pytest.fixture(scope="module")
-def twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
+def build_twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
     return GuardPolicy(
         version=1,
         staging_hosts=twin_ws.app.staging_hosts,
@@ -208,63 +191,65 @@ def twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
     )
 
 
-@pytest.fixture(scope="module")
-def twin_store(tmp_path_factory: pytest.TempPathFactory, twin_ws: WorkspaceConfig) -> Iterator[TwinStore]:
-    root = tmp_path_factory.mktemp("twin-store")
-    conn = db.connect(root / "argus.db")
-    sync.sync(conn, twin_ws.source_repos, TWIN_DIR, twin_ws.codemap.names)
-    yield TwinStore(conn, CAS(root / "cas"), RUN_ID)
-    conn.close()
+def load_or_build_twin_db(shared_root: Path, twin_ws: WorkspaceConfig) -> Path:
+    """A store holding the twin's code map, synced once per pytest run (`built_once`); copy it, never open it."""
+
+    def build(base: Path) -> None:
+        conn = db.connect(base / "template.db")
+        sync.sync(conn, twin_ws.source_repos, TWIN_DIR, twin_ws.codemap.names)
+        conn.close()
+
+    return built_once(shared_root, "twin-db", build) / "template.db"
 
 
-@pytest.fixture(scope="module")
-def net_cfg(twin_ws: WorkspaceConfig, twin_policy: GuardPolicy, twin_store: TwinStore) -> NetConfig:
-    return net_config(twin_ws, twin_policy, frozenset(mutation_names(twin_store.conn)))
-
-
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def pool(
-    twin: Twin, net_cfg: NetConfig, twin_store: TwinStore, tmp_path_factory: pytest.TempPathFactory
-) -> AsyncIterator[Pool]:
-    channel = require_channel()
-    browsers = tmp_path_factory.mktemp("argus-browsers")
-    sink = StoreSink(twin_store.conn, cas=twin_store.cas, run_id=twin_store.run_id, actor="prepass")
-    p = Pool(net_cfg, sink)
-    await p.start(channel, browsers, isolate_origins=(twin.origin("members"),))
-    try:
-        yield p
-    finally:
-        await p.stop()
-    assert not any(Path(browsers).iterdir()), "something wrote into argus's own browser folder"
-
-
-@pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def personas(pool: Pool, twin_ws: WorkspaceConfig) -> dict[str, StorageState]:
-    return {p: await sign_in(pool, p, twin_ws.auth.origins, click_sign_in(p)) for p in PERSONAS}
-
-
-async def _lease(pool: Pool, persona: str, state: StorageState | None) -> AsyncIterator[Lease]:
+async def leased(pool: Pool, persona: str, state: StorageState | None, store: TwinStore) -> AsyncIterator[Lease]:
+    """A Lease for one test, its events written to `store` as actor 'prepass', released afterwards."""
     lease_id = f"test-{persona}-{secrets.token_hex(4)}"
-    lease = await pool.lease(lease_id, state, persona=persona)
+    sink = StoreSink(store.conn, cas=store.cas, run_id=store.run_id, actor="prepass")
+    lease = await pool.lease(lease_id, state, persona=persona, sink=sink)
     try:
         yield lease
     finally:
         await pool.release(lease_id)
 
 
-@pytest_asyncio.fixture(loop_scope="module")
-async def admin(pool: Pool, personas: dict[str, StorageState]) -> AsyncIterator[Lease]:
-    async for lease in _lease(pool, "admin", personas["admin"]):
-        yield lease
+class BorrowedPool(Pool):
+    """A Pool of its own (net config, sink, profiles, leases, warm profiles) on another pool's started Playwright
+    driver and browser, so a test that builds a Pool launches no browser. Persistent profiles still launch, from
+    the shared driver. `stop()` releases its leases and closes its profiles; the shared browser stays open."""
 
+    def __init__(
+        self,
+        net_cfg: NetConfigSource,
+        sink: Sink | None = None,
+        *,
+        shared: Pool,
+        profiles: Path | None = None,
+        browsers_dir: Path | None = None,
+        channel: Callable[[], Channel] | None = None,
+        clock: Clock = SYSTEM_CLOCK,
+    ) -> None:
+        super().__init__(net_cfg, sink, profiles=profiles, browsers_dir=browsers_dir, channel=channel, clock=clock)
+        self._shared = shared
 
-@pytest_asyncio.fixture(loop_scope="module")
-async def readonly(pool: Pool, personas: dict[str, StorageState]) -> AsyncIterator[Lease]:
-    async for lease in _lease(pool, "readonly", personas["readonly"]):
-        yield lease
+    async def start(
+        self, channel: Channel, browsers_dir: Path, *, headless: bool = True, isolate_origins: Sequence[str] = ()
+    ) -> None:
+        """Pool.start's checks, then borrow; PLAYWRIGHT_BROWSERS_PATH keeps naming the shared pool's folder."""
+        if channel not in CHANNELS:
+            raise ValueError(f"channel {channel!r} is not one of {CHANNELS}")
+        if self._browser is not None:
+            raise RuntimeError("the browser pool is already started")
+        browsers_dir.mkdir(parents=True, exist_ok=True)
+        if any(browsers_dir.iterdir()):
+            raise RuntimeError(f"{browsers_dir} must be empty: argus only uses the system {channel}")
+        self._launch = channel, launch_args(isolate_origins)  # its own profiles launch as a Pool of its own would
+        self._pw, self._browser = self._shared._pw, self._shared.browser
 
-
-@pytest_asyncio.fixture(loop_scope="module")
-async def anon(pool: Pool) -> AsyncIterator[Lease]:
-    async for lease in _lease(pool, "anon", None):
-        yield lease
+    async def stop(self) -> None:
+        for lease_id in list(self._leases):
+            await self.release(lease_id)
+        for persona in list(self._warm):
+            await self.close_profile(persona)
+        self._browser = None
+        self._pw = None

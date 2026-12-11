@@ -22,7 +22,6 @@ from argus.integrations.netlayer import Net
 from argus.store import db
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_ROUTE, TwinStore, app_url, members_frame
 
 # ---------------------------------------------------------------- without a browser

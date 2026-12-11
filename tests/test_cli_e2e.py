@@ -39,10 +39,9 @@ from argus.store import coverage, db, navigation
 from argus.surface import cli
 from synthetic_twin.app.server import Twin
 from synthetic_twin.grafana_stub import query_loki
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER
 
-mapped, acli = tw.mapped, tw.acli  # the twin's sources in git with a commit naming KEY; the fake acli
+acli = tw.acli  # the fake acli, serving the ticket KEY
 KEY = tw.KEY
 LOKI_UID = "loki-e2e"
 DATASOURCES = [{"uid": LOKI_UID, "type": "loki", "name": "Loki"}, {"uid": "prom", "type": "prometheus"}]

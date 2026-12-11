@@ -1,20 +1,23 @@
 """A temp argus workspace over the synthetic twin, shared by the engine, surface and CLI end-to-end tests.
 
-Fixtures (take them into a test module by assignment, `mapped, acli = tw.mapped, tw.acli`, so pytest sees them):
-  mapped (module)    Mapped(store, base, repos): the twin's sources copied into one git repo per source repo, with
-                     a commit naming KEY that touches the dashboard page, synced into a template store at `store`
+Fixtures:
+  mapped (session, in conftest.py)  Mapped(store, base, repos): the twin's sources copied into one git repo per
+                     source repo, with a commit naming KEY that touches the dashboard page, synced into a template
+                     store at `store`. Built once per pytest run by `load_or_build_mapped`, shared read-only by all
+                     xdist workers.
   acli   (function)  the fake acli first on PATH, serving TICKET; returns its issues folder (writes.jsonl, the
-                     record of every Jira write, sits next to it)
+                     record of every Jira write, sits next to it). Take it into a module with `acli = tw.acli`.
 
 Helpers: `config_toml(cfg)` writes a WorkspaceConfig back as config.toml text, `ref(snapshot, pattern)` finds an
 element's ref in a browser snapshot."""
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import msgspec
@@ -22,6 +25,7 @@ import pytest
 
 from argus.codemap import sync
 from argus.core.config import RepoConfig, WorkspaceConfig, parse_config
+from argus.integrations.vault import Vault
 from argus.store import db
 from conftest import ROOT
 
@@ -53,12 +57,30 @@ class Mapped:
         self.store, self.base, self.repos = store, base, repos
 
 
-@pytest.fixture(scope="module")
-def mapped(tmp_path_factory: pytest.TempPathFactory) -> Mapped:
+def built_once(shared_root: Path, name: str, build: Callable[[Path], None]) -> Path:
+    """`shared_root / name`, built by `build` once per pytest run across xdist workers: the first worker builds it
+    under an exclusive lock and marks it `.ready`; the others wait on the lock and reuse it. A folder left without
+    `.ready` (a worker died mid-build) is wiped and built again. The kernel drops the lock when its holder exits."""
+    base = shared_root / name
+    with (shared_root / f"{name}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (base / ".ready").exists():
+            shutil.rmtree(base, ignore_errors=True)
+            base.mkdir()
+            build(base)
+            (base / ".ready").touch()
+    return base
+
+
+def load_or_build_mapped(shared_root: Path) -> Mapped:
     """The twin's sources copied into one git repo per source repo, with a commit naming the ticket that touches
-    the dashboard page, synced into a template store."""
+    the dashboard page, synced into a template store; built once per run (`built_once`)."""
     cfg: WorkspaceConfig = parse_config((TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
-    base = tmp_path_factory.mktemp("twin-src")
+    base = built_once(shared_root, "twin-mapped", lambda b: _populate_mapped(b, cfg))
+    return Mapped(base / "template.db", base, cfg.source_repos)
+
+
+def _populate_mapped(base: Path, cfg: WorkspaceConfig) -> None:
     shutil.copytree(TWIN_DIR / "src", base / "src")
     for repo in cfg.source_repos:
         git(base / repo.root, "init", "-q")
@@ -67,11 +89,24 @@ def mapped(tmp_path_factory: pytest.TempPathFactory) -> Mapped:
     with (web / DASHBOARD).open("a", encoding="utf-8") as f:
         f.write("// the overdue count comes from the stats call\n")
     commit(web, f"{KEY} show the overdue count")
-    store = base / "template.db"
-    conn = db.connect(store)
+    conn = db.connect(base / "template.db")
     sync.sync(conn, cfg.source_repos, base, cfg.codemap.names)
     conn.close()
-    return Mapped(store, base, cfg.source_repos)
+
+
+def seed_vault(root: Path, entries: dict[str, bytes]) -> Path:
+    """A vault holding `entries` at `root / "vault"`, its keyfile under `root / "data"`, for a fixture to copy into
+    each test's workspace (`copy_vault`): the Scrypt key derivation runs once here, not once per test."""
+    vault = Vault(root / "vault", root / "data")
+    for name, data in entries.items():
+        vault.put(name, data)
+    return root
+
+
+def copy_vault(seed: Path, argus_dir: Path, data_dir: Path) -> None:
+    """A private copy of a `seed_vault` vault, modes kept: the vault into `argus_dir`, the keyfile into `data_dir`."""
+    shutil.copytree(seed / "vault", argus_dir / "vault")
+    shutil.copytree(seed / "data", data_dir)
 
 
 @pytest.fixture

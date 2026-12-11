@@ -30,7 +30,6 @@ from argus.store.navigation import save_locator, save_macro
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import SERVICES, Twin
 from synthetic_twin.grafana_stub import query_loki
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore, app_url, members_frame, new_run, seed_recipes
 
 ORACLES = {"DELETE /api/members/:memberId": frozenset({"readonly"})}  # who must be refused, besides anon

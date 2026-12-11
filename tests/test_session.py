@@ -21,7 +21,6 @@ from argus.store.events import token_totals
 from argus.store.navigation import get_locator, save_locator, save_macro
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_ROUTE, TwinStore, members_frame
 
 

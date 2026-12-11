@@ -19,16 +19,22 @@ from argus.integrations.auth import check_sign_in, sign_in
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.netlayer import Block, NetConfig
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
-from twin_browser import BROWSER, DENY_OPERATION, app_url, click_sign_in, require_channel
+from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, require_channel
 
 GQL = '{"operationName": "CatalogItems", "query": "query CatalogItems { items { id } }", "variables": {}}'
 
 
+@pytest.fixture
+def shared(pool: Pool) -> Pool:
+    """The session's started pool, under a name that leaves `pool` free for each test's own."""
+    return pool
+
+
 @asynccontextmanager
-async def started(net_cfg: NetConfig, tmp_path: Path, profiles: Path) -> AsyncIterator[Pool]:
-    """A pool with persona profiles under `profiles`, its own empty browser folder, stopped on the way out."""
-    pool = Pool(net_cfg, profiles=profiles)
+async def started(shared: Pool, net_cfg: NetConfig, tmp_path: Path, profiles: Path) -> AsyncIterator[Pool]:
+    """A pool with persona profiles under `profiles`, its own empty browser folder, stopped on the way out. It
+    borrows the session's browser (BorrowedPool); its profiles launch and close for real."""
+    pool = BorrowedPool(net_cfg, shared=shared, profiles=profiles)
     await pool.start(require_channel(), tmp_path / f"browsers-{secrets.token_hex(3)}")
     try:
         yield pool
@@ -42,15 +48,20 @@ async def verdicts(lease: Lease, auth: AuthConfig) -> list[str]:
 
 @BROWSER
 async def test_a_sign_in_into_a_profile_survives_a_fresh_pool(
-    twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    shared: Pool,
+    twin: Twin,
+    twin_ws: WorkspaceConfig,
+    net_cfg: NetConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(twin, "cookie_max_age", 3600)  # cookies a browser keeps on disk, as "stay signed in" sets
     profiles = tmp_path / "profiles"
-    async with started(net_cfg, tmp_path, profiles) as first:
+    async with started(shared, net_cfg, tmp_path, profiles) as first:
         await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
         assert first.warm() == ["admin"]  # reopened headless after the sign-in, and kept open
     assert (profiles / "admin" / "Default").is_dir() and (profiles / "admin").stat().st_mode & 0o777 == 0o700
-    async with started(net_cfg, tmp_path, profiles) as second:  # a restarted daemon opens it on first use
+    async with started(shared, net_cfg, tmp_path, profiles) as second:  # a restarted daemon opens it on first use
         assert second.warm() == []
         lease = await second.lease("after-restart", None, persona="admin")  # no saved state: the profile alone
         assert await verdicts(lease, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
@@ -59,12 +70,12 @@ async def test_a_sign_in_into_a_profile_survives_a_fresh_pool(
 
 @BROWSER
 async def test_session_cookies_come_back_from_the_saved_state_when_the_profile_reopens(
-    twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+    shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
     profiles = tmp_path / "profiles"
-    async with started(net_cfg, tmp_path, profiles) as first:  # the twin's cookies are session cookies
+    async with started(shared, net_cfg, tmp_path, profiles) as first:  # the twin's cookies are session cookies
         state = await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
-    async with started(net_cfg, tmp_path, profiles) as second:
+    async with started(shared, net_cfg, tmp_path, profiles) as second:
         bare = await second.lease("bare", None, persona="admin")
         assert await verdicts(bare, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]  # the closed browser dropped them
         await second.release("bare")
@@ -75,9 +86,9 @@ async def test_session_cookies_come_back_from_the_saved_state_when_the_profile_r
 
 @BROWSER
 async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_or_calls(
-    twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+    shared: Pool, twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
-    async with started(net_cfg, tmp_path, tmp_path / "profiles") as pool:
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
         a, b = await pool.lease("a", None, persona="admin"), await pool.lease("b", None, persona="admin")
         pa, pb = await a.page(), await b.page()
@@ -104,9 +115,9 @@ async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_
 
 @BROWSER
 async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
-    twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+    shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
-    async with started(net_cfg, tmp_path, tmp_path / "profiles") as pool:
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
         used = pool.used["admin"]
         state = await pool.keep_alive("admin", twin_ws.auth.origins)
@@ -120,7 +131,7 @@ async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
 
 @BROWSER
 async def test_sign_in_names_the_hosts_it_refused_writes_to(
-    twin: Twin, twin_ws: WorkspaceConfig, twin_policy: GuardPolicy, net_cfg: NetConfig, tmp_path: Path
+    shared: Pool, twin: Twin, twin_ws: WorkspaceConfig, twin_policy: GuardPolicy, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
     """The sign-in host left out of auth_hosts: its form POST is refused, and sign-in says which host and method."""
     no_login = msgspec.structs.replace(net_cfg, policy=msgspec.structs.replace(twin_policy, auth_hosts=()))
@@ -131,7 +142,7 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
         await page.wait_for_timeout(300)
 
     blocked: list[Block] = []
-    async with started(no_login, tmp_path, tmp_path / "profiles") as pool:
+    async with started(shared, no_login, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, tries, blocked=blocked)
     login = f"127.0.0.1:{twin.ports['login']}"
     found = {(b.rule, b.entry, b.method, b.resource) for b in blocked}
@@ -141,10 +152,10 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
 
 @BROWSER
 async def test_sign_in_records_the_same_origin_gets_that_answered_2xx_path_only(
-    twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+    shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
     seen: list[str] = []
-    async with started(net_cfg, tmp_path, tmp_path / "profiles") as pool:
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"), seen=seen)
     app = twin_ws.auth.origins[0]
     assert seen[0] == f"{app}/catalog"  # the shell the person landed on

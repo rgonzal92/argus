@@ -11,7 +11,6 @@ from argus.integrations.browser_pool import Lease
 from argus.integrations.snapshot import MAX_TOKENS, MIN_TOKENS, diff, render, snapshot, strip_refs
 from argus.store.events import token_totals
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, app_url, members_frame
 
 BEFORE = """- main [ref=e1]:

@@ -20,7 +20,6 @@ from argus.integrations.netlayer import Block, Blocked, Net
 from argus.store import db, events, fixtures
 from argus.store.db import now_ms
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_HTTP, TwinStore, app_url, members_frame, new_run, seed_recipes
 
 # ---------------------------------------------------------------- without a browser

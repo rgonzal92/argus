@@ -29,33 +29,20 @@ TWIN = ROOT / "tests" / "synthetic_twin"
 KEY = tw.KEY
 _FRAMES = itertools.count()
 CONFIG = (TWIN / "config.toml").read_text(encoding="utf-8") + '\n[jira]\nproject_key = "DEMO"\n'
-mapped = tw.mapped  # the twin's sources in git, with a commit naming KEY that touches the dashboard
 
 
 def call(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None) -> Reply:
     return invoke(handler, ctx, list(argv), stdin=stdin)
 
 
-@pytest.fixture(scope="module")
-def template(mapped: tw.Mapped, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A workspace: the twin's sources as one git repo per source repo, a commit naming the ticket that touches the
-    dashboard, `.argus/config.toml`, and a store synced by `map sync`."""
-    ws = tmp_path_factory.mktemp("ws")
-    shutil.copytree(mapped.base / "src", ws / "src")
-    (ws / ".argus").mkdir()
-    (ws / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
-    ctx = Ctx(ws, data_dir=ws / "data")
-    reply = call(ctx, cmd_misc.map_sync)
-    assert reply.exit == 0, reply.err
-    ctx.close()
-    return ws
-
-
 @pytest.fixture
-def ctx(template: Path, tmp_path: Path) -> Iterator[Ctx]:
-    """A private copy of the workspace's .argus/; the sources are shared and read-only."""
-    shutil.copytree(template / ".argus", tmp_path / ".argus")
-    (tmp_path / "src").symlink_to(template / "src")
+def ctx(mapped: tw.Mapped, tmp_path: Path) -> Iterator[Ctx]:
+    """A private .argus/ holding a copy of the mapped store (the twin's sources as one git repo per source repo, a
+    commit naming the ticket that touches the dashboard); the sources are shared and read-only."""
+    (tmp_path / ".argus").mkdir()
+    (tmp_path / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
+    shutil.copy(mapped.store, tmp_path / ".argus" / "argus.db")
+    (tmp_path / "src").symlink_to(mapped.base / "src")
     c = Ctx(tmp_path, data_dir=tmp_path / "data")
     yield c
     c.close()

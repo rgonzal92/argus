@@ -16,7 +16,6 @@ from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.session import Session, SessionError
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore, seed_recipes
 
 

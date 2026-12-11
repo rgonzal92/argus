@@ -30,26 +30,16 @@ KEY = tw.KEY
 SETTINGS = "/catalog/items/:itemId/settings"
 SECTION = f"{SETTINGS}#loans/limits"
 CONFIG = (tw.TWIN_DIR / "config.toml").read_text(encoding="utf-8") + '\n[jira]\nproject_key = "DEMO"\n'
-mapped = tw.mapped  # the twin's sources in git, with a commit naming KEY that touches the dashboard
-
-
-@pytest.fixture(scope="module")
-def template(mapped: tw.Mapped, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    ws = tmp_path_factory.mktemp("ws")
-    shutil.copytree(mapped.base / "src", ws / "src")
-    (ws / ".argus").mkdir()
-    (ws / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
-    ctx = Ctx(ws, data_dir=ws / "data")
-    assert invoke(cmd_misc.map_sync, ctx, []).exit == 0
-    ctx.close()
-    return ws
 
 
 @pytest.fixture
-def ctx(template: Path, tmp_path: Path) -> Iterator[Ctx]:
-    """A private copy of the workspace's .argus/; the sources are shared and read-only."""
-    shutil.copytree(template / ".argus", tmp_path / ".argus")
-    (tmp_path / "src").symlink_to(template / "src")
+def ctx(mapped: tw.Mapped, tmp_path: Path) -> Iterator[Ctx]:
+    """A private .argus/ holding a copy of the mapped store (the twin's sources as one git repo per source repo, a
+    commit naming the ticket that touches the dashboard); the sources are shared and read-only."""
+    (tmp_path / ".argus").mkdir()
+    (tmp_path / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
+    shutil.copy(mapped.store, tmp_path / ".argus" / "argus.db")
+    (tmp_path / "src").symlink_to(mapped.base / "src")
     c = Ctx(tmp_path, data_dir=tmp_path / "data")
     yield c
     c.close()

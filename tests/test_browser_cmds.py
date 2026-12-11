@@ -10,6 +10,7 @@ sources, and the twin's personas in the vault. Skips without Chrome or Edge, lik
 under ARGUS_REQUIRE_BROWSER=1."""
 
 import asyncio
+import functools
 import json
 import shutil
 import time
@@ -35,6 +36,7 @@ from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, env_seed, jira, monitors, probes, runtime
 from argus.integrations.auth import KEEP_ALIVE_S, ScriptedSignIn
+from argus.integrations.browser_pool import Pool
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
@@ -42,13 +44,18 @@ from argus.surface import browser, cli
 from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
-from twin_browser import BROWSER, DENY_HTTP, click_sign_in, seed_recipes
+from twin_browser import BROWSER, DENY_HTTP, BorrowedPool, click_sign_in, seed_recipes
 
-mapped, acli = tw.mapped, tw.acli  # the code map over git copies of the twin, the fake acli
+acli = tw.acli  # the fake acli, serving the ticket KEY
 
 
-@pytest_asyncio.fixture(loop_scope="module")
+@pytest.fixture(scope="module")
+def vault_seed(tmp_path_factory: pytest.TempPathFactory, personas: dict[str, StorageState]) -> Path:
+    entries = {name: json.dumps(state).encode() for name, state in personas.items()}
+    return tw.seed_vault(tmp_path_factory.mktemp("vault"), entries)
+
+
+@pytest_asyncio.fixture(loop_scope="session")
 async def ctx(
     tmp_path: Path,
     mapped: tw.Mapped,
@@ -56,17 +63,21 @@ async def ctx(
     twin: Twin,
     twin_ws: WorkspaceConfig,
     twin_policy: GuardPolicy,
-    personas: dict[str, StorageState],
+    vault_seed: Path,
+    pool: Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[Ctx]:
+    """A workspace over the mapped twin; its runtime's Pool borrows the session's browser (BorrowedPool) and keeps
+    its own leases, profiles, sink and net config."""
+    monkeypatch.setattr(browser, "Pool", functools.partial(BorrowedPool, shared=pool))
     ws = msgspec.structs.replace(twin_ws, seed=SeedConfig(recipes=tuple(seed_recipes(twin).values())))
     argus_dir = tmp_path / "ws" / ".argus"
     argus_dir.mkdir(parents=True)
     (argus_dir / "config.toml").write_text(tw.config_toml(ws), encoding="utf-8")
     (argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(twin_policy))
     shutil.copy(mapped.store, argus_dir / "argus.db")
+    tw.copy_vault(vault_seed, argus_dir, tmp_path / "data")  # every persona, signed in
     c = Ctx(tmp_path / "ws", data_dir=tmp_path / "data")
-    for name, state in personas.items():
-        c.vault.put(name, json.dumps(state).encode())
     try:
         yield c
     finally:
@@ -634,9 +645,14 @@ async def test_each_persona_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/catalog")
     assert page_id is not None
-    for persona in ("admin", "readonly", "admin"):
-        task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona=persona)
-        outcome = await browser.runtime_for(ctx).page_check(task)
+    rt = browser.runtime_for(ctx)
+
+    def task(persona: str) -> PageTask:
+        return PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona=persona)
+
+    first = await asyncio.gather(rt.page_check(task("admin")), rt.page_check(task("readonly")))  # independent
+    again = await rt.page_check(task("admin"))  # against the baseline the first admin check stored
+    for persona, outcome in zip(("admin", "readonly", "admin"), (*first, again), strict=True):
         assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], (persona, outcome.hits)
     looks = {get_baseline(conn, page_id, "1440x900", tenant=f"|{p}") for p in ("admin", "readonly")}
     assert None not in looks and get_baseline(conn, page_id, "1440x900") is None

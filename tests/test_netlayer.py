@@ -40,7 +40,6 @@ from argus.store import db
 from argus.store.pages import ensure_page, page_for_path
 from redirect_server import Server, serving
 from synthetic_twin.app.server import Twin
-from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, DENY_HTTP, DENY_OPERATION, DENY_ROUTE, TwinStore, app_url, members_frame
 
 POLICY = GuardPolicy(

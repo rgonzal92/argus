@@ -24,7 +24,6 @@ TWIN_SRC = TWIN / "src"
 CONFIG = parse_config((TWIN / "config.toml").read_text())
 NAMES = CONFIG.codemap.names
 REPOS = list(CONFIG.source_repos)
-mapped = tw.mapped  # the twin's sources in one repo each, with a commit, synced into a store
 
 
 @pytest.fixture(scope="module")
