@@ -9,7 +9,7 @@ from typing import Protocol
 
 from argus.core.enums import PrepassResult
 from argus.core.fingerprint import content_hash
-from argus.core.models import BugObservation, JsonValue, MonitorHit, Struct
+from argus.core.models import BugObservation, MonitorHit, Struct
 
 BROWSER_STEP = "browser.step"  # one browser command an explorer ran; bug reverify replays them
 EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bug reverify waits for it
@@ -70,9 +70,6 @@ class CodeFacts(Protocol):
     def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
         """Files the bug's page, endpoint or top stack frame connect it to; None when the map cannot place it."""
         ...
-
-
-ReadTicket = Callable[[str], JsonValue]  # ticket key -> the ticket JSON; integrations.jira.view fits
 
 
 class PageTask(Struct, frozen=True):

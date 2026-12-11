@@ -20,7 +20,6 @@ from argus.surface.context import Args, Ctx, Failure, Refused, Usage, ticket_key
 from argus.views import dossier, tables
 from argus.views import explain as explain_view
 from argus.views import inbox as inbox_view
-from argus.views.inbox import tickets
 from argus.views.setup import clean_diag_text
 
 DAY_MS = 86_400_000
@@ -44,12 +43,6 @@ def _status(value: str) -> BugStatus:
     if value.upper() not in BugStatus.__members__:
         raise Usage(f"{value!r} is not one of {', '.join(BugStatus)}")
     return BugStatus(value.upper())
-
-
-def _text_jql(ctx: Ctx, words: str) -> str:
-    """A read-only JQL text search of the configured project, newest first; the words are one quoted string."""
-    key, text = ctx.config.jira.project_key, words.replace("\\", "\\\\").replace('"', '\\"')
-    return f'{f"project = {key} AND " if key else ""}text ~ "{text}" ORDER BY updated DESC'
 
 
 def _view_file(ctx: Ctx, name: str, text: str, summary: str) -> str:
@@ -111,14 +104,16 @@ def map_explain(ctx: Ctx, args: Args) -> str:
     conn, warnings, ticket, history = ctx.db(), [], None, []
     if TICKET_KEY_RE.fullmatch(target):
         try:
-            t = hydrator.ticket_from_json(jira.view(target))
-            ticket = (t.summary, t.description)
+            t = hydrator.ticket_from_json(jira.view_for(target, ctx.config.jira))
+            extra = [*(a.text for a in t.acs if not t.acs_inferred and a.text not in t.description)]
+            extra += [v for _, v in t.details]
+            ticket = (t.summary, "\n".join(p for p in [t.description, *extra] if p))
         except (jira.JiraError, hydrator.HydrateError) as e:
             gone = isinstance(e, jira.JiraError) and jira.not_found(e)
             warnings.append(f"not found in Jira: {target}" if gone else f"Jira ticket read skipped: {e}")
     if in_jira:
         try:
-            history = [(t.key, t.summary, t.status) for t in tickets(jira.search(_text_jql(ctx, target)))][:5]
+            history = [(t.key, t.summary, t.status) for t in jira.search_text(target, ctx.config.jira)][:5]
         except jira.JiraError as e:
             warnings.append(f"Jira history skipped: {e}")
     packet = explain.build(conn, target, tenant=tenant, ticket=ticket, history=history, warnings=warnings)
@@ -143,8 +138,8 @@ def bug_search(ctx: Ctx, args: Args) -> str:
         with _refused():
             if all(TICKET_KEY_RE.fullmatch(k) for k in keys):
                 issues, missing = jira.search_keys(keys)
-                return inbox_view.not_found(missing) + tables.jira_hits(words, tickets(issues))
-            return tables.jira_hits(words, tickets(jira.search(_text_jql(ctx, words))))
+                return inbox_view.not_found(missing) + tables.jira_hits(words, jira.decode_tickets(issues))
+            return tables.jira_hits(words, jira.search_text(words, ctx.config.jira))
     if words:
         return tables.bug_hits(words, bugs.search(conn, words))
     if sigs:

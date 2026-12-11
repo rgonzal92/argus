@@ -10,8 +10,7 @@ from argus.core.enums import PrepassResult, Severity, SignalKind
 from argus.core.fingerprint import content_hash
 from argus.core.models import BugObservation, MonitorHit
 from argus.engine import ports
-from argus.engine.ports import CodeFacts, EnvReport, Hit, PageCheck, PageOutcome, PageTask, ReadTicket
-from argus.integrations import jira
+from argus.engine.ports import CodeFacts, EnvReport, Hit, PageCheck, PageOutcome, PageTask
 
 
 class FakeFacts:
@@ -43,8 +42,6 @@ def test_adapters_fit_the_ports() -> None:
     assert [(h.page_id, h.route, h.score) for h in hits] == [(1, "/dashboard", 2.0)]
     obs = BugObservation(route_pattern="/dashboard", title="t", symptom="s", severity=Severity.LOW)
     assert facts.place(1, obs) is None
-    read: ReadTicket = jira.view
-    assert callable(read)
 
 
 def test_the_code_map_fits_the_code_facts_port(conn: sqlite3.Connection) -> None:

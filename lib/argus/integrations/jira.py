@@ -12,15 +12,17 @@ import subprocess
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import msgspec
 
-from argus.core.config import FIELD_ID
+from argus.core.config import FIELD_ID, JiraConfig
 from argus.core.enums import DraftAction, DraftStatus
-from argus.core.models import JsonValue
+from argus.core.models import JsonValue, RawTicket, TicketSummary
 from argus.store import approvals, db, drafts
 
 TIMEOUT_S = 60.0
+KEY_BATCH = 50  # FILED keys per `key in (...)` search: one failing batch spares the rest
 _KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
 _FOUND_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]+-[0-9]+\b")
 VIEW_FIELDS = ("summary", "description")  # what the hydrator reads besides the mapped fields
@@ -101,6 +103,65 @@ def search_keys(keys: Sequence[str], *, timeout_s: float = TIMEOUT_S) -> tuple[l
     issues = items if isinstance(items, list) else []
     got = {i.get("key") for i in issues if isinstance(i, dict)}
     return issues, [k for k in keys if k not in got]
+
+
+def _obj(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def decode_tickets(found: JsonValue) -> list[TicketSummary]:
+    """The tickets `acli jira workitem search --json` printed: a list, or an object holding one under 'issues'."""
+    items = _obj(found).get("issues", []) if isinstance(found, dict) else found
+    out: list[TicketSummary] = []
+    for item in items if isinstance(items, list) else []:
+        fields, key = _obj(_obj(item).get("fields")), _obj(item).get("key")
+        state = _obj(fields.get("status"))
+        if isinstance(key, str):
+            done = _obj(state.get("statusCategory")).get("key") == "done"
+            summary, status = str(fields.get("summary") or ""), str(state.get("name") or "-")
+            out.append(TicketSummary(key=key, summary=summary, status=status, done=done))
+    return out
+
+
+def text_jql(words: str, project_key: str = "") -> str:
+    """A read-only JQL text search of the configured project, newest first; the words are one quoted string."""
+    text = words.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{f"project = {project_key} AND " if project_key else ""}text ~ "{text}" ORDER BY updated DESC'
+
+
+def view_for(key: str, cfg: JiraConfig, *, timeout_s: float | None = None) -> RawTicket:
+    """Read one ticket with the workspace's mapped [jira.fields] always paired onto the reply."""
+    mapped = cfg.fields.mapped()
+    ids = list(mapped.values())
+    raw = view(key, ids) if timeout_s is None else view(key, ids, timeout_s=timeout_s)
+    return RawTicket(raw=raw, fields=mapped)
+
+
+def search_tickets(jql: str, *, timeout_s: float | None = None) -> list[TicketSummary]:
+    return decode_tickets(search(jql) if timeout_s is None else search(jql, timeout_s=timeout_s))
+
+
+def search_text(words: str, cfg: JiraConfig, *, timeout_s: float | None = None) -> list[TicketSummary]:
+    return search_tickets(text_jql(words, cfg.project_key), timeout_s=timeout_s)
+
+
+def lookup_keys(
+    keys: Sequence[str], *, batch_size: int | None = None, timeout_s: float | None = None
+) -> tuple[list[TicketSummary], list[str], list[str]]:
+    """Chunked `key in (...)` lookup: (decoded tickets, keys Jira does not have, per-chunk failure messages)."""
+    step = batch_size or KEY_BATCH
+    found_all: list[TicketSummary] = []
+    missing: list[str] = []
+    failed: list[str] = []
+    for chunk in (keys[i : i + step] for i in range(0, len(keys), step)):
+        try:
+            issues, gone = search_keys(chunk) if timeout_s is None else search_keys(chunk, timeout_s=timeout_s)
+        except JiraError as e:
+            failed.append(f"{len(chunk)} key(s) from {chunk[0]}: {e}")
+            continue
+        found_all += decode_tickets(issues)
+        missing += gone
+    return found_all, missing, failed
 
 
 # ---------------------------------------------------------------- the one write path

@@ -10,13 +10,12 @@ import msgspec
 
 from argus.codemap.impact import ImpactHit, MapperBatch, MapperRow
 from argus.codemap.sync import SyncReport
-from argus.core.models import Bug, BugHit, Draft, TokenTotals, encode_json
+from argus.core.models import Bug, BugHit, Draft, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine.ci_triage import CiFailure
 from argus.store import events, navigation, pages
 from argus.store.approvals import TTL_MS
 from argus.store.signals import Signal
-from argus.views.inbox import Ticket
 
 BODY_TOKENS = 1_500
 MAPPER_TOKENS = 8_000  # 100 rows of up to 320 bytes: id, source, kind, target text of MAPPER_TEXT, reason
@@ -118,7 +117,7 @@ def bug_hits(text: str, hits: Sequence[BugHit]) -> str:
     return _fenced(f"{_n(len(hits), 'bug')} match {text!r}", rows)
 
 
-def jira_hits(text: str, found: Sequence[Ticket]) -> str:
+def jira_hits(text: str, found: Sequence[TicketSummary]) -> str:
     rows = [f"{t.key} {t.status}: {t.summary}" for t in found]
     return _fenced(f"{_n(len(found), 'Jira ticket')} for {text!r} (a read-only search)", rows)
 

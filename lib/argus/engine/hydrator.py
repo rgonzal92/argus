@@ -12,7 +12,7 @@ import msgspec
 
 from argus.core.enums import BugStatus, ObligationKind, RunMode, RunStatus
 from argus.core.fingerprint import content_hash
-from argus.core.models import Bug, Decision, JsonValue, RunRecord, Struct, encode_json
+from argus.core.models import Bug, Decision, JsonValue, RawTicket, RunRecord, Struct, encode_json
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import fsm
 from argus.engine.ports import CodeFacts
@@ -160,10 +160,13 @@ def _ticket(
     return Ticket(key=key, summary=summary, description=description, acs=only, acs_inferred=True, details=details)
 
 
-def ticket_from_json(raw: JsonValue, fields: Mapping[str, str] | None = None) -> Ticket:
-    """A ticket from the issue JSON `acli jira workitem view` prints. An error body is refused. `fields` is
-    [jira.fields] (role -> field id): the acceptance_criteria field's criteria join the description's, and the
-    other mapped roles are kept as the ticket's details."""
+def ticket_from_json(raw: JsonValue | RawTicket, fields: Mapping[str, str] | None = None) -> Ticket:
+    """A ticket from the issue JSON `acli jira workitem view` prints (or a `RawTicket` carrying `[jira.fields]`).
+    An error body is refused. `fields` is [jira.fields] (role -> field id): the acceptance_criteria field's criteria
+    join the description's, and the other mapped roles are kept as the ticket's details."""
+    if isinstance(raw, RawTicket):
+        fields = raw.fields if fields is None else fields
+        raw = raw.raw
     got = raw.get("fields") if isinstance(raw, dict) else None
     if not isinstance(raw, dict) or not isinstance(got, dict) or not isinstance(raw.get("key"), str):
         raise HydrateError(f"not a Jira issue: {str(raw)[:120]!r}")

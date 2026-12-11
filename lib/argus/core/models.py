@@ -300,3 +300,19 @@ class DoctorCheck(Struct, frozen=True):
     name: str
     status: Literal["PASS", "WARN", "FAIL"]
     detail: str
+
+
+class TicketSummary(Struct, frozen=True):
+    """One Jira ticket returned by a read-only search."""
+
+    key: str
+    summary: str
+    status: str
+    done: bool = False  # its status category is Done
+
+
+class RawTicket(Struct, frozen=True):
+    """A Jira ticket JSON reply paired with the [jira.fields] map used to fetch it."""
+
+    raw: JsonValue
+    fields: dict[str, str] = {}

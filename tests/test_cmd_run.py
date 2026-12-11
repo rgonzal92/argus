@@ -79,7 +79,6 @@ def ctx(mapped: tw.Mapped, twin: Twin, acli: Path, tmp_path: Path, monkeypatch: 
     (root / ".argus" / "config.toml").write_text(_config(twin.origin("app")), encoding="utf-8")
     (root / ".argus" / "guard_policy.json").write_text(_policy(), encoding="utf-8")
     shutil.copy(mapped.store, root / ".argus" / "argus.db")
-    monkeypatch.setattr(cmd_run, "_drift_checked", set())
     c = Ctx(root, data_dir=tmp_path / "data")
     c.vault.put("admin", b'{"cookies": [], "origins": []}')
     yield c
@@ -387,15 +386,15 @@ def test_a_jira_failure_is_refused_with_the_next_step(ctx: Ctx, acli: Path) -> N
 # ---------------------------------------------------------------- claim and record
 
 
-def test_claim_page_checks_drift_once_per_process(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_claim_page_checks_drift_once_per_run(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_id = dispatched(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Show the overdue count, in red")))
     reads: list[str] = []
     real = jira.view
 
-    def counted(key: str, fields: Sequence[str] = ()) -> JsonValue:
+    def counted(key: str, fields: Sequence[str] = (), *, timeout_s: float = jira.TIMEOUT_S) -> JsonValue:
         reads.append(key)
-        return real(key, fields)
+        return real(key, fields, timeout_s=timeout_s)
 
     monkeypatch.setattr(jira, "view", counted)
 
@@ -404,6 +403,11 @@ def test_claim_page_checks_drift_once_per_process(ctx: Ctx, acli: Path, monkeypa
     (drift,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.DRIFT)
     assert drift.status is ObligationStatus.OPEN
     ok(ctx, cmd_run.run_claim_page, run_id)
+    fresh = Ctx(ctx.workspace, data_dir=ctx.data_dir)
+    try:
+        ok(fresh, cmd_run.run_claim_page, run_id)
+    finally:
+        fresh.close()
     assert reads == [KEY]
 
 
@@ -695,7 +699,7 @@ def test_inbox_reports_filed_keys_missing_from_jira_and_still_marks_the_others(
 ) -> None:
     """acli drops a missing key from a `key in (...)` list silently and fails a batch of one missing key with
     'issue does not exist': either way the key is named as not found, and every other FILED key is still checked."""
-    monkeypatch.setattr(cmd_run, "KEY_BATCH", 3)
+    monkeypatch.setattr(jira, "KEY_BATCH", 3)
     run_id, first, _, _ = _inbox_work(ctx, acli)  # FILED_KEY, done in Jira
     gone, later, lost = (f"DEMO-{n}" for n in (101, 102, 103))  # batches [FILED_KEY, gone, later], [lost]
     conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
@@ -723,7 +727,7 @@ def test_inbox_reports_filed_keys_missing_from_jira_and_still_marks_the_others(
 
 def test_inbox_a_failing_batch_spares_the_others(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A batch whose search fails for another reason leaves only its own keys unchecked."""
-    monkeypatch.setattr(cmd_run, "KEY_BATCH", 1)
+    monkeypatch.setattr(jira, "KEY_BATCH", 1)
     run_id, first, _, _ = _inbox_work(ctx, acli)
     later = "DEMO-102"
     conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")

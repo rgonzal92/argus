@@ -533,9 +533,8 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     async with hub_for(ctx).fresh(run.persona) as lease:
         env = await env_via(lease, checked_base(ctx), cfg.env)
     if run.ticket_key:  # read as plan hydrate read it, with the [jira.fields] ids, or the hash differs
-        mapped = cfg.jira.fields.mapped()
-        raw = await asyncio.to_thread(jira.view, run.ticket_key, list(mapped.values()))
-        hydrator.check_drift(conn, run_id, hydrator.ticket_from_json(raw, mapped))
+        raw = await asyncio.to_thread(jira.view_for, run.ticket_key, cfg.jira)
+        hydrator.check_drift(conn, run_id, hydrator.ticket_from_json(raw))
     try:
         async with asyncio.timeout(max_s):
             n = cfg.browser.max_explorers

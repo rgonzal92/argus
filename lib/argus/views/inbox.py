@@ -3,36 +3,11 @@ open blocking questions, and the bug status changes this read of Jira made. Read
 
 import sqlite3
 from collections.abc import Sequence
-from typing import Any, NamedTuple
 
-from argus.core.models import Bug, JsonValue
+from argus.core.models import Bug, TicketSummary
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
 from argus.store import decisions, drafts, runs
-
-
-class Ticket(NamedTuple):
-    key: str
-    summary: str
-    status: str
-    done: bool  # its status category is Done
-
-
-def _obj(value: object) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def tickets(found: JsonValue) -> list[Ticket]:
-    """The issues `acli jira workitem search --json` printed: a list, or an object holding one under 'issues'."""
-    items = _obj(found).get("issues", []) if isinstance(found, dict) else found
-    out = []
-    for item in items if isinstance(items, list) else []:
-        fields, key = _obj(_obj(item).get("fields")), _obj(item).get("key")
-        state = _obj(fields.get("status"))
-        if isinstance(key, str):
-            done = _obj(state.get("statusCategory")).get("key") == "done"
-            out.append(Ticket(key, str(fields.get("summary") or ""), str(state.get("name") or "-"), done))
-    return out
 
 
 def _plural(n: int, word: str) -> str:
@@ -45,7 +20,10 @@ def not_found(keys: Sequence[str], left: str = "") -> str:
 
 
 def warning(
-    assigned: Sequence[Ticket] | str, fixed: Sequence[Bug] | str, unchecked: str = "", missing: Sequence[str] = ()
+    assigned: Sequence[TicketSummary] | str,
+    fixed: Sequence[Bug] | str,
+    unchecked: str = "",
+    missing: Sequence[str] = (),
 ) -> str:
     """The banner lines over `inbox`'s output: a Jira read that failed, and FILED keys Jira does not have."""
     why = assigned if isinstance(assigned, str) else fixed if isinstance(fixed, str) else unchecked
@@ -55,7 +33,7 @@ def warning(
 
 def inbox(
     conn: sqlite3.Connection,
-    assigned: Sequence[Ticket] | str,
+    assigned: Sequence[TicketSummary] | str,
     fixed: Sequence[Bug] | str,
     unchecked: str = "",
     missing: Sequence[str] = (),

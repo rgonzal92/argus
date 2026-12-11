@@ -344,6 +344,26 @@ def test_ticket_text_is_scrubbed_and_fenced(ctx: Ctx, acli: Path) -> None:
     assert "abcdefghijklmnopqrstu" not in out and "​" not in out
 
 
+def test_explain_reads_mapped_jira_fields(ctx: Ctx, acli: Path) -> None:
+    key = f"DEMO-{43}"
+    cfg = ctx.argus_dir / "config.toml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8") + '\n[jira.fields]\nacceptance_criteria = "customfield_10001"\n',
+        encoding="utf-8",
+    )
+    ticket = {
+        "key": key,
+        "fields": {
+            "summary": "Badge update",
+            "description": "",
+            "customfield_10001": f"AC-{1}: Overdue badge displays exact count",
+        },
+    }
+    (acli / f"{key}.json").write_text(json.dumps(ticket), encoding="utf-8")
+    out = run(ctx, key)
+    assert "Overdue badge displays exact count" in out
+
+
 def test_the_output_stays_under_a_thousand_tokens(ctx: Ctx) -> None:
     conn = ctx.db()
     dash = pages.page_id(conn, "/dashboard")

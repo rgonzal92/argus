@@ -11,11 +11,11 @@ from argus.codemap.impact import MapFacts
 from argus.core.config import ANON
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
 from argus.core.ids import TICKET_KEY_RE
-from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
+from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, decisions, pages, run_pages, runs
+from argus.store import bugs, db, decisions, events, pages, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import checked_base, env_report
@@ -24,8 +24,7 @@ from argus.views import run as view
 
 _RUN_ID = re.compile(r"run_[0-9a-z]+")
 REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
-_drift_checked: set[str] = set()  # Runs whose ticket this process re-read at claim-page
-KEY_BATCH = 50  # FILED keys per `key in (...)` search: a key deleted in Jira fails only its own batch
+DRIFT_CHECKED = "drift.checked"  # recorded on a Run's first claim-page so daemon and --no-daemon match
 
 
 @contextmanager
@@ -54,8 +53,7 @@ def env_check(ctx: Ctx, args: Args) -> Reply:
 
 def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
     """The ticket read from Jira with the [jira.fields] the workspace maps."""
-    mapped = ctx.config.jira.fields.mapped()
-    return hydrator.ticket_from_json(jira.view(key, list(mapped.values())), mapped)
+    return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira))
 
 
 def _drift(ctx: Ctx, run: RunRecord) -> str:
@@ -161,8 +159,11 @@ def run_plan(ctx: Ctx, args: Args) -> str:
 def run_claim_page(ctx: Ctx, args: Args) -> str:
     (run_id,) = args.finish(1, 1)
     with _engine(ctx, run_id) as conn:
-        note = "" if run_id in _drift_checked else _drift(ctx, view.run_of(conn, run_id))
-        _drift_checked.add(run_id)
+        note = ""
+        if not events.of_type(conn, DRIFT_CHECKED, run_id=run_id):
+            note = _drift(ctx, view.run_of(conn, run_id))
+            with db.write(conn):
+                events.append(conn, run_id, "coordinator", DRIFT_CHECKED, {})
         most, g = _most(ctx), ctx.config.grafana
         got = leases.claim(conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g)
         return view.claimed(conn, run_id, got, note, most)
@@ -261,19 +262,10 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
 
 
 def _fixed(conn: sqlite3.Connection, keys: list[str]) -> tuple[list[Bug], str, list[str]]:
-    """The FILED bugs whose ticket is done, asked KEY_BATCH keys at a time, now FIXED; why any batch could not be
-    read ('' when every one was); and the keys Jira does not have."""
-    done, failed, missing = [], [], []
-    for batch in (keys[i : i + KEY_BATCH] for i in range(0, len(keys), KEY_BATCH)):
-        try:
-            found, gone = jira.search_keys(batch)
-        except jira.JiraError as e:
-            failed.append(f"{len(batch)} key(s) from {batch[0]}: {e}")
-            continue
-        done += [t.key for t in inbox_view.tickets(found) if t.done]
-        missing += gone
+    """The FILED bugs whose ticket is done, now FIXED; why any batch could not be read; and keys Jira lacks."""
+    found, missing, failed = jira.lookup_keys(keys)
     with db.write(conn):
-        fixed = triage.fixed_in_jira(conn, done)
+        fixed = triage.fixed_in_jira(conn, [t.key for t in found if t.done])
     return fixed, f"FILED bugs not checked for FIXED: {'; '.join(failed)}" if failed else "", missing
 
 
@@ -283,9 +275,9 @@ def inbox(ctx: Ctx, args: Args) -> str:
     batch of FILED keys that cannot be read leaves only its own. A FILED key Jira does not have is named."""
     args.finish(0, 0)
     with _engine(ctx) as conn:
-        assigned: list[inbox_view.Ticket] | str
+        assigned: list[TicketSummary] | str
         try:
-            assigned = inbox_view.tickets(jira.search(ctx.config.jira.inbox_jql))
+            assigned = jira.search_tickets(ctx.config.jira.inbox_jql)
         except jira.JiraError as e:
             assigned = str(e)
         fixed: list[Bug] | str = "Jira was not read" if isinstance(assigned, str) else []
