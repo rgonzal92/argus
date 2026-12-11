@@ -282,3 +282,21 @@ class Sighting(Struct, frozen=True):
     tenant: str | None = None
     trace_id: str | None = None
     evidence_cas: str | None = None
+
+
+class GrafanaSource(Struct, frozen=True, kw_only=True):
+    """A Loki or Tempo datasource stored from the Grafana MCP server's datasource list."""
+
+    kind: str  # 'loki' or 'tempo'
+    datasource_uid: str
+    label_keys: tuple[str, ...] = ()
+    service_label: str  # the label that carries the service name
+    cached_ms: int = 0
+
+
+class DoctorCheck(Struct, frozen=True):
+    """One `admin doctor` check outcome."""
+
+    name: str
+    status: Literal["PASS", "WARN", "FAIL"]
+    detail: str

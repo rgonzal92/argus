@@ -4,19 +4,11 @@ import json
 import sqlite3
 from collections.abc import Sequence
 
-import msgspec
-
+from argus.core.models import GrafanaSource
 from argus.store.db import now_ms
 
 _COLS = "kind, datasource_uid, label_keys, service_label, cached_ms"
-
-
-class GrafanaSource(msgspec.Struct, frozen=True, kw_only=True):
-    kind: str  # 'loki' or 'tempo'
-    datasource_uid: str
-    label_keys: tuple[str, ...] = ()
-    service_label: str  # the label that carries the service name
-    cached_ms: int = 0
+__all__ = ["GrafanaSource", "put_sources", "source"]
 
 
 def put_sources(conn: sqlite3.Connection, found: Sequence[GrafanaSource], *, ts_ms: int | None = None) -> None:

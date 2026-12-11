@@ -8,8 +8,8 @@ from typing import NamedTuple
 
 import pytest
 
+from argus.core import policy
 from argus.integrations import jira
-from argus.views import setup
 from conftest import ROOT
 
 FIXTURES = ROOT / "tests" / "fixtures" / "acli"
@@ -92,8 +92,8 @@ def test_the_comment_publish_never_edits_or_opens_an_editor(tmp_path: Path) -> N
 
 
 def test_the_policy_read_list_admits_argus_reads_and_none_of_its_writes(tmp_path: Path) -> None:
-    """guard_policy.json's acli_read_commands (views.setup.JIRA, spec 11.3) against the argv argus itself runs."""
-    reads = [["jira", *r.split()] for r in setup.JIRA["acli_read_commands"]]
+    """guard_policy.json's acli_read_commands (core.policy.JIRA, spec 11.3) against the argv argus itself runs."""
+    reads = [["jira", *r.split()] for r in policy.JIRA["acli_read_commands"]]
 
     def listed(argv: list[str]) -> bool:
         return any(argv[: len(r)] == r for r in reads)
@@ -101,8 +101,8 @@ def test_the_policy_read_list_admits_argus_reads_and_none_of_its_writes(tmp_path
     assert listed(jira._view_argv("DEMO-7")) and listed(jira._search_argv("project = DEMO"))
     assert not listed(jira._comment_argv("DEMO-7", tmp_path / "b.txt"))
     assert not listed(jira._create_argv(tmp_path / "b.json"))
-    assert "workitem comment list" in setup.JIRA["acli_read_commands"]  # a leaf of the comment group
-    assert {c.split()[-1] for c in setup.JIRA["acli_read_commands"] if c.startswith("workitem comment ")} <= (
+    assert "workitem comment list" in policy.JIRA["acli_read_commands"]  # a leaf of the comment group
+    assert {c.split()[-1] for c in policy.JIRA["acli_read_commands"] if c.startswith("workitem comment ")} <= (
         _help("workitem_comment").commands
     )
 

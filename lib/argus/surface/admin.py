@@ -16,7 +16,11 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from argus.codemap.impact import MapFacts
+from argus.core import policy as pol
 from argus.core.config import parse_policy
+from argus.core.models import DoctorCheck
+from argus.core.policy import CheckKind as K
+from argus.core.policy import doctor_check as chk
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, grafana, navigation, pages
 from argus.surface import cli, context
@@ -71,7 +75,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         raise Usage("--uid and --name pick a datasource for --grafana -")
     if source is not None:
         try:
-            found = setup.grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
+            found = pol.grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
         except ValueError as e:
             how = "pipe the list_datasources reply to argus admin setup --grafana - [--uid <uid> | --name <name>]"
             raise Refused(f"--grafana: {e}", next_step=how) from None
@@ -84,21 +88,20 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         previous = parse_policy(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         previous = None
-    text, reviewed_ms = setup.guard_policy(cfg, previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None)
+    text, reviewed_ms = pol.guard_policy(cfg, previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None)
     write_file(path, text)
-    rules = setup.settings_rules(cfg, ctx.argus_dir, ctx.data_dir)
+    rules = pol.settings_rules(cfg, ctx.argus_dir, ctx.data_dir)
     if write:
         try:
             old = json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}")
-            merged = setup.merge_settings(old, rules)
+            merged = pol.merge_settings(old, rules)
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
-    has_store = (ctx.argus_dir / context.STORE_FILE).exists()  # asking must not create the store
+    has_store = (ctx.argus_dir / context.STORE_FILE).exists()
     stored = [s for k in ("loki", "tempo") if has_store and (s := grafana.source(ctx.db(), k))]
-    return setup.setup_report(
-        path, reviewed_ms, rules, settings, write, stored=stored, excluded=_exclude(ctx.workspace)
-    )
+    exc = _exclude(ctx.workspace)
+    return setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc)
 
 
 def _sqlite_ok() -> bool:
@@ -123,13 +126,11 @@ def _settings_mode(path: Path) -> object:
 
 
 def _daemon(ws: Path) -> tuple[bool, str]:
-    """A ping over the socket, as the client sends it. A daemon on another code version answers 75 and then drains
-    and exits, as it would for the next command."""
     request = json.dumps({"v": cli.version(), "op": "ping", "argv": [], "cwd": str(ws), "stdin": None}).encode()
     path = cli.socket_path(str(ws))
     folder = os.path.dirname(path)
     if os.path.lexists(folder) and not cli.private(folder):
-        return False, "not pinged: the socket dir is not private"  # as the client: none is trusted in it
+        return False, "not pinged: the socket dir is not private"
     if (reply := cli.ask(path, request)) is None:
         return False, "not running"
     if reply[2] == context.EXIT_RELOAD:
@@ -138,137 +139,137 @@ def _daemon(ws: Path) -> tuple[bool, str]:
     return ok, "running, same version" if ok else reply[1].strip() or f"ping exited {reply[2]}"
 
 
-def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> dict[str, tuple[bool, str]]:
-    """'persona <name>' -> (passed, detail): the daemon's own `auth status <name>`, a live check, when it runs;
-    else 'stored, not checked'. A persona without a vault entry is not signed in; one whose profile folder is not
-    a private one of ours fails. 'persona sign-ins' stands in when the vault cannot be read or none is listed."""
+def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
     try:
         saved = set(ctx.vault.names())
     except VaultError as e:
-        return {"persona sign-ins": (False, str(e))}
-    found = {} if personas else {"persona sign-ins": (True, "no personas listed in [auth]")}
+        return [chk(K.PERSONA_SIGN_INS, False, str(e))]
+    if not personas:
+        return [chk(K.PERSONA_SIGN_INS, True, "no personas listed in [auth]")]
+    rows: list[DoctorCheck] = []
     for p in personas:
         profile = ctx.data_dir / "profiles" / p
         if p not in saved:
-            found[f"persona {p}"] = (False, "not signed in")
+            ok, detail = False, "not signed in"
         elif not _private(profile, 0o700):
-            found[f"persona {p}"] = (False, f"{profile} must be a folder of yours with mode 0700")
+            ok, detail = False, f"{profile} must be a folder of yours with mode 0700"
         elif not daemon:
-            found[f"persona {p}"] = (True, "stored, not checked (no argus daemon to check it)")
+            ok, detail = True, "stored, not checked (no argus daemon to check it)"
         else:
             ask = {"v": cli.version(), "op": "auth status", "argv": [p], "cwd": str(ctx.workspace), "stdin": None}
             out, err, code = cli.ask(cli.socket_path(str(ctx.workspace)), json.dumps(ask).encode()) or ("", "", 3)
-            bad = [line for line in out.splitlines() if ": signed in (" not in line]  # the first check not passed
+            bad = [line for line in out.splitlines() if ": signed in (" not in line]
             said = (bad or err.removeprefix("argus: ").splitlines() or ["no reply"])[0]
-            if code == context.EXIT_UNAVAILABLE:  # the daemon has no browser to check with
-                found[f"persona {p}"] = (True, f"stored, not checked: {said}")
-            else:
-                found[f"persona {p}"] = (True, "signed in, checked live") if code == 0 else (False, said)
-    return found
+            ok = code in (0, context.EXIT_UNAVAILABLE)
+            unavail = code == context.EXIT_UNAVAILABLE
+            detail = f"stored, not checked: {said}" if unavail else "signed in, checked live" if ok else said
+        rows.append(chk(K.PERSONA_SIGN_INS, ok, detail, name=f"persona {p}"))
+    return rows
 
 
-def _guard(ctx: Ctx) -> dict[str, tuple[bool, str]]:
-    """Run hooks/guard.py as gate.sh does, on a synthetic PreToolUse event of an argus-explorer running _PROBE: it
-    must deny it under agent.scope. ARGUS_WS and XDG_RUNTIME_DIR are a temp folder holding a copy of the policy,
-    so the denial's log line and the guard's runtime folders never land in the workspace."""
+def _guard(ctx: Ctx) -> list[DoctorCheck]:
+    """Run hooks/guard.py on a synthetic explorer PreToolUse event: it must deny under agent.scope."""
     roots = [Path(r) for r in (os.environ.get("CLAUDE_PLUGIN_ROOT"), CHECKOUT) if r]
     script, py = next((g for r in roots if (g := r / "hooks" / "guard.py").is_file()), None), shutil.which("python3")
     if script is None:
-        return {"guard script": (False, "no hooks/guard.py under " + " or ".join(map(str, roots)))}
-    try:
-        policy = (ctx.argus_dir / "guard_policy.json").read_bytes()
-    except OSError:
-        policy = b""  # the config check says what to do
-    if not policy or py is None:
-        return {"guard script": (True, str(script))}
+        return [chk(K.GUARD_SCRIPT, False, "no hooks/guard.py under " + " or ".join(map(str, roots)))]
+    raw = (ctx.argus_dir / "guard_policy.json").read_bytes() if (ctx.argus_dir / "guard_policy.json").is_file() else b""
+    if not raw or py is None:
+        return [chk(K.GUARD_SCRIPT, True, str(script))]
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / ".argus").mkdir()
-        (Path(tmp) / ".argus" / "guard_policy.json").write_bytes(policy)
+        (Path(tmp) / ".argus" / "guard_policy.json").write_bytes(raw)
         ev = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": _PROBE}, "cwd": tmp}
         ev |= {"agent_id": "argus-doctor", "agent_type": "argus-explorer"}
         env = {"ARGUS_WS": tmp, "XDG_RUNTIME_DIR": tmp, "PATH": os.environ.get("PATH", "")}
         argv = [py, "-I", "-S", str(script)]
         try:
-            r = subprocess.run(
-                argv, input=json.dumps(ev), capture_output=True, text=True, env=env, timeout=10, check=False
-            )
+            r = subprocess.run(argv, input=json.dumps(ev), capture_output=True, text=True, env=env, timeout=10)
             out = json.loads(r.stdout or "{}").get("hookSpecificOutput", {})
         except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
             out = {}
     said = f"{out.get('permissionDecision')}: {out.get('permissionDecisionReason')}" if out else "no decision"
     ok = out.get("permissionDecision") == "deny" and "[agent.scope]" in str(out.get("permissionDecisionReason"))
-    return {"guard script": (True, str(script)), "guard self-test": (ok, _DENIED if ok else said)}
+    return [chk(K.GUARD_SCRIPT, True, str(script)), chk(K.GUARD_SELF_TEST, ok, _DENIED if ok else said)]
 
 
-def _plugin_copy() -> tuple[bool, str]:
-    """Claude Code runs a GitHub-marketplace plugin from its cache, not from this checkout: the newest cached
-    hooks/guard.py must hold the same bytes as the checkout's. Read only."""
+def _plugin_copy() -> DoctorCheck:
     cache = Path.home() / ".claude" / "plugins" / "cache"
     copies = sorted(cache.glob("*/argus/*/hooks/guard.py"), key=lambda g: g.stat().st_mtime_ns)
     if not copies:
-        return True, "no cached copy (a marketplace added from a local folder loads this checkout in place)"
+        msg = "no cached copy (a marketplace added from a local folder loads this checkout in place)"
+        return chk(K.PLUGIN_COPY, True, msg)
     try:
         same = copies[-1].read_bytes() == (CHECKOUT / "hooks" / "guard.py").read_bytes()
     except OSError as e:
-        return False, f"not compared: {e}"
-    return same, f"same as this checkout ({copies[-1]})" if same else str(copies[-1])
+        return chk(K.PLUGIN_COPY, False, f"not compared: {e}")
+    return chk(K.PLUGIN_COPY, same, f"same as this checkout ({copies[-1]})" if same else str(copies[-1]))
 
 
-def _jira_fields(ctx: Ctx, mapped: dict[str, str]) -> tuple[bool, str]:
+def _jira_fields(ctx: Ctx, mapped: dict[str, str]) -> DoctorCheck:
     """[jira.fields] against the field list the user saved; Jira itself is not asked."""
     if not mapped:
-        return True, "none mapped"
-    path = ctx.argus_dir / setup.FIELD_EXPORT
+        return chk(K.JIRA_FIELDS, True, "none mapped")
+    path = ctx.argus_dir / pol.FIELD_EXPORT
     try:
-        export = json.loads(path.read_text(encoding="utf-8"))
+        ok, detail = pol.jira_fields(mapped, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        return False, f"not checked: no {path}"
+        ok, detail = False, f"not checked: no {path}"
     except (OSError, ValueError) as e:
-        return False, f"not checked: {path}: {e}"
-    return setup.jira_fields(mapped, export)
+        ok, detail = False, f"not checked: {path}: {e}"
+    return chk(K.JIRA_FIELDS, ok, detail)
 
 
-def _facts(ctx: Ctx) -> dict[str, tuple[bool, str]]:
-    """Check name -> (passed, detail); views.setup.CHECKS says how bad a failure is and what to do."""
+def _checks(ctx: Ctx) -> list[DoctorCheck]:
+    """All doctor checks in report order."""
     missing = [w for w in WHEELS if find_spec(w) is None]
     sock = Path(cli.socket_path(str(ctx.workspace))).parent
     mounts = [m.split()[1:3] for m in Path("/proc/mounts").read_text(encoding="utf-8").splitlines()]
     under = [m for m in mounts if f"{ctx.workspace.resolve()}/".startswith(m[0].rstrip("/") + "/")]
-    fs = max(under, key=lambda m: len(m[0]))[1]  # the type of the deepest mount holding the workspace
-    browsers = ctx.data_dir / "browsers"
-    cache = Path.home() / ".cache" / "ms-playwright"
-    claude = (ctx.workspace / ".claude" / "settings.json", ctx.workspace / LOCAL_SETTINGS)
-    found = {
-        "python": (sys.version_info >= (3, 12), sys.version.split()[0]),
-        "sqlite": (_sqlite_ok(), sqlite3.sqlite_version),
-        "wheels": (not missing, ", ".join(missing) or "all installed"),
-        "workspace": (fs not in ("9p", "drvfs", "v9fs"), f"{fs} filesystem"),
-        "browser dir": (not any(browsers.glob("*")), str(browsers)),
-        "ms-playwright": (not cache.exists(), str(cache)),
-        "acli": (bool(shutil.which("acli")), "on PATH"),
-        "vault key": (_private(ctx.data_dir / "vault.key", 0o600), str(ctx.data_dir / "vault.key")),
-        "socket dir": (not sock.exists() or cli.private(str(sock)), str(sock)),
-        "daemon": _daemon(ctx.workspace),
-        "python3 for hooks": (bool(shutil.which("python3")), "on PATH"),
-        "permission mode": (
-            all(_settings_mode(p) != "bypassPermissions" for p in (*claude, Path.home() / ".claude" / "settings.json")),
-            "checked",
-        ),
-    }
+    fs = max(under, key=lambda m: len(m[0]))[1]
+    browsers, cache = ctx.data_dir / "browsers", Path.home() / ".cache" / "ms-playwright"
+    sjson = Path(".claude") / "settings.json"
+    paths = (ctx.workspace / sjson, ctx.workspace / LOCAL_SETTINGS, Path.home() / sjson)
+    perms_ok = all(_settings_mode(p) != "bypassPermissions" for p in paths)
+    daemon_ok, daemon_msg = _daemon(ctx.workspace)
+    ignored = _ignored(ctx.workspace)
+    git_msg = "not in a git work tree" if ignored is None else ".argus/ ignored" if ignored else ".argus/ not ignored"
     try:
-        cfg, policy = ctx.config, ctx.policy
+        cfg, policy, cfg_err = ctx.config, ctx.policy, ""
     except Failure as e:
-        return found | {"config": (False, e.reason)}
-    mine = (cfg.app.staging_hosts, cfg.app.auth_hosts, setup.deny_entries(cfg.deny))
-    same = (policy.staging_hosts, policy.auth_hosts, setup.deny_entries(policy.deny)) == mine
-    return found | {
-        "config": (True, "config.toml and guard_policy.json parse"),
-        "policy": (same, "agrees with config.toml" if same else "differs from config.toml"),
-        "deny list": (policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
-        "browser channel": (any(map(shutil.which, CHANNELS[cfg.browser.channel])), cfg.browser.channel),
-        **_sign_ins(ctx, [p.name for p in cfg.auth.personas], found["daemon"][0]),
-        "jira fields": _jira_fields(ctx, cfg.jira.fields.mapped()),
-    }
+        cfg, policy, cfg_err = None, None, e.reason
+    pfile = ctx.argus_dir / "guard_policy.json"
+    same = cfg is not None and pol.policy_matches(pfile.read_text(encoding="utf-8"), cfg, ctx.data_dir)
+    if cfg and policy:
+        cfg_rows = [
+            chk(K.CONFIG, True, "config.toml and guard_policy.json parse"),
+            chk(K.POLICY, same, "agrees with config.toml" if same else "differs from config.toml"),
+            chk(K.DENY_LIST, policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
+        ]
+    else:
+        cfg_rows = [chk(K.CONFIG, False, cfg_err)]
+    ch = cfg.browser.channel if cfg else None
+    return [
+        chk(K.PYTHON, sys.version_info >= (3, 12), sys.version.split()[0]),
+        chk(K.SQLITE, _sqlite_ok(), sqlite3.sqlite_version),
+        chk(K.WHEELS, not missing, ", ".join(missing) or "all installed"),
+        chk(K.WORKSPACE, fs not in ("9p", "drvfs", "v9fs"), f"{fs} filesystem"),
+        *cfg_rows,
+        chk(K.BROWSER_DIR, not any(browsers.glob("*")), str(browsers)),
+        chk(K.MS_PLAYWRIGHT, not cache.exists(), str(cache)),
+        *([chk(K.BROWSER_CHANNEL, any(map(shutil.which, CHANNELS[ch])), ch)] if ch else []),
+        chk(K.ACLI, bool(shutil.which("acli")), "on PATH"),
+        *([_jira_fields(ctx, cfg.jira.fields.mapped())] if cfg else []),
+        chk(K.VAULT_KEY, _private(ctx.data_dir / "vault.key", 0o600), str(ctx.data_dir / "vault.key")),
+        *(_sign_ins(ctx, [p.name for p in cfg.auth.personas], daemon_ok) if cfg else []),
+        chk(K.SOCKET_DIR, not sock.exists() or cli.private(str(sock)), str(sock)),
+        chk(K.DAEMON, daemon_ok, daemon_msg),
+        chk(K.PYTHON3_FOR_HOOKS, bool(shutil.which("python3")), "on PATH"),
+        chk(K.PERMISSION_MODE, perms_ok, "checked"),
+        chk(K.GIT_IGNORE, ignored is not False, git_msg),
+        *_guard(ctx),
+        _plugin_copy(),
+    ]
 
 
 def _bench(ctx: Ctx) -> dict[str, float | None]:
@@ -295,9 +296,5 @@ def _bench(ctx: Ctx) -> dict[str, float | None]:
 def admin_doctor(ctx: Ctx, args: Args) -> Reply:
     bench = args.flag("--bench")
     args.finish(0, 0)
-    ignored = _ignored(ctx.workspace)
-    said = "not in a git work tree" if ignored is None else ".argus/ ignored" if ignored else ".argus/ not ignored"
-    git = {"git ignore": (ignored is not False, said)}
-    found = _facts(ctx) | git | _guard(ctx) | {"plugin copy": _plugin_copy()}
-    report, failed = setup.doctor_report(found, version=cli.about())
+    report, failed = setup.doctor_report(_checks(ctx), version=cli.about())
     return Reply(out=report + ("\n\n" + setup.bench_table(_bench(ctx)) if bench else ""), exit=int(failed))

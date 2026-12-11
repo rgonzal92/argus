@@ -15,9 +15,10 @@ import msgspec
 from argus.core.enums import DraftAction
 from argus.core.ids import TOKEN_ID_RE, new_token_id
 from argus.core.models import ApprovalToken
+from argus.core.policy import APPROVAL_TTL_MS
 from argus.store.db import now_ms
 
-TTL_MS = 300_000
+TTL_MS = APPROVAL_TTL_MS
 _decode = msgspec.json.Decoder(ApprovalToken).decode
 
 

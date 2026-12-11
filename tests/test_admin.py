@@ -93,6 +93,7 @@ def test_setup_writes_a_private_policy_the_network_layer_parses(ctx: Ctx) -> Non
     assert doc["grafana"] == {
         "mcp_tool_patterns": ["mcp__*grafana*"],
         "read_tools": ["list_datasources", "query_loki_logs"],
+        "bounded_tools": ["query_loki_logs"],
         "limit_key": "limit",
         "max_limit": 50,
         "range_keys": ["startRfc3339", "endRfc3339"],
@@ -407,9 +408,15 @@ def test_doctor_without_a_policy_says_to_run_setup(ctx: Ctx) -> None:
 
 def test_doctor_flags_a_policy_that_disagrees_with_the_config(ctx: Ctx) -> None:
     call(ctx)
+    assert _line(call(ctx, doctor=True).out, "policy").startswith("PASS")
     cfg = ctx.argus_dir / "config.toml"
-    cfg.write_text(cfg.read_text().replace('"127.0.0.1:8123"', '"127.0.0.1:9000"'))
+    original = cfg.read_text()
+    cfg.write_text(original.replace('"127.0.0.1:8123"', '"127.0.0.1:9000"'))
     assert _line(call(ctx, doctor=True).out, "policy").startswith("WARN")
+    cfg.write_text(original + '\n[grafana]\nserver = "obs"\n[grafana.tools]\nquery_loki = "custom_loki"\n')
+    assert _line(call(ctx, doctor=True).out, "policy").startswith("WARN")
+    call(ctx)
+    assert _line(call(ctx, doctor=True).out, "policy").startswith("PASS")
 
 
 def test_doctor_checks_the_mapped_jira_fields_against_a_field_export(ctx: Ctx, tmp_path: Path) -> None:

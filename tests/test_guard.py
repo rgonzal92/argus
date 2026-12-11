@@ -19,10 +19,10 @@ from types import ModuleType
 import msgspec
 import pytest
 
-from argus.core.config import GuardPolicy, host_allowed, parse_policy
+from argus.core import policy as pol
+from argus.core.config import GuardPolicy, host_allowed, parse_config, parse_policy
 from argus.core.enums import DraftAction
 from argus.store import approvals
-from argus.views import setup
 from conftest import ROOT
 
 GUARD = ROOT / "hooks" / "guard.py"
@@ -246,7 +246,7 @@ def test_listed_acli_reads_pass(ws: Ws, command: str) -> None:
 
 def test_setup_writes_the_guards_own_jira_lists() -> None:
     lists = {k.split(".")[1]: v for k, v in _guard()._LISTS.items() if k.startswith("jira.")}
-    assert lists == setup.JIRA
+    assert lists == pol.JIRA
     assert {"workitem view", "workitem search"} <= set(lists["acli_read_commands"])
 
 
@@ -905,7 +905,34 @@ def test_the_preview_masks_secrets_with_the_policys_patterns(ws: Ws) -> None:
 
 
 def test_the_guards_default_mask_patterns_are_setups() -> None:
-    assert _guard()._LISTS["secrets.mask_patterns"] == list(setup.MASK_PATTERNS)
+    assert _guard()._LISTS["secrets.mask_patterns"] == list(pol.MASK_PATTERNS)
+
+
+def test_the_guards_defaults_match_core_policy_builder(ws: Ws) -> None:
+    """Every default in hooks/guard.py agrees with core/policy.py, and a custom query_loki tool stays bounded."""
+    g = _guard()
+    cfg = parse_config('[app]\nstaging_hosts = ["app.staging.example.com"]\n')
+    doc = pol.build_policy_doc(cfg, Path("~/.local/share/argus"))
+    for name, expected in g._LISTS.items():
+        sec, key = name.split(".")
+        assert doc[sec][key] == expected, name
+    for name, expected in g._INTS.items():
+        sec, key = name.split(".")
+        assert doc[sec][key] == expected, name
+    for name, expected in g._TEXTS.items():
+        sec, key = name.split(".")
+        assert doc[sec][key] == expected, name
+    toml = '[app]\nstaging_hosts = ["app.staging.example.com"]\n[grafana.tools]\nquery_loki = "loki_q"\n'
+    custom = parse_config(toml)
+    ws.write_policy(pol.build_policy_doc(custom, ws.root / ".argus" / "data"))
+    assert ws.pre("mcp__grafana__loki_q", {"logql": '{app="x"}'}) == "deny"
+    assert (
+        ws.pre(
+            "mcp__grafana__loki_q",
+            {"limit": 10, "startRfc3339": "2026-12-10T10:00:00Z", "endRfc3339": "2026-12-10T10:05:00Z"},
+        )
+        is None
+    )
 
 
 def test_garbage_input_never_blocks(ws: Ws) -> None:

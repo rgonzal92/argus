@@ -11,6 +11,7 @@ from playwright.async_api import StorageState
 
 import test_admin
 import test_guard
+from argus.core import policy as pol
 from argus.core.config import AuthConfig, GuardPolicy, parse_config
 from argus.integrations.browser_pool import (
     CHECK_FAILED,
@@ -263,10 +264,10 @@ def test_the_guard_denies_reading_a_profile(ws: test_guard.Ws) -> None:
     assert ws.bash("sqlite3 ~/.local/share/argus/profiles/admin/Default/Cookies .dump") == "deny"
     data = Path(ws.env["HOME"]) / "xdg"
     cfg = parse_config(BASE)
-    ws.write_policy(json.loads(setup.guard_policy(cfg, None, data)[0]))
+    ws.write_policy(json.loads(pol.guard_policy(cfg, None, data)[0]))
     (data / "profiles" / "admin").mkdir(parents=True)
     assert ws.pre("Read", {"file_path": str(data / "profiles" / "admin" / "Preferences")}) == "deny"
-    rules = setup.settings_rules(cfg, ws.root / ".argus", data)
+    rules = pol.settings_rules(cfg, ws.root / ".argus", data)
     assert f"Read(/{data.resolve()}/**)" in rules["deny"]
 
 
