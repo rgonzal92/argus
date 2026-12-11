@@ -8,8 +8,8 @@ set -eu
 say() { printf 'argus setup: %s\n' "$*"; }
 warn() { printf 'argus setup: warning: %s\n' "$*" >&2; }
 die() {
-	printf 'argus setup: %s\n' "$*" >&2
-	exit 1
+  printf 'argus setup: %s\n' "$*" >&2
+  exit 1
 }
 
 repo=${ARGUS_REPO:-$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)}

@@ -18,3 +18,13 @@ repos:
         language: system
         types: [python]
         pass_filenames: false
+      - id: actionlint
+        name: actionlint
+        entry: uvx --from 'actionlint-py==1.7.12.*' actionlint
+        language: system
+        files: ^\.github/workflows/
+      - id: shfmt
+        name: shfmt
+        entry: uvx --from 'shfmt-py==4.3.0' shfmt -i 2 -d
+        language: system
+        types: [shell]

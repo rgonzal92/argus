@@ -46,8 +46,13 @@ jobs:
           uv export --frozen --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.txt"
           uvx --from 'pip-audit==2.10.1' pip-audit -r "$RUNNER_TEMP/requirements.txt" --disable-pip --strict
 
-      - name: Shellcheck
-        run: shellcheck hooks/gate.sh scripts/wsl2_setup.sh
+      - name: Lint workflows
+        run: uvx --from 'actionlint-py==1.7.12.*' actionlint
+
+      - name: Shellcheck & shfmt
+        run: |
+          shellcheck hooks/gate.sh scripts/wsl2_setup.sh
+          uvx --from 'shfmt-py==4.3.0' shfmt -i 2 -d hooks/gate.sh scripts/wsl2_setup.sh
 
   test:
     name: Tests & SonarQube Scan
