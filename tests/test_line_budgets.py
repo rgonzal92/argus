@@ -7,17 +7,18 @@ from pathlib import Path
 
 from conftest import ROOT
 
-# ceil(measured * 1.10 / 25) * 25, measured 2026-12-10 (spec 13)
+# ceil(measured * 1.10 / 25) * 25, measured 2026-12-10 (spec 13); raised 2026-12-11 to the least that fits the
+# zero-config work (user decision): core, store, codemap, integrations, engine, surface; views still fit
 BUDGETS = {
-    "core": 1134,
-    "store": 1050,
-    "codemap": 1925,
-    "integrations": 3250,
-    "engine": 1725,
+    "core": 1161,
+    "store": 1107,
+    "codemap": 1939,
+    "integrations": 3379,
+    "engine": 1734,
     "views": 575,
-    "surface": 1450,
+    "surface": 1486,
 }
-LIB_TOTAL = 11_109
+LIB_TOTAL = 11_381
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

@@ -2,11 +2,11 @@
 subprocess, on a temp workspace over the synthetic twin, as the verify skill and an explorer would type it.
 
 The workspace holds the twin's config (its ports filled in) and git copies of its sources with a commit naming the
-ticket; `admin setup` writes the guard policy, `admin setup --grafana -` stores the Loki source and `map sync` builds
-the code map. The runtime folder (the daemon's socket) is short and private; XDG_DATA_HOME and HOME are temp
+ticket; `admin setup` writes the guard policy, `admin setup --grafana @<file>` stores the Loki source and `map sync`
+builds the code map. The runtime folder (the daemon's socket) is short and private; XDG_DATA_HOME and HOME are temp
 folders; the personas' sign-in states go into the vault through the Vault API; the fake acli serves the ticket and
-records every Jira write in writes.jsonl. The first command starts the real daemon, which serves the rest; the
-test stops it with `admin daemon-stop` and checks that no daemon process is left.
+records every Jira write in writes.jsonl. The first command starts the real daemon, which serves the rest; the test
+stops it with `admin daemon-stop` and checks that no daemon process is left.
 
 The Run: start, hydrate, plan, pre-pass, then each page claimed and explored with browser goto, snapshot and click
 under the lease; the dashboard's NaN badge is recorded as a failed check with a bug, `bug reverify` confirms it,
@@ -107,11 +107,13 @@ def runtime() -> Iterator[Path]:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _workspace(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, cfg: WorkspaceConfig) -> Workspace:
+def _workspace(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, cfg: WorkspaceConfig | str) -> Workspace:
+    """`cfg`: the config, or the config.toml text as a user would write it."""
     root = tmp_path / "ws"
     (root / ".argus").mkdir(parents=True)
     shutil.copytree(mapped.base / "src", root / "src")  # the git repos, with the commit naming KEY
-    (root / ".argus" / "config.toml").write_text(tw.config_toml(cfg), encoding="utf-8")
+    text = cfg if isinstance(cfg, str) else tw.config_toml(cfg)
+    (root / ".argus" / "config.toml").write_text(text, encoding="utf-8")
     (tmp_path / "home").mkdir()
     env = {k: v for k, v in os.environ.items() if k != "ARGUS_NO_DAEMON"}
     env |= {"XDG_RUNTIME_DIR": str(runtime), "XDG_DATA_HOME": str(tmp_path / "data"), "HOME": str(tmp_path / "home")}
@@ -121,7 +123,42 @@ def _workspace(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, cfg
 
 @pytest.fixture
 def ws(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, twin_ws: WorkspaceConfig) -> Iterator[Workspace]:
-    w = _workspace(tmp_path, mapped, acli, runtime, twin_ws)
+    yield from _stopped(_workspace(tmp_path, mapped, acli, runtime, twin_ws))
+
+
+# The whole config a user writes for the acceptance Run: base_url, one persona and the source checkouts. No host
+# list, sign-in check, env path, route value or sandbox setting.
+MINIMAL = """[app]
+base_url = "{base}"
+
+[[auth.personas]]
+name = "admin"
+
+[[source_repos]]
+id = "web"
+root = "src/web"
+role = "frontend"
+
+[[source_repos]]
+id = "gateway"
+root = "src/gateway"
+role = "backend"
+service_name = "toolshed-gateway"
+
+[[source_repos]]
+id = "services"
+root = "src/services"
+role = "backend"
+service_name = "toolshed-lending"
+"""
+
+
+@pytest.fixture
+def minimal(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, twin: Twin) -> Iterator[Workspace]:
+    yield from _stopped(_workspace(tmp_path, mapped, acli, runtime, MINIMAL.format(base=twin.origin("app"))))
+
+
+def _stopped(w: Workspace) -> Iterator[Workspace]:
     try:
         yield w
     finally:
@@ -207,7 +244,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     assert next_step(out) == f"argus run close --sweep {run_id}"
 
     calls = ws.out("run", "close", "--sweep", run_id)
-    assert next_step(calls) == f"argus run close --sweep {run_id} --results -"
+    assert next_step(calls) == f"argus run close --sweep {run_id} --results @<file>"
     replies = sweep_replies(calls, twin.logs, twin_ws.grafana)
     assert len(json.loads(replies)) >= 1, calls
     out = ws.out("run", "close", "--sweep", "--results", "-", run_id, stdin=replies)
@@ -237,6 +274,55 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     for command, text in ws.outputs:
         if command.startswith(RUN_OPS) or command.startswith("bug reverify"):
             next_step(text)  # asserts the last line is `next: ...`
+
+
+@BROWSER
+async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
+    minimal: Workspace, twin: Twin, personas: dict[str, StorageState], tmp_path: Path
+) -> None:
+    """Acceptance: only base_url, one signed-in persona and the source checkouts. The Run reaches its report with
+    no config edit, no sandbox retry and no route value typed in, its ':itemId' page opened on a learned value."""
+    ws = minimal
+    vault = Vault(ws.root / ".argus" / "vault", Path(ws.env["XDG_DATA_HOME"]) / "argus")
+    vault.put("admin", json.dumps(personas["admin"]).encode())
+    before = (ws.root / ".argus" / "config.toml").read_text(encoding="utf-8")
+    setup = ws.out("admin", "setup")
+    assert "argus writes only to 127.0.0.1 (app.staging_hosts, or base_url's host)" in setup, setup
+    (tmp_path / "datasources.json").write_text(json.dumps(DATASOURCES), encoding="utf-8")
+    ws.out("admin", "setup", "--grafana", f"@{tmp_path / 'datasources.json'}")
+    ws.out("map", "sync")
+
+    out = ws.out("run", "start", KEY)
+    run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
+    ws.out("plan", "hydrate", run_id)
+    ws.out("run", "plan", run_id)
+    out = ws.out("run", "prepass", run_id)
+    assert f"run {run_id} DISPATCHED" in out, out
+    assert "no value for :" not in out, out  # every ':name' page was opened on a learned value
+    assert "route values learned:" in ws.out("run", "status", run_id)
+    step, opened = next_step(out), []
+    while step == f"argus run claim-page {run_id}":
+        out = ws.out("run", "claim-page", run_id)
+        lease = re.search(r"claimed lease (\S+): page", out)[1]  # type: ignore[index]
+        assert "No path to open" not in out, out
+        path = re.search(r"Open it: argus browser goto (\S+) --lease", out)[1]  # type: ignore[index]
+        opened.append(path)
+        ws.out("browser", "goto", path, "--lease", lease)
+        ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
+        out = ws.out("run", "record-page", "--lease", lease, "--done", *(["--verified", ids] if ids else []))
+        step = next_step(out)
+    assert any(re.fullmatch(r"/catalog/items/\d+", p) for p in opened), opened
+
+    calls = ws.out("run", "close", "--sweep", run_id)
+    replies = tmp_path / "replies.json"
+    replies.write_text(sweep_replies(calls, twin.logs, GrafanaConfig()), encoding="utf-8")
+    out = ws.out("run", "close", "--sweep", run_id, "--results", f"@{replies}")
+    while (step := next_step(out)).startswith("argus run close --waive"):  # what explorers left open, waived
+        out = ws.out(*step.split()[1:3], step.split()[3], step.split()[4], "covered", "by", "hand")
+    assert step == f"argus run report {run_id}", out
+    out = ws.out("run", "report", run_id)
+    assert (ws.root / ".argus" / "views" / f"REPORT-{run_id}.md").exists(), out
+    assert (ws.root / ".argus" / "config.toml").read_text(encoding="utf-8") == before, "argus edited config.toml"
 
 
 # ---------------------------------------------------------------- without a browser or a daemon

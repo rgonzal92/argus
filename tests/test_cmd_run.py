@@ -5,6 +5,7 @@ stood in for by prepass.run with a fake page check; everything else goes through
 
 import asyncio
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -35,7 +36,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery, bind_loki
-from argus.engine import prepass, triage
+from argus.engine import fsm, prepass, triage
 from argus.engine.ports import BROWSER_STEP, ENV_WARNING, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
 from argus.store import bugs, coverage, db, decisions, drafts, events, grafana, pages, run_pages, runs, signals
@@ -62,7 +63,9 @@ def _config(base_url: str, **env: str) -> str:
     text = (ROOT / "tests" / "synthetic_twin" / "config.toml").read_text(encoding="utf-8")
     text = text.replace("[app]\n", f'[app]\nbase_url = "{base_url}"\n', 1)
     text += "".join(f'\n[[auth.personas]]\nname = "{p}"\n' for p in ("admin", "readonly"))
-    return text + ("\n[env]\n" + "".join(f'{k} = "{v}"\n' for k, v in env.items()) if env else "")
+    for k, v in env.items():  # the twin config sets both paths: override in place
+        text = re.sub(rf"^{k} = .*$", f'{k} = "{v}"', text, count=1, flags=re.M)
+    return text
 
 
 def _policy(*hosts: str) -> str:
@@ -103,10 +106,15 @@ def last(text: str) -> str:
     return text.rstrip("\n").splitlines()[-1]
 
 
-def _ticket(summary: str) -> dict[str, Any]:
+def _ticket(summary: str, description: str | None = None) -> dict[str, Any]:
     changed: dict[str, Any] = json.loads(json.dumps(TICKET))
     changed["fields"]["summary"] = summary
+    if description is not None:
+        changed["fields"]["description"] = description
     return changed
+
+
+NEW_CRITERIA = "AC1: the overdue badge on /dashboard shows a red number"
 
 
 def _run_id(out: str) -> str:
@@ -275,7 +283,7 @@ def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
     paste = b"Show the overdue count\nAC1: the overdue badge on /dashboard shows a number TBD\n"
     out = ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
     assert "Show the overdue count" in out
-    assert "--paste takes '-'" in call(ctx, cmd_run.plan_hydrate, run_id, "--paste", "x", exit=2).err
+    assert "--paste takes the ticket text" in call(ctx, cmd_run.plan_hydrate, run_id, "--paste", "x", exit=2).err
 
     out = ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
     asked = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
@@ -415,7 +423,7 @@ def test_a_jira_failure_is_refused_with_the_next_step(ctx: Ctx, acli: Path) -> N
 
 def test_claim_page_checks_drift_once_per_run(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_id = dispatched(ctx)
-    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Show the overdue count, in red")))
+    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Show the overdue count, in red", NEW_CRITERIA)))
     reads: list[str] = []
     real = jira.view
 
@@ -529,7 +537,9 @@ def test_record_page_keeps_a_failed_calls_status_endpoint_frame_class_and_trace(
     bug = bugs.get(conn, seen.bug_id)
     assert bug and (bug.http_status, bug.endpoint, bug.error_class) == (500, "POST /api/items/:id", "HttpError")
     assert bug.top_frame and bug.top_frame.startswith("at save (") and bug.page_id == page_id
-    assert seen.trace_id == trace and trace in events.trace_ids(conn, run_id)  # the pre-close sweep looks it up
+    assert seen.trace_id == trace and trace in [
+        t for t, _, _ in events.trace_spans(conn, run_id)
+    ]  # the pre-close sweep looks it up
 
 
 @pytest.mark.parametrize(
@@ -596,7 +606,7 @@ def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ct
     status = ok(ctx, cmd_run.run_status, run_id)
     assert last(status) == f"next: argus run close --sweep {run_id}"
     out = ok(ctx, cmd_run.run_close, "--sweep", run_id)
-    assert "no Loki datasource" in out and "argus admin setup --grafana -" in out
+    assert "no Loki datasource" in out and "argus admin setup --grafana @<file>" in out
 
     with db.write(conn):
         grafana.put_sources(conn, [GrafanaSource(kind="loki", datasource_uid=UID, service_label="service_name")])
@@ -605,7 +615,7 @@ def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ct
     assert calls, out
     first = json.loads(calls[0].split(" ", 1)[1])
     assert first["datasourceUid"] == UID and first["limit"] == 40 and "toolshed" in first["logql"]
-    assert f"argus run close --sweep {run_id} --results -" in out
+    assert f"argus run close --sweep {run_id} --results @<file>" in out
 
     bad = call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b'{"lines": 1}', exit=2)
     assert "null or a JSON list" in bad.err
@@ -645,7 +655,7 @@ def test_a_sweep_whose_replies_hold_no_lines_passes_and_files_no_bug(ctx: Ctx) -
 
 def test_sweep_lines_fail_the_sweep_with_a_bug(ctx: Ctx) -> None:
     run_id, conn = explored(ctx), ctx.db()
-    trace = events.trace_ids(conn, run_id)[0]
+    trace = events.trace_spans(conn, run_id)[0][0]
     results = json.dumps([[{"line": f"ERROR boom trace_id={trace}"}], "fatal: disk full\n"]).encode()
     out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
     assert "sweep FAILED" in out
@@ -682,9 +692,20 @@ def test_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
 
 def test_close_checks_drift(ctx: Ctx, acli: Path) -> None:
     run_id = explored(ctx)
+    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else", NEW_CRITERIA)))
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
+    assert "acceptance criteria changed" in out and f"run {run_id} AWAITING_CLOSE_DECISION" in out
+
+
+def test_a_ticket_whose_criteria_did_not_change_is_a_note_and_holds_no_gate(ctx: Ctx, acli: Path) -> None:
+    """Drift is a warning: a new summary or description adds a note to status and the report, and the Run goes on."""
+    run_id = explored(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else")))
     out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
-    assert "drift:" in out and f"run {run_id} AWAITING_CLOSE_DECISION" in out
+    assert "not its acceptance criteria: a note only" in out
+    (drift,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.DRIFT)
+    assert drift.status is ObligationStatus.VERIFIED and "its criteria did not" in drift.text
+    assert not [r for r in fsm.close_gate(ctx.db(), view.run_of(ctx.db(), run_id)) if "drift" in r]
 
 
 # ---------------------------------------------------------------- status, compile-spec, inbox
@@ -865,7 +886,7 @@ def test_inbox_a_failing_batch_spares_the_others(ctx: Ctx, acli: Path, monkeypat
 def test_sweep_calls_bind_the_configured_tool_names() -> None:
     q = LogQuery('{service_name="svc"} |= "x"', 0, 1000, 40)
     binding = GrafanaConfig(server="logs", tools=GrafanaTools(query_loki="loki_query", logql="query"))
-    out = view.sweep_calls("run_1", [q], GrafanaSource(kind="loki", datasource_uid="u", service_label="s"), binding)
+    out = view.sweep_calls("run_1", [q], [], GrafanaSource(kind="loki", datasource_uid="u", service_label="s"), binding)
     line = next(x for x in out.splitlines() if x.startswith("mcp__logs__loki_query "))
     assert json.loads(line.split(" ", 1)[1]) == {
         "datasourceUid": "u",
@@ -876,8 +897,8 @@ def test_sweep_calls_bind_the_configured_tool_names() -> None:
         "direction": "backward",
     }
     loki = GrafanaSource(kind="loki", datasource_uid="u", service_label="s")
-    assert "echo '[]' | argus run close --sweep run_1 --results -" in view.sweep_calls("run_1", [], loki, binding)
-    assert "no Loki datasource" in view.sweep_calls("run_1", [q], None, binding)
+    assert "argus run close --sweep run_1 --results '[]'" in view.sweep_calls("run_1", [], [], loki, binding)
+    assert "no Loki datasource" in view.sweep_calls("run_1", [q], [], None, binding)
 
 
 def test_sweep_results_read_raw_mcp_replies() -> None:
@@ -987,3 +1008,43 @@ def test_untrusted_text_in_the_run_views_is_fenced(ctx: Ctx) -> None:
     )
     _fenced(view.recorded("lease_1", page, bug, True), "titled")
     _fenced(inbox_view.inbox(conn, [], [bug])[0], "titled")
+
+
+def test_run_start_resumes_the_open_run_for_the_ticket_and_says_so(ctx: Ctx) -> None:
+    """A second start of the same ticket does not leave a stale Run behind: it picks the open one up again."""
+    first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
+    again = ok(ctx, cmd_run.run_start, KEY, "--persona", "admin")
+    assert again.startswith(f"resumed {first}: an open Run for {KEY}") and len(runs.open_runs(ctx.db())) == 1
+
+
+@pytest.mark.parametrize("end", ["ABORTED", "CLOSED", "REPORTED"])
+def test_a_run_that_ended_is_never_resumed(ctx: Ctx, end: str) -> None:
+    first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
+    ctx.db().execute("UPDATE runs SET status = ? WHERE run_id = ?", (end, first))
+    out = ok(ctx, cmd_run.run_start, KEY, "--persona", "admin")
+    assert out.startswith("started ") and first not in out.splitlines()[0]
+
+
+def test_another_persona_or_tenant_starts_a_new_run(ctx: Ctx) -> None:
+    first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
+    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started ")
+    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "north").startswith("started ")
+    assert len({r.run_id for r in runs.open_runs(ctx.db())} - {first}) == 2
+
+
+def test_sweep_calls_say_how_many_ids_the_cap_left_out() -> None:
+    binding = GrafanaConfig()
+    q = LogQuery('{s="x"}', 0, 1_000, 40)
+    loki = GrafanaSource(kind="loki", datasource_uid="u", service_label="s")
+    out = view.sweep_calls("run_1", [q], ["t9", "t8"], loki, binding)
+    assert "2 id(s) left out past the 4-call cap were not swept" in out
+
+
+def test_a_blocked_page_says_which_step_failed_in_run_status(ctx: Ctx) -> None:
+    run_id = dispatched(ctx)
+    lease, _ = claim(ctx, run_id)
+    assert (
+        "goes with --blocked only" in call(ctx, cmd_run.run_record_page, lease, "--done", "--reason", "x", exit=2).err
+    )
+    out = ok(ctx, cmd_run.run_record_page, lease, "--blocked", "--reason", "no link to /items/:itemId on /items")
+    assert "blocked pages (the step that failed):" in out and "no link to /items/:itemId on /items" in out

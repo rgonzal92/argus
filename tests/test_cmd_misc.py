@@ -141,7 +141,7 @@ def test_map_status_above_the_healthy_share_tables_and_batches_the_best_rows_fir
     assert sorted(first) == ["calls_operation"] * 5 + ["invokes"] * 2 + ["served_by"]  # pages to the backend first
     assert {line.split()[2] for line in batch[8:]} == {"renders"}  # then renders; imports and the rest wait
     assert "RetiredWidget" not in r.out  # the twin's own imports row is past the cap
-    assert lines[-1].startswith("next: pipe")
+    assert lines[-1].startswith("next: argus map sync --resolve '[")
 
 
 def _seed_rows(ctx: Ctx, repo: str, kind: str, n: int, *, reason: str = "other", text: str = "") -> None:
@@ -171,7 +171,7 @@ def test_map_status_prints_the_whole_batch_of_a_real_sized_map(ctx: Ctx) -> None
     assert f"mapper batch: 100 of {1 + 400 + 547} rows" in out
     assert len(rows) == 100 and "more lines left out" not in out
     assert all(len(row.encode()) >= 150 for row in rows[:90])  # rows of a real map, not toy ones
-    assert out.splitlines()[-1].startswith("next: pipe")
+    assert out.splitlines()[-1].startswith("next: argus map sync --resolve '[")
 
 
 def test_map_status_trims_a_long_target_text_so_no_row_is_dropped(ctx: Ctx) -> None:

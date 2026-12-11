@@ -55,6 +55,16 @@ UPDATE decisions
     AND instr(question, '] ') > 6
     AND substr(question, 2, instr(question, '] ') - 2) NOT GLOB '*[^0-9a-z_]*';
 """,
+    """
+CREATE TABLE route_values (
+  route_pattern TEXT NOT NULL,
+  source        TEXT NOT NULL CHECK(source IN ('visited','link','ticket')),
+  path          TEXT NOT NULL,
+  detail        TEXT NOT NULL DEFAULT '',
+  seen_ms       INTEGER NOT NULL,
+  PRIMARY KEY (route_pattern, source)
+);
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

@@ -52,7 +52,7 @@ from typing import Any
 import msgspec
 
 from argus.codemap import csharp, graphql, openapi, pwtest, typescript
-from argus.codemap.facts import FileFacts, file_key, ver_wildcard
+from argus.codemap.facts import FileFacts, file_key, route_join, ver_wildcard
 from argus.codemap.impact import recompute_risk
 from argus.codemap.status import pair_sources, reapply_pairs, rekey_pairs
 from argus.core.allowlists import RULE_NAMES
@@ -73,7 +73,7 @@ LANGS = {
 }
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
-RULES_VERSION = 3  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 4  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -489,12 +489,45 @@ def rule_counts(conn: Any) -> dict[str, int]:
 
 
 def sync_pages(conn: Any) -> None:
-    """Every concrete route is a page. Splat routes are containers, not pages."""
+    """Every concrete route is a page. A splat route ('/members/*') is a container that mounts a module app: the
+    routes declared beside the component it renders are the module's, and their page is the URL the shell serves
+    them on (route_join(mount, route), unless the route already starts with the mount). A splat route with no such
+    routes is planned as its owning shell page, the mount itself."""
+    mounted = _mounted(conn)
     for node_id, name in conn.execute("SELECT node_id, name FROM code_nodes WHERE kind = 'route'").fetchall():
         if "*" not in name:
+            mount = mounted.get(node_id, "/")
+            url = name if name == mount or name.startswith(mount.rstrip("/") + "/") else route_join(mount, name)
             conn.execute(
-                "INSERT OR IGNORE INTO page_nodes(page_id, node_id) VALUES (?,?)", (ensure_page(conn, name), node_id)
+                "INSERT OR IGNORE INTO page_nodes(page_id, node_id) VALUES (?,?)", (ensure_page(conn, url), node_id)
             )
+        elif (shell := name.removesuffix("*").rstrip("/") or "/") not in mounted.values():
+            conn.execute(
+                "INSERT OR IGNORE INTO page_nodes(page_id, node_id) VALUES (?,?)", (ensure_page(conn, shell), node_id)
+            )
+
+
+def _mounted(conn: Any) -> dict[int, str]:
+    """Route node -> the mount of the splat route whose rendered component's folder declares it (its own file aside).
+    shortcut: same folder stands for "one import away"; follow the component file's imports when a module's routes
+    live elsewhere."""
+    sql = (
+        "SELECT s.name, s.repo_id, s.rel_path, c.repo_id, c.rel_path FROM code_nodes s"
+        " JOIN code_edges e ON e.src = s.node_id AND e.kind IN ('renders', 'imports')"
+        " JOIN code_nodes c ON c.node_id = e.dst AND c.kind = 'component'"
+        " WHERE s.kind = 'route' AND s.name LIKE '%*'"
+    )
+    out: dict[int, str] = {}
+    for name, srepo, spath, crepo, cpath in conn.execute(sql).fetchall():
+        folder = cpath.rpartition("/")[0]
+        rows = conn.execute(
+            "SELECT node_id, rel_path FROM code_nodes WHERE kind = 'route' AND repo_id = ? AND name NOT LIKE '%*'",
+            (crepo,),
+        ).fetchall()
+        for node_id, path in rows:
+            if path.rpartition("/")[0] == folder and (crepo, path) != (srepo, spath):
+                out[node_id] = name.removesuffix("*").rstrip("/") or "/"
+    return out
 
 
 def churn(conn: Any, days: int = 30) -> dict[tuple[str, str], int]:

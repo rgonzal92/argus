@@ -212,7 +212,7 @@ async def test_the_background_repair_failure_is_found_by_the_sweep(
     assert traces
     deadline = time.monotonic() + 3
     while True:
-        plans = observability.sweep("service_name", list(SERVICES), traces, start, now_ms() + 1)
+        plans, _ = observability.sweep("service_name", list(SERVICES), [(t, start, now_ms()) for t in traces], now_ms())
         lines = [ln for q in plans for ln in query_loki(twin.logs, q.logql, q.start_ms, q.end_ms, q.limit)]
         if lines or time.monotonic() > deadline:
             break

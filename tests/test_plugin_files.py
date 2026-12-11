@@ -229,6 +229,8 @@ def handler_refusal(ctx: Ctx, command: str) -> str | None:
     op, rest = cli.split(argv)
     fn = cli.resolve(op)
     assert callable(fn)
+    rest = ["-" if w.startswith("@") else w for w in rest]  # a file the client reads: the handler sees '-'
+    rest, _ = cli.bodies(op, rest, str(ctx.workspace))  # an inline body: likewise
     try:
         result = fn(ctx, _ParseOnly(rest, stdin=b"" if "-" in rest else None))
         if inspect.isawaitable(result):
@@ -272,9 +274,10 @@ def test_every_skill_and_agent_command_parses_with_its_handler(parse_ctx: Ctx) -
 
 def test_every_command_argus_prints_parses_with_its_handler(parse_ctx: Ctx) -> None:
     commands = [c for p in PRINTED for c in printed_commands(p)]
-    assert {"argus run close --sweep {} --results -", "argus run record-page --lease {} --done | --blocked"} <= set(
-        commands
-    )
+    assert {
+        "argus run close --sweep {} --results @<file>",
+        "argus run record-page --lease {} --done | --blocked",
+    } <= set(commands)
     assert not _refusals(parse_ctx, commands), "\n".join(_refusals(parse_ctx, commands))
 
 
@@ -297,3 +300,11 @@ def test_the_handler_parse_catches_what_a_handler_does_not_take(parse_ctx: Ctx) 
     assert handler_refusal(parse_ctx, "argus run status --nope") == "run status: unknown option --nope"
     assert handler_refusal(parse_ctx, "argus map impact --top") == "map impact: --top needs a value"
     assert handler_refusal(parse_ctx, "argus bug reverify") == "bug reverify: expected 1 arguments, got 0"
+
+
+def test_no_skill_or_agent_tells_the_agent_to_pipe() -> None:
+    """A pipe, heredoc or `echo ... |` runs the call sandboxed: every body goes as `@<file>` or inline instead."""
+    for path in _md_files():
+        text = path.read_text(encoding="utf-8")
+        assert "<<" not in text and not re.search(r"\|\s*argus\b", text), path.name
+        assert not re.search(r"--results -|--grafana -|--resolve -|batch -|attach-logs <bug> -", text), path.name

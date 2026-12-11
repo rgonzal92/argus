@@ -180,3 +180,16 @@ def test_a_fifo_for_an_entry_or_the_keyfile_fails_at_once(vault: Vault, tmp_path
     os.mkfifo(tmp_path / "data2" / "vault.key", 0o600)
     with pytest.raises(VaultError, match=r"vault\.key"):
         at_once(lambda: Vault(tmp_path / "vault", tmp_path / "data2").get("admin"))
+
+
+def test_learned_sign_in_hosts_are_kept_capped_and_checked(vault: Vault, tmp_path: Path) -> None:
+    assert vault.hosts() == []
+    assert vault.learn_hosts(["sso.example.net", "mfa.example.net:8443", "evil.example.org/x"]) == [
+        "sso.example.net",
+        "mfa.example.net:8443",
+    ]
+    assert vault.learn_hosts(["sso.example.net"]) == ["sso.example.net", "mfa.example.net:8443"]  # no repeat
+    assert len(vault.learn_hosts([f"h{i}.example.net" for i in range(40)])) == 16
+    assert vault.names() == []  # not a persona
+    (tmp_path / "vault" / "sign_in_hosts.json").write_text('{"not": "a list"}')
+    assert vault.hosts() == []

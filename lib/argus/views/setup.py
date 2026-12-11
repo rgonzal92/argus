@@ -52,12 +52,15 @@ def setup_report(
     *,
     stored: Sequence[GrafanaSource] = (),
     excluded: Path | None = None,
+    hosts: Sequence[str],
 ) -> str:
     """The Grafana step is next only while no source is stored; `excluded` is the git exclude file .argus/ was
     just added to."""
     review = "reviewed" if reviewed_ms else "NOT reviewed: check [deny], then argus admin setup --deny-reviewed"
     how = "merged into" if wrote else "proposed for (not written; --write-settings merges them, never removes)"
-    lines = [f"wrote {policy} (deny list {review})", f"permission rules {how} {settings}:"]
+    lines = [f"wrote {policy} (deny list {review})"]
+    lines.append(f"argus writes only to {', '.join(hosts)} (app.staging_hosts, or base_url's host)")
+    lines += [f"permission rules {how} {settings}:"]
     lines += [f"  {kind} {rule}" for kind, found in rules.items() for rule in found]
     held = "now holds" if wrote else "would get (with --write-settings)"
     lines += [f'sandbox.excludedCommands {held} "argus" and "argus *": the Bash sandbox, when on, lets argus out']
@@ -65,7 +68,11 @@ def setup_report(
     if stored:
         return "\n".join([*lines, "grafana sources kept: " + ", ".join(f"{s.kind} {s.datasource_uid}" for s in stored)])
     return "\n".join(
-        [*lines, f"next: call {rules['allow'][1]} with {{}}, pipe its reply to argus admin setup --grafana -"]
+        [
+            *lines,
+            f"next: call {rules['allow'][1]} with {{}}, save its reply to a file, then"
+            " argus admin setup --grafana @<file>",
+        ]
     )
 
 
@@ -143,7 +150,8 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
     ),
     CheckKind.SANDBOX_EXCLUSION: (
         "FAIL",
-        "argus cannot reach its daemon from Claude Code's Bash: argus admin setup --write-settings",
+        "argus cannot reach its daemon from Claude Code's Bash: have the human type"
+        " `! argus admin setup --write-settings` once (it adds the sandbox exclusion; nothing else needs a retry)",
     ),
 }
 
@@ -270,11 +278,19 @@ def first_auth_problem(p: PersonaAuthStatus | None, fallback: str = "no reply") 
     return fallback
 
 
-def signed_in(result: LoginResult) -> str:
+BROWSER_CHECK = (
+    "a page of the app still landed on a sign-in page: sign in until the app has loaded, or, if it was signed in,"
+    " set [auth] check_path to an authenticated GET (see config.example.toml)"
+)
+
+
+def signed_in(result: LoginResult, check_path: str) -> str:
     """`auth login`'s reply: per-origin check results, cookies, Warm profile deadline, refused hosts and check hint."""
     p = result.status
     if result.ok:
         hint, step = [], f"argus auth status {p.name}"
+    elif not check_path:
+        hint, step = [BROWSER_CHECK], login_next(p.name)
     else:
         hint = ["the [auth] check did not say signed in: check_path or check_method may not fit this app"]
         sugg = result.suggested_check_path
@@ -289,6 +305,7 @@ def signed_in(result: LoginResult) -> str:
             *_checks(p),
             cookies,
             *([f"argus keeps the profile warm until {warm}"] if warm else []),
+            *([f"learned sign-in hosts: {', '.join(result.learned)}"] if result.learned else []),
             *refused_hosts_text(result.refused),
             *hint,
             f"next: {step}",
@@ -296,7 +313,7 @@ def signed_in(result: LoginResult) -> str:
     )
 
 
-def auth_status(rows: Sequence[PersonaAuthStatus]) -> tuple[str, bool]:
+def auth_status(rows: Sequence[PersonaAuthStatus], check_path: str) -> tuple[str, bool]:
     """`auth status`: per persona, origin checks, cookies per host and Warm profile deadline; whether all ok."""
     lines, ok = [], True
     for p in rows:
@@ -311,5 +328,6 @@ def auth_status(rows: Sequence[PersonaAuthStatus]) -> tuple[str, bool]:
         lines += [*_checks(p), f"{p.name}: {cookies}{warm_s}"]
         if not p.signed_in:
             ok = False
-            lines.append(f"next: {login_next(p.name)}, or check [auth] check_path and check_method if it is signed in")
+            what = "check [auth] check_path and check_method" if check_path else "set [auth] check_path"
+            lines.append(f"next: {login_next(p.name)}, or {what} if it is signed in")
     return "\n".join(lines or ["no personas: add [[auth.personas]] to .argus/config.toml"]) + "\n", ok

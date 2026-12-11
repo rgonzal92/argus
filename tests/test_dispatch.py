@@ -24,7 +24,7 @@ from argus.core.sanitize import est_tokens
 from argus.engine import dispatcher
 from argus.engine.dispatcher import BRIEF_CAP, PageRow
 from argus.engine.ports import NET_TRACE, PREPASS_PAGE
-from argus.store import bugs, coverage, db, decisions, events, grafana, navigation, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, grafana, navigation, route_values, run_pages, runs
 from argus.store.pages import ensure_page
 
 B = BudgetMode
@@ -229,7 +229,15 @@ def test_the_brief_gives_the_path_to_open_or_names_the_parts_without_a_value(con
         ready = dispatcher.brief(conn, run, page, cap=1200, route_params={"itemId": "42"})
         bare = dispatcher.brief(conn, run, page, cap=1200)
     assert "\nOpen it: argus browser goto /items/42 --lease lease_x\n" in ready and "No path" not in ready
-    assert "\nNo path to open: no value for :itemId under [app.route_params]" in bare and "browser goto" not in bare
+    assert "\nIf the goto fails or the page reads as not found, reach it through the app" in ready
+    no_path = "\nNo path to open: no value for :itemId was learned (a visited URL, a link, the ticket); reach it"
+    assert no_path in bare and "browser goto /items/" not in bare  # never a made-up id
+    assert "from: argus browser goto / --lease lease_x\n" in bare or "from: argus browser goto /items --lease" in bare
+    assert "\nRecord --blocked only when that fails too, with --reason naming the step that failed.\n" in bare
+    with db.write(conn):
+        route_values.learn(conn, ["https://app.staging.example.com/items/7?tab=1"], "visited", detail="seen by admin")
+        learned = dispatcher.brief(conn, run, page, cap=1200)
+    assert "\nOpen it: argus browser goto /items/7 --lease lease_x\n" in learned  # learned, opened as configured
 
 
 def test_the_brief_names_what_the_prepass_found_and_lists_only_failed_calls(conn: sqlite3.Connection) -> None:

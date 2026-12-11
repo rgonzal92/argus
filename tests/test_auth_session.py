@@ -215,7 +215,7 @@ def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() ->
         cookies=empty,
         checked_at=now,
     )
-    text, ok = setup.auth_status([good])
+    text, ok = setup.auth_status([good], "/me")
     assert ok and f"admin {APP}: signed in (HTTP 200)\nadmin: cookies: app.staging.example.com none" in text
     failed = PersonaAuthStatus(
         name="ops",
@@ -224,11 +224,11 @@ def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() ->
         warm_until=now,
         checked_at=now,
     )
-    text, ok = setup.auth_status([good, failed])
+    text, ok = setup.auth_status([good, failed], "/me")
     assert not ok and f"ops {APP}: check failed: 404" in text
     assert "; argus keeps the profile warm until 18:00" in text and "kept warm" not in text
     assert "next: argus auth login ops," in text
-    assert setup.auth_status([]) == ("no personas: add [[auth.personas]] to .argus/config.toml\n", True)
+    assert setup.auth_status([], "") == ("no personas: add [[auth.personas]] to .argus/config.toml\n", True)
 
 
 def test_a_persona_with_no_checks_is_not_signed_in() -> None:
@@ -247,7 +247,7 @@ def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_ver
         warm_until=now,
         checked_at=now,
     )
-    text = setup.signed_in(LoginResult(status=good))
+    text = setup.signed_in(LoginResult(status=good), "/me")
     lines = text.splitlines()
     assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
     assert f"admin {APP}: signed in (HTTP 200)" in lines
@@ -259,11 +259,15 @@ def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_ver
         cookies=cookies,
         checked_at=now,
     )
-    text = setup.signed_in(LoginResult(status=bad, suggested_check_path="/api/me"))
+    text = setup.signed_in(LoginResult(status=bad, suggested_check_path="/api/me"), "/me")
     assert f"admin {APP}: check failed: 404" in text and "signed in as" not in text
     assert 'suggested: [auth] check_path = "/api/me"' in text
     assert text.splitlines()[-1].startswith("next: set [auth] check_path")
-    assert "POST check" in setup.signed_in(LoginResult(status=bad))  # nothing to suggest: how to pick one by hand
+    assert "POST check" in setup.signed_in(
+        LoginResult(status=bad), "/me"
+    )  # nothing to suggest: how to pick one by hand
+    browser = setup.signed_in(LoginResult(status=bad), "")  # no check_path: the browser's page load was the check
+    assert "landed on a sign-in page" in browser and browser.splitlines()[-1].startswith("next: argus auth login admin")
 
 
 # ---------------------------------------------------------------- the profile folder
@@ -392,5 +396,19 @@ def test_a_check_that_gets_no_answer_says_so_and_how_to_recover() -> None:
     (c,) = asyncio.run(auth_mod._checks(cast(Net, _Silent()), auth))
     assert (
         c.verdict == CHECK_FAILED
-        and c.detail == "no answer from /api/me in 10 s: if the session expired, sign in again"
+        and c.detail == "no answer from /api/me in 10 s: the session may be fine; check again with argus auth status"
     )
+
+
+def test_a_page_load_that_ends_off_staging_or_on_a_sign_in_url_is_signed_out() -> None:
+    from argus.core.config import GuardPolicy
+    from argus.integrations.auth import landed
+    from argus.integrations.netlayer import NetConfig
+
+    cfg = NetConfig(policy=GuardPolicy(version=1, staging_hosts=("app.staging.example.com",)), api_origins=None)
+    app = "https://app.staging.example.com"
+    assert landed(cfg, app, f"{app}/dashboard").verdict == SIGNED_IN
+    assert landed(cfg, app, f"{app}/login?next=/").verdict == SIGNED_OUT
+    assert landed(cfg, app, "https://sso.example.net/authorize?code=abc").verdict == SIGNED_OUT  # an unlearned IdP
+    assert landed(cfg, app, "chrome-error://chromewebdata/").verdict == CHECK_FAILED  # no verdict either way
+    assert "abcdef123456" not in landed(cfg, app, "https://sso.example.net/x?access_token=abcdef123456").detail

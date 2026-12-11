@@ -8,9 +8,9 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from sqlite3 import Connection
 from typing import Protocol
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Error, StorageState, ViewportSize
+from playwright.async_api import Error, Page, StorageState, ViewportSize
 
 from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, Persona, WorkspaceSettings
 from argus.core.enums import FixtureStatus, PrepassResult
@@ -27,13 +27,13 @@ from argus.core.models import (
     ac_macro_id,
     sample_path,
 )
-from argus.integrations import audits, env_seed, locators, macros, monitors, probes
+from argus.integrations import audits, env_seed, locators, macros, monitors, probes, reach
 from argus.integrations.auth import Auth
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
-from argus.store import events, fixtures, navigation, pages, run_pages, runs
+from argus.store import events, fixtures, navigation, pages, route_values, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
@@ -199,8 +199,11 @@ class BrowserRuntime:
                 page = await lease.page()
                 await page.set_viewport_size(ViewportSize(width=1440, height=900))
                 macro = navigation.macro_by_name(self.conn, task.macro) if task.macro else None
-                path, unset = sample_path(task.route, self._settings.config.app.route_params)
-                reached = False
+                path, unset = sample_path(
+                    task.route, route_values.known(self.conn, self._settings.config.app.route_params)
+                )
+                reached, cfg, up = False, lease.network.cfg, route_values.above(self.conn, task.route)
+                response = None
                 if macro is not None:
                     replayed = await macros.replay(
                         self.conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id
@@ -208,13 +211,23 @@ class BrowserRuntime:
                     reached = replayed.ok
                     if not reached and pages.is_section(self.conn, task.page_id):
                         return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}")
+                if not reached and unset and up is not None:  # a link on the page above may hold the values
+                    await page.goto(urljoin(base, up))
+                    await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
+                    await reach.learn(self.conn, page, cfg, persona=task.persona)
+                    path, unset = sample_path(
+                        task.route, route_values.known(self.conn, self._settings.config.app.route_params)
+                    )
                 if not reached:
                     if unset:  # never a made-up id: a page that loads for it would pass as this one
-                        names = ", ".join(f":{n}" for n in unset)
-                        why = f"no value for {names}, so the page was not opened: set them under [app.route_params]"
-                        return PageOutcome(PrepassResult.ERROR, error=f"{why} in .argus/config.toml")
-                    await page.goto(urljoin(base, path))
+                        names, where = ", ".join(f":{n}" for n in unset), f"no link on {up}" if up else "no page above"
+                        why = f"no value for {names}: no URL visited, {where} and no URL in the ticket names one"
+                        return PageOutcome(PrepassResult.ERROR, error=f"{why}; set it under [app.route_params]")
+                    response = await page.goto(urljoin(base, path))
                 await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
+                if not reached and (missing := await reach.not_found(page, response)):
+                    return await self._not_found(lease, page, task, path, missing, up)
+                await reach.learn(self.conn, page, cfg, persona=task.persona)
                 shot = await audits.screenshot(page)
                 if task.persona != ANON and is_auth_call(lease.network.cfg.policy, page.url):
                     why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
@@ -263,6 +276,30 @@ class BrowserRuntime:
                 if mon is not None:
                     with contextlib.suppress(Exception):
                         await mon.settle()
+
+    async def _not_found(
+        self, lease: Lease, page: Page, task: PageTask, path: str, missing: str, up: str | None
+    ) -> PageOutcome:
+        """A planned URL the app says is not found: an error with the reason, never clean (its obligation stays
+        open), the route's learned values forgotten, and the page reached through a link on the page above when one
+        leads there, said in the error so the explorer starts from there."""
+        shot = (self.cas.put(await audits.screenshot(page)),)
+        async with awrite(self.conn):
+            route_values.forget(self.conn, task.route)
+        why = f"{path} was not found ({missing})"
+        if up is None:
+            return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no page above to reach it from")
+        await page.goto(urljoin(self._settings.config.app.base_url, up))
+        await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
+        hrefs = await reach.learn(self.conn, page, lease.network.cfg, persona=task.persona)
+        if (href := reach.by_link(task.route, hrefs)) is None:
+            return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no link to it on {up}")
+        await page.goto(href)
+        await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
+        if again := await reach.not_found(page, None):
+            return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; its link on {up} too ({again})")
+        reached = f"{why}; reached through a link on {up}: {urlsplit(href).path}"
+        return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=reached)
 
     async def seed(self, run_id: str, kind: str) -> Fixture:
         recipe = next((r for r in self._settings.config.seed.recipes if r.kind == kind), None)

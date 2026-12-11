@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import msgspec
 
-from argus.core.enums import BugStatus, ObligationKind, RunMode, RunStatus
+from argus.core.enums import BugStatus, ObligationKind, ObligationStatus, ResolvedBy, RunMode, RunStatus
 from argus.core.fingerprint import content_hash
 from argus.core.models import Bug, Decision, JsonValue, RawTicket, RunRecord, Struct, encode_json
 from argus.core.sanitize import est_tokens, fence, for_model
@@ -332,15 +332,25 @@ def render(dossier: Dossier) -> str:
     return for_model("\n".join(line[:240] for line in lines), RENDER_CAP - _FENCE_TOKENS)
 
 
-def check_drift(conn: sqlite3.Connection, run_id: str, ticket: Ticket) -> bool:
-    """True when a fresh read of the ticket no longer matches runs.ticket_hash; then a 'drift' obligation is
-    opened (once per changed text); False for a CLOSED, REPORTED or ABORTED Run. Joins the caller's write if one
-    is open. Never transitions."""
+def check_drift(conn: sqlite3.Connection, cas: CAS, run_id: str, ticket: Ticket) -> str:
+    """'' when a fresh read of the ticket matches runs.ticket_hash, or the Run is CLOSED, REPORTED or ABORTED. Else
+    a 'drift' obligation is recorded (once per changed text) and the answer says what changed: 'criteria' leaves it
+    OPEN, so the Run waits at its next Gate; 'text' (the criteria are unchanged) resolves it VERIFIED at once, a note
+    that holds no Gate. A dossier that cannot be read counts as 'criteria'. Joins the caller's write if one is open.
+    Never transitions."""
     run = runs.get(conn, run_id)
     if run is None:
         raise HydrateError(f"no run {run_id}")
     if run.status in _CLOSED or run.ticket_hash in (None, now := ticket_hash(ticket)):
-        return False
+        return ""
+    try:
+        before = load(cas, run).ticket
+    except (HydrateError, OSError, ValueError):  # ValueError: a corrupt blob or a dossier that does not decode
+        before = None
+    what = "text" if before is not None and before.acs == ticket.acs else "criteria"
+    text = f"{ticket.key} changed since planned ({now[:12]})" + ("; its criteria did not" if what == "text" else "")
     with nullcontext(conn) if conn.in_transaction else db.write(conn):
-        coverage.add(conn, run_id, ObligationKind.DRIFT, DRIFT_REF, f"{ticket.key} changed since planned ({now[:12]})")
-    return True
+        oid = coverage.add(conn, run_id, ObligationKind.DRIFT, DRIFT_REF, text)
+        if what == "text":
+            coverage.resolve(conn, oid, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
+    return what

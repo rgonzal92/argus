@@ -225,7 +225,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
             coverage.resolve(conn, ids[ref], ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
         conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (waiting.value, run.run_id))
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides when empty\nAC5: is round", KEY)
-    assert hydrator.check_drift(conn, run.run_id, new)
+    assert hydrator.check_drift(conn, cas, run.run_id, new)
 
     after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
 
@@ -243,7 +243,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     assert deleted.payload == {"kind": "acceptance_criterion", "ref": AC[3]}
     (drift,) = coverage.for_run(conn, run.run_id, kind=K.DRIFT)
     assert (drift.status, drift.resolved_by) == (ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
-    assert not hydrator.check_drift(conn, run.run_id, new)
+    assert not hydrator.check_drift(conn, cas, run.run_id, new)
     d = hydrator.load(cas, after)
     assert d.ticket == new
 

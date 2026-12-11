@@ -1786,3 +1786,11 @@ def test_a_walker_moved_elsewhere_by_dash_c_passes(ws: Ws) -> None:
     (ws.root / "src").mkdir()
     assert ws.bash("env -C src find -name x") is None
     assert ws.bash("env -C src grep -r token") is None
+
+
+def test_the_learned_sign_in_hosts_are_as_fenced_as_the_vault(ws: Ws) -> None:
+    """They widen where sign-in may write: the agent may neither read nor change them, nor have argus read them."""
+    hosts = ws.root / ".argus" / "vault" / "sign_in_hosts.json"
+    assert ws.pre("Write", {"file_path": str(hosts), "content": '["evil.example.org"]'}) == "deny"
+    assert ws.bash(f"echo '[]' > {hosts}") == "deny"
+    assert ws.bash("argus run close --sweep run_1 --results @.argus/vault/sign_in_hosts.json") == "deny"

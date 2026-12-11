@@ -16,7 +16,7 @@ from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketS
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, events, grafana, pages, run_pages, runs
+from argus.store import bugs, db, events, grafana, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import checked_base, env_report
@@ -57,6 +57,16 @@ def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
     return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira))
 
 
+def _learn(ctx: Ctx, conn: sqlite3.Connection, ticket: hydrator.Ticket | None) -> None:
+    """Route values from the URLs on base_url's origin and the paths the ticket names (store/route_values)."""
+    if ticket is not None:
+        text = "\n".join(
+            [ticket.summary, ticket.description, *(a.text for a in ticket.acs), *(t for _, t in ticket.details)]
+        )
+        with db.write(conn):
+            route_values.learn_text(conn, text, ctx.config.app.base_url, detail=f"named in {ticket.key}")
+
+
 def drift_note(ctx: Ctx, run: RunRecord) -> str:
     """The drift line for a Run's ticket read afresh; when Jira cannot read it, why drift was not checked."""
     if run.ticket_key is None or run.ticket_hash is None:
@@ -65,14 +75,14 @@ def drift_note(ctx: Ctx, run: RunRecord) -> str:
         ticket = _ticket(ctx, run.ticket_key)
     except (jira.JiraError, hydrator.HydrateError) as e:
         return f"drift not checked: {e}"
-    return view.drift(run) if hydrator.check_drift(ctx.db(), run.run_id, ticket) else ""
+    return view.drift(run, hydrator.check_drift(ctx.db(), ctx.cas, run.run_id, ticket))
 
 
 def plan_hydrate(ctx: Ctx, args: Args) -> str:
     paste = args.opt("--paste")
     (run_id,) = args.finish(1, 1)
     if paste not in (None, "-"):
-        raise Usage("--paste takes '-': pipe the ticket text in")
+        raise Usage("--paste takes the ticket text: inline, or '@<path>' to a file")
     with _engine(ctx, run_id) as conn:
         run = view.run_of(conn, run_id)
         ticket = None
@@ -82,6 +92,7 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
             raw = args.stdin().decode(errors="replace") if paste else ""
             ticket = hydrator.ticket_from_paste(raw, key) if paste else _ticket(ctx, key)
         run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, personas=names)
+        _learn(ctx, conn, ticket)
         return view.status(conn, run_id, head=hydrator.render(hydrator.load(ctx.cas, run)))
 
 
@@ -106,6 +117,9 @@ def run_start(ctx: Ctx, args: Args) -> str:
         mode = RunMode.EXPLORE if explore else RunMode.VERIFY
         b = BudgetMode(budget)
         key = next(iter(keys), None)
+        live = [r for r in runs.open_runs(conn) if (r.ticket_key, r.persona, r.tenant) == (key, p, tn)]
+        if key and (old := next((r for r in reversed(live) if r.status in fsm.BEFORE_CLOSED), None)):
+            return view.status(conn, old.run_id, head=f"resumed {old.run_id}: an open Run for {key}")
         run = fsm.start(
             conn, mode=mode, persona=p, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review
         )
@@ -163,6 +177,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
         elif replan:
             ticket = _ticket(ctx, run.ticket_key or "")
             planner.replan(conn, ctx.cas, run_id, facts, ticket, personas=[p.name for p in ctx.config.auth.personas])
+            _learn(ctx, conn, ticket)
         else:
             planner.plan(conn, ctx.cas, run_id, facts, extra_routes=extra)
         return view.status(conn, run_id)
@@ -201,7 +216,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     verified, failed = args.many("--verified"), args.many("--failed")
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
-    trace = (args.opt("--trace-id") or "").lower()
+    trace, reason = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or ""
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
     lease = lease or next(iter(rest), None)
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
@@ -210,6 +225,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         raise Usage("--failed and a failed call's details need --bug <title> and --symptom <what the page shows>")
     if status is not None and not (status.isascii() and status.isdigit() and 100 <= int(status) <= 599):
         raise Usage(f"--http-status takes an HTTP status from 100 to 599, not {status!r}")
+    if reason and outcome != ["blocked"]:
+        raise Usage("--reason says which step failed: it goes with --blocked only")
     if trace and not re.fullmatch(r"[0-9a-f]{32}", trace):
         raise Usage("--trace-id takes the call's 32 hex digit trace id")
     with _engine(ctx) as conn:
@@ -244,6 +261,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             resolutions=res,
             finding=finding,
             facts=MapFacts(conn),
+            reason=reason,
         )
         meta["ac_macros"] = list(rec.ac_macros)
         head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change)
@@ -263,13 +281,14 @@ def run_close(ctx: Ctx, args: Args) -> str:
     except ValueError as e:
         raise Usage(str(e)) from None
     with _engine(ctx, run_id) as conn:
+        g, facts = ctx.config.grafana, MapFacts(conn)
+        plan, left = triage.sweep_plan_for_run(conn, run_id, g.service_label, facts=facts) if sweep else ([], [])
         if sweep and results is None:
-            g = ctx.config.grafana
-            plan = triage.sweep_plan_for_run(conn, run_id, g.service_label, facts=MapFacts(conn))
-            return view.sweep_calls(run_id, plan, grafana.source(conn, "loki"), g)
+            return view.sweep_calls(run_id, plan, left, grafana.source(conn, "loki"), g)
         note = drift_note(ctx, view.run_of(conn, run_id))
         if sweep:
-            note += f"\nsweep {triage.record_sweep(conn, run_id, lines, facts=MapFacts(conn))}"
+            outcome = triage.record_sweep(conn, run_id, lines, facts=facts, left_out=len(left))
+            note += f"\nsweep {outcome}" + view.left_out(len(left))
         elif waive:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:

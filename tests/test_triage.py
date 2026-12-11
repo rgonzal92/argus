@@ -371,7 +371,7 @@ def test_repro_plan_falls_back_to_sample_route_for_prepass_and_is_empty_without_
     assert prepass_plan.skip_reason == ""
     unset = triage.repro_plan(conn, prepass_bug)
     assert unset is not None and unset.steps == (), "no made-up id: a path with ':memberId' in it is not replayed"
-    assert unset.skip_reason == "no value for :memberId under [app.route_params] in .argus/config.toml"
+    assert unset.skip_reason == "no value for :memberId was learned and [app.route_params] sets none"
 
     _step(conn, run.run_id, "lease_c", MacroOp.CLICK.value, "loans badge")
     no_goto = _observe(conn, run.run_id, replace(OBS, http_status=502), actor="explorer:lease_c")
@@ -405,10 +405,11 @@ def _sweep_obligation(conn: sqlite3.Connection, run_id: str) -> int:
         return coverage.add(conn, run_id, ObligationKind.BACKEND_SWEEP, "backend", "Backend logs are clean")
 
 
-def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str) -> None:
+def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str, ts_ms: int | None = None) -> None:
     with db.write(conn):
         page_id = ensure_page(conn, route)
-        events.append(conn, run_id, "prepass", NET_TRACE, {"trace_id": trace_id}, page_id=page_id, trace_id=trace_id)
+        body: dict[str, JsonValue] = {"trace_id": trace_id}
+        events.append(conn, run_id, "prepass", NET_TRACE, body, page_id=page_id, trace_id=trace_id, ts_ms=ts_ms)
 
 
 def _record(
@@ -419,7 +420,7 @@ def _record(
 
 def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
     run = _run(conn)
-    assert triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=5_000) == []
+    assert triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=5_000) == ([], [])
 
 
 def test_sweep_plan_queries_the_runs_trace_and_fixture_ids(conn: sqlite3.Connection) -> None:
@@ -433,16 +434,18 @@ def test_sweep_plan_queries_the_runs_trace_and_fixture_ids(conn: sqlite3.Connect
             conn, Fixture(run_id=run.run_id, kind="item", remote_id="item42", teardown_op="d", teardown_args={})
         )
         fixtures.mark(conn, live, FixtureStatus.TORN_DOWN)
-    [q] = triage.sweep_plan(conn, run.run_id, ["stats", "gateway"], "service_name", now=5_000)
-    assert (q.start_ms, q.end_ms, q.limit) == (1_000, 5_000, 40)
+    [q], left = triage.sweep_plan(conn, run.run_id, ["stats", "gateway"], "service_name")
+    assert left == [] and q.limit == 40 and 0 < q.end_ms - q.start_ms <= 3_600_000
     assert all(token in q.logql for token in (TRACE_A, "item41", "item42")) and "service_name=~" in q.logql
 
 
-def test_sweep_plan_splits_long_runs_into_hour_windows(conn: sqlite3.Connection) -> None:
+def test_sweep_plan_covers_the_hours_its_traces_were_captured_in(conn: sqlite3.Connection) -> None:
+    """Not the pre-pass start to now: a Run left open overnight still sweeps two short windows."""
     run = _run(conn)
-    _net_trace(conn, run.run_id, "/dashboard", TRACE_A)
-    plans = triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=1_000 + 2 * 3_600_000 + 1)
-    assert len(plans) == 3
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_A, ts_ms=10 * 3_600_000)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_B, ts_ms=15 * 3_600_000)
+    plans, _ = triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=30 * 3_600_000)
+    assert [TRACE_A in q.logql for q in plans] == [True, False] and all(q.end_ms < 16 * 3_600_000 for q in plans)
 
 
 @pytest.mark.parametrize("results", [[], [[], []]])
@@ -458,7 +461,7 @@ def test_no_ids_or_no_lines_verify_the_sweep(conn: sqlite3.Connection, results: 
         None,
     )
     [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
-    assert e.payload == {"outcome": "VERIFIED", "queries": len(results), "lines": 0, "bug_ids": []}
+    assert e.payload == {"outcome": "VERIFIED", "queries": len(results), "lines": 0, "left_out": 0, "bug_ids": []}
 
 
 def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.Connection) -> None:
@@ -476,7 +479,7 @@ def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.
     [s] = bugs.run_sightings(conn, run.run_id)
     assert s.trace_id == TRACE_A
     [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
-    assert e.payload == {"outcome": "FAILED", "queries": 2, "lines": 1, "bug_ids": [bug.bug_id]}
+    assert e.payload == {"outcome": "FAILED", "queries": 2, "lines": 1, "left_out": 0, "bug_ids": [bug.bug_id]}
 
 
 def test_two_failures_on_one_route_are_two_bugs_when_their_endpoints_differ(conn: sqlite3.Connection) -> None:

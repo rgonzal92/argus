@@ -47,10 +47,10 @@ from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
-from argus.integrations import audits, env_seed, jira, monitors, probes, runtime
+from argus.integrations import audits, env_seed, jira, monitors, probes, reach, runtime
 from argus.integrations.auth import KEEP_ALIVE_S
 from argus.integrations.browser_pool import Pool, profile_dir
-from argus.store import bugs, db, events, fixtures, navigation, pages, runs, signals
+from argus.store import bugs, db, events, fixtures, navigation, pages, route_values, runs, signals
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
 from argus.surface import browser, cli
@@ -136,10 +136,13 @@ async def _dispatched(ctx: Ctx) -> tuple[str, dict[str, Claim]]:
 
 
 def test_env_report_reads_the_build_and_health_and_reports_a_failure(twin: Twin) -> None:
-    assert env_report(twin.origin("app"), EnvConfig()) == EnvReport(build="a", healthy=True)
-    down = env_report(twin.origin("members"), EnvConfig(health_path="/api/no-such-path"))
+    env = EnvConfig(version_path="/version", health_path="/health")
+    assert env_report(twin.origin("app"), env) == EnvReport(build="a", healthy=True)
+    down = env_report(twin.origin("members"), EnvConfig(version_path="/version", health_path="/api/no-such-path"))
     assert (down.build, down.healthy) == ("a", False) and "HTTP 401" in down.detail
-    html = env_report(twin.origin("app"), EnvConfig(build_key="build.id", health_path="/catalog"))
+    html = env_report(
+        twin.origin("app"), EnvConfig(version_path="/version", build_key="build.id", health_path="/catalog")
+    )
     assert (html.build, html.healthy) == (None, True)  # build.id is not in the version JSON: unknown, a warning
     assert "JSON with no 'build.id'" in html.warning and "/catalog: HTTP 302" in html.warning  # no session: not judged
 
@@ -286,7 +289,9 @@ async def test_the_prepass_env_check_goes_through_the_run_personas_session(
 ) -> None:
     """A work PC's SSO app: /version without cookies redirected to sign-in, which held every Run."""
     monkeypatch.setattr(twin, "env_gated", True)
-    bare = env_report(twin.origin("app"), EnvConfig())  # the cookie-less check: the redirect, not judged
+    bare = env_report(
+        twin.origin("app"), EnvConfig(version_path="/version")
+    )  # the cookie-less check: the redirect, not judged
     assert (bare.build, bare.healthy) == (None, True) and "no session" in bare.warning
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
@@ -862,6 +867,60 @@ async def test_a_session_the_server_ended_cools_the_profile_and_keeps_the_vault(
     assert "the server ended its session; run `argus auth login readonly`" in lines[-1]
 
 
+def _route_params(ctx: Ctx, params: dict[str, str]) -> None:
+    """The workspace's config with these [app.route_params] only."""
+    cfg = ctx.config
+    app = msgspec.structs.replace(cfg.app, route_params=dict(params))
+    (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(cfg, app=app)), encoding="utf-8")
+    ctx.__dict__.pop("config", None)
+
+
+@BROWSER
+async def test_the_prepass_learns_a_route_value_from_a_link_on_the_page_above(ctx: Ctx) -> None:
+    """No [app.route_params]: the members list's links (inside its module frame) give :memberId a real value."""
+    _route_params(ctx, {})
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/members/1")
+    assert page_id is not None
+    task = PageTask(run_id=run_id, page_id=page_id, route="/members/:memberId", build="a", persona="admin")
+    outcome = await browser.runtime_for(ctx).page_check(task)
+    assert outcome.result is not PrepassResult.ERROR, outcome.error
+    rows = conn.execute("SELECT source, path, detail FROM route_values WHERE route_pattern = '/members/:memberId'")
+    got = {src: (path.rpartition("/")[0], detail) for src, path, detail in rows}
+    assert got["link"] == ("/members", "a link on /members")  # what opened it
+    assert got["visited"] == ("/members", "seen by admin")  # and the page it opened, kept first from now on
+    assert route_values.learned(conn)["/members/:memberId"][1] == "visited"
+
+
+@BROWSER
+async def test_a_planned_page_the_app_does_not_serve_is_an_error_never_clean(ctx: Ctx) -> None:
+    """A page planned on a URL the app answers 404 for is an error with the reason; with no link to it on the page
+    above, the error says so."""
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog/archive", build="a", persona="admin")
+    outcome = await browser.runtime_for(ctx).page_check(task)
+    assert outcome.result is PrepassResult.ERROR and outcome.evidence_cas
+    assert outcome.error == "/catalog/archive was not found (HTTP 404); no link to it on /catalog"
+
+
+@BROWSER
+async def test_a_frame_whose_heading_says_not_found_reads_as_not_found(pool: Pool) -> None:
+    context, _ = await pool.context()
+    try:
+        page = await context.new_page()
+        await page.set_content("<h1>Catalog</h1><iframe srcdoc='<h2>Page not found</h2>'></iframe>")
+        await page.wait_for_timeout(100)
+        assert await reach.not_found(page, None) == "the page says 'Page not found'"
+        await page.set_content("<h1>Members</h1><p>No members found</p>")
+        assert await reach.not_found(page, None) == ""
+    finally:
+        await context.close()
+
+
 @BROWSER
 async def test_the_prepass_opens_no_route_whose_parts_have_no_value_unless_a_macro_reaches_it(ctx: Ctx) -> None:
     """Every ':name' part was once filled in with 1: a page that loaded for it passed as the real one, and its
@@ -878,7 +937,8 @@ async def test_the_prepass_opens_no_route_whose_parts_have_no_value_unless_a_mac
     outcome = await rt.page_check(unset)
     assert outcome.result is PrepassResult.ERROR and not outcome.hits and not outcome.trace_ids, "nothing was loaded"
     assert outcome.error == (
-        "no value for :tabId, so the page was not opened: set them under [app.route_params] in .argus/config.toml"
+        "no value for :tabId: no URL visited, no link on /members and no URL in the ticket names one;"
+        " set it under [app.route_params]"
     )
 
     step = MacroStep(op=MacroOp.GOTO, target="/members/1")

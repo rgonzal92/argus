@@ -19,7 +19,7 @@ import pytest
 from playwright.async_api import APIResponse, BrowserContext, Page, Request, Route, StorageState
 from playwright.async_api import Error as PlaywrightError
 
-from argus.core.config import AppConfig, DenyPolicy, GuardPolicy, HttpDeny
+from argus.core.config import AppConfig, DenyPolicy, GuardPolicy, HttpDeny, parse_config
 from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import MASK
 from argus.integrations import netlayer
@@ -1001,3 +1001,71 @@ def test_net_caches_request_shape_tracks_exact_blocks_and_counts_allowed_writes(
     assert net.allowed_writes == 0
     net._on_request(req_b)
     assert net.allowed_writes == 1
+
+
+# ---------------------------------------------------------------- learning the sign-in hosts (app.auth_hosts unset)
+
+
+class _Frame:
+    def __init__(self, url: str) -> None:
+        self.url, self.page = url, SimpleNamespace(main_frame=self)
+
+
+def _request(url: str, page_url: str, *, navigation: bool) -> Request:
+    return cast(Request, SimpleNamespace(url=url, frame=_Frame(page_url), is_navigation_request=lambda: navigation))
+
+
+def _learning(learn: bool = True) -> Net:
+    return Net(cast(BrowserContext, None), NetConfig(policy=POLICY, learn=learn))
+
+
+def test_the_sign_in_window_lets_the_pages_own_form_reach_a_new_host_and_keeps_it() -> None:
+    net, idp = _learning(), "https://sso.example.net/login"
+    block = check(POLICY, "POST", idp, b"user=a", signing_in=True)
+    assert block is not None and block.rule == "staging_hosts"
+    assert net._excused(block, _request(idp, f"{APP}/", navigation=True))  # the form the human submits
+    assert net.learned == {"sso.example.net"}
+
+
+def test_the_sign_in_window_lets_a_page_write_to_the_host_it_is_on() -> None:
+    net, idp = _learning(), "https://sso.example.net:8443/api/authenticate"
+    block = check(POLICY, "POST", idp, b"{}", signing_in=True)
+    assert block is not None and net._excused(block, _request(idp, "https://sso.example.net:8443/", navigation=False))
+    assert net.learned == {"sso.example.net:8443"}
+
+
+def test_a_background_write_to_another_host_stays_refused_while_signing_in() -> None:
+    """Telemetry from the app or the identity provider's page: not the page's navigation, not its host."""
+    net, beacon = _learning(), "https://collect.example.org/v1/events"
+    block = check(POLICY, "POST", beacon, b"{}", signing_in=True)
+    assert block is not None and not net._excused(block, _request(beacon, f"{APP}/", navigation=False))
+    assert not net._excused(block, _request(beacon, "https://sso.example.net/", navigation=False))
+    assert net.learned == set()
+
+
+def test_a_deny_rule_still_blocks_in_the_sign_in_window() -> None:
+    net, url = _learning(), "https://sso.example.net/admin/wipe"  # a denied path, on a host not yet learned
+    block = check(POLICY, "POST", url, b"", signing_in=True)
+    assert block is not None and block.rule == "deny.http"
+    assert not net._excused(block, _request(url, f"{APP}/", navigation=True)) and net.learned == set()
+
+
+def test_only_the_learning_window_learns_a_host() -> None:
+    """A lease, a keep-alive or a sign-in with app.auth_hosts set never lets a write leave the staging hosts."""
+    net, idp = _learning(learn=False), "https://sso.example.net/login"
+    block = check(POLICY, "POST", idp, b"user=a", signing_in=True)
+    assert block is not None and not net._excused(block, _request(idp, f"{APP}/", navigation=True))
+
+
+def test_origins_on_staging_hosts_are_first_party_when_api_origins_is_unset() -> None:
+    derived = NetConfig(policy=POLICY, api_origins=None)
+    assert netlayer.first_party(derived, f"{APP}/graphql")
+    assert not netlayer.first_party(derived, "https://collect.example.org/v1/events")  # never a site-wide guess
+    assert not netlayer.first_party(NetConfig(policy=POLICY), f"{APP}/graphql")  # set, even empty: exactly those
+
+
+def test_learned_sign_in_hosts_join_the_policy_only_when_auth_hosts_is_unset() -> None:
+    ws = parse_config('[app]\nbase_url = "https://app.staging.example.com"\n')
+    assert netlayer.net_config(ws, POLICY, learned=["sso.example.net"]).policy.auth_hosts[-1] == "sso.example.net"
+    exact = parse_config('[app]\nbase_url = "https://app.staging.example.com"\nauth_hosts = []\n')
+    assert "sso.example.net" not in netlayer.net_config(exact, POLICY, learned=["sso.example.net"]).policy.auth_hosts

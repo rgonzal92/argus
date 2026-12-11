@@ -94,7 +94,7 @@ def map_status(s: MapStatus) -> str:
     cut = len(s.rows) - len(found)
     head = f"mapper batch: {len(found)} of {s.total} rows, {order}"
     head += f" (the token cap left out {cut} more of the batch)" if cut else ""
-    tail = 'next: pipe [{"id": ROW, "file": "REPO:PATH", "name": ""}] to argus map sync --resolve -'
+    tail = 'next: argus map sync --resolve \'[{"id": ROW, "file": "REPO:PATH", "name": ""}]\''
     return "\n".join([*lines, head, fence("\n".join(found)), tail])
 
 

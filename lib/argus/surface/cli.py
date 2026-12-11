@@ -12,7 +12,7 @@ import time
 import zlib
 
 DAEMON_ONLY = 1  # needs the daemon's browser: refused, exit 3, when no daemon can serve it
-READS_STDIN = 2  # can read standard input (the `-` value of --results, --resolve, --paste, --grafana, or the body)
+READS_STDIN = 2  # takes a body (the `-` value of --results, --resolve, --paste, --grafana, or the body): see bodies
 _VERBS = "goto snapshot click fill select press wait eval screenshot batch"
 _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.<module>:a_b_c
     ("cmd_run", 0, "env check,run start,run plan,run claim-page,run record-page,run status,run report"),
@@ -60,18 +60,21 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run record-page": (
         "--lease <lease> [--verified <ids>] [--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
-        "[--top-frame <frame>] [--trace-id <id>] --done | --blocked | --release",
+        "[--top-frame <frame>] [--trace-id <id>] --done | --blocked [--reason <step that failed>] | --release",
         "record an explorer's page and end its lease",
     ),
     "run status": ("[<run>] [--events]", "a Run's state and next step (the newest open Run by default)"),
     "run report": ("<run>", "a Run's report"),
     "run compile-spec": ("[<run>] [--macro <name>]", "a Playwright spec from a Run's or the named macros"),
     "inbox": ("", "your tickets, open Runs and staged drafts (INBOX.md)"),
-    "plan hydrate": ("<run> [--paste -]", "read the Run's ticket (or pasted text) and find the pages it reaches"),
+    "plan hydrate": (
+        "<run> [--paste <text|@path>]",
+        "read the Run's ticket (or pasted text) and find the pages it reaches",
+    ),
     "run close": (
-        "<run> [--sweep [--results -] | --requeue | --waive <id> <reason>]",
-        "close a Run at its Gate; --results -: null (the sweep was not run) or a JSON list on standard input, one item"
-        " per printed call in order, each the call's reply as returned (the JSON object, or that JSON as a string)",
+        "<run> [--sweep [--results <json|@path>] | --requeue | --waive <id> <reason>]",
+        "close a Run at its Gate; --results: null (the sweep was not run) or a JSON list, inline or in a file, one"
+        " item per printed call in order, each the call's reply as returned (the JSON object, or that JSON as text)",
     ),
     "seed setup": ("<run> <kind>", "create one test record by the kind's recipe"),
     "seed teardown": ("<run>", "remove the Run's test records"),
@@ -94,8 +97,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     ),
     "browser screenshot": ("--lease <lease> [--scope <ref>]", "a screenshot of the page or one element"),
     "browser batch": (
-        "- --lease <lease>",
-        "up to 20 goto/click/fill/select/press/wait steps (JSON on stdin), one output",
+        "@<path> --lease <lease>",
+        "up to 20 goto/click/fill/select/press/wait steps (a JSON list, inline or in a file), one output",
     ),
     "map impact": ("[<ticket>] [--top <n>]", "the pages a ticket's change reaches, or the riskiest pages"),
     "map dossier": ("[--route <route>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
@@ -121,14 +124,14 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "admin migrate-v1": ("<v1 store>", "import a v1 store"),
     "admin clean-diag": ("", "counts-only diagnostics to share (CLEAN_DIAG.json)"),
     "map sync": (
-        "[--full] [--drop <repo>] | --status [--kind <kind>] [--repo <repo>] [--after <id>] | --resolve -",
+        "[--full] [--drop <repo>] | --status [--kind <kind>] [--repo <repo>] [--after <id>] | --resolve <json|@path>",
         "build or refresh the code map; --status: totals and the next batch of unresolved edges",
     ),
-    "bug attach-logs": ("<bug> - [--run <run>]", "attach masked logs from standard input to a bug"),
+    "bug attach-logs": ("<bug> @<path> [--run <run>]", "attach masked logs (a file, or inline) to a bug"),
     "ci triage": ("<file|-> [--tests-root <dir>]", "triage a CI log, JUnit XML or Xray JSON, from a file or stdin"),
     "admin doctor": ("[--bench]", "check the install and the workspace; changes nothing"),
     "admin setup": (
-        "--grafana - [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings [--sandbox]]",
+        "--grafana <json|@path> [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings [--sandbox]]",
         "store the Grafana datasources; or write the guard policy, the permission rules and the Bash sandbox",
     ),
     "admin daemon-stop": ("", "stop the daemon once its requests in flight are done"),
@@ -141,6 +144,49 @@ def daemon_only(op: str) -> bool:
 
 def reads_stdin(op: str) -> bool:
     return bool(OPS[op][1] & READS_STDIN)
+
+
+_BODY_FLAGS = ("--results", "--resolve", "--paste", "--grafana")  # each takes '-': its body on standard input
+_BODY_ARG = ("browser batch", "bug attach-logs")  # their body is a word of its own: '-'
+FILE_CAP = 8 << 20
+
+
+def _readable(path: str, ws: str) -> bytes:
+    """A file named by '@<path>': a regular file of at most FILE_CAP bytes outside the workspace's .argus folder and
+    argus's data folder (the vault, approval tokens, keyfile and guard policy live there). OSError says why not."""
+    real = os.path.realpath(path)
+    data = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "argus")
+    if any(real == d or real.startswith(d + os.sep) for d in map(os.path.realpath, (f"{ws}/.argus", data))):
+        raise OSError("argus reads no file of its own folders")
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        if not (st.st_mode & 0o170000 == 0o100000 and st.st_size <= FILE_CAP):
+            raise OSError(f"not a regular file of at most {FILE_CAP >> 20} MiB")
+        return f.read(FILE_CAP + 1)[:FILE_CAP]
+
+
+def bodies(op: str, rest: list[str], ws: str) -> tuple[list[str], bytes | None]:
+    """Where '-' may stand (the value of --results, --resolve, --paste or --grafana; browser batch's and bug
+    attach-logs' body), '@<path>' names a file and anything else but '-' is the body itself, inline; either becomes
+    '-' with the bytes as standard input, so no call needs a pipe. (rest, those bytes or None). ValueError says why."""
+    if not reads_stdin(op):
+        return rest, None
+    out, body = list(rest), None
+    for i, word in enumerate(rest):
+        after = rest[i - 1] if i else ""
+        flagged = after in _BODY_FLAGS
+        positional = op in _BODY_ARG and not word.startswith("--") and not after.startswith("--")
+        if word == "-" or not (flagged or (positional and word[:1] in ("@", "[", "{"))):
+            continue
+        if body is not None:
+            raise ValueError("one body per call: give one '@<path>' or inline value")
+        try:
+            body = _readable(word[1:], ws) if word.startswith("@") else word.encode()
+        except OSError as e:
+            raise ValueError(f"{word}: {e.strerror or e}") from None
+        out[i] = "-"
+    return out, body
 
 
 def split(argv: list[str]) -> tuple[str, list[str]]:
@@ -235,8 +281,8 @@ _SHUT_IN = (
 )
 _NOT_ALONE = (
     ": argus is in sandbox.excludedCommands, but this Bash call still ran sandboxed\n"
-    "next: run argus alone in the Bash call (no pipe, cd, &&, redirect, heredoc, $(...) or VAR= prefix); a call that"
-    " must feed it standard input is retried outside the sandbox (dangerouslyDisableSandbox)\n"
+    "next: run argus alone in the Bash call (no pipe, cd, &&, redirect, heredoc, $(...) or VAR= prefix); give a body"
+    " as '@<path>' to a file, or inline, where the command takes '-'\n"
 )
 
 
@@ -298,10 +344,15 @@ def main(argv: list[str] | None = None) -> int:
     if {"--help", "-h"} & set(rest[: rest.index("--")] if "--" in rest else rest):
         sys.stdout.write(usage(op))
         return 0
-    stdin = sys.stdin.buffer.read() if reads_stdin(op) and "-" in rest else None
     ws, reply = os.getcwd(), None
     while not os.path.isdir(os.path.join(ws, ".argus")) and ws != os.path.dirname(ws):
         ws = os.path.dirname(ws)
+    try:
+        rest, stdin = bodies(op, rest, ws)
+    except ValueError as e:
+        sys.stderr.write(f"argus: {e}\nnext: argus {op} --help\n")
+        return 2
+    stdin = sys.stdin.buffer.read() if stdin is None and reads_stdin(op) and "-" in rest else stdin
     folder = os.path.dirname(path := socket_path(ws))
     if not local and os.path.isdir(os.path.join(ws, ".argus")) and (not os.path.lexists(folder) or private(folder)):
         text = None if stdin is None else stdin.decode("latin-1")  # JSON has no bytes; latin-1 maps each byte

@@ -123,7 +123,7 @@ async def _close(
         plan = triage.repro_plan(conn, bug_id, run_id=run_id)
         again = await look(plan.steps[0].target) if plan and plan.steps else None
         triage.record_reverify(conn, run_id, bug_id, again)
-    plans = triage.sweep_plan_for_run(conn, run_id, SERVICE_LABEL, facts=facts)
+    plans, _ = triage.sweep_plan_for_run(conn, run_id, SERVICE_LABEL, facts=facts)
     results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in plans]
     triage.record_sweep(conn, run_id, results, facts=facts)
 
