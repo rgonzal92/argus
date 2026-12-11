@@ -56,7 +56,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.approvals`: Single-use approval tokens for Jira writes: .argus/approvals/<token_id>.json, mode 0600, five minutes.
   - public: `TTL_MS`, `ApprovalError`, `mint`, `check`, `consume`, `sweep`
 - `argus.store.bugs`: Bug memory and the three-tier search.
-  - public: `RRF_K`, `CANDIDATES`, `find_by_fingerprint`, `insert_bug`, `add_sighting`, `rebind_fingerprint`, `get`, `set_status`, `mark_regressed`, `set_own_change`, `for_pages`, `run_sightings`, `search`
+  - public: `RRF_K`, `CANDIDATES`, `find_by_fingerprint`, `insert_bug`, `add_sighting`, `rebind_fingerprint`, `get`, `set_status`, `mark_regressed`, `set_own_change`, `for_pages`, `run_sightings`, `sightings`, `search`
 - `argus.store.cas`: Content-addressed evidence: .argus/cas/<hash[:2]>/<hash>.zst, keyed by the BLAKE3 hash of the raw bytes.
   - public: `GRACE_MS`, `GcResult`, `CAS`, `referenced`
 - `argus.store.coverage`: Coverage obligations: what a Run must show before it may close.
@@ -182,7 +182,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.cli`: `argus`, the thin client (spec section 12.2).
   - public: `DAEMON_ONLY`, `READS_STDIN`, `OPS`, `DAEMON_FORMS`, `LOGIN_HINT`, `PKG`, `USAGE`, `daemon_only`, `reads_stdin`, `split`, `resolve`, `socket_path`, `private`, `head`, `about`, `usage`, `version`, `SANDBOXED`, `sandbox_state`, `ask`, `main`
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
-  - public: `DAY_MS`, `map_sync`, `map_impact`, `map_dossier`, `map_explain`, `bug_search`, `bug_attach_logs`, `bug_update`, `bug_publish`, `ci_triage`, `nav_stats`, `feedback_analyze`, `admin_quota`, `admin_gc`, `admin_migrate_v1`, `admin_clean_diag`, `ping`
+  - public: `DAY_MS`, `map_sync`, `map_impact`, `map_dossier`, `map_explain`, `bug_show`, `bug_search`, `bug_attach_logs`, `bug_update`, `bug_publish`, `ci_triage`, `nav_stats`, `feedback_analyze`, `admin_quota`, `admin_gc`, `admin_migrate_v1`, `admin_clean_diag`, `ping`
 - `argus.surface.cmd_run`: The run ops without a browser (spec 12.3): env check, plan hydrate, run start / plan / claim-page / record-page / close / status / report / compile-spec, inbox.
   - public: `REFUSED`, `DRIFT_CHECKED`, `env_check`, `drift_note`, `plan_hydrate`, `run_start`, `run_plan`, `run_claim_page`, `run_brief`, `run_record_page`, `run_close`, `run_status`, `run_report`, `run_compile_spec`, `inbox`
 - `argus.surface.context`: What every command handler gets: the workspace (Ctx), its arguments (Args), and the failures that become exit codes.
@@ -205,7 +205,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: the setup summary, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
   - public: `BENCH_ROWS`, `IN_PROGRESS`, `NO_SUGGESTION`, `CheckKind`, `auth_status`, `bench_table`, `clean_diag_text`, `cookie_hosts_text`, `doctor_check`, `doctor_report`, `expiry_text`, `first_auth_problem`, `grafana_stored`, `login_next`, `refused_hosts_text`, `session_text`, `setup_report`, `signed_in`
 - `argus.views.tables`: Short tables for the code-map, bug, CI, navigation and store commands.
-  - public: `BODY_TOKENS`, `MAPPER_TOKENS`, `MAPPER_TEXT`, `HEALTHY_SHARE`, `TABLE_ROWS`, `counts`, `unresolved`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
+  - public: `BODY_TOKENS`, `MAPPER_TOKENS`, `MAPPER_TEXT`, `HEALTHY_SHARE`, `TABLE_ROWS`, `counts`, `unresolved`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `bug_detail`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
 
 ### hooks (standard library only)
 
@@ -315,6 +315,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `bug publish` | `argus.surface.cmd_misc:bug_publish` |  |  |
 | `bug reverify` | `argus.surface.browser:bug_reverify` | yes |  |
 | `bug search` | `argus.surface.cmd_misc:bug_search` |  |  |
+| `bug show` | `argus.surface.cmd_misc:bug_show` |  |  |
 | `bug update` | `argus.surface.cmd_misc:bug_update` |  |  |
 | `ci triage` | `argus.surface.cmd_misc:ci_triage` |  | yes |
 | `env check` | `argus.surface.cmd_run:env_check` |  |  |

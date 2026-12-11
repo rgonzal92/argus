@@ -178,6 +178,17 @@ def run_sightings(conn: sqlite3.Connection, run_id: str) -> list[Sighting]:
     return [msgspec.convert(dict(r), Sighting, strict=False) for r in rows]
 
 
+def sightings(conn: sqlite3.Connection, bug_id: str) -> list[Sighting]:
+    """Every sighting of the bug, in every Run, oldest first."""
+    rows = conn.execute(
+        "SELECT s.bug_id, s.run_id, s.strike, s.own_change, b.status AS bug_status, s.build, s.tenant, s.trace_id,"
+        " s.evidence_cas, s.ts_ms FROM bug_sightings s JOIN bugs b USING (bug_id) WHERE s.bug_id = ?"
+        " ORDER BY s.ts_ms, s.run_id, s.strike",
+        (bug_id,),
+    )
+    return [msgspec.convert(dict(r), Sighting, strict=False) for r in rows]
+
+
 def _fts_query(terms: list[str]) -> str:
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in dict.fromkeys(terms))
 

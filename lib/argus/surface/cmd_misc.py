@@ -130,16 +130,34 @@ def map_explain(ctx: Ctx, args: Args) -> str:
     return out
 
 
+def _shown(conn: sqlite3.Connection, bug_id: str) -> str:
+    if (bug := bugs.get(conn, bug_id)) is None:
+        raise Refused(f"no bug {bug_id}", next_step='argus bug search "<words>"')
+    return tables.bug_detail(conn, bug, bugs.sightings(conn, bug_id))
+
+
+def bug_show(ctx: Ctx, args: Args) -> str:
+    """`bug show <bug>`: the bug in full, with each time it was seen."""
+    return _shown(ctx.db(), args.finish(1, 1)[0])
+
+
 def bug_search(ctx: Ctx, args: Args) -> str:
-    """Bugs by words (three tiers), --status or active --signals; `--jira <words>`: a read-only Jira text search,
-    or when every word is a ticket key, a lookup of those keys that names any Jira does not have."""
-    status, route = args.opt("--status"), args.opt("--route")
+    """Bugs by words (three tiers; a bug's id shows that bug), of one --run, by --status or active --signals;
+    `--jira <words>`: a read-only Jira text search, or when every word is a ticket key, a lookup of those keys that
+    names any Jira does not have."""
+    status, route, run = args.opt("--status"), args.opt("--route"), args.opt("--run")
     sigs, in_jira = args.flag("--signals"), args.flag("--jira")
     words = " ".join(args.finish())
-    modes = sum((bool(words and not in_jira), in_jira, sigs, status is not None))
+    modes = sum((bool(words and not in_jira), in_jira, sigs, status is not None, run is not None))
     if modes != 1 or (in_jira and (not words or route)) or (route and not (sigs or status)):
-        raise Usage("give search words (Jira's with --jira), --status STATUS [--route R], or --signals [--route R]")
+        raise Usage(
+            "give search words or a bug id (Jira's with --jira), --run RUN, --status STATUS [--route R],"
+            " or --signals [--route R]"
+        )
     conn = ctx.db()
+    if run:
+        seen = dict.fromkeys(s.bug_id for s in bugs.run_sightings(conn, run))
+        return tables.bug_list(conn, f"seen in {run}", [b for i in seen if (b := bugs.get(conn, i))])
     if in_jira:
         keys = list(dict.fromkeys(words.replace(",", " ").split()))
         with _refused():
@@ -148,7 +166,7 @@ def bug_search(ctx: Ctx, args: Args) -> str:
                 return inbox_view.not_found(missing) + tables.jira_hits(words, jira.decode_tickets(issues))
             return tables.jira_hits(words, jira.search_text(words, ctx.config.jira))
     if words:
-        return tables.bug_hits(words, bugs.search(conn, words))
+        return _shown(conn, words) if bugs.get(conn, words) else tables.bug_hits(words, bugs.search(conn, words))
     if sigs:
         return tables.signal_rows(signals.active(conn, _page(conn, route) if route else None))
     pids = [_page(conn, route)] if route else [p[0] for p in pages.listing(conn)]

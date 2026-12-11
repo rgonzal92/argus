@@ -335,6 +335,36 @@ def test_bug_search_by_text_status_and_signals(ctx: Ctx) -> None:
     assert call(ctx, cmd_misc.bug_search).exit == 2
 
 
+def test_a_bug_is_shown_in_full_by_id_and_a_runs_bugs_are_listed(ctx: Ctx) -> None:
+    """A bug's id came back from record-page, and nothing could read the bug: search matched words only."""
+    bug_id, other = _bug(ctx), _bug(ctx)
+    conn = ctx.db()
+    with db.write(conn):
+        conn.execute("UPDATE bugs SET http_status = 500, endpoint = 'GET /api/stats' WHERE bug_id = ?", (bug_id,))
+        bugs.add_sighting(conn, bug_id, "run_a", build="b7", trace_id="ab" * 16, evidence_cas="c" * 16)
+        bugs.add_sighting(conn, bug_id, "run_b", strike=2, own_change=True)
+    shown = call(ctx, cmd_misc.bug_show, bug_id).out
+    assert shown.startswith(f"{bug_id} SUSPECTED HIGH on /dashboard, Jira -\n<untrusted_evidence")
+    for line in (
+        "title: Overdue badge shows NaN",
+        "symptom: renders NaN",
+        "HTTP status: 500",
+        "endpoint: GET /api/stats",
+        f"seen in run_a (strike 1): build b7, trace {'ab' * 16}, evidence {'c' * 16}",
+        "seen in run_b (strike 2, own change): build -, trace -, evidence -",
+    ):
+        assert f"\n{line}\n" in shown, line
+    assert "error:" not in shown, "a detail nobody recorded is left out"
+    by_id = call(ctx, cmd_misc.bug_search, bug_id).out.splitlines()
+    assert [by_id[0], *by_id[2:-1]] == [shown.splitlines()[0], *shown.splitlines()[2:-1]], "an id is no search word"
+    listed = call(ctx, cmd_misc.bug_search, "--run", "run_a").out
+    assert listed.startswith("1 bug seen in run_a") and bug_id in listed and other not in listed
+    assert call(ctx, cmd_misc.bug_search, "--run", "run_none").out.startswith("0 bugs seen in run_none")
+    missing = call(ctx, cmd_misc.bug_show, "bug_none")
+    assert (missing.exit, missing.err) == (1, 'argus: no bug bug_none\nnext: argus bug search "<words>"\n')
+    assert call(ctx, cmd_misc.bug_show).exit == 2 and call(ctx, cmd_misc.bug_search, "x", "--run", "run_a").exit == 2
+
+
 def test_bug_search_jira_is_a_read_only_text_search(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (acli / "issues" / f"{KEY}.json").write_text(json.dumps(tw.TICKET), encoding="utf-8")
     asked: list[str] = []
