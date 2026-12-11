@@ -70,6 +70,7 @@ class LoginResult(Struct, frozen=True):
     status: PersonaAuthStatus
     refused: RefusedSummary = RefusedSummary()
     suggested_check_path: str | None = None
+    learned: tuple[str, ...] = ()  # sign-in hosts this login learned (app.auth_hosts unset)
 
     @property
     def ok(self) -> bool:

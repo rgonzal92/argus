@@ -70,13 +70,14 @@ def of_type(
     return [_event(r) for r in rows]
 
 
-def trace_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
-    """The distinct trace ids the Run's events carry, in the order first seen."""
+def trace_spans(conn: sqlite3.Connection, run_id: str) -> list[tuple[str, int, int]]:
+    """(trace id, first ms, last ms) for each trace id the Run's events carry, in the order first seen."""
     rows = conn.execute(
-        "SELECT trace_id FROM run_events WHERE run_id = ? AND trace_id IS NOT NULL GROUP BY trace_id ORDER BY min(seq)",
+        "SELECT trace_id, min(ts_ms), max(ts_ms) FROM run_events WHERE run_id = ? AND trace_id IS NOT NULL"
+        " GROUP BY trace_id ORDER BY min(seq)",
         (run_id,),
     )
-    return [r[0] for r in rows]
+    return [(r[0], r[1], r[2]) for r in rows]
 
 
 def explorer_page_costs(conn: sqlite3.Connection, *, last_runs: int = 20) -> list[int]:

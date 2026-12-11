@@ -20,7 +20,7 @@ from argus.core.models import RouteParams, RunPage, RunRecord, Struct, encode_js
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine.ports import NET_TRACE, PREPASS_PAGE
-from argus.store import bugs, coverage, decisions, events, navigation, run_pages, runs
+from argus.store import bugs, coverage, decisions, events, navigation, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
 
 Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
@@ -152,18 +152,20 @@ def brief(
     ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in obligations)
     if ac_only:
         obligations = [o for o in obligations if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
-    path, unset = sample_path(page.route, route_params or {})
-    names = ", ".join(f":{n}" for n in unset)
+    path, unset = sample_path(page.route, route_values.known(conn, route_params or {}))
+    names, up = ", ".join(f":{n}" for n in unset), route_values.above(conn, page.route) or "/"
+    start = f"reach it through the app's links and test it there, from: argus browser goto {up} --lease {page.lease_id}"
     seen = events.of_type(conn, PREPASS_PAGE, run_id=run.run_id, page_id=page.page_id)
     last = seen[-1].payload if seen else {}
     found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
     lines = [
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
         f" (page {page.page_id}), lease {page.lease_id}, pre-pass {page.prepass.value if page.prepass else 'none'}",
-        f"No path to open: no value for {names} under [app.route_params] in .argus/config.toml. Reach the page"
-        " through the app, from a page that links to it; if you cannot, record --blocked."
+        f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
         if unset
         else f"Open it: argus browser goto {path} --lease {page.lease_id}",
+        *([] if unset else [f"If the goto fails or the page reads as not found, {start}"]),
+        "Record --blocked only when that fails too, with --reason naming the step that failed.",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id",
         f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),

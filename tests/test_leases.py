@@ -400,7 +400,7 @@ def test_a_findings_trace_id_reaches_its_sighting_and_event(conn: sqlite3.Connec
     rec = leases.record_page(conn, lease, outcome="done", resolutions={}, finding=finding, now=1_001)
     assert rec.bug_id is not None
     assert [s.trace_id for s in bugs.run_sightings(conn, run_id)] == [trace]
-    assert trace in events.trace_ids(conn, run_id)  # so the pre-close sweep queries it
+    assert trace in [t for t, _, _ in events.trace_spans(conn, run_id)]  # so the pre-close sweep queries it
 
 
 def test_a_refused_record_files_no_finding(conn: sqlite3.Connection) -> None:

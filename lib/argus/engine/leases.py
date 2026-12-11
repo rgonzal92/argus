@@ -196,6 +196,7 @@ def record_page(
     finding: Finding | None = None,
     facts: CodeFacts | None = None,
     result_cas: str | None = None,
+    reason: str = "",
     now: int | None = None,
 ) -> Recorded:
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
@@ -249,6 +250,7 @@ def record_page(
             "outcome": outcome,
             "resolved": resolved,
             "result_cas": result_cas,
+            "reason": mask(reason[:300]),  # for --blocked: the step that failed
         }
         events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
         fsm.advance(conn, page.run_id)

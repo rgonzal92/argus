@@ -24,7 +24,8 @@ cd ~/argus
 # 2. Install: uv sync --frozen with native TLS, no browser download, links ~/.local/bin/argus
 ./scripts/wsl2_setup.sh
 
-# 3. Create a workspace for your app and describe it
+# 3. Create a workspace for your app and describe it: base_url, a persona and your source checkouts are enough;
+#    every other key in the example is an optional override
 mkdir -p ~/qa/myapp/.argus && cd ~/qa/myapp
 cp ~/argus/config.example.toml .argus/config.toml
 $EDITOR .argus/config.toml

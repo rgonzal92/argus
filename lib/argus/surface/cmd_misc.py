@@ -174,16 +174,19 @@ def bug_search(ctx: Ctx, args: Args) -> str:
 
 
 def bug_attach_logs(ctx: Ctx, args: Args) -> str:
-    """`bug attach-logs BUG [--run RUN] -`: masked logs from stdin, evidence of the Run (the last to see the bug)."""
+    """`bug attach-logs BUG <logs> [--run RUN]`: masked logs (inline or '@<path>'), evidence of the Run (the last to see
+    the bug)."""
     run_id = args.opt("--run")
     bug_id, dash = args.finish(2, 2)
     conn = ctx.db()
     if dash != "-":
-        raise Usage("usage: bug attach-logs BUG [--run RUN] - (the logs on standard input)")
+        raise Usage("usage: bug attach-logs BUG <logs> [--run RUN]: the logs inline, or '@<path>' to a file")
     seen = triage.latest_sighting(conn, bug_id)
     run_id = run_id or (seen.run_id if seen is not None else None)
     if (bug := bugs.get(conn, bug_id)) is None or run_id is None or runs.get(conn, run_id) is None:
-        raise Refused(f"no bug {bug_id}, or no Run for it", next_step=f"argus bug attach-logs {bug_id} --run <run> -")
+        raise Refused(
+            f"no bug {bug_id}, or no Run for it", next_step=f"argus bug attach-logs {bug_id} --run <run> @<file>"
+        )
     data = mask_json(clean(args.stdin().decode("utf-8", errors="replace"))).encode()
     h = ctx.cas.put(data)
     with db.write(conn):

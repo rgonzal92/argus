@@ -6,7 +6,7 @@ import re
 import sys
 import time
 import tomllib
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
 import msgspec
@@ -94,9 +94,11 @@ class RepoConfig(Struct, frozen=True):
 
 
 class AppConfig(Struct, frozen=True):
-    staging_hosts: tuple[str, ...]  # 'host' or 'host:port' (see host_allowed)
-    auth_hosts: tuple[str, ...] = ()
-    api_origins: tuple[str, ...] = ()  # first-party API origins: trace capture and fault injection apply here only
+    # 'host' or 'host:port' (see host_allowed). Unset: base_url's host and those of auth.origins (see _derive).
+    staging_hosts: tuple[str, ...]
+    auth_hosts: tuple[str, ...] | None = None  # unset: learned at `auth login`; set (even []): exactly these
+    # First-party API origins: trace capture and fault injection apply here only. Unset: every origin on a staging host.
+    api_origins: tuple[str, ...] | None = None
     base_url: str = ""  # where routes are opened, e.g. 'https://app.staging.example.com'
     ignore_noise: tuple[str, ...] = ()  # '/path-glob' or 'METHOD /path-glob': background calls no page waits on
     # values for a route's ':name' parts (see sample_path): name = "value", or '/a/route/:pattern' = its own table
@@ -104,8 +106,8 @@ class AppConfig(Struct, frozen=True):
 
     def __post_init__(self) -> None:
         _check_hosts("app.staging_hosts", self.staging_hosts)
-        _check_hosts("app.auth_hosts", self.auth_hosts)
-        _check_origins("app.api_origins", self.api_origins)
+        _check_hosts("app.auth_hosts", self.auth_hosts or ())
+        _check_origins("app.api_origins", self.api_origins or ())
         for e in self.ignore_noise:
             verb, _, path = e.rpartition(" ")
             if _CONTROL.search(e) or not path.startswith("/") or verb.upper() not in {"", "*", *HTTP_METHODS}:
@@ -129,8 +131,10 @@ class Persona(Struct, frozen=True):
 
 
 class AuthConfig(Struct, frozen=True):
-    origins: tuple[str, ...] = ()  # every origin signed into at `auth login`, each checked by `auth status`
-    check_path: str = "/"  # a cheap authenticated request, made on each origin by `auth status`
+    origins: tuple[str, ...] = ()  # signed into at `auth login`, each checked by `auth status`; unset: base_url's
+    # Unset: an origin is signed in when the persona's browser loads it without landing on a sign-in page. Set: a
+    # cheap authenticated request made on each origin instead, read with check_method, check_body, check_expect.
+    check_path: str = ""
     check_method: Literal["GET", "POST"] = "GET"
     check_body: str = ""  # sent with a POST check, e.g. a read-only GraphQL query as JSON
     # What a 2xx check reply must hold to count as signed in: a dotted key with a value in a JSON body, else text.
@@ -142,7 +146,8 @@ class AuthConfig(Struct, frozen=True):
         names = [p.name for p in self.personas]
         if len(names) != len(set(names)) or not all(names) or ANON in names:
             raise ValueError(f"auth.personas: names must be unique, non-empty and not {ANON!r} (built in)")
-        _check_path("auth.check_path", self.check_path)
+        if self.check_path:
+            _check_path("auth.check_path", self.check_path)
         if self.check_body and self.check_method != "POST":
             raise ValueError("auth.check_body: only a POST check sends a body (set check_method = 'POST')")
         if self.check_expect != self.check_expect.strip():
@@ -261,11 +266,11 @@ def _check_path(field: str, path: str) -> None:
 
 
 class EnvConfig(Struct, frozen=True):
-    """`env check`: GET these paths on app.base_url; an empty one is not requested."""
+    """`env check`: GET these paths on app.base_url; an empty one (the default) is not requested."""
 
-    version_path: str = "/version"
+    version_path: str = ""
     build_key: str = "build"  # dotted path to the Build id in the version response's JSON
-    health_path: str = "/health"
+    health_path: str = ""
 
     def __post_init__(self) -> None:
         for field, path in (("env.version_path", self.version_path), ("env.health_path", self.health_path)):
@@ -385,7 +390,7 @@ class WorkspaceConfig(Struct, frozen=True):
         if len(ids) != len(set(ids)):
             raise ValueError("source_repos: repo ids must be unique")
         if not self.app.staging_hosts:
-            raise ValueError("app.staging_hosts: at least one host is required")
+            raise ValueError("app.staging_hosts: at least one host is required (or set app.base_url)")
         if not 1 <= self.browser.max_explorers <= 8:
             raise ValueError("browser.max_explorers: must be 1 to 8")
         if self.retention_days < 1:
@@ -401,10 +406,27 @@ class WorkspaceConfig(Struct, frozen=True):
                     _check_url(where, call.url, self.app.staging_hosts)
 
 
+def _derive(doc: dict[str, Any]) -> dict[str, Any]:
+    """Fill what base_url implies and the file leaves out: auth.origins, base_url's origin; app.staging_hosts,
+    the hosts of base_url and of auth.origins (no port: any port on those hosts). A key that is set is kept as it is,
+    so derivation never widens what a user wrote. Anything malformed is left for validation to name."""
+    app, auth = doc.get("app"), doc.get("auth", {})
+    if not (isinstance(app, dict) and isinstance(auth, dict)):
+        return doc
+    base = app.get("base_url")
+    if not isinstance(base, str) or not urlsplit(base).hostname:
+        return doc
+    parts = urlsplit(base)
+    origins = auth.get("origins", [f"{parts.scheme}://{parts.netloc}"])
+    hosts = [urlsplit(o).hostname for o in [base, *origins] if isinstance(o, str)] if isinstance(origins, list) else []
+    derived = {"staging_hosts": list(dict.fromkeys(h for h in hosts if h))}
+    return doc | {"app": derived | app, "auth": {"origins": origins} | auth}
+
+
 def parse_config(text: str) -> WorkspaceConfig:
     """Raises ValueError naming the first bad field."""
     try:
-        return msgspec.convert(tomllib.loads(text), WorkspaceConfig)
+        return msgspec.convert(_derive(tomllib.loads(text)), WorkspaceConfig)
     except (tomllib.TOMLDecodeError, msgspec.ValidationError) as e:
         raise ValueError(f"config.toml: {e}") from None
 

@@ -9,12 +9,12 @@ from pathlib import Path
 from argus.core.config import GrafanaConfig
 from argus.core.enums import RunStatus
 from argus.core.models import Bug, Draft, GrafanaSource, RunPage, RunRecord, encode_json
-from argus.core.observability import LogQuery, bind_loki
+from argus.core.observability import MAX_SWEEP_CALLS, LogQuery, bind_loki
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
-from argus.engine.leases import Claim
-from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, EnvReport
-from argus.store import bugs, coverage, events, run_pages, runs, signals
+from argus.engine.leases import RECORDED, Claim
+from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, SWEEP_RECORDED, EnvReport
+from argus.store import bugs, coverage, events, route_values, run_pages, runs, signals
 
 ROWS = 40  # lines per listing before the rest is counted instead
 EVENTS = 30  # the last events `run status --events` shows
@@ -58,6 +58,12 @@ def status(
     why = {e.page_id: str(e.payload.get("error") or "") for e in events.of_type(conn, PREPASS_PAGE, run_id=run_id)}
     failed = [f"- {p.route}: {why[p.page_id]}" for p in pages if p.prepass == "error" and why.get(p.page_id)]
     lines += ["pre-pass errors:", fence("\n".join(failed))] if failed else []
+    told = {e.page_id: str(e.payload.get("reason") or "") for e in events.of_type(conn, RECORDED, run_id=run_id)}
+    stuck = [f"- {p.route}: {told[p.page_id]}" for p in pages if p.status == "BLOCKED" and told.get(p.page_id)]
+    lines += ["blocked pages (the step that failed):", fence("\n".join(stuck))] if stuck else []
+    got = route_values.learned(conn, [p.route for p in pages if ":" in p.route])
+    said = [f"- {r}: {path} ({src}: {how})" for r, (path, src, how) in got.items()]
+    lines += ["route values learned:", fence("\n".join(said))] if said else []
     lines.append(f"obligations ({sum(o.status == 'OPEN' for o in owed)} open of {len(owed)}):")
     lines += _rows(
         [f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}" + f" bug {o.bug_id}" * bool(o.bug_id) for o in owed]
@@ -93,8 +99,12 @@ def paused(run_id: str, max_s: int, left: int) -> str:
     return ended(f"run {run_id}: pre-pass paused after {max_s} s, {left} pages left", f"argus run prepass {run_id}")
 
 
-def drift(run: RunRecord) -> str:
-    return f"drift: {run.ticket_key} changed since the Run was planned; it waits at its next Gate"
+def drift(run: RunRecord, what: str) -> str:
+    """The drift line for check_drift's answer: '' (none), 'text' (a note) or 'criteria' (the Run waits)."""
+    if what == "text":
+        return f"drift: {run.ticket_key} changed since the Run was planned, not its acceptance criteria: a note only"
+    head = f"drift: {run.ticket_key}'s acceptance criteria changed since the Run was planned"
+    return f"{head}; it waits at its next Gate" if what else ""
 
 
 def recorded(lease: str, page: RunPage, bug: Bug | None, own: bool | None) -> str:
@@ -112,29 +122,37 @@ def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: st
     return ended("\n".join([*head, claim.brief]), fsm.next_step(conn, run_id, max_explorers=most))
 
 
-def sweep_calls(run_id: str, queries: Sequence[LogQuery], source: GrafanaSource | None, binding: GrafanaConfig) -> str:
+def left_out(n: int) -> str:
+    """What the sweep's call cap kept out, said wherever the sweep is: never dropped silently."""
+    return f"; {n} id(s) left out past the {MAX_SWEEP_CALLS}-call cap were not swept" if n else ""
+
+
+def sweep_calls(
+    run_id: str, queries: Sequence[LogQuery], left: Sequence[str], source: GrafanaSource | None, binding: GrafanaConfig
+) -> str:
     """The pre-close sweep as Grafana MCP calls, one per query, with the arguments bound to the configured tool
     names (spec 10.3), and how to hand their results back."""
-    back = f"argus run close --sweep {run_id} --results -"
     if source is None:
         return ended(
             f"no Loki datasource is stored for the backend sweep of {run_id}.\n"
-            "Store one with `argus admin setup --grafana -`, or record the sweep as not run (it stays OPEN for the "
-            f"close Gate): echo null | {back}",
-            "argus admin setup --grafana -",
+            "Store one (save the list_datasources reply to a file, then `argus admin setup --grafana @<file>`), or"
+            " record the sweep as not run (it stays OPEN for the close Gate):"
+            f" argus run close --sweep {run_id} --results null",
+            "argus admin setup --grafana @<file>",
         )
     if not queries:
         return ended(
-            f"the backend sweep of {run_id} has nothing to query (no trace or fixture ids)", f"echo '[]' | {back}"
+            f"the backend sweep of {run_id} has nothing to query (no trace or fixture ids)",
+            f"argus run close --sweep {run_id} --results '[]'",
         )
     t, name = binding.tools, binding.mcp_name(binding.tools.query_loki)
     lines = [
-        f"backend sweep of {run_id}: make these {len(queries)} call(s), in order:",
+        f"backend sweep of {run_id}: make these {len(queries)} call(s), in order{left_out(len(left))}:",
         *(f"{name} {encode_json(bind_loki(q, t, source.datasource_uid)).decode()}" for q in queries),
-        "Then pipe one JSON list, one item per call in this order, each the call's reply exactly as returned (the"
-        " JSON object or the same JSON as a string; a reply with no lines too), to:",
+        "Then save one JSON list to a file, one item per call in this order, each the call's reply exactly as"
+        " returned (the JSON object or the same JSON as a string; a reply with no lines too), and give it:",
     ]
-    return ended("\n".join(lines), back)
+    return ended("\n".join(lines), f"argus run close --sweep {run_id} --results @<file>")
 
 
 def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> str:
@@ -144,6 +162,9 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     lines.append(f"- {run.mode} {run.ticket_key or '(explore)'}, budget {run.budget}, persona {run.persona}")
     lines.append(f"- Build: {run.build or 'unknown'}; QA Status: {run.qa_status or 'none (explore)'}")
     lines += [f"- Env warning: {fence(w)}"] if (w := env_warning(conn, run.run_id)) else []
+    swept = events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id)
+    left = swept[-1].payload.get("left_out") if swept else 0
+    lines += [f"- Backend sweep{left_out(left)}"] if isinstance(left, int) and left else []
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
     rows = []

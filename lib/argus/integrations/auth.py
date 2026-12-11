@@ -33,12 +33,23 @@ from argus.core.jsondoc import MISSING, parse_json, raw_at
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease, Pool, ProfileError, Stored, split_state
 from argus.integrations.macros import first_line
-from argus.integrations.netlayer import API_RESOURCE_TYPES, Block, Blocked, Net, is_auth_call, origin_of
+from argus.integrations.netlayer import (
+    API_RESOURCE_TYPES,
+    Block,
+    Blocked,
+    Net,
+    NetConfig,
+    is_auth_call,
+    is_staging,
+    origin_of,
+)
 from argus.integrations.vault import Vault, VaultError
 
 POLL_S = 1.0  # how often sign-in reads cookies while the person signs in
 CANDIDATES = 5  # GETs seen during sign-in that suggest_check tries, at most
 LOGIN_TIMEOUT_S = 600.0
+MAX_LEARNED = 8  # sign-in hosts one login may add
+CHECK_S = 10  # a sign-in check waits this long for an answer
 KEEP_ALIVE_S = 600.0
 
 SaveState = Callable[[str, StorageState], None]
@@ -130,8 +141,40 @@ def verdict(
 
 
 async def check_sign_in(lease: Lease, auth: AuthConfig) -> list[AuthCheck]:
-    """Run [auth] check_method on check_path for each origin through the lease's network layer."""
-    return await _checks(lease.network, auth)
+    """Each origin's verdict through the lease's network layer: [auth] check_path when set, else a page load."""
+    if auth.check_path:
+        return await _checks(lease.network, auth)
+    page = await lease.context.new_page()
+    try:
+        out = []
+        for origin in auth.origins:
+            try:
+                await page.goto(origin, timeout=CHECK_S * 1000)
+                await lease.network.idle(quiet_ms=500, timeout_ms=CHECK_S * 1000)
+            except Error as e:
+                out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=_no_answer(origin, e)))
+                continue
+            out.append(landed(lease.network.cfg, origin, page.url))
+        return out
+    finally:
+        await page.close()
+
+
+def landed(cfg: NetConfig, origin: str, url: str) -> AuthCheck:
+    """A page load's verdict from where it ended: a sign-in URL, or a host off staging (an identity provider not yet
+    learned), is signed out; anywhere else on staging, the app loaded with the session."""
+    if urlsplit(url).scheme not in ("http", "https"):  # a browser error page: no verdict
+        return AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=f"the page did not load ({url[:80]})")
+    if is_auth_call(cfg.policy, url) or not is_staging(cfg, url):
+        return AuthCheck(origin=origin, status=None, verdict=SIGNED_OUT, detail=f"loaded a sign-in page ({mask(url)})")
+    return AuthCheck(origin=origin, status=None, verdict=SIGNED_IN, detail="the app loaded")
+
+
+def _no_answer(what: str, e: Exception) -> str:
+    """No answer is no verdict: a slow server hangs as an ended session can, so neither is called expired."""
+    if isinstance(e, PlaywrightTimeout):
+        return f"no answer from {what} in {CHECK_S} s: the session may be fine; check again with argus auth status"
+    return first_line(e)
 
 
 async def _checks(net: Net, auth: AuthConfig) -> list[AuthCheck]:
@@ -144,13 +187,10 @@ async def _checks(net: Net, auth: AuthConfig) -> list[AuthCheck]:
             resp = await net.request(
                 auth.check_method, url, body=body, headers={"content-type": kind} if body else None, max_redirects=0
             )
-        except (Blocked, Error) as e:  # no answer is no verdict: an expired session can hang, so can a slow server
-            why = (
-                f"no answer from {auth.check_path} in 10 s: if the session expired, sign in again"
-                if isinstance(e, PlaywrightTimeout)
-                else first_line(e)
+        except (Blocked, Error) as e:
+            out.append(
+                AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=_no_answer(auth.check_path, e))
             )
-            out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=why))
             continue
         try:
             got = await resp.body() if auth.check_expect and 200 <= resp.status < 300 else b""
@@ -249,8 +289,11 @@ async def sign_in(
     headless: bool | None = None,
     blocked: list[Block] | None = None,
     seen: list[str] | None = None,
+    learned: list[str] | None = None,
 ) -> StorageState:
-    """Interactive sign-in on the first origin, then headless visit of every origin to warm all sessions."""
+    """Interactive sign-in on the first origin, then headless visit of every origin to warm all sessions. With
+    `learned`, the window learns the sign-in hosts its writes reached (Net._excused), added there once the human
+    finished: a sign-in that fails records none."""
     if not origins:
         raise ValueError("sign_in needs at least one origin (auth.origins)")
     if persona == ANON:
@@ -258,12 +301,14 @@ async def sign_in(
     waiter = wait_for_human
     if headless is None:
         headless = True if callable(waiter) else waiter.headless
-    async with pool.sign_in_context(persona, headless=headless) as (ctx, net):
+    async with pool.sign_in_context(persona, headless=headless, learn=learned is not None) as (ctx, net):
 
         async def _wait(p: Page) -> None:
             await (waiter(p) if callable(waiter) else waiter.wait(p, net.cfg.policy))
 
         state = await _human(ctx, net, origins, _wait, blocked=blocked, seen=seen)
+        if learned is not None:
+            learned.extend(sorted(net.learned)[:MAX_LEARNED])
     lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, persona=persona, signing_in=True)
     stored: Stored = {}
     try:
@@ -368,8 +413,8 @@ class Auth:
         auth = self._settings.config.auth
         try:
             saved = json.loads(self._vault.get(p))
-            state, net = await self._pool.keep_alive(p, auth.origins, state=saved)
-            checks = await _checks(net, auth)
+            state, net, urls = await self._pool.keep_alive(p, auth.origins, state=saved)
+            checks = await _checks(net, auth) if auth.check_path else [landed(net.cfg, *ou) for ou in urls]
         except (Error, ProfileError, VaultError, ValueError) as e:
             self._emit(f"argusd: session {p}: keep-alive failed ({first_line(e)}); the next tick tries again")
             return
@@ -398,7 +443,7 @@ class Auth:
         self, persona: str, checks: Sequence[AuthCheck], state: StorageState, warm_ts: float | None
     ) -> PersonaAuthStatus:
         cfg = self._settings.config
-        urls = [*cfg.auth.origins, cfg.app.base_url, *(f"//{h}" for h in cfg.app.auth_hosts)]
+        urls = [*cfg.auth.origins, cfg.app.base_url, *(f"//{h}" for h in self._pool.net_cfg.policy.auth_hosts)]
         hosts = [h for h in (urlsplit(u).hostname for u in urls) if h]
         jar = [(str(c.get("domain", "")), float(c.get("expires", -1))) for c in state.get("cookies", [])]
         now = self._clock.wall()
@@ -421,6 +466,7 @@ class Auth:
         self._signing_in.add(persona)
         blocked: list[Block] = []
         seen: list[str] = []
+        learned: list[str] | None = [] if self._settings.config.app.auth_hosts is None else None  # set: exact
         try:
             await self._pool.ensure_started()
             self._emit(f"argusd: session {persona}: sign-in window open")
@@ -432,6 +478,7 @@ class Auth:
                 lambda name, st: self._vault.put(name, json.dumps(st).encode()),
                 blocked=blocked,
                 seen=seen,
+                learned=learned,
             )
         except AuthRefused as e:
             raise AuthRefused(e.reason, refused=self._classify_blocks(blocked)) from None
@@ -440,13 +487,16 @@ class Auth:
             raise AuthRefused(why, refused=self._classify_blocks(blocked)) from None
         finally:
             self._signing_in.discard(persona)
+        if learned:  # before the checks below, whose pages may write there as a token refresh does
+            self._vault.learn_hosts(learned)
+            self._pool.refresh_net_cfg()
         self._signed[persona] = self._kept[persona] = self._clock.monotonic()
         self._emit(f"argusd: session {persona}: signed in; {session_text(summarize(state), self._clock.wall())}")
         suggested: str | None = None
         lease = await self._borrow(persona)
         try:
             checks = await check_sign_in(lease, self._settings.config.auth)
-            if not all(c.verdict == SIGNED_IN for c in checks):
+            if self._settings.config.auth.check_path and not all(c.verdict == SIGNED_IN for c in checks):
                 bare = await self._borrow(ANON)
                 try:
                     suggested = await suggest_check(lease, bare, seen)
@@ -455,7 +505,8 @@ class Auth:
         finally:
             await self._pool.release(lease.lease_id)
         row = self._status_row(persona, checks, state, self._wall_of(self.warm_until(persona)))
-        return LoginResult(status=row, refused=self._classify_blocks(blocked), suggested_check_path=suggested)
+        refused = self._classify_blocks(blocked)
+        return LoginResult(status=row, refused=refused, suggested_check_path=suggested, learned=tuple(learned or ()))
 
     async def status(self, personas: Sequence[str] = ()) -> list[PersonaAuthStatus]:
         saved, rows = self._vault.names(), list[PersonaAuthStatus]()

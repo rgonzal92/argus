@@ -84,3 +84,10 @@ def graphql_field(method_name: str) -> str:
 def route_join(*parts: str) -> str:
     segs = [s for p in parts for s in p.split("/") if s]
     return "/" + "/".join(segs)
+
+
+def nest(*parts: str) -> str:
+    """A nested route's path, outermost part first: a part that starts with '/' already holds its parents' (React
+    Router's absolute child path), so it is not joined to them again."""
+    start = max((i for i, p in enumerate(parts) if p.startswith("/")), default=0)
+    return route_join(*parts[start:])

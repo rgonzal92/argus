@@ -1,17 +1,20 @@
 """The network layer (spec section 8.4), applied to every browser context by route interception.
 
 `check` is pure and is shared by the route handler and by direct requests: a URL the browser could read differently
-is refused, then the deny list (routes, GraphQL operation names anywhere in the request, HTTP method and path globs),
-then staging-only writes, with the sign-in hosts taking writes only while signing in. A write, or a call given a
-traceparent, is sent by the layer without following redirects; a redirect's target must pass `check` before it is
-followed. A write's next hop is sent by the layer, checked, up to five; the browser follows a redirect that makes a
-read itself, and any further redirect of that read unchecked. A direct read follows up to five, each checked, and
-a stream is passed on unchecked when no redirect answers it within 2 s. On first-party API origins
-(`app.api_origins`) the layer also adds a `traceparent` when a request has none (an existing one is never replaced),
-records the trace id with the response's correlation headers, classifies each call and upserts its shape into
-`api_calls`, keeps the last bearer header per origin in memory only, and can fail an armed call with a 500, a 429 or
-a timeout, marking it `faulted` so monitors do not take it for the app's error. Nothing else rewrites a request or a
-response. WebSocket traffic is not covered."""
+is refused, then the deny list (routes, GraphQL operation names anywhere in the request, HTTP method and path
+globs), then staging-only writes, with the sign-in hosts taking writes only while signing in. A write, or a call
+given a traceparent, is sent by the layer without following redirects; a redirect's target must pass `check` before
+it is followed. A write's next hop is sent by the layer, checked, up to five; the browser follows a redirect that
+makes a read itself, and any further redirect of that read unchecked. A direct read follows up to five, each
+checked, and a stream is passed on unchecked when no redirect answers it within 2 s. On first-party API origins
+(`app.api_origins`; unset, every origin on a staging host) the layer also adds a `traceparent` when a request has
+none (an existing one is never replaced), records the trace id with the response's correlation headers, classifies
+each call and upserts its shape into `api_calls`, keeps the last bearer header per origin in memory only, and can
+fail an armed call with a 500, a 429 or a timeout, marking it `faulted` so monitors do not take it for the app's
+error. Nothing else rewrites a request or a response. WebSocket traffic is not covered. In the `auth login` window,
+when argus learns the sign-in hosts (`app.auth_hosts` unset), a write refused only for leaving the staging hosts
+goes out when it is the page's own navigation (a form the human submits) or goes to the host the page is on; its
+host is kept, to learn (`_excused`)."""
 
 import asyncio
 import contextlib
@@ -20,7 +23,7 @@ import sqlite3
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
@@ -86,15 +89,30 @@ class Blocked(Exception):
 
 class NetConfig(msgspec.Struct, frozen=True, kw_only=True):
     policy: GuardPolicy
-    api_origins: frozenset[str] = frozenset()  # normalized with origin_of
+    api_origins: frozenset[str] | None = frozenset()  # normalized with origin_of; None: every staging host's origin
     mutations: frozenset[str] = frozenset()  # GraphQL mutation names from the code map (store.pages.mutation_names)
     signing_in: bool = False
+    learn: bool = False  # the `auth login` window, learning the sign-in hosts: see Net._excused
     ignore_noise: tuple[str, ...] = ()  # [app] ignore_noise
 
 
-def net_config(ws: WorkspaceConfig, policy: GuardPolicy, mutations: frozenset[str] = frozenset()) -> NetConfig:
-    origins = frozenset(origin_of(o) for o in ws.app.api_origins)
+def net_config(
+    ws: WorkspaceConfig, policy: GuardPolicy, mutations: frozenset[str] = frozenset(), learned: Sequence[str] = ()
+) -> NetConfig:
+    """`learned`: the sign-in hosts `auth login` recorded, added to the policy's only when app.auth_hosts is unset."""
+    origins = None if ws.app.api_origins is None else frozenset(origin_of(o) for o in ws.app.api_origins)
+    if ws.app.auth_hosts is None and learned:
+        policy = msgspec.structs.replace(policy, auth_hosts=tuple(dict.fromkeys((*policy.auth_hosts, *learned))))
     return NetConfig(policy=policy, api_origins=origins, mutations=mutations, ignore_noise=ws.app.ignore_noise)
+
+
+def first_party(cfg: NetConfig, url: str) -> bool:
+    """A first-party API origin's URL: one of app.api_origins, or with none set, any http(s) origin on a staging host
+    (never a wider site guess: that could take in production)."""
+    if cfg.api_origins is not None:
+        return origin_of(url) in cfg.api_origins
+    netloc = urlsplit(url).netloc.rpartition("@")[2]
+    return bool(origin_of(url)) and any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
 
 
 def is_noise(cfg: NetConfig, method: str, url: str) -> bool:
@@ -226,9 +244,9 @@ def is_auth_call(policy: GuardPolicy, url: str, operation: str = "") -> bool:
     )
 
 
-def _is_staging(cfg: NetConfig, url: str) -> bool:
+def is_staging(cfg: NetConfig, url: str) -> bool:
     netloc = urlsplit(url).netloc.rpartition("@")[2]
-    return origin_of(url) in cfg.api_origins or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
+    return first_party(cfg, url) or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
 
 
 def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape:
@@ -238,17 +256,17 @@ def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape
     operation = ops[0][0] if ops else ""
     is_write = (operation in cfg.mutations or ops[0][1]) if ops else m not in READ_METHODS
     auth = is_auth_call(cfg.policy, url, operation)
-    first_party = origin_of(url) in cfg.api_origins
+    own = first_party(cfg, url)
     netloc = parts.netloc.rpartition("@")[2]
-    staging = first_party or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
+    staging = own or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
     return Shape(
         method=m,
         path_pattern=normalize_route(parts.path or "/"),
         operation=operation,
         is_write=is_write,
         auth=auth,
-        first_party=first_party,
-        sensitive=first_party and is_write and not auth,
+        first_party=own,
+        sensitive=own and is_write and not auth,
         staging=staging,
         noise=is_noise(cfg, m, url),
     )
@@ -365,6 +383,7 @@ class Net:
         self.refused_hosts: set[str] = set()
         self.calls: deque[CallRecord] = deque(maxlen=500)
         self.bearer: dict[str, str] = {}  # origin -> last Authorization header; kept only in the vault
+        self.learned: set[str] = set()  # sign-in hosts _excused let a write reach (cfg.learn only)
         self._faults: list[Fault] = []
         self._inflight: set[Request] = set()
         self._pending: dict[Request, _Pending] = {}
@@ -413,13 +432,13 @@ class Net:
     async def _handle(self, route: Route, request: Request) -> None:
         method, url, body = request.method.upper(), request.url, request.post_data_buffer
         block = check(self.cfg.policy, method, url, body, signing_in=self.cfg.signing_in)
-        if block is not None:
+        if block is not None and not self._excused(block, request):
             self._record_block(block, request)
             await route.abort("blockedbyclient")
             return
         origin = origin_of(url)
         headers = None  # set when a traceparent is added
-        if origin in self.cfg.api_origins and request.resource_type in API_RESOURCE_TYPES:
+        if first_party(self.cfg, url) and request.resource_type in API_RESOURCE_TYPES:
             shape = self.shape(request)
             if auth := request.headers.get("authorization"):
                 self.bearer[origin] = auth
@@ -481,7 +500,8 @@ class Net:
             try:
                 if (hop := self._next_hop(resp, method, url, body, origin, headers, request.headers)) is not None:
                     how, nxt, data, next_headers = hop
-                    if (block := check(self.cfg.policy, how, nxt, data, signing_in=self.cfg.signing_in)) is not None:
+                    block = check(self.cfg.policy, how, nxt, data, signing_in=self.cfg.signing_in)
+                    if block is not None and not self._excused(block, request):
                         self._record_block(block, request)
                         await route.abort("blockedbyclient")
                         return
@@ -496,6 +516,23 @@ class Net:
                 with contextlib.suppress(Error):
                     await resp.dispose()
         raise ValueError(f"a write redirected more than {_MAX_HOPS} times")  # aborted and recorded by _route
+
+    def _excused(self, block: Block, request: Request) -> bool:
+        """In the `auth login` window only (cfg.learn), a write refused for nothing but leaving the staging hosts goes
+        out when it is the page's own navigation (a form the human submits, and its redirects) or goes to the host the
+        page is on (an identity provider's own sign-in calls). The deny rules ran first and still bind; a background
+        write to any other host (telemetry) stays refused. The host is kept in `learned`."""
+        if not (self.cfg.learn and block.rule == "staging_hosts"):
+            return False
+        host = block.entry.lower().removesuffix(":443").removesuffix(":80")  # host or host:port, as refused_hosts
+        try:
+            main = request.frame.page.main_frame
+            ok = (request.is_navigation_request() and request.frame == main) or block.entry == urlsplit(main.url).netloc
+        except Error:  # a service worker's request has no frame: not the page's
+            return False
+        if ok:
+            self.learned.add(host)
+        return ok
 
     def _record_block(self, block: Block, request: Request | None) -> None:
         if request is not None:
@@ -592,7 +629,7 @@ class Net:
 
     def is_staging(self, url: str) -> bool:
         """Whether `url` targets a Staging host or first-party API origin under `self.cfg`."""
-        return _is_staging(self.cfg, url)
+        return is_staging(self.cfg, url)
 
     @property
     def allowed_writes(self) -> int:
@@ -661,7 +698,7 @@ class Net:
         origin = origin_of(url)
         shape = classify(self.cfg, method, url, body)
         tp = None
-        if origin in self.cfg.api_origins:
+        if first_party(self.cfg, url):
             if "traceparent" not in hdrs:
                 tp = traceparent.new()
                 hdrs["traceparent"] = tp.header()

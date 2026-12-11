@@ -448,7 +448,7 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
             }
             [live_fx] = fixtures.live(conn, run_id)
             assert live_fx.teardown_args["restore"] is True and live_fx.teardown_args["persona"] == "admin"
-            assert fixtures.remote_ids(conn, run_id) == []  # designated record stays out of sweep terms
+            assert fixtures.remote_spans(conn, run_id) == []  # designated record stays out of sweep terms
             assert fixtures.live_target(conn, "item_limits", "1")
         assert not fixtures.live(conn, run_id) and net.sent == 2  # 1 read + 1 restore
 

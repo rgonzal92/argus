@@ -511,16 +511,18 @@ def test_a_changed_ticket_opens_one_drift_obligation_without_a_transition(conn: 
         run = _verify_run(conn)
     t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
     hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
-    assert not hydrator.check_drift(conn, run.run_id, hydrator.ticket_from_paste("Badge \n AC1:  shows the count", KEY))
+    assert not hydrator.check_drift(
+        conn, cas, run.run_id, hydrator.ticket_from_paste("Badge \n AC1:  shows the count", KEY)
+    )
     assert coverage.for_run(conn, run.run_id) == []
     changed = hydrator.ticket_from_paste("Badge\nAC1: shows the total", KEY)
-    assert hydrator.check_drift(conn, run.run_id, changed)
-    assert hydrator.check_drift(conn, run.run_id, changed)
+    assert hydrator.check_drift(conn, cas, run.run_id, changed) == "criteria"
+    assert hydrator.check_drift(conn, cas, run.run_id, changed) == "criteria"
     (drift,) = coverage.for_run(conn, run.run_id)
     assert (drift.kind, drift.status) == (ObligationKind.DRIFT, ObligationStatus.OPEN)
     assert _get(conn, run.run_id).status is RunStatus.HYDRATED
     with db.write(conn):  # inside a caller's write it joins that write
-        assert hydrator.check_drift(conn, run.run_id, changed)
+        assert hydrator.check_drift(conn, cas, run.run_id, changed)
 
 
 def test_a_closed_run_takes_no_drift(conn: sqlite3.Connection, cas: CAS) -> None:
@@ -535,8 +537,36 @@ def test_a_closed_run_takes_no_drift(conn: sqlite3.Connection, cas: CAS) -> None
         personas=["admin"],
     )
     conn.execute("UPDATE runs SET status = 'CLOSED' WHERE run_id = ?", (run.run_id,))
-    assert not hydrator.check_drift(conn, run.run_id, hydrator.ticket_from_paste("B\nAC1: y", KEY))
+    assert not hydrator.check_drift(conn, cas, run.run_id, hydrator.ticket_from_paste("B\nAC1: y", KEY))
     assert coverage.for_run(conn, run.run_id) == []
+
+
+def test_a_change_that_leaves_the_criteria_alone_is_a_verified_note(conn: sqlite3.Connection, cas: CAS) -> None:
+    """Drift is a warning unless the acceptance criteria changed: the note holds no Gate and caps no QA Status."""
+    with db.write(conn):
+        run = _verify_run(conn)
+    t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
+    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    reworded = hydrator.ticket_from_paste("Badge, reworded\nAC1: shows the count\nSee the design doc.", KEY)
+    assert hydrator.check_drift(conn, cas, run.run_id, reworded) == "text"
+    (note,) = coverage.for_run(conn, run.run_id)
+    assert (note.kind, note.status) == (ObligationKind.DRIFT, ObligationStatus.VERIFIED)
+    assert "its criteria did not" in note.text
+    assert hydrator.check_drift(conn, cas, run.run_id, reworded) == "text"  # asked again: still a note, still VERIFIED
+    assert coverage.for_run(conn, run.run_id)[0].status is ObligationStatus.VERIFIED
+    changed = hydrator.ticket_from_paste("Badge, reworded\nAC1: shows the total", KEY)
+    assert hydrator.check_drift(conn, cas, run.run_id, changed) == "criteria"
+    assert coverage.for_run(conn, run.run_id)[0].status is ObligationStatus.OPEN  # the same row, open again
+
+
+def test_a_dossier_that_cannot_be_read_counts_as_changed_criteria(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        run = _verify_run(conn)
+    t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
+    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    conn.execute("UPDATE runs SET dossier_cas = ? WHERE run_id = ?", ("0" * 64, run.run_id))
+    reworded = hydrator.ticket_from_paste("Badge, reworded\nAC1: shows the count", KEY)
+    assert hydrator.check_drift(conn, cas, run.run_id, reworded) == "criteria"
 
 
 def test_acceptance_criteria_survive_odd_spacing() -> None:

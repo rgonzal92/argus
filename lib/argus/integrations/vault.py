@@ -9,13 +9,17 @@ This module runs on the no-daemon path: it imports neither asyncio nor playwrigh
 import os
 from pathlib import Path
 
+import msgspec
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from argus.core.config import host_allowed
 from argus.store import fs
 
 KEYFILE = "vault.key"
+HOSTS = "sign_in_hosts.json"  # plain JSON beside the entries: the folder's fences keep the agent from changing it
+MAX_HOSTS = 16
 _SALT_LEN = 16
 _SECRET_LEN = 32
 _NONCE_LEN = 12
@@ -61,6 +65,23 @@ class Vault:
         _check_name(name)
         self._ensure_dir()
         (self._dir / f"{name}.bin").unlink(missing_ok=True)
+
+    def hosts(self) -> list[str]:
+        """The sign-in hosts `auth login` learned, oldest first; none when the file is missing or not a host list."""
+        try:
+            self._ensure_dir()
+            doc = msgspec.json.decode(fs.read_regular(self._dir / HOSTS, 1 << 16))
+        except (FileNotFoundError, fs.PathError, msgspec.DecodeError, VaultError):
+            return []
+        return [h for h in doc if isinstance(h, str) and host_allowed(h, h)] if isinstance(doc, list) else []
+
+    def learn_hosts(self, hosts: list[str]) -> list[str]:
+        """Add sign-in hosts (at most MAX_HOSTS in all, the first kept); returns those now known."""
+        known = self.hosts()
+        now = list(dict.fromkeys([*known, *(h for h in hosts if host_allowed(h, h))]))[:MAX_HOSTS]
+        if now != known:
+            fs.atomic_write(self._dir / HOSTS, msgspec.json.encode(now), create_parents=False)
+        return now
 
     def names(self) -> list[str]:
         self._ensure_dir()

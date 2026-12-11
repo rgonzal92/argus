@@ -338,7 +338,7 @@ class RunMachine(RuleBasedStateMachine):
         if run.mode is RunMode.EXPLORE or run.status is S.CREATED:
             return
         ticket = hydrator.ticket_from_paste(CHANGED, KEY)
-        hydrator.check_drift(self.conn, run.run_id, ticket)
+        hydrator.check_drift(self.conn, self.cas, run.run_id, ticket)
         if run.status in planner.GATES and data.draw(st.booleans()):
             with contextlib.suppress(*REFUSED):
                 planner.replan(self.conn, self.cas, run.run_id, self.facts, ticket, personas=["admin"])

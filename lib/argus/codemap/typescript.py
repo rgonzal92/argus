@@ -10,7 +10,7 @@ import msgspec
 from ast_grep_py import SgNode, SgRoot
 
 from argus.codemap import graphql
-from argus.codemap.facts import FileFacts, NodeFact, file_key, rest_key, route_join
+from argus.codemap.facts import FileFacts, NodeFact, file_key, nest, rest_key
 from argus.core.config import CodemapNames
 
 GQL_HOOKS = {"useQuery", "useMutation", "useLazyQuery", "useSubscription", "useSuspenseQuery"}
@@ -512,14 +512,14 @@ class _File:
             ]
             prefix = [string_literal(p) or "" for p in paths]
             attrs = _jsx_attrs(el)
-            path = route_join(*reversed(prefix), string_literal(attrs.get("path")) or "")
+            path = nest(*reversed(prefix), string_literal(attrs.get("path")) or "")
             target = attrs.get("element") or attrs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
             tag = _tag(inner) if inner else (target.text().strip("{}") if target else "")
             route = self._route(path, el, tag, "route-jsx", _literal(attrs.get("path")))
             self.facts.tally("route-nesting", False, n=not all(map(_literal, paths)))
-            if prefix and route_join(*reversed(prefix)) != path:  # a nested page renders inside its parent's layout
-                route.refs.append(("renders", f"node:{self.key}#route#{route_join(*reversed(prefix))}", ""))
+            if prefix and nest(*reversed(prefix)) != path:  # a nested page renders inside its parent's layout
+                route.refs.append(("renders", f"node:{self.key}#route#{nest(*reversed(prefix))}", ""))
                 self.facts.tally("route-nesting")
         for obj in self.root.find_all(kind="object"):
             pairs = self._pairs(obj)
@@ -527,14 +527,14 @@ class _File:
                 continue
             paths = [self._pairs(a).get("path") for a in obj.ancestors() if a.kind() == "object"]
             prefix = [string_literal(p) or "" for p in paths]
-            path = route_join(*reversed(prefix), string_literal(pairs["path"]) or "")
+            path = nest(*reversed(prefix), string_literal(pairs["path"]) or "")
             target = pairs.get("element") or pairs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
             tag = _tag(inner) if inner else (target.text() if target else "")
             route = self._route(path, obj, tag, "route-object", _literal(pairs["path"]))
             self.facts.tally("route-nesting", False, n=not all(map(_literal, paths)))
-            if any(prefix) and route_join(*reversed(prefix)) != path:  # a child renders inside its parent
-                route.refs.append(("renders", f"node:{self.key}#route#{route_join(*reversed(prefix))}", ""))
+            if any(prefix) and nest(*reversed(prefix)) != path:  # a child renders inside its parent
+                route.refs.append(("renders", f"node:{self.key}#route#{nest(*reversed(prefix))}", ""))
                 self.facts.tally("route-nesting")
 
     def _pairs(self, obj: SgNode) -> dict[str, SgNode]:

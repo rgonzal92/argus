@@ -205,8 +205,8 @@ def test_defect_async_failure_reaches_the_logs_with_the_trace_id(twin: Twin, adm
         assert time.monotonic() < deadline, "the background failure was never logged"
         time.sleep(0.05)
     assert "ERROR repair job failed" in lines[0]
-    sweep = observability.sweep(
-        "service_name", ["toolshed-gateway", "toolshed-lending"], [tp.trace_id], t0 - 1, t0 + 60_000
+    sweep, _ = observability.sweep(
+        "service_name", ["toolshed-gateway", "toolshed-lending"], [(tp.trace_id, t0, t0)], t0 + 60_000
     )
     assert any(query_loki(twin.logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in sweep)
 

@@ -37,7 +37,7 @@ An ambiguity a human has answered. It stands for later Runs, so it is not asked 
 _Avoid_: answer, ruling
 
 **Drift**:
-A ticket's text changing after its Run was planned.
+A ticket's text changing after its Run was planned. Only a change to its acceptance criteria holds a Gate; any other change is a note.
 _Avoid_: staleness
 
 **Coverage obligation**:
@@ -89,6 +89,22 @@ _Avoid_: lock
 A signed-in identity argus tests as, defined by its role.
 _Avoid_: user, account, role (alone)
 
+**Sign-in host**:
+A host the sign-in chain passes through (an identity provider, an MFA host), which takes writes only while signing in; learned at `auth login` unless set.
+_Avoid_: auth domain
+
+**Route value**:
+A real value for a route's `:name` part, set in `[app.route_params]` or learned from a visited URL, a link or the ticket; never made up.
+_Avoid_: route param (alone), sample id
+
+**Module route**:
+A route of a module app that a shell mounts under a splat route, opened at the URL the shell serves it on.
+_Avoid_: micro-frontend route
+
+**Sweep**:
+The backend log search before the close Gate, over the hours the Run's trace ids were captured in, at most 4 calls.
+_Avoid_: log scan
+
 **Warm profile**:
 A persona's persistent browser profile kept open and refreshed between Runs so its sign-in stays active.
 _Avoid_: browser session, warm context
@@ -112,7 +128,7 @@ The version of the app deployed on staging when something was observed.
 _Avoid_: release, version, deploy
 
 **Staging**:
-The environment argus tests, and the only hosts it may change.
+The environment argus tests, and the only hosts it may change: by default the host of `base_url` and of each sign-in origin.
 _Avoid_: QA environment, test env
 
 **Code map**:

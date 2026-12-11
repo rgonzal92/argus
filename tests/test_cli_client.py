@@ -35,6 +35,11 @@ def stdin_hex(ctx: Ctx, args: Args) -> Reply:
         return Reply(out="no stdin\n")
 
 
+def results_hex(ctx: Ctx, args: Args) -> Reply:
+    given, rest = args.opt("--results"), args.finish()
+    return Reply(out=f"{given} {' '.join(rest)} {args.stdin().hex() if given == '-' else 'no stdin'}\n")
+
+
 @pytest.fixture
 def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Path) -> Path:
     (tmp_path / "ws" / ".argus").mkdir(parents=True)
@@ -45,6 +50,7 @@ def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Path) -> Path:
     monkeypatch.setitem(cli.OPS, "test echo", ("test_cli_client:echo", 0))
     monkeypatch.setitem(cli.OPS, "test stdin", ("test_cli_client:stdin_hex", cli.READS_STDIN))
     monkeypatch.setitem(cli.OPS, "test nostdin", ("test_cli_client:stdin_hex", 0))
+    monkeypatch.setitem(cli.OPS, "test body", ("test_cli_client:results_hex", cli.READS_STDIN))
     return tmp_path / "ws"
 
 
@@ -396,3 +402,52 @@ def test_a_blocked_socket_names_the_missing_exclusion_or_the_call_shape(
     reason, next_step = capsys.readouterr().err.splitlines()
     assert reason.startswith("argus: Claude Code's Bash sandbox blocks the daemon's socket: ") and why in reason
     assert next_step.startswith("next: ") and step in next_step
+
+
+@pytest.mark.parametrize("via_daemon", [False, True])
+def test_a_file_argument_reaches_the_handler_as_standard_input(
+    ws: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], via_daemon: bool
+) -> None:
+    """No call needs a pipe: '@<path>' names a file, and an inline value is the body itself."""
+    (tmp_path / "results.json").write_bytes(b'[{"data": []}]')
+    flag = [] if via_daemon else ["--no-daemon"]
+    with running(ws) as (d, _):
+        d.version = cli.version()
+        assert cli.main(["test", "body", "--results", f"@{tmp_path / 'results.json'}", *flag]) == 0
+        assert cli.main(["test", "body", "--results", "null", *flag]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == [f"-  {b'[{"data": []}]'.hex()}", f"-  {b'null'.hex()}"]
+
+
+def test_the_client_refuses_a_file_inside_the_vault_and_prints_none_of_it(
+    ws: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (ws / ".argus" / "vault").mkdir()
+    (ws / ".argus" / "vault" / "admin.bin").write_bytes(b"SECRET-COOKIE")
+    (tmp_path / "data" / "argus").mkdir(parents=True)
+    (tmp_path / "data" / "argus" / "vault.key").write_bytes(b"SECRET-KEY")
+    for path in (ws / ".argus" / "vault" / "admin.bin", tmp_path / "data" / "argus" / "vault.key"):
+        assert cli.main(["test", "body", "--no-daemon", "--results", f"@{path}"]) == 2
+        err = capsys.readouterr().err
+        assert "argus reads no file of its own folders" in err and "SECRET" not in err
+
+
+def test_the_client_refuses_a_symlink_to_a_secret(ws: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (ws / ".argus" / "guard_policy.json").write_text("{}")
+    (tmp_path / "innocent.json").symlink_to(ws / ".argus" / "guard_policy.json")
+    assert cli.main(["test", "body", "--no-daemon", "--results", f"@{tmp_path / 'innocent.json'}"]) == 2
+    assert "argus reads no file of its own folders" in capsys.readouterr().err
+
+
+def test_a_missing_file_or_two_bodies_are_refused(ws: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["test", "body", "--no-daemon", "--results", f"@{tmp_path / 'none.json'}"]) == 2
+    assert "No such file" in capsys.readouterr().err
+    assert cli.bodies("bug attach-logs", ["bug_1", "[]"], str(ws)) == (["bug_1", "-"], b"[]")
+    with pytest.raises(ValueError, match="one body per call"):
+        cli.bodies("bug attach-logs", ["bug_1", "[]", "{}"], str(ws))
+
+
+def test_an_at_sign_outside_a_body_is_not_read_as_a_file(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A waiver reason or other word that starts with '@' is left as it is."""
+    assert cli.main(["test", "body", "--no-daemon", "@team agreed"]) == 0
+    assert capsys.readouterr().out == "None @team agreed no stdin\n"

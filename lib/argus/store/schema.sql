@@ -127,7 +127,7 @@ CREATE TABLE runs(
   abort_reason       TEXT,
   created_ms         INTEGER NOT NULL,
   updated_ms         INTEGER NOT NULL,
-  prepass_started_ms INTEGER,               -- start of the window the backend sweep covers
+  prepass_started_ms INTEGER,               -- when the pre-pass first started
   closed_ms          INTEGER,
   CHECK((mode = 'VERIFY') = (ticket_key IS NOT NULL)),
   CHECK(qa_status IS NULL OR mode = 'VERIFY')

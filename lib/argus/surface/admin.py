@@ -164,7 +164,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         try:
             found = grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
         except ValueError as e:
-            how = "pipe the list_datasources reply to argus admin setup --grafana - [--uid <uid> | --name <name>]"
+            how = "argus admin setup --grafana @<file with the list_datasources reply> [--uid <uid> | --name <name>]"
             raise Refused(f"--grafana: {e}", next_step=how) from None
         with db.write(ctx.db()):
             grafana.put_sources(ctx.db(), [s for s, _ in found])
@@ -191,7 +191,10 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
     stored = [s for k in ("loki", "tempo") if has_store and (s := grafana.source(ctx.db(), k))]
     exc = _exclude(ctx.workspace)
     done = "\nBash sandbox on: shell commands cannot reach the secrets" * boxed
-    return setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc) + done
+    hosts = cfg.app.staging_hosts
+    return (
+        setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc, hosts=hosts) + done
+    )
 
 
 def _sqlite_ok() -> bool:

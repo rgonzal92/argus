@@ -70,7 +70,7 @@ def test_bad_arguments_are_usage_errors(argv: list[str], use: object) -> None:
 
 def test_stdin_is_read_only_when_sent() -> None:
     assert Args([], stdin=b"lines").stdin() == b"lines"
-    with pytest.raises(Usage, match="standard input"):
+    with pytest.raises(Usage, match="takes a body"):
         Args([]).stdin()
 
 

@@ -12,6 +12,8 @@ from argus.core.models import JsonValue
 MAX_LIMIT = 50
 MAX_RANGE_MS = 3_600_000
 MAX_IDS_PER_QUERY = 50
+MAX_SWEEP_CALLS = 4
+SWEEP_PAD_MS = (300_000, 60_000)  # before, after: a pre-pass trace is stamped when its page check ends, not at its call
 ERROR_PATTERN = "(?i)(error|exception|fatal|panic)"
 _RE2_META = re.compile(r"[\\^$.|?*+()\[\]{}]")
 _TRACE_ID = re.compile(
@@ -88,20 +90,35 @@ def logs_for_trace(service_label: str, service: str, trace_id: str, at_ms: int, 
     return LogQuery(q, at_ms - window_s * 1000, at_ms + window_s * 1000, 40)
 
 
-def sweep(service_label: str, services: list[str], ids: list[str], start_ms: int, end_ms: int) -> list[LogQuery]:
-    """The pre-close sweep: error lines mentioning any of the Run's trace or fixture ids, split into
-    one-hour windows and batches of at most 50 ids."""
-    uniq = sorted(set(ids) - {""})  # an empty alternative would match every error line
-    if not uniq or end_ms <= start_ms:
-        return []
+def sweep(
+    service_label: str, services: list[str], spans: Sequence[tuple[str, int, int]], now_ms: int
+) -> tuple[list[LogQuery], list[str]]:
+    """The pre-close sweep: error lines naming any of the Run's trace or fixture ids, over only the time in which
+    they were captured. Each (id, first ms, last ms) span is padded, spans an hour apart or less share one window of at
+    most one hour (an hour with no capture gets none), and each window's ids go in batches of at most 50. Past
+    MAX_SWEEP_CALLS queries, those covering the most ids are kept, in time order. Returns (queries, ids left out)."""
+    before, after = SWEEP_PAD_MS
+    padded = sorted((a - before, min(b + after, now_ms), i) for i, a, b in spans if i)  # '' would match every line
+    windows: list[tuple[int, int, set[str]]] = []
+    for a, b, i in padded:
+        while a < b:  # a span longer than what is left of its window goes on in the next one
+            if not windows or a >= windows[-1][0] + MAX_RANGE_MS:
+                windows.append((a, a, set()))
+            start, end, ids = windows[-1]
+            cut = min(b, start + MAX_RANGE_MS)
+            windows[-1], a = (start, max(end, cut), ids | {i}), cut
+    if not windows:
+        return [], []
     selector = stream_selector(service_label, services)
-    batches = [uniq[i : i + MAX_IDS_PER_QUERY] for i in range(0, len(uniq), MAX_IDS_PER_QUERY)]
     plans = []
-    for t in range(start_ms, end_ms, MAX_RANGE_MS):
-        for batch in batches:
+    for start, end, ids in windows:
+        uniq = sorted(ids)
+        for batch in (uniq[k : k + MAX_IDS_PER_QUERY] for k in range(0, len(uniq), MAX_IDS_PER_QUERY)):
             q = f"{selector} |~ {_quote(ERROR_PATTERN)} |~ {_quote(_re2_alt(batch))}"
-            plans.append(LogQuery(q, t, min(t + MAX_RANGE_MS, end_ms), 40))
-    return plans
+            plans.append((batch, LogQuery(q, start, end, 40)))
+    kept = sorted(sorted(range(len(plans)), key=lambda k: -len(plans[k][0]))[:MAX_SWEEP_CALLS])
+    covered = {i for k in kept for i in plans[k][0]}
+    return [plans[k][1] for k in kept], sorted({i for _, _, i in padded} - covered)
 
 
 def bind_loki(q: LogQuery, t: GrafanaTools, datasource_uid: str | None = None) -> dict[str, JsonValue]:

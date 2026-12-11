@@ -27,6 +27,7 @@ from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
 from argus.integrations.netlayer import origin_of
+from argus.integrations.reach import learn, not_found
 from argus.integrations.snapshot import MAX_TOKENS, diff, render, snapshot
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -124,6 +125,7 @@ class Session:
         started, notes, self._write_mark = now_ms(), [], self.lease.network.allowed_writes
         macro = self._macro_for(target) if target.startswith("/") else None
         steps = [MacroStep(op=MacroOp.GOTO, target=self._relative(url))]
+        response = None
         try:
             if macro is not None:
                 r = await replay(
@@ -134,9 +136,9 @@ class Session:
                     steps = list(macro.steps)
                 else:
                     notes.append(f"macro {macro.name} failed after {r.steps_done} steps ({r.error}); opened the route")
-                    await page.goto(url, timeout=self.timeout_ms)
+                    response = await page.goto(url, timeout=self.timeout_ms)
             else:
-                await page.goto(url, timeout=self.timeout_ms)
+                response = await page.goto(url, timeout=self.timeout_ms)
         except Error as e:
             if self._quiet is not None:  # in a batch: a failed goto stops it, before a step acts on the old page
                 raise SessionError(f"goto {target}: {first_line(e)}") from None
@@ -144,6 +146,10 @@ class Session:
         self.steps = [Taken(step, started) for step in steps]
         self.last_steps = [MacroStep(op=MacroOp.GOTO, target=target)]
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
+        if why := await not_found(page, response):
+            notes.append(
+                f"{target} reads as not found ({why}): reach the page through the app's links and test it there"
+            )
         return await self._output(page, await self._snap(page), notes)
 
     async def snapshot(self, scope: str | None = None, depth: int | None = None) -> str:
@@ -379,6 +385,7 @@ class Session:
             return ""
         hits = await self.monitor.collect(page) if self.monitor is not None else ()
         self.page_id = page_id_of(self.conn, page)
+        await learn(self.conn, page, self.lease.network.cfg, persona=self.lease.persona)  # route values (6.6)
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         for b in self.lease.network.drain_blocks():  # a deny rule's block every time; a host that is no staging
             if b.rule != "staging_hosts":  # host once, since a page's telemetry retries on every command

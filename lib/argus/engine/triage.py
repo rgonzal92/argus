@@ -36,7 +36,7 @@ from argus.engine import fsm
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
-from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, pages, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
 BUG_OBSERVED = "bug.observed"
@@ -197,10 +197,10 @@ def repro_plan(
     elif ev.actor == SWEEP_ACTOR:
         why = f"the backend sweep found it in the logs, which no page shows: read `argus bug show {bug_id}` and decide"
     elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
-        path, unset = sample_path(route, route_params or {})
+        path, unset = sample_path(route, route_values.known(conn, route_params or {}))
         steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
         names = ", ".join(f":{n}" for n in unset)
-        why = f"no value for {names} under [app.route_params] in .argus/config.toml" if unset else ""
+        why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
     return ReproPlan(ev.run_id, bug_id, run.persona, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why)
 
@@ -231,21 +231,20 @@ def record_reverify(
 
 def sweep_plan(
     conn: sqlite3.Connection, run_id: str, services: list[str], service_label: str, *, now: int | None = None
-) -> list[LogQuery]:
-    """The pre-close sweep's Loki queries: error lines of the services that name the Run's trace or fixture ids,
-    from the pre-pass start (or the Run's creation) to now. Empty when the Run has no ids."""
-    run = _run(conn, run_id)
-    start = run.prepass_started_ms or run.created_ms
-    ids = events.trace_ids(conn, run_id) + fixtures.remote_ids(conn, run_id)  # a torn-down record's id still logs
-    return observability.sweep(service_label, services, ids, start, now or now_ms())
+) -> tuple[list[LogQuery], list[str]]:
+    """The pre-close sweep's Loki queries (error lines of the services that name the Run's trace or fixture ids, over
+    the hours they were captured in) and the ids left out past the call cap. Empty when the Run has no ids."""
+    _run(conn, run_id)
+    spans = events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id)  # a torn-down record still logs
+    return observability.sweep(service_label, services, spans, now or now_ms())
 
 
 def sweep_plan_for_run(
     conn: sqlite3.Connection, run_id: str, service_label: str, *, facts: CodeFacts, now: int | None = None
-) -> list[LogQuery]:
-    """The pre-close sweep's Loki queries over all backend services the Run's pages reach."""
+) -> tuple[list[LogQuery], list[str]]:
+    """The pre-close sweep's Loki queries over all backend services the Run's pages reach, and the ids left out."""
     services = sorted({s for p in run_pages.for_run(conn, run_id) for s in facts.services(p.page_id)})
-    return sweep_plan(conn, run_id, services, service_label, now=now) if services else []
+    return sweep_plan(conn, run_id, services, service_label, now=now) if services else ([], [])
 
 
 class Finding(NamedTuple):
@@ -286,7 +285,7 @@ def _log_lines(reply: JsonValue) -> list[str]:
     if isinstance(data := reply.get("data"), dict) and "result" in data:
         return _log_lines(data["result"])
     keys = sorted(reply)[:8]
-    raise ValueError(f"--results: not a Loki reply: an object with keys {keys}; pipe each call's reply as returned")
+    raise ValueError(f"--results: not a Loki reply: an object with keys {keys}; give each call's reply as returned")
 
 
 def parse_loki_results(data: bytes) -> list[list[str]] | None:
@@ -344,9 +343,11 @@ def record_sweep(
     *,
     facts: CodeFacts | None = None,
     findings: Sequence[Finding] | None = None,
+    left_out: int = 0,
 ) -> ObligationStatus:
     """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
-    answer in its own write transaction, and advance the Run's FSM. Returns the outcome."""
+    answer in its own write transaction, and advance the Run's FSM. Returns the outcome. `left_out`: how many ids the
+    call cap kept out of the sweep, recorded so the report says so."""
     lines = _lines(results)
     if findings is None:
         if lines and facts is None:
@@ -375,6 +376,7 @@ def record_sweep(
             "outcome": outcome.value,
             "queries": len(results or ()),
             "lines": len(lines or ()),
+            "left_out": left_out,
         }
         events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
         fsm.advance(conn, run_id)

@@ -70,7 +70,7 @@ def build_runtime(
     """Create and attach a BrowserRuntime to `ctx.browser`."""
     conn = ctx.db()
     pool = Pool(
-        lambda: net_config(ctx.config, ctx.policy, frozenset(pages.mutation_names(conn))),
+        lambda: net_config(ctx.config, ctx.policy, frozenset(pages.mutation_names(conn)), ctx.vault.hosts()),
         StoreSink(conn, cas=ctx.cas),
         profiles=ctx.data_dir / "profiles",
         browsers_dir=ctx.data_dir / "browsers",
@@ -133,12 +133,12 @@ browser_screenshot = _verb("screenshot", 0)
 
 
 async def browser_batch(ctx: Ctx, args: Args) -> str:
-    """`browser batch - --lease L` (or the lease first): the steps, a JSON list, on standard input."""
+    """`browser batch <steps> --lease L` (or the lease first): the steps, a JSON list, '@<path>' or inline."""
     lease = args.opt("--lease")
     rest = args.finish(2 - (lease is not None), 2 - (lease is not None))
     lease_id = lease or rest.pop(0)
     if rest != ["-"]:
-        raise Usage("browser batch reads its steps from standard input: pass '-'")
+        raise Usage("browser batch takes its steps as a JSON list: inline, or '@<path>' to a file")
     try:
         steps = batch_steps(args.stdin())
     except ValueError as e:
@@ -251,7 +251,8 @@ async def auth_login(ctx: Ctx, args: Args) -> Reply:
     (persona,) = args.finish(1, 1)
     with _errors():
         result = await runtime_for(ctx).auth.login(persona)
-    return Reply(out=setup.signed_in(result) + "\n", exit=0 if result.ok else EXIT_FAILED)
+    out = setup.signed_in(result, ctx.config.auth.check_path)
+    return Reply(out=out + "\n", exit=0 if result.ok else EXIT_FAILED)
 
 
 async def auth_status(ctx: Ctx, args: Args) -> Reply:
@@ -263,5 +264,5 @@ async def auth_status(ctx: Ctx, args: Args) -> Reply:
     if as_json:
         ok = all(r.signed_in for r in rows)
         return Reply(out=encode_json(rows).decode() + "\n", exit=0 if ok else EXIT_FAILED)
-    text, ok = setup.auth_status(rows)
+    text, ok = setup.auth_status(rows, ctx.config.auth.check_path)
     return Reply(out=text, exit=0 if ok else EXIT_FAILED)

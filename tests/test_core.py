@@ -129,13 +129,53 @@ def test_logs_for_trace_is_bounded() -> None:
     assert q.start_rfc3339 == "1970-01-01T00:16:25.000Z"
 
 
-def test_sweep_splits_by_hour_and_id_batch() -> None:
-    ids = [f"{i:032x}" for i in range(1, 121)]
-    plans = observability.sweep("service_name", ["b", "a"], ids, 0, 2 * 3_600_000 + 1)
-    assert len(plans) == 3 * 3  # three windows, three batches of at most 50
-    assert all(p.end_ms - p.start_ms <= observability.MAX_RANGE_MS and p.limit <= 50 for p in plans)
-    assert plans[0].logql.startswith('{service_name=~"a|b"}')
-    assert observability.sweep("service_name", ["a"], [], 0, 10) == []
+HOUR = observability.MAX_RANGE_MS
+PAD = observability.SWEEP_PAD_MS
+
+
+def test_the_sweep_covers_only_the_hours_a_trace_was_captured_in() -> None:
+    """Not the Run's creation to now: a window around each capture, with a small pad, and none for an idle hour."""
+    t = 10 * HOUR
+    plans, left = observability.sweep(
+        "service_name", ["b", "a"], [("t1", t, t + 1_000), ("t2", t + 5 * HOUR, t + 5 * HOUR)], 20 * HOUR
+    )
+    assert left == [] and [(p.start_ms, p.end_ms) for p in plans] == [
+        (t - PAD[0], t + 1_000 + PAD[1]),
+        (t + 5 * HOUR - PAD[0], t + 5 * HOUR + PAD[1]),
+    ]  # hours 11 to 14 had no capture: no call
+    assert plans[0].logql.startswith('{service_name=~"a|b"}') and plans[0].logql.endswith('|~ "t1"')
+    assert observability.sweep("service_name", ["a"], [], 10) == ([], [])
+
+
+def test_captures_either_side_of_an_hour_boundary_make_one_call() -> None:
+    t = 10 * HOUR
+    plans, _ = observability.sweep(
+        "svc", ["a"], [("t1", t - 60_000, t - 60_000), ("t2", t + 60_000, t + 60_000)], 20 * HOUR
+    )
+    assert len(plans) == 1 and plans[0].logql.endswith('|~ "t1|t2"')
+
+
+def test_a_capture_never_ends_after_now() -> None:
+    (plan,), _ = observability.sweep("svc", ["a"], [("t1", 1_000_000, 1_000_000)], 1_000_500)
+    assert plan.end_ms == 1_000_500
+
+
+def test_every_sweep_query_spans_at_most_one_hour() -> None:
+    """The guard's Grafana fence allows one hour per call: a long span goes on in the next window."""
+    ids = [(f"{i:032x}", 0, 3 * HOUR) for i in range(1, 121)]
+    plans, left = observability.sweep("service_name", ["a"], ids, 10 * HOUR)
+    assert all(0 < p.end_ms - p.start_ms <= HOUR and p.limit <= 50 for p in plans)
+    assert len(plans) == observability.MAX_SWEEP_CALLS and left == []  # 12 queries capped; each id is in a kept one
+
+
+def test_a_sweep_over_four_calls_keeps_four_and_names_what_it_left_out() -> None:
+    spans = [(f"t{k}", k * 2 * HOUR, k * 2 * HOUR) for k in range(6)] + [
+        (f"u{k}", 2 * HOUR, 2 * HOUR) for k in range(9)
+    ]
+    plans, left = observability.sweep("svc", ["a"], spans, 20 * HOUR)
+    assert len(plans) == 4 and [p.start_ms for p in plans] == sorted(p.start_ms for p in plans)  # in time order
+    assert "u0" in plans[1].logql  # the window holding most ids is kept
+    assert len(left) == 2 and set(left) < {f"t{k}" for k in range(6)}
 
 
 def test_query_bounds_are_enforced() -> None:
@@ -160,9 +200,9 @@ def test_a_line_break_in_a_label_value_is_escaped() -> None:
 
 def test_the_sweep_skips_an_empty_id() -> None:
     """An empty alternative would match every error line."""
-    (plan,) = observability.sweep("svc", ["a"], ["", "abc"], 0, 10)
+    (plan,), _ = observability.sweep("svc", ["a"], [("", 0, 0), ("abc", 0, 0)], 10)
     assert plan.logql.endswith('|~ "abc"')
-    assert observability.sweep("svc", ["a"], [""], 0, 10) == []
+    assert observability.sweep("svc", ["a"], [("", 0, 0)], 10) == ([], [])
 
 
 def test_alternations_escape_only_what_re2_reads_as_syntax() -> None:
@@ -518,7 +558,7 @@ def test_teardown_id_may_sit_in_the_body() -> None:
 
 def test_config_defaults_leave_auth_and_seed_empty() -> None:
     cfg = parse_config(CONFIG)
-    assert cfg.app.base_url == "" and cfg.auth.personas == () and cfg.auth.check_path == "/"
+    assert cfg.app.base_url == "" and cfg.auth.personas == () and cfg.auth.check_path == ""
     assert cfg.seed.recipes == ()
 
 
@@ -771,7 +811,7 @@ def test_config_reads_env_jira_grafana_and_deny() -> None:
 
 def test_phase5_sections_default() -> None:
     cfg = parse_config(CONFIG)
-    assert (cfg.env.version_path, cfg.env.build_key, cfg.env.health_path) == ("/version", "build", "/health")
+    assert (cfg.env.version_path, cfg.env.build_key, cfg.env.health_path) == ("", "build", "")
     assert cfg.jira.project_key == "" and "currentUser()" in cfg.jira.inbox_jql
     assert (cfg.grafana.server, cfg.grafana.service_label) == ("grafana", "service_name")
     t = cfg.grafana.tools
@@ -888,3 +928,25 @@ def test_normalize_frame_is_linear_on_adversarial_input(frame: str) -> None:
     start = time.perf_counter()
     normalize_frame(frame)
     assert time.perf_counter() - start < 1
+
+
+def test_staging_hosts_default_to_the_base_url_host_and_the_auth_origins() -> None:
+    """Only base_url set: the hosts argus may write to and the origin it signs into follow from it."""
+    cfg = parse_config('[app]\nbase_url = "https://app.staging.example.com:8443/x"\n')
+    assert cfg.app.staging_hosts == ("app.staging.example.com",)
+    assert cfg.auth.origins == ("https://app.staging.example.com:8443",)
+    assert (cfg.app.auth_hosts, cfg.app.api_origins) == (None, None)  # learned at sign-in, derived per request
+    sso = parse_config(
+        '[app]\nbase_url = "https://app.staging.example.com"\n[auth]\norigins = ["https://id.staging.example.com"]\n'
+    )
+    assert sso.app.staging_hosts == ("app.staging.example.com", "id.staging.example.com")
+
+
+def test_a_set_staging_hosts_key_is_used_as_written() -> None:
+    hosts = 'staging_hosts = ["app.staging.example.com", "api.example.com"]\n'
+    cfg = parse_config('[app]\nbase_url = "https://app.staging.example.com"\n' + hosts)
+    assert cfg.app.staging_hosts == ("app.staging.example.com", "api.example.com")
+    with pytest.raises(ValueError, match=r"staging_hosts"):  # neither base_url nor staging_hosts: nothing to derive
+        parse_config("[app]\n")
+    with pytest.raises(ValueError, match=r"not in app\.staging_hosts"):
+        parse_config('[app]\nbase_url = "https://app.staging.example.com"\nstaging_hosts = ["other.example.com"]\n')

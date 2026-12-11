@@ -235,7 +235,7 @@ def build_twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
     return GuardPolicy(
         version=1,
         staging_hosts=twin_ws.app.staging_hosts,
-        auth_hosts=twin_ws.app.auth_hosts,
+        auth_hosts=twin_ws.app.auth_hosts or (),
         deny=DenyPolicy(routes=(DENY_ROUTE,), graphql_operations=(DENY_OPERATION,), http=(DENY_HTTP,)),
     )
 

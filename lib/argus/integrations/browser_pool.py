@@ -433,10 +433,11 @@ class Pool:
 
     @contextlib.asynccontextmanager
     async def sign_in_context(
-        self, persona: str, *, headless: bool = True
+        self, persona: str, *, headless: bool = True, learn: bool = False
     ) -> AsyncIterator[tuple[BrowserContext, Net]]:
         """Close any Warm profile for `persona`, reserve it from shared leases, open a signing-in context
-        (persistent profile when `profiles` is set, else isolated), and guarantee cleanup on exit."""
+        (persistent profile when `profiles` is set, else isolated), and guarantee cleanup on exit. `learn`: its
+        network layer learns the sign-in hosts (Net._excused)."""
         if self._browser is None and self._browsers_dir is not None:
             await self.ensure_started()
         else:
@@ -450,6 +451,7 @@ class Pool:
                 net = await install(ctx, self._cfg(True), self.sink)
             else:
                 ctx, net = await self.context(signing_in=True)
+            net.cfg = msgspec.structs.replace(net.cfg, learn=learn)  # update_net_cfg never reaches this context
             yield ctx, net
         finally:
             if ctx is not None:
@@ -477,10 +479,11 @@ class Pool:
 
     async def keep_alive(
         self, persona: str, origins: Sequence[str], *, state: Mapping[str, Any] | None = None
-    ) -> tuple[StorageState, Net]:
+    ) -> tuple[StorageState, Net, list[tuple[str, str]]]:
         """One keep-alive tick: reload each origin in the persona's keep-alive pages, one per origin, so a silent
         sign-on or token refresh runs. Those pages may write to the sign-in hosts, as sign-in may (a token refresh
-        posts there); a lease's pages may not. Returns the context's state and the pages' network layer. Not a use:
+        posts there); a lease's pages may not. Returns the context's state, the pages' network layer and each
+        origin with the URL its page ended on. Not a use:
         the persona still cools. A profile whose browser closed under it is opened again from `state` (the vault's
         copy) and the tick tried once more; any other error is raised, the profile left open."""
         try:
@@ -492,7 +495,7 @@ class Pool:
 
     async def _keep(
         self, persona: str, origins: Sequence[str], state: Mapping[str, Any] | None
-    ) -> tuple[StorageState, Net]:
+    ) -> tuple[StorageState, Net, list[tuple[str, str]]]:
         if not self._profiled(persona):
             raise ProfileError(f"{persona}: no profile to keep alive (signing in, or none)")
         warm = await self._share(persona, cast(StorageState | None, state))
@@ -506,7 +509,7 @@ class Pool:
         for i, origin in enumerate(origins):
             await (pages[i] if i < len(pages) else await share.new_page()).goto(origin)
         await net.idle(quiet_ms=500, timeout_ms=10_000)
-        return await warm.context.storage_state(), net
+        return await warm.context.storage_state(), net, [(o, share.pages[i].url) for i, o in enumerate(origins)]
 
     async def stop(self) -> None:
         self._stopping = True

@@ -109,7 +109,7 @@ def test_setup_prints_the_settings_rules_and_the_datasource_call_without_writing
     assert "Bash(argus:*)" in r.out and "Bash(argus bug publish --mint:*)" in r.out
     assert "Bash(argus admin setup:*)" in r.out  # it rewrites the guard policy: the human approves each run
     assert "mcp__grafana__query_loki_logs" in r.out
-    assert "mcp__grafana__list_datasources" in r.out and "admin setup --grafana -" in r.out
+    assert "mcp__grafana__list_datasources" in r.out and "admin setup --grafana @<file>" in r.out
     assert "--write-settings" in r.out
     assert not _settings(ctx).exists()
 
@@ -253,7 +253,7 @@ def test_a_choice_per_kind_when_both_kinds_have_several(ctx: Ctx) -> None:
 
 
 def test_plain_setup_keeps_a_stored_source_and_drops_the_grafana_step(ctx: Ctx) -> None:
-    assert "admin setup --grafana -" in call(ctx).out.splitlines()[-1]  # nothing stored: the step is next
+    assert "admin setup --grafana @<file>" in call(ctx).out.splitlines()[-1]  # nothing stored: the step is next
     assert not (ctx.argus_dir / "argus.db").exists()  # asking did not create the store
     call(ctx, "--grafana", "-", stdin=json.dumps(TWO_LOKI[1:]).encode())
     r = call(ctx)
@@ -508,7 +508,13 @@ def test_doctor_fails_when_the_bash_sandbox_is_on_and_argus_is_not_excluded(ctx:
     _settings(ctx).write_text('{"sandbox": {"enabled": true}}')
     r = call(ctx, doctor=True)
     line = _line(r.out, "sandbox exclusion")
-    assert r.exit == 1 and line.startswith("FAIL") and line.endswith(": argus admin setup --write-settings")
+    assert (
+        r.exit == 1
+        and line.startswith("FAIL")
+        and line.endswith(
+            "`! argus admin setup --write-settings` once (it adds the sandbox exclusion; nothing else needs a retry)"
+        )
+    )
     call(ctx, "--write-settings")
     line = _line(call(ctx, doctor=True).out, "sandbox exclusion")
     assert line.startswith("PASS") and "sandbox.excludedCommands" in line

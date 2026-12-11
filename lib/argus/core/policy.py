@@ -41,7 +41,7 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
     return {
         "version": 1,
         "staging_hosts": list(cfg.app.staging_hosts),
-        "auth_hosts": list(cfg.app.auth_hosts),
+        "auth_hosts": list(cfg.app.auth_hosts or ()),  # learned ones live in the vault folder, never here
         "deny": {
             "reviewed_ms": reviewed_ms,
             "routes": list(deny.routes),

@@ -186,9 +186,10 @@ async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
         used = pool.used["admin"]
-        state, _ = await pool.keep_alive("admin", twin_ws.auth.origins)
+        state, _, urls = await pool.keep_alive("admin", twin_ws.auth.origins)
+        assert [o for o, _ in urls] == list(twin_ws.auth.origins) and all(u.startswith(o) for o, u in urls)
         assert {"idp_sid", "app_sid", "members_sid"} <= {c["name"] for c in state["cookies"]}
-        again, _ = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
+        again, _, _ = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
         assert {c["name"] for c in again["cookies"]} == {c["name"] for c in state["cookies"]}
         assert pool.used["admin"] == used  # a keep-alive is not a use: the persona still cools down
         lease = await pool.lease("worker", None, persona="admin")
@@ -214,6 +215,29 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
     found = {(b.rule, b.entry, b.method, b.resource) for b in blocked}
     assert ("staging_hosts", login, "POST", "document") in found  # the sign-in form: a navigation
     assert ("staging_hosts", "127.0.0.1:9", "POST", "fetch") in found  # a beacon: a background write
+
+
+@BROWSER
+async def test_a_learning_sign_in_lets_its_form_reach_the_new_host_and_records_it(
+    shared: Pool, twin: Twin, twin_ws: WorkspaceConfig, twin_policy: GuardPolicy, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    """app.auth_hosts unset: the form the human submits reaches the sign-in host, which is learned; the page's
+    beacon to another host stays refused."""
+    no_login = msgspec.structs.replace(net_cfg, policy=msgspec.structs.replace(twin_policy, auth_hosts=()))
+
+    async def tries(page: Page) -> None:
+        await page.evaluate("fetch('http://127.0.0.1:9/collect', {method: 'POST', mode: 'no-cors'}).catch(() => 0)")
+        await page.get_by_test_id("login-admin").click()
+        await page.wait_for_timeout(300)
+
+    blocked: list[Block] = []
+    learned: list[str] = []
+    async with started(shared, no_login, tmp_path, tmp_path / "profiles") as pool:
+        await sign_in(pool, "admin", twin_ws.auth.origins, tries, blocked=blocked, learned=learned)
+    login = f"127.0.0.1:{twin.ports['login']}"
+    assert learned == [login]
+    found = {(b.rule, b.entry) for b in blocked}
+    assert ("staging_hosts", "127.0.0.1:9") in found and ("staging_hosts", login) not in found
 
 
 @BROWSER
@@ -259,6 +283,17 @@ async def test_a_get_check_reads_a_redirect_to_the_sign_in_host_as_signed_out(
 ) -> None:
     assert await verdicts(admin, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
     assert await verdicts(anon, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]
+
+
+@BROWSER
+async def test_with_no_check_path_a_page_load_is_the_check(twin_ws: WorkspaceConfig, admin: Lease, anon: Lease) -> None:
+    """The app loads for a signed-in persona; without a session it lands on the sign-in host's page."""
+    auth = msgspec.structs.replace(twin_ws.auth, check_path="")
+    signed = await check_sign_in(admin, auth)
+    assert [(c.verdict, c.detail) for c in signed] == [(SIGNED_IN, "the app loaded")] * 2
+    out = await check_sign_in(anon, auth)
+    assert [c.verdict for c in out] == [SIGNED_OUT, SIGNED_OUT] and "loaded a sign-in page" in out[0].detail
+    assert len(admin.context.pages) <= 1  # the check's own page is closed
 
 
 async def _pause_first_open(pool: Pool, monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event, list[object]]:

@@ -134,7 +134,7 @@ class Args:
 
     def stdin(self) -> bytes:
         if self._stdin is None:
-            raise Usage("this command reads standard input; pipe it in and pass '-'")
+            raise Usage("this command takes a body where it takes '-': inline, or '@<path>' to a file")
         return self._stdin
 
 

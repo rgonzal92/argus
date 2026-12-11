@@ -1657,3 +1657,42 @@ def test_frame_files_is_linear_on_adversarial_input(frame: str) -> None:
     start = time.perf_counter()
     assert impact._frame_files(frame, DEPS) == set()
     assert time.perf_counter() - start < 1
+
+
+def test_an_absolute_child_path_is_not_joined_to_its_parent_twice(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/App.tsx": "import { Route, Routes } from 'react-router-dom';\nimport { Layout } from './Layout';\n"
+            "import { A } from './A';\nexport default function App() { return <Routes>"
+            "<Route path='/admin' element={<Layout />}><Route path='/admin/users' element={<A />} /></Route>"
+            "</Routes>; }\n",
+            "src/Layout.tsx": "export function Layout() { return <div />; }\n",
+            "src/A.tsx": "export function A() { return <p />; }\n",
+        },
+    )
+    pages = {str(r[0]) for r in conn.execute("SELECT route_pattern FROM pages")}
+    assert "/admin/users" in pages and "/admin/admin/users" not in pages
+
+
+def test_routes_of_a_module_under_a_splat_route_become_pages_at_the_shell_url(tmp_path: Path) -> None:
+    """A module app's own routes ('/' and ':id') are served under the shell's mount ('/people/*'); a splat route
+    whose module declares none is planned as the mount, its owning shell page."""
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/App.tsx": "import { Route, Routes } from 'react-router-dom';\n"
+            "import { People } from './people/People';\nimport { Reports } from './reports/Reports';\n"
+            "export default function App() { return <Routes><Route path='people/*' element={<People />} />"
+            "<Route path='reports/*' element={<Reports />} /></Routes>; }\n",
+            "src/people/People.tsx": "import { useRoutes } from 'react-router-dom';\n"
+            "import { routes } from './routes';\nexport function People() { return useRoutes(routes); }\n",
+            "src/people/routes.tsx": "import { List } from './List';\nimport { One } from './One';\n"
+            "export const routes = [{ path: '/', element: <List /> }, { path: ':id', element: <One /> }];\n",
+            "src/people/List.tsx": "export function List() { return <ul />; }\n",
+            "src/people/One.tsx": "export function One() { return <p />; }\n",
+            "src/reports/Reports.tsx": "export function Reports() { return <iframe src={window.reportsUrl} />; }\n",
+        },
+    )
+    pages = {str(r[0]) for r in conn.execute("SELECT route_pattern FROM pages")}
+    assert {"/people", "/people/:id", "/reports"} <= pages and "/:id" not in pages

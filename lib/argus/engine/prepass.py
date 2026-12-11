@@ -287,7 +287,9 @@ async def run(
             if outcome.auth_expired:
                 stop.set()
 
-    await asyncio.gather(*(one(t) for t in pending(conn, run_id)))
+    todo = pending(conn, run_id)  # pages without ':name' parts first: their links teach the others' values
+    for wave in ([t for t in todo if ":" not in t.route], [t for t in todo if ":" in t.route]):
+        await asyncio.gather(*(one(t) for t in wave))
     if _run(conn, run_id).status is S.PREPASS_RUNNING and not pending(conn, run_id):
         return finish(conn, run_id)
     return _run(conn, run_id)

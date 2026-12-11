@@ -487,14 +487,14 @@ def test_calls_for_page(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------- ledgers
 
 
-def test_of_type_and_trace_ids(conn: sqlite3.Connection, run_id: str) -> None:
+def test_of_type_and_trace_spans(conn: sqlite3.Connection, run_id: str) -> None:
     with db.write(conn):
         events.append(conn, run_id, "prepass", "net.trace", {}, trace_id="t2", page_id=1, ts_ms=10)
         events.append(conn, run_id, "prepass", "net.trace", {}, trace_id="t1", page_id=2, ts_ms=20)
         events.append(conn, run_id, "prepass", "net.trace", {}, trace_id="t2", page_id=1, ts_ms=30)
         events.append(conn, run_id, "explorer:l", "browser.step", {"op": "goto"}, page_id=1, ts_ms=40)
         events.append(conn, "run_other", "prepass", "net.trace", {}, trace_id="t9", ts_ms=50)
-    assert events.trace_ids(conn, run_id) == ["t2", "t1"]
+    assert events.trace_spans(conn, run_id) == [("t2", 10, 30), ("t1", 20, 20)]  # first and last capture
     assert [e.trace_id for e in events.of_type(conn, "net.trace", run_id=run_id)] == ["t2", "t1", "t2"]
     assert len(events.of_type(conn, "net.trace")) == 4
     assert [e.ts_ms for e in events.of_type(conn, "net.trace", run_id=run_id, page_id=1)] == [10, 30]
@@ -543,14 +543,15 @@ def test_page_reads(conn: sqlite3.Connection) -> None:
     assert pages.map_counts(conn) == {"files": 0, "nodes": 0, "edges": 0, "unresolved_edges": 0}
 
 
-def test_fixture_remote_ids_cover_live_and_torn_down(conn: sqlite3.Connection, run_id: str) -> None:
+def test_fixture_remote_spans_cover_live_and_torn_down(conn: sqlite3.Connection, run_id: str) -> None:
     ids = [
         fixtures.register(conn, Fixture(run_id=run_id, kind="item", remote_id=r, teardown_op="x", teardown_args={}))
         for r in ("42", "43")
     ]
     fixtures.mark(conn, ids[0], FixtureStatus.TORN_DOWN)
-    assert fixtures.remote_ids(conn, run_id) == ["42", "43"]
-    assert fixtures.remote_ids(conn, "run_other") == []
+    assert [i for i, _, _ in fixtures.remote_spans(conn, run_id)] == ["42", "43"]
+    assert all(a <= b for _, a, b in fixtures.remote_spans(conn, run_id))
+    assert fixtures.remote_spans(conn, "run_other") == []
 
 
 def test_cached_pages_and_macro_names(conn: sqlite3.Connection, run_id: str) -> None:
