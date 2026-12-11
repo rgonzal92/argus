@@ -31,21 +31,21 @@ export interface CreateTransferInput {
 
 /** Every org's transfers; the page shows the active org's. */
 export function listTransfers(): Promise<ConfigTransfer[]> {
-  return http<ConfigTransfer[]>('/api/config-transfers');
+  return http.get<ConfigTransfer[]>('/api/config-transfers');
 }
 
 export function getTransfer(id: string): Promise<ConfigTransfer> {
-  return http<ConfigTransfer>(`/api/config-transfers/${id}`);
+  return http.get<ConfigTransfer>(`/api/config-transfers/${id}`);
 }
 
 export function createTransfer(input: CreateTransferInput): Promise<ConfigTransfer> {
-  return http<ConfigTransfer>('/api/config-transfers', { method: 'POST', body: JSON.stringify(input) });
+  return http.post<ConfigTransfer>('/api/config-transfers', input);
 }
 
 export function deleteTransfer(id: string): Promise<void> {
-  return http<void>(`/api/config-transfers/${id}`, { method: 'DELETE' });
+  return http.delete(`/api/config-transfers/${id}`);
 }
 
 export function listPresets(): Promise<ConfigPreset[]> {
-  return http<ConfigPreset[]>('/api/config-presets');
+  return http.get<ConfigPreset[]>('/api/config-presets');
 }

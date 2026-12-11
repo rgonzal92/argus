@@ -5,6 +5,7 @@ from here."""
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import sqlite3
 from collections.abc import AsyncIterator, Iterator
@@ -53,6 +54,8 @@ def mapped(tmp_path_factory: pytest.TempPathFactory) -> Mapped:
 def twin() -> Iterator[Twin]:
     from synthetic_twin.app.server import running
 
+    if os.environ.get("ARGUS_NO_TWIN") == "1":  # CI: no Node, so nothing that needs the served twin
+        pytest.skip("the served twin is off (ARGUS_NO_TWIN=1)")
     with running("a") as t:
         yield t
 
@@ -72,10 +75,10 @@ def twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
 
 
 @pytest.fixture(scope="session")
-def _twin_db_template(tmp_path_factory: pytest.TempPathFactory, twin_ws: WorkspaceConfig) -> Path:
+def _twin_db_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     from twin_browser import load_or_build_twin_db
 
-    return load_or_build_twin_db(_shared_root(tmp_path_factory), twin_ws)
+    return load_or_build_twin_db(_shared_root(tmp_path_factory))
 
 
 @pytest.fixture(scope="session")
@@ -111,7 +114,9 @@ async def pool(twin: Twin, net_cfg: NetConfig, tmp_path_factory: pytest.TempPath
     channel = require_channel()
     browsers = tmp_path_factory.mktemp("argus-browsers")
     p = Pool(net_cfg)  # no sink of its own: each lease fixture passes its module's twin_store
-    await p.start(channel, browsers, isolate_origins=(twin.origin("members"),))
+    await p.start(
+        channel, browsers, isolate_origins=tuple(twin.origin(r) for r in ("main", "config_tool", "analytics"))
+    )
     try:
         yield p
     finally:

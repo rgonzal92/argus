@@ -194,6 +194,3 @@ teardown calls.
 `config.toml` points Argus's code map at four source repos: `web` (frontend), `gateway` and `services`
 (parse-only C# contracts mirroring the GraphQL schema and REST paths), and `e2e` (Playwright specs). The Node
 `server/` is not a source repo. `web` has one unresolved import on purpose (`@atlas/legacy/RetiredThermostatWidget`).
-
-Until the Python test bridge is switched over, Argus's pytest suite still runs against the older Toolshed twin
-(`src/`, `app/server.py`), and `config.toml` still points at `src/`.

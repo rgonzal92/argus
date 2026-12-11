@@ -1,7 +1,7 @@
 import { Box, useTheme } from '@mui/material';
 import { AllCommunityModule, ModuleRegistry, colorSchemeDark, colorSchemeLight, themeQuartz, type GridOptions } from 'ag-grid-community';
 import { AgGridReact, type AgGridReactProps } from 'ag-grid-react';
-import { forwardRef, useMemo, type ForwardedRef, type ReactElement } from 'react';
+import { useMemo, type Ref } from 'react';
 
 let registered = false;
 
@@ -66,16 +66,13 @@ export interface AtlasGridProps<T> extends AgGridReactProps<T> {
   height?: number | string;
 }
 
-function AtlasGridInner<T>({ testId, label, height = 480, ...props }: AtlasGridProps<T>, ref: ForwardedRef<AgGridReact<T>>) {
+/** AG Grid with the shared modules, theme, labels and defaults; pass any AG Grid prop through, the grid's own
+ * ref as `gridRef`. A plain function component, so code scanners see it as one. */
+export function AtlasGrid<T>({ testId, label, height = 480, gridRef, ...props }: AtlasGridProps<T> & { gridRef?: Ref<AgGridReact<T>> }) {
   const theme = useAtlasGridTheme();
   return (
     <Box data-testid={testId} role="region" aria-label={label} sx={{ height, width: '100%', minWidth: 0 }}>
-      <AgGridReact<T> ref={ref} theme={theme} localeText={ATLAS_GRID_LOCALE_TEXT} {...ATLAS_GRID_OPTIONS} {...props} />
+      <AgGridReact<T> ref={gridRef} theme={theme} localeText={ATLAS_GRID_LOCALE_TEXT} {...ATLAS_GRID_OPTIONS} {...props} />
     </Box>
   );
 }
-
-/** AG Grid with the shared modules, theme, labels and defaults; pass any AG Grid prop through. */
-export const AtlasGrid = forwardRef(AtlasGridInner) as <T>(
-  props: AtlasGridProps<T> & { ref?: ForwardedRef<AgGridReact<T>> },
-) => ReactElement;

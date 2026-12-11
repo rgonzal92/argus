@@ -72,6 +72,7 @@ jobs:
       - name: Run tests with coverage
         env:
           ARGUS_NO_BROWSER: "1"  # real-browser tests run locally only
+          ARGUS_NO_TWIN: "1"  # so do tests of the served twin (it needs Node)
         run: >-
           uv run pytest -rfs --cov --cov-report=xml:coverage.xml
           --ignore=tests/test_latency_budgets.py

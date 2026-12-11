@@ -8,24 +8,24 @@ health_path = "/health"
 
 [[source_repos]]
 id = "web"
-root = "src/web"
+root = "web"
 role = "frontend"
 
 [[source_repos]]
 id = "gateway"
-root = "src/gateway"
+root = "gateway"
 role = "backend"
-service_name = "toolshed-gateway"
+service_name = "atlas-gateway"
 
 [[source_repos]]
 id = "services"
-root = "src/services"
+root = "services"
 role = "backend"
-service_name = "toolshed-lending"
+service_name = "atlas-device-service"
 
 [[source_repos]]
 id = "e2e"
-root = "src/e2e"
+root = "e2e"
 role = "tests"
 
 [codemap.names]
