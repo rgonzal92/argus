@@ -1,6 +1,7 @@
 """Loki LogQL query plans and MCP tool argument binding; stays inside the guard's Grafana fence (limit <= 50, <= 1h)."""
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 import msgspec
@@ -13,6 +14,11 @@ MAX_RANGE_MS = 3_600_000
 MAX_IDS_PER_QUERY = 50
 ERROR_PATTERN = "(?i)(error|exception|fatal|panic)"
 _LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_RE2_META = re.compile(r"[\\^$.|?*+()\[\]{}]")
+_TRACE_ID = re.compile(
+    r"(?i)\btrace[_-]?id\"?\s*[:=]\s*\"?([0-9a-f]{32})\b"
+)  # TraceId:<id>, trace_id=<id>, "traceId":"<id>"
+_CONTINUES = re.compile(r"\s|Caused by:|--- End of")  # a stack frame, a .NET scope line, a chained exception
 
 
 class LogQuery(msgspec.Struct, frozen=True):
@@ -47,7 +53,25 @@ def _quote(value: str) -> str:
 
 
 def _re2_alt(values: list[str]) -> str:
-    return "|".join(re.escape(v) for v in values)
+    return "|".join(_RE2_META.sub(r"\\\g<0>", v) for v in values)
+
+
+def extract_trace_id(text: str) -> str | None:
+    """The W3C trace id a plain-text log record names inline (a .NET scope prefix, a Spring MDC field), lowercase."""
+    m = _TRACE_ID.search(text)
+    return m.group(1).lower() if m else None
+
+
+def group_log_records(lines: Sequence[str]) -> list[tuple[str | None, str]]:
+    """(trace id, text) per log record. An indented line, 'Caused by:' or '--- End of' continues the record above
+    it, so a .NET or Java stack trace stays with the line that names its trace; with no record above, it starts one."""
+    records: list[list[str]] = []
+    for line in lines:
+        if records and _CONTINUES.match(line):
+            records[-1].append(line)
+        else:
+            records.append([line])
+    return [(extract_trace_id(text), text) for text in ("\n".join(r) for r in records)]
 
 
 def stream_selector(service_label: str, services: list[str]) -> str:

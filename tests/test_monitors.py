@@ -275,3 +275,44 @@ async def test_the_monitor_looks_a_page_up_once_per_route_misses_included(
     for path in ("/catalog/items/1", "/catalog/items/2", "/nowhere/1", "/nowhere/2"):
         mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
     assert lookups == ["/catalog/items/1", "/nowhere/1"]
+
+
+# ---------------------------------------------------------------- errors inside a 200 GraphQL answer
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ({"errors": [{"message": "top"}], "data": {"save": {"errors": [{"message": "nested"}]}}}, "top"),
+        ({"data": {"update": {"errors": [{"detail": "Forbidden", "status": 403}]}}}, "Forbidden"),
+        ({"data": {"update": {"item": None, "errors": [{"message": "Name is taken"}]}}}, "Name is taken"),
+        ({"data": {"update": {"errors": ["plain text"]}}}, "plain text"),
+        (
+            {
+                "data": {
+                    "save": {"__typename": "ValidationProblemDetails", "title": "Bad input", "detail": "Name required"}
+                }
+            },
+            "ValidationProblemDetails: Name required",
+        ),
+        ({"data": {"save": {"status": 409, "title": "Conflict"}}}, "409: Conflict"),
+        ({"data": {"a": [{"b": {"__typename": "SaveFailure", "message": "nope"}}]}}, "SaveFailure: nope"),
+    ],
+)
+def test_a_field_level_error_in_a_200_answer_is_found(body: dict[str, object], error: str) -> None:
+    assert monitors._graphql_error(json.dumps(body).encode()) == error
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"data": {"items": [{"id": 1, "status": 200, "title": "Ready"}], "errors": []}},
+        {"data": {"item": {"__typename": "Item", "title": "Error codes", "detail": "a manual"}}},
+        {"data": {"order": {"status": "FAILED", "detail": "a domain field, not a problem status"}}},
+        {"data": {"a": {"b": {"c": {"d": {"e": {"errors": [{"message": "too deep to look for"}]}}}}}}},
+        {"data": {"rows": [{"id": n} for n in range(20)] + [{"errors": [{"message": "past the cap"}]}]}},
+        [{"data": {"update": {"errors": [{"message": "a batched answer is a list"}]}}}],
+    ],
+)
+def test_ordinary_data_is_not_an_error(body: object) -> None:
+    assert monitors._graphql_error(json.dumps(body).encode()) is None

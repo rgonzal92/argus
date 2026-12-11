@@ -340,6 +340,18 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     assert _types(conn, run_id).index(BROWSER_STEP) < _types(conn, run_id).index("page.recorded")
 
 
+def test_a_findings_trace_id_reaches_its_sighting_and_event(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0})
+    lease = _claim(conn, run_id, 1_000).lease_id
+    obs = BugObservation(route_pattern="/a", title="Save fails", symptom="500", severity=Severity.HIGH, http_status=500)
+    trace = f"{0xA1:032x}"
+    finding = leases.Finding(obs, own_change=True, trace_id=trace)
+    rec = leases.record_page(conn, lease, outcome="done", resolutions={}, finding=finding, now=1_001)
+    assert rec.bug_id is not None
+    assert [s.trace_id for s in bugs.run_sightings(conn, run_id)] == [trace]
+    assert trace in events.trace_ids(conn, run_id)  # so the pre-close sweep queries it
+
+
 def test_a_refused_record_files_no_finding(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0})
     other, other_ids = _run(conn, {"/b": 1.0})

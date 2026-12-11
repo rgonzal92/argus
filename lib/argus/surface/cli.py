@@ -53,7 +53,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run claim-page": ("<run>", "claim the Run's next page for an explorer"),
     "run record-page": (
         "--lease <lease> [--verified <ids>] [--failed <ids> --bug <title> --symptom <text> --severity <level>] "
-        "[--expect-text <text>] --done | --blocked | --release",
+        "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
+        "[--top-frame <frame>] [--trace-id <id>] --done | --blocked | --release",
         "record an explorer's page and end its lease",
     ),
     "run status": ("[<run>] [--events]", "a Run's state and next step (the newest open Run by default)"),
@@ -106,8 +107,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "ci triage": ("- [--tests-root <dir>]", "triage a CI test log from standard input"),
     "admin doctor": ("[--bench]", "check the install and the workspace; changes nothing"),
     "admin setup": (
-        "--grafana - [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings]",
-        "store the Grafana datasources; or write the guard policy and the permission rules",
+        "--grafana - [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings [--sandbox]]",
+        "store the Grafana datasources; or write the guard policy, the permission rules and the Bash sandbox",
     ),
     "admin daemon-stop": ("", "stop the daemon once its requests in flight are done"),
 }

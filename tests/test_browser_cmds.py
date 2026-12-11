@@ -28,8 +28,8 @@ from argus.codemap import impact
 from argus.codemap.impact import MapFacts
 from argus.core.auth import PersonaAuthStatus
 from argus.core.config import ANON, EnvConfig, GuardPolicy, JiraFields, Persona, SeedCall, SeedConfig, WorkspaceConfig
-from argus.core.enums import BugStatus, FixtureStatus, MacroOp, PrepassResult, RunStatus, SignalKind
-from argus.core.models import MacroStep, NavMacro
+from argus.core.enums import BugStatus, FixtureStatus, MacroOp, PrepassResult, RunStatus, Severity, SignalKind
+from argus.core.models import BugObservation, MacroStep, NavMacro
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
@@ -239,6 +239,54 @@ async def test_a_version_path_that_holds_no_build_lets_the_run_go_on_with_build_
     assert run is not None and (run.status, run.build) == (RunStatus.DISPATCHED, None), out
     assert "build tracking (Build-change drift) is off for this Run" in out
     assert "build tracking" in await _ok(browser.run_prepass, ctx, run_id)  # still said, in the Run's status
+
+
+@BROWSER
+async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, twin: Twin) -> None:
+    """A pre-pass or sweep sighting has no lease, so no steps to replay: reverify loads the bug's page (a route
+    parameter filled in as the pre-pass fills it) and confirms only when the recorded failure shows again."""
+    conn = ctx.db()
+    run_id, _ = await _dispatched(ctx)
+    page_id = pages.page_for_path(conn, "/members/1")
+    assert page_id is not None and pages.route(conn, page_id) == "/members/:memberId"
+    obs = BugObservation(
+        route_pattern="/members/:memberId",
+        title="A member's page says Not found",
+        symptom="The member call answers 404",
+        severity=Severity.HIGH,
+        http_status=404,
+        endpoint="GET /api/members/:id",
+    )
+    with db.write(conn):
+        bug_id = triage.observe(conn, run_id, obs, own_change=False, page_id=page_id, actor="prepass")
+    assert triage.steps_for(conn, run_id, bug_id) == []
+
+    await _ok(browser.bug_reverify, ctx, bug_id)  # member 1 is there: the page loads clean
+    bug = bugs.get(conn, bug_id)
+    assert bug is not None and bug.status is BugStatus.SUSPECTED
+    gone = twin.members.pop("1")
+    try:
+        out = await _ok(browser.bug_reverify, ctx, bug_id)
+    finally:
+        twin.members["1"] = gone
+    bug = bugs.get(conn, bug_id)
+    assert bug is not None and bug.status is BugStatus.CONFIRMED, out
+    seen = [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)]
+    assert seen == [False, True]
+
+
+@BROWSER
+async def test_bug_reverify_leaves_a_lease_without_steps_to_check(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id, claims = await _dispatched(ctx)
+    dash = claims["/dashboard"]  # an explorer that recorded a bug without ever going anywhere
+    obs = msgspec.structs.replace(e2e.NAN, http_status=500, endpoint="GET /api/stats")
+    bug_id = leases.record_page(
+        conn, dash.lease_id, outcome="done", resolutions={}, finding=leases.Finding(obs, own_change=True)
+    ).bug_id
+    assert bug_id is not None
+    await _ok(browser.bug_reverify, ctx, bug_id)
+    assert [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)] == [None]
 
 
 @BROWSER

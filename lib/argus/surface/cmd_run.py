@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
+from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
@@ -182,16 +183,23 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
 
 def run_record_page(ctx: Ctx, args: Args) -> Reply:
     """meta tells the daemon to store the lease's steps as the macros of the criteria it verified, then close its
-    browser session."""
+    browser session. A failed call's status, endpoint, frame, error class and trace id go on the bug: they tell it
+    apart from another failure on the page, and are what `bug reverify` and the pre-close sweep look for."""
     lease, outcome = args.opt("--lease"), [f[2:] for f in ("--done", "--blocked", "--release") if args.flag(f)]
     verified, failed = args.many("--verified"), args.many("--failed")
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
+    status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
+    trace = (args.opt("--trace-id") or "").lower()
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
     lease = lease or next(iter(rest), None)
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
         raise Usage("name the lease and one of --done, --blocked, --release; --severity is LOW to CRITICAL")
-    if bool(failed or title or symptom) > bool(title and symptom):
-        raise Usage("--failed needs --bug <title> and --symptom <what the page shows>")
+    if bool(failed or title or symptom or status or endpoint or frame or err or trace) > bool(title and symptom):
+        raise Usage("--failed and a failed call's details need --bug <title> and --symptom <what the page shows>")
+    if status is not None and not (status.isascii() and status.isdigit() and 100 <= int(status) <= 599):
+        raise Usage(f"--http-status takes an HTTP status from 100 to 599, not {status!r}")
+    if trace and not re.fullmatch(r"[0-9a-f]{32}", trace):
+        raise Usage("--trace-id takes the call's 32 hex digit trace id")
     with _engine(ctx) as conn:
         ids = {int(i.lstrip("#")): ObligationStatus.VERIFIED for i in verified}
         ids |= {int(i.lstrip("#")): ObligationStatus.FAILED for i in failed}
@@ -205,8 +213,17 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         finding = None
         if title and symptom:
             sev = Severity((severity or "MEDIUM").upper())
-            obs = BugObservation(route_pattern=page.route, title=title, symptom=symptom, severity=sev)
-            finding = leases.Finding(obs, expect_text=expect or "")
+            obs = BugObservation(
+                route_pattern=page.route,
+                title=title,
+                symptom=symptom,
+                severity=sev,
+                http_status=int(status) if status else None,
+                error_class=err,
+                top_frame=frame,
+                endpoint=normalize_endpoint(endpoint) if endpoint else None,  # as the monitors key the call
+            )
+            finding = leases.Finding(obs, expect_text=expect or "", trace_id=trace or None)
         res = {i: (s, None, None) for i, s in ids.items()}
         rec = leases.record_page(
             conn,

@@ -5,8 +5,11 @@ network refusals since the previous command. goto replays a page's verified macr
 
 import re
 from collections.abc import Awaitable, Callable
+from urllib.parse import urlsplit
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
 
 from argus.core.enums import MacroOp, SignalKind, TokenKind
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro
@@ -21,7 +24,7 @@ from argus.store.events import token_totals
 from argus.store.navigation import get_locator, save_locator, save_macro
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_ROUTE, TwinStore, members_frame
+from twin_browser import BROWSER, DENY_HTTP, DENY_ROUTE, TwinStore, members_frame
 
 
 def _session(
@@ -311,3 +314,65 @@ async def test_session_settles_monitors_before_draining(admin: Lease, twin: Twin
     s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), drain=drain, settle=settle)
     await s.goto("/catalog")
     assert order == ["settle", "drain"]
+
+
+@BROWSER
+async def test_session_scans_the_page_before_settling_and_draining(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    order: list[str] = []
+
+    async def scan(page: Page) -> None:
+        order.append(f"scan {urlsplit(page.url).path}")
+
+    async def settle() -> None:
+        order.append("settle")
+
+    def drain() -> list[MonitorHit]:
+        order.append("drain")
+        return []
+
+    base = twin.origin("app")
+    s = Session(admin, twin_store.conn, twin_store.cas, base_url=base, drain=drain, settle=settle, scan=scan)
+    await s.goto("/catalog")
+    assert order == ["scan /catalog", "settle", "drain"]
+
+
+@BROWSER
+async def test_a_failing_scan_does_not_cost_the_command_its_output(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    async def scan(page: Page) -> None:
+        raise PlaywrightError("Target page, context or browser has been closed")
+
+    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), scan=scan)
+    assert "Catalog" in await s.goto("/catalog")
+
+
+@BROWSER
+async def test_a_ref_from_a_scoped_snapshot_is_described_by_that_snapshot_first(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _session(admin, twin, twin_store)
+    out = await s.goto("/members")
+    scoped = await s.snapshot(_ref(out, "navigation"), depth=2)
+    first, full, seen = s._scoped, s._shown, list[str]()
+
+    async def anchors(page: Page, page_id: int, ref: str, text: str = "") -> None:
+        seen.append(text)
+
+    monkeypatch.setattr(session_module, "anchors_from_ref", anchors)
+    await s.click(_ref(scoped, 'link "Catalog"'))
+    assert first and full and seen == [f"{first}\n{full}"]  # the older full snapshot renumbers: it must not shadow
+
+
+@BROWSER
+async def test_a_blocked_write_is_not_counted_as_a_write(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    s = _session(admin, twin, twin_store)
+    await s.goto("/catalog")
+    post = "fetch('{}', {{method: 'POST', body: '{{}}'}}).then(() => 'sent', () => 'refused')"
+    out = await s.eval(post.format(DENY_HTTP.path.replace("*", "purge")))
+    assert '"refused"' in out and "blocked by deny.http" in out
+    assert not s._wrote, "the request never left the browser"
+    await s.eval(post.format("/api/not-denied"))
+    assert s._wrote

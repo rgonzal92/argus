@@ -9,7 +9,7 @@ from collections.abc import Iterator
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import SYSTEM_CLOCK, Clock
-from argus.core.enums import FixtureStatus
+from argus.core.enums import FixtureStatus, MacroOp
 from argus.core.models import Fixture, encode_json
 from argus.core.sanitize import mask
 from argus.engine import fsm, hydrator, prepass, triage
@@ -17,7 +17,7 @@ from argus.integrations import jira
 from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, PersonaNotSignedIn, SignInWaiter
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
-from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
+from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused, sample_path
 from argus.store import events, pages, runs
 from argus.surface.context import EXIT_FAILED, Args, AsyncHandler, Ctx, Failure, Refused, Reply, Unavailable
 from argus.surface.envcheck import checked_base
@@ -205,13 +205,18 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
-    """`bug reverify <bug>`: replay its latest explorer sighting's steps in a fresh context."""
+    """`bug reverify <bug>`: replay its latest explorer sighting's steps in a fresh context. A pre-pass or sweep
+    sighting has no lease and so no steps: its page is loaded instead, a route parameter filled in as the pre-pass
+    fills it, and the bug is confirmed only when its recorded status and endpoint show again."""
     (bug_id,) = args.finish(1, 1)
     conn = ctx.db()
     if not (seen := [e for e in events.of_type(conn, triage.BUG_OBSERVED) if e.payload.get("bug_id") == bug_id]):
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
     run_id = seen[-1].run_id
     steps = triage.steps_for(conn, run_id, bug_id)
+    route = pages.route(conn, seen[-1].page_id) if seen[-1].page_id is not None else None
+    if not steps and route and seen[-1].payload.get("lease_id") is None:
+        steps = [{"op": MacroOp.GOTO.value, "target": sample_path(route), "value": ""}]
     with _errors():
         again = await runtime_for(ctx).reproduce(run_id, bug_id, steps) if steps else None
     status = triage.record_reverify(conn, run_id, bug_id, again)

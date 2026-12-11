@@ -11,7 +11,7 @@ import msgspec
 from argus.codemap.impact import ImpactHit
 from argus.codemap.status import MapperRow, MapStatus
 from argus.codemap.sync import SyncReport
-from argus.core.models import Bug, BugHit, Draft, TicketSummary, TokenTotals, encode_json
+from argus.core.models import Bug, BugHit, Draft, JsonValue, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine.ci_triage import CiFailure
 from argus.store import events, navigation, pages
@@ -132,9 +132,19 @@ def signal_rows(found: Sequence[Signal]) -> str:
     return _fenced(f"{_n(len(found), 'active signal')}", rows)
 
 
+def _masked(doc: JsonValue) -> JsonValue:
+    """mask() on every string of a payload: JSON's own escapes (a \\n before a label) would hide a value from it."""
+    if isinstance(doc, dict):
+        return {k: _masked(v) for k, v in doc.items()}
+    if isinstance(doc, list):
+        return [_masked(v) for v in doc]
+    return mask(doc) if isinstance(doc, str) else doc
+
+
 def preview(draft: Draft) -> str:
-    """The exact payload a publish sends and its hash: what the human approves."""
-    body = msgspec.json.format(encode_json(draft.payload), indent=2).decode()
+    """The payload a publish sends and its hash: what the human approves. Shown masked: a credential in it is not
+    for the model to read back."""
+    body = msgspec.json.format(encode_json(_masked(draft.payload)), indent=2).decode()
     head = f"draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})"
     nxt = f"next: show this to the human; only on their go: argus bug publish --mint {draft.draft_id}"
     return "\n".join([head, f"payload sha256 {draft.payload_sha256}", fence(body), nxt])

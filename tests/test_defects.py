@@ -87,6 +87,38 @@ async def test_hydration_and_the_nan_badge_are_found_by_the_monitors(
 
 
 @BROWSER
+async def test_an_explorers_session_reports_the_nan_badge_and_a_broken_image_without_being_asked(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    mon = attach(admin, twin_store.conn, twin_store.cas, run_id=twin_store.run_id)
+    s = Session(
+        admin,
+        twin_store.conn,
+        twin_store.cas,
+        base_url=twin.origin("app"),
+        run_id=twin_store.run_id,
+        drain=mon.drain,
+        settle=mon.settle,
+        scan=mon.scan,
+    )  # as BrowserRuntime.session wires it
+    seen = await s.goto("/dashboard")
+    page = await admin.page()
+    await members_frame(page).locator("#overdue").filter(has_text="NaN").wait_for()
+    await page.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<img alt=\"chart\" src=\"/no-such-image.png\">')"
+    )
+    await page.locator("img[alt=chart]").evaluate(
+        "img => new Promise(done => img.complete ? done(0) : (img.onerror = done))"
+    )
+    seen += await s.eval("1")  # the badge may already be up when goto answers; each finding is listed once
+    assert seen.count("monitor bad_text:") == 1 and "NaN" in seen
+    assert seen.count("monitor broken_image:") == 1
+    kinds = {r["kind"] for r in twin_store.conn.execute("SELECT kind FROM signals")}
+    assert {SignalKind.BAD_TEXT.value, SignalKind.BROKEN_IMAGE.value} <= kinds
+    assert "monitor" not in await s.eval("2"), "each finding is reported once"
+
+
+@BROWSER
 async def test_readonly_deleting_a_member_is_found_by_the_auth_matrix(
     admin: Lease, readonly: Lease, anon: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
 ) -> None:

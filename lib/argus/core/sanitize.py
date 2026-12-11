@@ -104,9 +104,10 @@ def cap(text: str, max_tokens: int) -> str:
 
 
 def fence(text: str, nonce: str | None = None) -> str:
-    """Wrap page or tool text so the model treats it as evidence. A fence tag inside the text is defused."""
+    """Wrap page or tool text so the model treats it as evidence. A fence tag inside the text is defused, after
+    invisible characters are stripped: a tag they split would come back to life in a later clean()."""
     n = nonce or secrets.token_hex(6)
-    body = _FENCE_TAG.sub(lambda m: "&lt;" + m.group(1) + "untrusted_evidence", text)
+    body = _FENCE_TAG.sub(lambda m: "&lt;" + m.group(1) + "untrusted_evidence", clean(text))
     return f'<untrusted_evidence nonce="{n}">\n{body}\n</untrusted_evidence nonce="{n}">'
 
 

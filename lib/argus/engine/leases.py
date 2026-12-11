@@ -37,11 +37,13 @@ class Claim(Struct, frozen=True):
 
 class Finding(Struct, frozen=True):
     """A failed check an explorer records with its page. Pass `facts=` to record_page to compute own_change from the
-    Code map before the write, or set own_change directly in tests; expect_text is what bug reverify waits for."""
+    Code map before the write, or set own_change directly in tests; expect_text is what bug reverify waits for;
+    trace_id is the failed call's trace, which the pre-close sweep then looks up in the backend logs."""
 
     obs: BugObservation
     own_change: bool | None = None
     expect_text: str = ""
+    trace_id: str | None = None
 
 
 class Recorded(Struct, frozen=True):
@@ -187,7 +189,15 @@ def record_page(
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
                 step["value"] = mask(finding.expect_text)
                 events.append(conn, page.run_id, actor, BROWSER_STEP, step, page_id=page.page_id, ts_ms=now)
-            found = triage.observe(conn, page.run_id, finding.obs, own_change=own, page_id=page.page_id, actor=actor)
+            found = triage.observe(
+                conn,
+                page.run_id,
+                finding.obs,
+                own_change=own,
+                page_id=page.page_id,
+                trace_id=finding.trace_id,
+                actor=actor,
+            )
         resolved = []
         for oid, (status, bug_id, evidence_cas) in resolutions.items():
             bug_id = bug_id or (found if status is ObligationStatus.FAILED else None)

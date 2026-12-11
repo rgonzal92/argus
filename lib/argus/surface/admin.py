@@ -1,6 +1,7 @@
 """`admin setup`: guard_policy.json (0600, atomic), the Claude Code permission rules (printed; merged with
---write-settings) and, with `--grafana -`, the datasources. `admin doctor`: checks that change nothing; no asyncio or
-playwright, so a browser channel is found with shutil.which and wheels with find_spec."""
+--write-settings, and with --sandbox its Bash sandbox block too) and, with `--grafana -`, the datasources.
+`admin doctor`: checks that change nothing; no asyncio or playwright, so a browser channel is found with
+shutil.which and wheels with find_spec."""
 
 import json
 import os
@@ -20,6 +21,7 @@ import msgspec
 
 from argus.codemap.impact import MapFacts
 from argus.core import policy as pol
+from argus.core import sandbox
 from argus.core.auth import PersonaAuthStatus
 from argus.core.config import WorkspaceConfig, channel_installed, parse_policy
 from argus.core.models import DoctorCheck, GrafanaSource
@@ -84,6 +86,29 @@ def merge_settings(existing: object, rules: Mapping[str, list[str]]) -> dict[str
     return {**existing, "permissions": perms | merged} if isinstance(existing, dict) else {}
 
 
+def _with(have: object, new: Sequence[str]) -> list[str]:
+    """`have` and the entries of `new` it lacks; ValueError when it is no list."""
+    if not isinstance(have, list):
+        raise ValueError("expected a list of entries")
+    return have + [v for v in new if v not in have]
+
+
+def sandbox_settings(existing: object, secret: Sequence[Path]) -> dict[str, Any]:
+    """Claude Code's `sandbox` settings block with its Bash sandbox on: a shell command may neither read nor write
+    the secret paths, whatever it runs (a permission `Read` rule does not bind a shell). `argus` itself is excluded:
+    it must reach its daemon, which holds the vault. Keeps the keys and list entries already there; ValueError when
+    they are not the objects and lists Claude Code expects."""
+    box = {} if existing is None else existing
+    fs = box.get("filesystem", {}) if isinstance(box, dict) else None
+    if not isinstance(box, dict) or not isinstance(fs, dict):
+        raise ValueError("expected sandbox and its filesystem to be JSON objects")
+    paths = [str(p.resolve()) for p in secret]  # plain absolute paths: the '//' form belongs to permission rules
+    fs = fs | {key: _with(fs.get(key, []), paths) for key in ("denyRead", "denyWrite")}
+    excluded = _with(box.get("excludedCommands", []), ["argus", "argus *"])
+    preset = {"autoAllowBashIfSandboxed": False}  # a sandboxed command still asks, unless the user chose otherwise
+    return preset | box | {"enabled": True, "excludedCommands": excluded, "filesystem": fs}
+
+
 def _named(name: str, uid: str) -> str:
     return f"{name!r} (uid {uid})" if name else f"uid {uid}"
 
@@ -121,11 +146,16 @@ def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:
 
 def admin_setup(ctx: Ctx, args: Args) -> str:
     source, picks = args.opt("--grafana"), args.many("--uid") + args.many("--name")
-    reviewed, write = args.flag("--deny-reviewed"), args.flag("--write-settings")
+    reviewed, write, boxed = args.flag("--deny-reviewed"), args.flag("--write-settings"), args.flag("--sandbox")
     args.finish(0, 0)
     cfg = ctx.config
     if picks and source is None:
         raise Usage("--uid and --name pick a datasource for --grafana -")
+    if boxed and (not write or source is not None):
+        raise Usage("--sandbox goes with --write-settings, not --grafana: it is written into the settings file")
+    if boxed and not sandbox.bwrap_available():
+        why = "--sandbox: Claude Code's Bash sandbox needs bubblewrap and socat, and one is not on PATH"
+        raise Refused(why, next_step="sudo apt install bubblewrap socat, then run this again")
     if source is not None:
         try:
             found = grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
@@ -148,13 +178,17 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         try:
             old = json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}")
             merged = merge_settings(old, rules)
+            if boxed:
+                secret = [ctx.argus_dir / n for n in ("vault", "approvals", "guard_policy.json")]
+                merged["sandbox"] = sandbox_settings(merged.get("sandbox"), [*secret, ctx.data_dir])
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
     has_store = (ctx.argus_dir / context.STORE_FILE).exists()
     stored = [s for k in ("loki", "tempo") if has_store and (s := grafana.source(ctx.db(), k))]
     exc = _exclude(ctx.workspace)
-    return setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc)
+    done = "\nBash sandbox on: shell commands cannot reach the secrets; restart Claude Code to load it" * boxed
+    return setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc) + done
 
 
 def _sqlite_ok() -> bool:
@@ -301,16 +335,21 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
     except Failure as e:
         cfg, policy, cfg_err = None, None, e.reason
     pfile = ctx.argus_dir / "guard_policy.json"
-    same = cfg is not None and pol.policy_matches(pfile.read_text(encoding="utf-8"), cfg, ctx.data_dir)
+    drift = pol.policy_diff_sections(pfile.read_text(encoding="utf-8"), cfg, ctx.data_dir) if cfg else []
+    same = cfg is not None and not drift
     if cfg and policy:
         cfg_rows = [
             chk(K.CONFIG, True, "config.toml and guard_policy.json parse"),
-            chk(K.POLICY, same, "agrees with config.toml" if same else "differs from config.toml"),
+            chk(
+                K.POLICY, same, "agrees with config.toml" if same else f"differs from config.toml ({', '.join(drift)})"
+            ),
             chk(K.DENY_LIST, policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
         ]
     else:
         cfg_rows = [chk(K.CONFIG, False, cfg_err)]
     ch = cfg.browser.channel if cfg else None
+    abi, tools = sandbox.landlock_abi(), sandbox.bwrap_available()
+    have = "on PATH" if tools else "not both on PATH"
     return [
         chk(K.PYTHON, sys.version_info >= (3, 12), sys.version.split()[0]),
         chk(K.SQLITE, _sqlite_ok(), sqlite3.sqlite_version),
@@ -331,6 +370,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         chk(K.GIT_IGNORE, ignored is not False, git_msg),
         *_guard(ctx),
         _plugin_copy(),
+        chk(K.SANDBOX, tools, f"Landlock ABI {abi if abi > 0 else 'none'}, bubblewrap and socat {have}"),
     ]
 
 

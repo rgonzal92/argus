@@ -160,7 +160,7 @@ def test_a_near_match_rebinds_an_imported_v1_bug(conn: sqlite3.Connection) -> No
     run = _run(conn)
     assert _observe(conn, run.run_id, moved) == v1
     assert _bug(conn, v1).fingerprint == bug_fingerprint(
-        moved.route_pattern, moved.http_status, moved.top_frame, moved.error_class
+        moved.route_pattern, moved.http_status, moved.top_frame, moved.error_class, endpoint=moved.endpoint
     )
     assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["tier"] == 2
 
@@ -445,6 +445,82 @@ def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.
     assert s.trace_id == TRACE_A
     [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
     assert e.payload == {"outcome": "FAILED", "queries": 2, "lines": 1, "bug_ids": [bug.bug_id]}
+
+
+def test_two_failures_on_one_route_are_two_bugs_when_their_endpoints_differ(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    base = replace(OBS, top_frame=None, error_class="HttpError")
+    first = _observe(conn, run.run_id, replace(base, endpoint="POST /api/items/1"))
+    assert _observe(conn, run.run_id, replace(base, endpoint="POST /api/items/99")) == first
+    assert _observe(conn, run.run_id, replace(base, endpoint="POST /api/orders")) != first
+    assert _bug(conn, first).endpoint == "POST /api/items/1"
+
+
+DOTNET = [
+    "fail: Lending.Api.ItemsController[0]",
+    f"      => SpanId:00f067aa0ba902b7, TraceId:{TRACE_A.upper()}, ParentId:0000000000000000 => RequestPath:/items",
+    "      Saving the item failed",
+    "      System.NullReferenceException: Object reference not set to an instance of an object.",
+    "         at Lending.Api.ItemsController.Save(Item item) in ItemsController.cs:line 42",
+]
+
+
+def test_a_plain_text_stack_trace_stays_whole_on_the_page_of_its_inline_trace_id(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_B)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    assert _record(conn, run.run_id, [DOTNET]) is ObligationStatus.FAILED
+    [bug] = [_bug(conn, s.bug_id) for s in bugs.run_sightings(conn, run.run_id)]
+    assert bug.page_id == ensure_page(conn, "/items/:id")
+    assert all(line.strip() in bug.symptom for line in DOTNET), "the frames stay with their header line"
+    [s] = bugs.run_sightings(conn, run.run_id)
+    assert s.trace_id == TRACE_A
+    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    assert e.payload["lines"] == len(DOTNET) and e.payload["bug_ids"] == [bug.bug_id]
+
+
+def test_a_replys_first_line_does_not_join_the_record_of_the_reply_before_it(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    replies = [[f"ERROR a trace_id={TRACE_A}"], ["   at other.Frame() from a page cut mid-trace", "ERROR b"]]
+    assert _record(conn, run.run_id, replies) is ObligationStatus.FAILED
+    seen = {s.trace_id: _bug(conn, s.bug_id).symptom for s in bugs.run_sightings(conn, run.run_id)}
+    assert TRACE_A in seen and "other.Frame" not in seen[TRACE_A]
+    assert any("other.Frame" in text and "ERROR b" in text for tid, text in seen.items() if tid != TRACE_A)
+
+
+def test_a_record_naming_a_trace_the_browser_never_saw_goes_to_the_top_page_with_its_id(
+    conn: sqlite3.Connection,
+) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    foreign = f"{0xC3:032x}"
+    lines = [f"ERROR [worker,trace_id={foreign}] job failed", "\tat jobs.Sync.run(Sync.java:7)"]
+    assert _record(conn, run.run_id, [lines]) is ObligationStatus.FAILED
+    [s] = bugs.run_sightings(conn, run.run_id)
+    bug = _bug(conn, s.bug_id)
+    assert s.trace_id == foreign and bug.page_id == ensure_page(conn, "/dashboard")
+    assert "job failed" in bug.symptom and "Sync.java" in bug.symptom
+
+
+@pytest.mark.parametrize(
+    ("reply", "lines"),
+    [
+        ('{"level":"Error","msg":"boom"}', ['{"level":"Error","msg":"boom"}']),  # a JSON log line is a line
+        (DOTNET[0] + "\n" + DOTNET[1], DOTNET[:2]),
+        ({"streams": [{"stream": {"app": "a"}, "values": [["1", "one"], ["2", "two"]]}]}, ["one", "two"]),
+        ({"data": {"resultType": "streams", "result": [{"values": [["1", "one"]]}]}}, ["one"]),
+        (
+            [{"line": '{"level":"Error"}'}, '{"msg":"a JSON line in a list"}'],
+            ['{"level":"Error"}', '{"msg":"a JSON line in a list"}'],
+        ),
+    ],
+)
+def test_log_lines_are_read_from_plain_text_json_lines_and_loki_streams(reply: JsonValue, lines: list[str]) -> None:
+    assert triage._log_lines(reply) == lines
 
 
 def test_the_sweep_asks_the_code_map_before_the_write(conn: sqlite3.Connection) -> None:

@@ -79,14 +79,16 @@ def guard_policy(
     return json.dumps(doc, indent=2) + "\n", reviewed
 
 
-def policy_matches(existing_text: str, cfg: WorkspaceConfig, data_dir: Path) -> bool:
-    """Whether `existing_text` agrees with `cfg` and `data_dir` across every policy section (keeping reviewed_ms)."""
+def policy_diff_sections(existing_text: str, cfg: WorkspaceConfig, data_dir: Path) -> list[str]:
+    """The top-level sections where `existing_text` disagrees with `cfg` and `data_dir` (keeping reviewed_ms):
+    their names only, never a value; empty when it agrees, ['malformed'] when it is no JSON object."""
     try:
         current = json.loads(existing_text)
     except ValueError:
-        return False
+        return ["malformed"]
     if not isinstance(current, dict):
-        return False
+        return ["malformed"]
     stamp = current["deny"].get("reviewed_ms") if isinstance(current.get("deny"), dict) else None
     reviewed = stamp if isinstance(stamp, int) and not isinstance(stamp, bool) else 0
-    return current == build_policy_doc(cfg, data_dir, reviewed_ms=reviewed)
+    want = build_policy_doc(cfg, data_dir, reviewed_ms=reviewed)
+    return sorted(k for k in want.keys() | current.keys() if want.get(k) != current.get(k))

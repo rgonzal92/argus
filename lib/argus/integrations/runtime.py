@@ -67,7 +67,8 @@ class _EmptyIntel:
         return ()
 
 
-def _path(route: str) -> str:
+def sample_path(route: str) -> str:
+    """A path the browser can load for a route pattern: '/items/:id' -> '/items/1'."""
     return re.sub(r":\w+", "1", route)
 
 
@@ -114,7 +115,7 @@ def page_check(
         return await pool.lease(f"prepass-{secrets.token_hex(4)}", states.get(persona), persona=persona)
 
     async def nav(task: PageTask, lease: Lease) -> ProbeResult:
-        return await probes.nav_resilience(lease, base_url=base, route=_path(task.route))
+        return await probes.nav_resilience(lease, base_url=base, route=sample_path(task.route))
 
     async def matrix(task: PageTask, lease: Lease) -> ProbeResult:
         w = probes.Writes(conn, cas, pool.net_cfg.policy, recipes, base, task.run_id)
@@ -138,13 +139,13 @@ def page_check(
             await page.set_viewport_size(ViewportSize(width=1440, height=900))
             macro = navigation.macro_by_name(conn, task.macro) if task.macro else None
             if macro is None:
-                await page.goto(urljoin(base, _path(task.route)))
+                await page.goto(urljoin(base, sample_path(task.route)))
             else:
                 replayed = await macros.replay(conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id)
                 if not replayed.ok:
                     if pages.is_section(conn, task.page_id):
                         return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}")
-                    await page.goto(urljoin(base, _path(task.route)))
+                    await page.goto(urljoin(base, sample_path(task.route)))
             await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
             shot = await page.screenshot()
             if task.persona != ANON and is_auth_call(pool.net_cfg.policy, page.url):
@@ -317,6 +318,7 @@ class BrowserRuntime:
                 actor=actor,
                 drain=mon.drain,
                 settle=mon.settle,
+                scan=mon.scan,
                 run_probe=self._run_probe,
             )
         except BaseException:

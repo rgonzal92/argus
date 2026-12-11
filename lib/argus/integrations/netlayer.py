@@ -48,11 +48,13 @@ _OP_DEF = re.compile(r"\b(query|mutation|subscription)[\s,]+([_A-Za-z]\w*)")
 _GQL_TEXT = re.compile(r"\s*(?:query|mutation|subscription|\{)")
 _COMMENT = re.compile(r"#[^\n\r]*")
 _AUTH_SEGMENT = re.compile(
-    r"(?i)(?:log|sign)-?(?:in|out)(?:-oidc)?|authori[sz]e|authenticate|oauth2?|auth|sso|saml2?|sessions?|mfa|otp|2fa"
+    r"(?i)(?:log|sign)-?(?:in|out)(?:-oidc)?|authori[sz]e|authenticate|oauth2?|auth|sso|saml2?|mfa|otp|2fa"
     r"|[\w-]*(?:tokens?|passwords?|credentials?)"
 )
 _AUTH_OPERATION = re.compile(r"(?i)(?:(?:log|sign)-?(?:in|out)|authenticate)\w*")
-_AUTH_WORDS = ("token", "session", "password")  # inside any single \w+ operation name
+# Inside any single \w+ operation name. Not a bare 'session' or 'token': ListSessions and TokenizeText are domain calls.
+_AUTH_WORDS: tuple[str, ...] = ("password", "credential", "refreshtoken", "accesstoken", "idtoken", "authtoken")
+_AUTH_WORDS += ("revoketoken", "authsession", "loginsession")
 _JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
@@ -190,7 +192,7 @@ class Shape(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def is_auth_call(policy: GuardPolicy, url: str, operation: str = "") -> bool:
-    """A sign-in, session or token call: to a sign-in host, with such a path segment, or such an operation name."""
+    """A sign-in, password or token call: to a sign-in host, with such a path segment, or such an operation name."""
     parts = urlsplit(url)
     netloc = parts.netloc.rpartition("@")[2]
     return (

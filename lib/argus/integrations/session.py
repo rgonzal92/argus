@@ -5,12 +5,13 @@ An element is named by a ref from the latest snapshot (`page.get_by_ref`) or by 
 A command that works on an intent confirms its locator; a ref that works is turned into anchors and offered back as
 a new intent, so the step can be replayed. Actions answer with what changed in the page structure since the model
 last saw it; goto, snapshot and wait answer with a snapshot. Every output lists, first, the monitor hits since the
-previous command (from the `drain` callable the session was given) and the network layer's refusals, and goes
-through `snapshot.render`. The steps since the last goto, and whether a write call went out since, are kept for
-`harvest`; goto never replays a macro that writes.
+previous command (from the `drain` callable the session was given, after its `scan` looked the page over) and the
+network layer's refusals, and goes through `snapshot.render`. The steps since the last goto, and whether a write
+call went out since, are kept for `harvest`; goto never replays a macro that writes.
 
 Probes are run through the `run_probe` callback passed to `Session`; with none given, `probe` says so."""
 
+import contextlib
 import sqlite3
 from collections.abc import Awaitable, Callable
 from urllib.parse import urljoin, urlsplit
@@ -24,7 +25,7 @@ from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
-from argus.integrations.netlayer import classify, origin_of
+from argus.integrations.netlayer import check, classify, origin_of
 from argus.integrations.snapshot import MAX_TOKENS, diff, render, snapshot
 from argus.store import db
 from argus.store.cas import CAS
@@ -34,6 +35,7 @@ from argus.store.pages import resolve_page
 
 Drain = Callable[[], list[MonitorHit]]  # the monitor hits since the last call
 Settle = Callable[[], Awaitable[None]]  # finish pending monitor flushes before draining or closing
+Scan = Callable[[Page], Awaitable[object]]  # look the page over for defects; what it finds comes out of the drain
 ProbeRunner = Callable[["Session", str, str | None], Awaitable[str]]  # (session, name, form) -> rendered findings
 Found = tuple[Target, Resolved | None, Locator | None]  # an element, its resolved intent, or the anchors of its ref
 SETTLE_QUIET_MS = 100  # an action counts as settled after this long without a request in flight
@@ -60,12 +62,14 @@ class Session:
         actor: str = "explorer",
         drain: Drain | None = None,
         settle: Settle | None = None,
+        scan: Scan | None = None,
         run_probe: ProbeRunner | None = None,
         timeout_ms: int = ACTION_TIMEOUT_MS,
     ) -> None:
         self.lease, self.conn, self.cas, self.base_url = lease, conn, cas, base_url
         self.run_id, self.build, self.actor = run_id, build, actor
-        self.drain, self.settle, self.run_probe, self.timeout_ms = drain, settle, run_probe, timeout_ms
+        self.drain, self.settle, self.scan = drain, settle, scan
+        self.run_probe, self.timeout_ms = run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
         self.last_step: MacroStep | None = None  # step recorded by the latest command (secrets masked); None if none
         self.page_id: int | None = None  # the stored page the browser was on at the last output
@@ -75,7 +79,9 @@ class Session:
         lease.context.on("request", self._on_request)
 
     def _on_request(self, req: Request) -> None:
-        self._wrote |= classify(self.lease.network.cfg, req.method, req.url, req.post_data_buffer).is_write
+        cfg, call = self.lease.network.cfg, (req.method, req.url, req.post_data_buffer)
+        # a request the network layer refuses never leaves the browser, so it wrote nothing
+        self._wrote |= classify(cfg, *call).is_write and check(cfg.policy, *call, signing_in=cfg.signing_in) is None
 
     # ---------------------------------------------------------------- commands
     async def goto(self, target: str) -> str:
@@ -236,7 +242,7 @@ class Session:
                 found = False
             if not found:
                 raise SessionError(f"ref {element} is not in the latest snapshot; take a new snapshot")
-            text = f"{self._shown}\n{self._scoped}"
+            text = f"{self._scoped}\n{self._shown}"  # the scoped snapshot is the later one: its refs win
             offered = await anchors_from_ref(page, page_id, element, text) if offer and page_id is not None else None
             return target, None, offered
         if page_id is None:
@@ -293,6 +299,9 @@ class Session:
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
     async def _output(self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS) -> str:
+        if self.scan is not None:
+            with contextlib.suppress(Error):  # the page closed meanwhile: the command still gets its output
+                await self.scan(page)
         if self.settle is not None:
             await self.settle()
         self.page_id = page_id_of(self.conn, page)

@@ -44,6 +44,13 @@ def normalize_error_class(text: str) -> str:
     return head if re.fullmatch(r"[\w.$]+", head) else ""
 
 
+def normalize_endpoint(endpoint: str) -> str:
+    """'post /api/items/42 SaveItem' -> 'POST /api/items/:id SaveItem' (the monitors' call key); a bare path alone."""
+    method, _, rest = endpoint.strip().partition(" ")
+    path, _, operation = rest.strip().partition(" ")
+    return f"{method.upper()} {normalize_route(path)} {operation.strip()}".strip() if rest else normalize_route(method)
+
+
 def bug_fingerprint(
     route_pattern: str,
     http_status: int | None,
@@ -51,11 +58,15 @@ def bug_fingerprint(
     error_class: str | None,
     *,
     title: str | None = None,
+    endpoint: str | None = None,
 ) -> str:
+    """An endpoint, when given, tells two failures on one route apart; without one the hash is what it always was."""
     status = str(http_status or "")
     frame = normalize_frame(top_frame or "")
     err = normalize_error_class(error_class or "")
     parts: tuple[str, ...] = (normalize_route(route_pattern), status, frame, err)
     if not (status or frame or err) and title:
         parts = (*parts, " ".join(ID_IN_TEXT.sub(":id", title).lower().split()))
+    if endpoint and endpoint.strip():
+        parts = (*parts, normalize_endpoint(endpoint))
     return content_hash("|".join(parts).encode())

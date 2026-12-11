@@ -92,6 +92,7 @@ class CheckKind(StrEnum):
     GUARD_SCRIPT = "guard script"
     GUARD_SELF_TEST = "guard self-test"
     PLUGIN_COPY = "plugin copy"
+    SANDBOX = "sandbox"
 
 
 _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
@@ -126,6 +127,10 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
         "WARN",
         "differs from this checkout: claude plugin marketplace update argus && claude plugin update argus@argus,"
         " then /reload-plugins (or restart Claude Code)",
+    ),
+    CheckKind.SANDBOX: (
+        "WARN",
+        "Bash runs unconfined: sudo apt install bubblewrap socat, then argus admin setup --write-settings --sandbox",
     ),
 }
 

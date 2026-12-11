@@ -121,7 +121,7 @@ def observe(
     run, route = _run(conn, run_id), pages.route(conn, page_id)
     if route is None:
         raise ValueError(f"no page {page_id}")
-    fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class, title=obs.title)
+    fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class, title=obs.title, endpoint=obs.endpoint)
     tier, bug_id = 1, bugs.find_by_fingerprint(conn, fp)
     if bug_id is None:
         tier, bug_id = 2, _near_v1(conn, obs, page_id)
@@ -208,7 +208,8 @@ class Finding(NamedTuple):
 
 
 def _log_lines(reply: JsonValue) -> list[str]:
-    """Extract log lines from one Grafana MCP Loki reply (text, JSON text, list, MCP content, line dict, or pairs)."""
+    """Extract log lines from one Grafana MCP Loki reply (text, JSON text, list, MCP content, line dict, pairs, or
+    Loki streams). Text that is JSON but no reply shape, such as one JSON log line, is kept as the line it is."""
     if isinstance(reply, str):
         try:
             return _log_lines(json.loads(reply))
@@ -222,7 +223,7 @@ def _log_lines(reply: JsonValue) -> list[str]:
         return [str(reply["line"])]
     if isinstance(pairs := reply.get("values"), list):
         return [str(v[1]) for v in pairs if isinstance(v, list) and len(v) == 2]
-    if key := next((k for k in ("content", "text", "result") if k in reply), None):
+    if key := next((k for k in ("content", "text", "result", "streams") if k in reply), None):
         return _log_lines(reply[key])
     if isinstance(data := reply.get("data"), dict) and "result" in data:
         return _log_lines(data["result"])
@@ -244,8 +245,9 @@ def _lines(results: Sequence[Sequence[str]] | None) -> list[str] | None:
 def sweep_findings(
     conn: sqlite3.Connection, run_id: str, results: Sequence[Sequence[str]] | None, *, facts: CodeFacts
 ) -> list[Finding]:
-    """The sweep's error lines as bugs, before the write opens: one per trace id the lines name, on the page of the
-    net.trace event carrying it; lines naming none go to the Run's top page. Asks the code map (own_change)."""
+    """The sweep's error lines as bugs, before the write opens: one per trace id the log records name (a stack
+    trace stays with the line above it), on the page of the net.trace event carrying it; records naming none, or a
+    trace the browser never saw, go to the Run's top page. Asks the code map (own_change)."""
     routes = {p.page_id: p.route for p in run_pages.for_run(conn, run_id)}
     traces: dict[str, int] = {}
     for e in events.of_type(conn, NET_TRACE, run_id=run_id):
@@ -253,11 +255,12 @@ def sweep_findings(
         if isinstance(tid, str) and e.page_id in routes:
             traces.setdefault(tid, e.page_id)
     groups: dict[str | None, list[str]] = {}
-    for line in _lines(results) or []:
-        groups.setdefault(next((t for t in traces if t in line), None), []).append(line)
+    for reply in results or []:  # a reply's first line continues no record of the reply before it
+        for named, text in observability.group_log_records([line for line in reply if line.strip()]):
+            groups.setdefault(next((t for t in traces if t == named or t in text), named), []).append(text)
     found: list[Finding] = []
     for tid, group in groups.items():
-        page_id = traces[tid] if tid else next(iter(routes), None)
+        page_id = traces[tid] if tid in traces else next(iter(routes), None)
         if page_id is None:
             raise ValueError(f"run {run_id} has no page to file the backend errors on")
         route = routes[page_id]

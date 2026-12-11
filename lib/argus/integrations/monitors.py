@@ -103,17 +103,42 @@ def _operation(request: Request) -> str:
     return ops[0][0] if ops else ""
 
 
+def _data_error(obj: object, depth: int = 0) -> str | None:
+    """An error a 200 answer carries inside its data: a field's own errors[], or an RFC 7807 problem object (a
+    status of 400 or more, or a type named ...Error, ...ProblemDetails or ...Failure, with its text). Looks four
+    levels deep and at twenty items of a list, so a large grid answer costs next to nothing."""
+    if depth > 4 or not isinstance(obj, dict | list):
+        return None
+    if isinstance(obj, list):
+        return next((e for x in obj[:20] if (e := _data_error(x, depth + 1))), None)
+    if isinstance(errors := obj.get("errors"), list) and errors:
+        first = errors[0]
+        return str(
+            first.get("detail") or first.get("message") or first.get("title") or first
+            if isinstance(first, dict)
+            else first
+        )
+    status, kind = obj.get("status"), obj.get("__typename")
+    text = obj.get("detail") or obj.get("message") or obj.get("title")
+    typed = isinstance(kind, str) and kind.endswith(("Error", "ProblemDetails", "Failure"))
+    if text and (typed or (isinstance(status, int) and not isinstance(status, bool) and status >= 400)):
+        return f"{kind if typed else status}: {text}"
+    return next((e for v in obj.values() if (e := _data_error(v, depth + 1))), None)
+
+
 def _graphql_error(body: bytes | None) -> str | None:
-    """The first message of a GraphQL errors[] in a JSON body, or None when there is none."""
+    """The first message of a GraphQL errors[] in a JSON body, else of an error inside its data; None when neither."""
     if not body or len(body) > JSON_CAP:
         return None
     try:
         doc = json.loads(body)
     except ValueError:
         return None
-    errors = doc.get("errors") if isinstance(doc, dict) else None
-    if not isinstance(errors, list) or not errors:
+    if not isinstance(doc, dict):
         return None
+    errors = doc.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return _data_error(doc.get("data"))
     first = errors[0]
     return str(first.get("message") or "") if isinstance(first, dict) else str(first)
 

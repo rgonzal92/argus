@@ -721,9 +721,26 @@ async def test_idle_waits_its_quiet_time_even_when_the_page_was_already_quiet(ad
     assert time.monotonic() - started >= 0.2
 
 
-@pytest.mark.parametrize("op", ["RefreshTokenMutation", "login", "Sign-Out", "authenticateUser", "GetSESSION"])
+@pytest.mark.parametrize(
+    "op",
+    ["RefreshTokenMutation", "login", "Sign-Out", "authenticateUser", "ResetPassword", "RevokeToken", "Login"],
+)
 def test_auth_operation_names(op: str) -> None:
     assert is_auth_call(POLICY, f"{API}/graphql", op)
+
+
+@pytest.mark.parametrize("op", ["GetSESSION", "GetUserSessions", "ListSessions", "UpdateKeyMetadata", "TokenizeText"])
+def test_domain_operations_that_only_sound_like_sign_in_are_not_auth_calls(op: str) -> None:
+    assert not is_auth_call(POLICY, f"{API}/graphql", op)
+    shape = classify(CFG, "POST", f"{API}/graphql", _gql(op, f"mutation {op} {{ x }}"))
+    assert not shape.auth  # so the monitors watch it and the call log keeps it
+
+
+@pytest.mark.parametrize("path", ["/api/sessions", "/api/session/42", "/api/training-sessions"])
+def test_a_session_path_is_a_domain_path(path: str) -> None:
+    assert not is_auth_call(POLICY, f"{API}{path}")
+    assert is_auth_call(POLICY, "https://login.example.com/session")  # a sign-in host still is, whatever the path
+    assert is_auth_call(POLICY, f"{API}/oauth/token")
 
 
 @pytest.mark.parametrize(

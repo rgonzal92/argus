@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 import test_daemon
+from argus.core import policy as pol
+from argus.core import sandbox
 from argus.core.config import parse_policy
 from argus.store import grafana
 from argus.surface import admin, cli
@@ -417,6 +419,90 @@ def test_doctor_flags_a_policy_that_disagrees_with_the_config(ctx: Ctx) -> None:
     assert _line(call(ctx, doctor=True).out, "policy").startswith("WARN")
     call(ctx)
     assert _line(call(ctx, doctor=True).out, "policy").startswith("PASS")
+
+
+def test_doctor_names_the_drifted_policy_sections_and_none_of_their_values(ctx: Ctx) -> None:
+    call(ctx)
+    cfg = ctx.argus_dir / "config.toml"
+    original = cfg.read_text()
+    cfg.write_text(original.replace('"127.0.0.1:8123"', '"127.0.0.1:9000"'))
+    line = _line(call(ctx, doctor=True).out, "policy")
+    assert "differs from config.toml (staging_hosts)" in line and "9000" not in line and "8123" not in line
+    cfg.write_text(original + '\n[grafana]\nserver = "obs"\n[grafana.tools]\nquery_loki = "custom_loki"\n')
+    line = _line(call(ctx, doctor=True).out, "policy")
+    assert "differs from config.toml (grafana)" in line and "custom_loki" not in line and "obs" not in line
+
+
+def test_a_policy_file_that_is_no_json_object_differs_as_malformed(ctx: Ctx) -> None:
+    assert ctx.config is not None
+    for text in ("[]", "{not json", '"policy"'):
+        assert pol.policy_diff_sections(text, ctx.config, ctx.data_dir) == ["malformed"]
+
+
+@pytest.mark.parametrize(("tools", "status"), [(True, "PASS"), (False, "WARN")])
+def test_doctor_reports_the_landlock_abi_and_the_bash_sandbox_tools(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, tools: bool, status: str
+) -> None:
+    monkeypatch.setattr(sandbox, "bwrap_available", lambda: tools)
+    monkeypatch.setattr(sandbox, "landlock_abi", lambda: 7)
+    call(ctx)
+    line = _line(call(ctx, doctor=True).out, "sandbox")
+    assert line.startswith(status) and "Landlock ABI 7" in line
+    assert ("apt install bubblewrap socat" in line) is not tools
+
+
+def test_setup_sandbox_confines_bash_away_from_the_secrets_and_keeps_what_is_there(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "bwrap_available", lambda: True)
+    path = _settings(ctx)
+    path.parent.mkdir()
+    mine = {
+        "excludedCommands": ["docker *"],
+        "autoAllowBashIfSandboxed": True,
+        "network": {"allowedDomains": ["a.test"]},
+    }
+    path.write_text(json.dumps({"sandbox": {**mine, "filesystem": {"denyRead": ["/keep"], "allowWrite": ["/w"]}}}))
+    r = call(ctx, "--write-settings", "--sandbox")
+    assert r.exit == 0 and "sandbox" in r.out, r.err
+    box = json.loads(path.read_text())["sandbox"]
+    secret = [ctx.argus_dir / "vault", ctx.argus_dir / "approvals", ctx.argus_dir / "guard_policy.json", ctx.data_dir]
+    paths = [str(p.resolve()) for p in secret]
+    assert box["enabled"] is True and box["autoAllowBashIfSandboxed"] is True, "the user's own choice is kept"
+    assert box["excludedCommands"] == ["docker *", "argus", "argus *"] and box["network"] == mine["network"]
+    assert box["filesystem"] == {"denyRead": ["/keep", *paths], "allowWrite": ["/w"], "denyWrite": paths}
+    assert all(p.startswith("/") and not p.startswith("//") for p in paths)  # a sandbox path, not a Read() rule
+    call(ctx, "--write-settings", "--sandbox")
+    assert json.loads(path.read_text())["sandbox"] == box, "a second run adds nothing"
+
+
+def test_setup_sandbox_on_a_fresh_settings_file_does_not_let_sandboxed_bash_skip_the_prompt(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "bwrap_available", lambda: True)
+    assert call(ctx, "--write-settings", "--sandbox").exit == 0
+    doc = json.loads(_settings(ctx).read_text())
+    assert doc["sandbox"]["enabled"] is True and doc["sandbox"]["autoAllowBashIfSandboxed"] is False
+    assert "Bash(argus:*)" in doc["permissions"]["allow"]
+    assert call(ctx, "--write-settings").exit == 0
+    assert json.loads(_settings(ctx).read_text())["sandbox"] == doc["sandbox"], "a plain run leaves the block alone"
+
+
+def test_setup_sandbox_refuses_without_the_tools_or_without_write_settings(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "bwrap_available", lambda: False)
+    r = call(ctx, "--write-settings", "--sandbox")
+    assert r.exit == 1 and "apt install bubblewrap socat" in r.err
+    assert not _settings(ctx).exists() and not (ctx.argus_dir / "guard_policy.json").exists(), "nothing was written"
+    monkeypatch.setattr(sandbox, "bwrap_available", lambda: True)
+    assert "--write-settings" in call(ctx, "--sandbox").err
+    assert call(ctx, "--grafana", "-", "--write-settings", "--sandbox", stdin=b"[]").exit == 2
+    path = _settings(ctx)
+    path.parent.mkdir()
+    path.write_text('{"sandbox": {"filesystem": "nope"}}')
+    assert call(ctx, "--write-settings", "--sandbox").exit == 1
+    assert path.read_text() == '{"sandbox": {"filesystem": "nope"}}'
 
 
 def test_doctor_checks_the_mapped_jira_fields_against_a_field_export(ctx: Ctx, tmp_path: Path) -> None:
