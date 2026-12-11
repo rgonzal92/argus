@@ -368,14 +368,33 @@ def test_repro_plan_falls_back_to_sample_route_for_prepass_and_is_empty_without_
     prepass_bug = _observe(conn, run.run_id, replace(OBS, route_pattern="/members/:memberId"), actor="prepass")
     prepass_plan = triage.repro_plan(conn, prepass_bug, route_params={"memberId": "7"})
     assert prepass_plan is not None and [(s.op, s.target) for s in prepass_plan.steps] == [(MacroOp.GOTO, "/members/7")]
+    assert prepass_plan.skip_reason == ""
     unset = triage.repro_plan(conn, prepass_bug)
     assert unset is not None and unset.steps == (), "no made-up id: a path with ':memberId' in it is not replayed"
+    assert unset.skip_reason == "no value for :memberId under [app.route_params] in .argus/config.toml"
 
     _step(conn, run.run_id, "lease_c", MacroOp.CLICK.value, "loans badge")
     no_goto = _observe(conn, run.run_id, replace(OBS, http_status=502), actor="explorer:lease_c")
     no_goto_plan = triage.repro_plan(conn, no_goto, run_id=run.run_id)
     assert no_goto_plan is not None and no_goto_plan.steps == ()
+    assert no_goto_plan.skip_reason == "its explorer recorded no goto, so there are no steps to replay"
     assert triage.repro_plan(conn, "bug_never_seen") is None and triage.latest_sighting(conn, "bug_never_seen") is None
+
+
+def test_a_bug_the_backend_sweep_found_has_no_steps_and_says_why(conn: sqlite3.Connection) -> None:
+    """Its page was loaded and searched for a backend exception's name, which no page shows: the replay could
+    only ever answer "not reproduced" or nothing."""
+    run = _run(conn)
+    swept = _observe(conn, run.run_id, replace(OBS, error_class="NullPointerException"), actor=triage.SWEEP_ACTOR)
+    plan = triage.repro_plan(conn, swept, route_params={"memberId": "7"})
+    assert plan is not None and plan.steps == ()
+    assert plan.skip_reason == (
+        f"the backend sweep found it in the logs, which no page shows: read `argus bug show {swept}` and decide"
+    )
+    _step(conn, run.run_id, "lease_d", MacroOp.GOTO.value, "/dashboard")
+    _observe(conn, run.run_id, replace(OBS, error_class="NullPointerException"), actor="explorer:lease_d")
+    seen = triage.repro_plan(conn, swept)
+    assert seen is not None and seen.steps and not seen.skip_reason, "an explorer saw it since: its steps are replayed"
 
 
 # ---------------------------------------------------------------- the backend sweep

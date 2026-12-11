@@ -136,7 +136,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.spec_compiler`: `run compile-spec` (roadmap 3.F), 0 tokens: navigation macros become a Playwright `.spec.ts` and a pytest file on Playwright's async API; the API calls seen on the macros' pages become cURL commands and a HAR 1.2 log.
   - public: `TS`, `PY`, `Bundle`, `compile`
 - `argus.engine.triage`: Triage: bug identity and ownership (spec 5.3, 6.5), the two strikes (6.6), the pre-close backend sweep (10) and the create_bug Draft (7).
-  - public: `BUG_OBSERVED`, `EXPLORER_ACTOR`, `NEAR_MATCH`, `NEAR_CANDIDATES`, `SWEEP_ERROR_CLASS`, `SYMPTOM_TOKENS`, `SUMMARY_CHARS`, `DESCRIPTION_TOKENS`, `own_change`, `observe`, `latest_sighting`, `repro_plan`, `record_reverify`, `sweep_plan`, `sweep_plan_for_run`, `Finding`, `parse_loki_results`, `sweep_findings`, `record_sweep`, `filed`, `fixed_in_jira`, `stage`
+  - public: `BUG_OBSERVED`, `EXPLORER_ACTOR`, `NEAR_MATCH`, `NEAR_CANDIDATES`, `SWEEP_ERROR_CLASS`, `SYMPTOM_TOKENS`, `SUMMARY_CHARS`, `DESCRIPTION_TOKENS`, `own_change`, `observe`, `SWEEP_ACTOR`, `latest_sighting`, `repro_plan`, `record_reverify`, `sweep_plan`, `sweep_plan_for_run`, `Finding`, `parse_loki_results`, `sweep_findings`, `record_sweep`, `filed`, `fixed_in_jira`, `stage`
 
 ### integrations (level 2)
 

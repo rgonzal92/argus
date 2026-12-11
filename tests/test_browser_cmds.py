@@ -333,9 +333,10 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
     plan = triage.repro_plan(conn, bug_id, run_id=run_id, route_params=ctx.config.app.route_params)
     assert plan is not None and [(s.op, s.target) for s in plan.steps] == [(MacroOp.GOTO, "/members/1")]
 
-    await _ok(browser.bug_reverify, ctx, bug_id)  # member 1 is there: the page loads clean
+    out = await _ok(browser.bug_reverify, ctx, bug_id)  # member 1 is there: the page loads clean
     bug = bugs.get(conn, bug_id)
     assert bug is not None and bug.status is BugStatus.SUSPECTED
+    assert out.startswith(f"bug {bug_id}: SUSPECTED, not reproduced\n")
     gone = twin.members.pop("1")
     try:
         out = await _ok(browser.bug_reverify, ctx, bug_id)
@@ -343,8 +344,31 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
         twin.members["1"] = gone
     bug = bugs.get(conn, bug_id)
     assert bug is not None and bug.status is BugStatus.CONFIRMED, out
+    assert out.startswith(f"bug {bug_id}: CONFIRMED, reproduced\n")
     seen = [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)]
     assert seen == [False, True]
+
+
+@BROWSER
+async def test_bug_reverify_opens_no_browser_for_a_sweep_bug_and_says_why(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`(reproduced: to check)` was the whole answer, for every reason a replay reached no verdict."""
+    conn = ctx.db()
+    run_id, _ = await _dispatched(ctx)
+    page_id = pages.page_for_path(conn, "/dashboard")
+    assert page_id is not None
+    obs = msgspec.structs.replace(e2e.NAN, title="Backend errors logged during the Run", error_class="backend_error")
+    with db.write(conn):
+        bug_id = triage.observe(conn, run_id, obs, own_change=False, page_id=page_id, actor=triage.SWEEP_ACTOR)
+    monkeypatch.setattr(browser, "runtime_for", lambda _: pytest.fail("a browser cannot show a log line"))
+    out = await _ok(browser.bug_reverify, ctx, bug_id)
+    assert out.splitlines()[0] == (
+        f"bug {bug_id}: SUSPECTED, could not be checked: the backend sweep found it in the logs, which no page"
+        f" shows: read `argus bug show {bug_id}` and decide"
+    )
+    seen = [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)]
+    assert seen == [None], "the attempt is recorded: the close Gate does not ask for it again"
 
 
 @BROWSER
@@ -357,7 +381,8 @@ async def test_bug_reverify_leaves_a_lease_without_steps_to_check(ctx: Ctx) -> N
         conn, dash.lease_id, outcome="done", resolutions={}, finding=leases.Finding(obs, own_change=True)
     ).bug_id
     assert bug_id is not None
-    await _ok(browser.bug_reverify, ctx, bug_id)
+    out = await _ok(browser.bug_reverify, ctx, bug_id)
+    assert "could not be checked: its explorer recorded no goto, so there are no steps to replay\n" in out
     assert [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)] == [None]
 
 
@@ -1217,7 +1242,11 @@ async def test_a_page_check_or_reproduce_that_stops_early_still_settles_its_moni
         ),
         expect_texts=("NaN",),
     )
-    assert await browser.runtime_for(ctx).reproduce(plan) is None and settled == [0, 0]
+    again, why = await browser.runtime_for(ctx).reproduce(plan)
+    assert again is None and why.startswith("the step `click no such intent` failed: no locator for intent")
+    assert settled == [0, 0]
+    bare = msgspec.structs.replace(plan, expect_texts=())
+    assert (await browser.runtime_for(ctx).reproduce(bare))[1].startswith("nothing was recorded to look for")
 
 
 @BROWSER
