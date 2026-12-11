@@ -63,7 +63,11 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run compile-spec": ("[<run>] [--macro <name>]", "a Playwright spec from a Run's or the named macros"),
     "inbox": ("", "your tickets, open Runs and staged drafts (INBOX.md)"),
     "plan hydrate": ("<run> [--paste -]", "read the Run's ticket (or pasted text) and find the pages it reaches"),
-    "run close": ("<run> [--sweep [--results -] | --requeue | --waive <id> <reason>]", "close a Run at its Gate"),
+    "run close": (
+        "<run> [--sweep [--results -] | --requeue | --waive <id> <reason>]",
+        "close a Run at its Gate; --results -: null (the sweep was not run) or a JSON list on standard input, one item"
+        " per printed call in order, each the call's reply as returned (the JSON object, or that JSON as a string)",
+    ),
     "seed setup": ("<run> <kind>", "create one test record by the kind's recipe"),
     "seed teardown": ("<run>", "remove the Run's test records"),
     "run prepass": ("<run> [--max-s <seconds>]", "the zero-token browser pre-pass over the Run's pages"),

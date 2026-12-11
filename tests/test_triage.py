@@ -1,6 +1,7 @@
 """engine/triage.py: bug identity (fingerprint, v1 rebind), REGRESSED, own_change, the two-strike reverify, the
 steps a reverify replays, the pre-close backend sweep and the create_bug Draft."""
 
+import json
 import sqlite3
 import subprocess
 from collections.abc import Collection, Sequence
@@ -619,12 +620,39 @@ def test_stage_drafts_a_confirmed_bug_masked_and_capped_without_acli(
     [
         ('{"level":"ERROR","msg":"db failed","result":null}', ['{"level":"ERROR","msg":"db failed","result":null}']),
         ('{"level":"error","line":42,"msg":"x"}', ['{"level":"error","line":42,"msg":"x"}']),
-        (f'{{"text":"boom","trace_id":"{TRACE_A}"}}', [f'{{"text":"boom","trace_id":"{TRACE_A}"}}']),
+        ([{"line": f'{{"text":"boom","trace_id":"{TRACE_A}"}}'}], [f'{{"text":"boom","trace_id":"{TRACE_A}"}}']),
         ([{"message": "db failed", "result": None}], ['{"message":"db failed","result":null}']),
     ],
 )
 def test_a_structured_json_log_line_is_a_line_not_a_reply(reply: JsonValue, lines: list[str]) -> None:
     assert triage._log_lines(reply) == lines
+
+
+EMPTY_REPLY: dict[str, JsonValue] = {"data": [], "hints": ["widen the range"], "metadata": {"linesReturned": 0}}
+ENTRIES: list[JsonValue] = [{"timestamp": "1", "line": "ERROR one", "labels": {"app": "a"}}, {"line": "ERROR two"}]
+
+
+@pytest.mark.parametrize(
+    ("reply", "lines"),
+    [
+        (EMPTY_REPLY, []),
+        (json.dumps(EMPTY_REPLY), []),  # the same reply as JSON text: it was once kept whole, as one "log line"
+        (json.dumps(EMPTY_REPLY, indent=2), []),
+        ({"data": None, "metadata": {"linesReturned": 0}}, []),  # a Go server writes an empty list as null
+        ({"data": ENTRIES, "streams": [], "metadata": {"linesReturned": 2}}, ["ERROR one", "ERROR two"]),
+        (json.dumps({"data": ENTRIES}), ["ERROR one", "ERROR two"]),
+        ({"type": "text", "text": json.dumps(EMPTY_REPLY)}, []),  # inside an MCP content item
+        ({"content": [{"type": "text", "text": json.dumps({"data": ENTRIES})}]}, ["ERROR one", "ERROR two"]),
+    ],
+)
+def test_a_grafana_mcp_reply_is_read_as_an_object_and_as_json_text(reply: JsonValue, lines: list[str]) -> None:
+    assert triage._log_lines(reply) == lines
+
+
+@pytest.mark.parametrize("reply", ['{"status":"success"}', {"hints": []}, '{"data":[{"labels":{}}]}', '{"data":7}'])
+def test_json_of_an_unknown_shape_is_refused_not_kept_as_a_line(reply: JsonValue) -> None:
+    with pytest.raises(ValueError, match=r"--results: not a Loki reply: an object with keys \["):
+        triage._log_lines(reply)
 
 
 def test_sweep_bugs_are_told_apart_by_exception_class_and_top_frame(conn: sqlite3.Connection) -> None:
