@@ -1,5 +1,6 @@
 """Coverage obligations: what a Run must show before it may close. One per (run, kind, ref); only an OPEN
-obligation is resolved, and a VERIFIED one goes back to OPEN only when its text changes or the Build does."""
+obligation is resolved, and a VERIFIED one goes back to OPEN only when its text changes, the Build does, or the
+pre-pass verified a page that then ended BLOCKED."""
 
 import sqlite3
 from collections.abc import Collection
@@ -96,6 +97,18 @@ def reopen_verified(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None 
         f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND status = 'VERIFIED'"
         " AND kind != 'drift'",
         (ts_ms or now_ms(), run_id),
+    )
+    return cur.rowcount
+
+
+def reopen_page_check(conn: sqlite3.Connection, run_id: str, page_id: int, *, ts_ms: int | None = None) -> int:
+    """The page's impacted_page obligation back to OPEN when the pre-pass verified it and the page then ended
+    BLOCKED: its explorer could not reach or test it, so the clean pre-pass load no longer stands for the page.
+    One an explorer verified stays. Returns how many."""
+    cur = conn.execute(
+        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND page_id = ?"
+        " AND kind = 'impacted_page' AND status = 'VERIFIED' AND resolved_by = 'prepass'",
+        (ts_ms or now_ms(), run_id, page_id),
     )
     return cur.rowcount
 

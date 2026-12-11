@@ -312,6 +312,38 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
     assert moves == ["T8", "T10", "T11"]
 
 
+@pytest.mark.parametrize("how", ["recorded", "released", "expired"])
+def test_a_blocked_page_reopens_the_obligation_the_prepass_verified_and_keeps_an_explorers(
+    conn: sqlite3.Connection, how: str
+) -> None:
+    """A page that loaded clean in the pre-pass kept its impacted-page obligation VERIFIED after its explorer
+    recorded it BLOCKED: the Run could close PASSED over a page nobody tested."""
+    run_id, ids = _run(conn, {"/a": 2.0, "/b": 1.0})
+    kind, by = ObligationKind.IMPACTED_PAGE, ResolvedBy
+    owed = {r: coverage.add(conn, run_id, kind, r, f"{r} works as it did", page_id=ids[r]) for r in ids}
+    assert coverage.resolve(conn, owed["/a"], ObligationStatus.VERIFIED, by.PREPASS, evidence_cas="c" * 64)
+    assert coverage.resolve(conn, owed["/b"], ObligationStatus.VERIFIED, by.EXPLORER)
+    for n in range(leases.MAX_ATTEMPTS):  # both pages, claimed together each time, end BLOCKED
+        now = 1_000 + n * (TTL + 1)
+        for claim in (_claim(conn, run_id, now), _claim(conn, run_id, now)):
+            if how == "recorded":
+                leases.record_page(conn, claim.lease_id, outcome="blocked", resolutions={}, now=now + 1)
+            elif how == "released":
+                leases.release(conn, claim.lease_id, reason="SubagentStop", now=now + 1)
+        if how == "recorded":
+            break
+    leases.claim(conn, run_id, now=1_000 + leases.MAX_ATTEMPTS * (TTL + 1))  # a claim expires what is overdue
+    assert set(_status(conn, run_id).values()) == {P.BLOCKED}
+    after = {o.ref: o for o in coverage.for_run(conn, run_id)}
+    assert (after["/a"].status, after["/a"].resolved_by, after["/a"].evidence_cas) == (
+        ObligationStatus.OPEN,
+        None,
+        None,
+    )
+    assert (after["/b"].status, after["/b"].resolved_by) == (ObligationStatus.VERIFIED, by.EXPLORER)
+    assert fsm.next_step(conn, run_id) == f"argus run close --requeue {run_id}", "the Gate holds, and offers the page"
+
+
 def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0})
     claim = _claim(conn, run_id, 1_000)
