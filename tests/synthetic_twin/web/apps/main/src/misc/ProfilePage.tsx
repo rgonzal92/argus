@@ -35,7 +35,10 @@ export const ProfilePage = observer(function ProfilePage() {
   const run = useRunAction();
   const [updateProfilePreferences] = useUpdateProfilePreferencesMutation();
   const [changePassword, changing] = useChangePasswordMutation();
-  const { control, handleSubmit, reset, formState } = useForm<PasswordForm>({ resolver: zodResolver(passwordSchema), defaultValues: EMPTY });
+  const { control, handleSubmit, reset, formState } = useForm<PasswordForm>({
+    resolver: zodResolver(passwordSchema),
+    defaultValues: EMPTY,
+  });
 
   const pickScheme = (mode: ColorSchemeMode) => {
     sessionStore.setColorScheme(mode);
@@ -48,40 +51,83 @@ export const ProfilePage = observer(function ProfilePage() {
   });
   const err = (name: keyof PasswordForm) => formState.errors[name]?.message;
   const passwordField = (name: keyof PasswordForm, label: string, autoComplete: string, help?: string) => (
-    <Controller name={name} control={control} render={({ field }) => (
-      <TextField type="password" label={label} {...field} fullWidth autoComplete={autoComplete} error={Boolean(err(name))}
-        helperText={err(name) ?? help} slotProps={{ htmlInput: { 'data-testid': `Profile-${name}Password-input`, maxLength: 128 } }} />
-    )} />
+    <Controller
+      name={name}
+      control={control}
+      render={({ field }) => (
+        <TextField
+          type="password"
+          label={label}
+          {...field}
+          fullWidth
+          autoComplete={autoComplete}
+          error={Boolean(err(name))}
+          helperText={err(name) ?? help}
+          slotProps={{ htmlInput: { 'data-testid': `Profile-${name}Password-input`, maxLength: 128 } }}
+        />
+      )}
+    />
   );
 
   return (
     <>
       <PageTitle title="Profile" />
-      <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'repeat(2, minmax(0, 1fr))' }, alignItems: 'start' }}>
+      <Box
+        sx={{
+          display: 'grid',
+          gap: 2,
+          gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'repeat(2, minmax(0, 1fr))' },
+          alignItems: 'start',
+        }}
+      >
         <Paper variant="outlined" component="section" aria-labelledby="profile-account-title" sx={{ p: 2, minWidth: 0 }}>
-          <Typography id="profile-account-title" variant="h6" component="h2" sx={{ mb: 1 }}>Account</Typography>
-          <UnitFacts testIdPrefix="Profile" items={[
-            { key: 'username', label: 'Username', value: sessionStore.username },
-            { key: 'role', label: 'Role', value: sessionStore.persona === 'admin' ? 'Administrator' : 'Read only' },
-            { key: 'organization', label: 'Organization', value: sessionStore.organizationName },
-            { key: 'timezone', label: 'Time zone', value: sessionStore.timezone },
-          ]} />
+          <Typography id="profile-account-title" variant="h6" component="h2" sx={{ mb: 1 }}>
+            Account
+          </Typography>
+          <UnitFacts
+            testIdPrefix="Profile"
+            items={[
+              { key: 'username', label: 'Username', value: sessionStore.username },
+              { key: 'role', label: 'Role', value: sessionStore.persona === 'admin' ? 'Administrator' : 'Read only' },
+              { key: 'organization', label: 'Organization', value: sessionStore.organizationName },
+              { key: 'timezone', label: 'Time zone', value: sessionStore.timezone },
+            ]}
+          />
           <FormControl component="fieldset" sx={{ mt: 2 }}>
-            <FormLabel component="legend" id="profile-appearance-label">Appearance</FormLabel>
-            <RadioGroup aria-labelledby="profile-appearance-label" value={sessionStore.colorScheme} row
-              onChange={(e) => pickScheme(e.target.value as ColorSchemeMode)}>
+            <FormLabel component="legend" id="profile-appearance-label">
+              Appearance
+            </FormLabel>
+            <RadioGroup
+              aria-labelledby="profile-appearance-label"
+              value={sessionStore.colorScheme}
+              row
+              onChange={(e) => pickScheme(e.target.value as ColorSchemeMode)}
+            >
               {SCHEMES.map((s) => (
-                <FormControlLabel key={s.id} value={s.id} label={s.label} control={
-                  <Radio slotProps={{ input: { 'data-testid': 'Profile-colorScheme-radio', 'data-itemid': s.id } as object }} />
-                } />
+                <FormControlLabel
+                  key={s.id}
+                  value={s.id}
+                  label={s.label}
+                  control={<Radio slotProps={{ input: { 'data-testid': 'Profile-colorScheme-radio', 'data-itemid': s.id } as object }} />}
+                />
               ))}
             </RadioGroup>
           </FormControl>
         </Paper>
-        <Paper variant="outlined" component="form" noValidate aria-labelledby="profile-password-title"
-          onSubmit={(e) => { e.preventDefault(); void submit(); }}
-          sx={{ p: 2, display: 'grid', gap: 2, minWidth: 0, gridTemplateColumns: 'minmax(0, 1fr)' }}>
-          <Typography id="profile-password-title" variant="h6" component="h2">Change password</Typography>
+        <Paper
+          variant="outlined"
+          component="form"
+          noValidate
+          aria-labelledby="profile-password-title"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+          sx={{ p: 2, display: 'grid', gap: 2, minWidth: 0, gridTemplateColumns: 'minmax(0, 1fr)' }}
+        >
+          <Typography id="profile-password-title" variant="h6" component="h2">
+            Change password
+          </Typography>
           <input type="text" name="username" autoComplete="username" value={sessionStore.username} readOnly hidden />
           {passwordField('current', 'Current password', 'current-password')}
           {passwordField('next', 'New password', 'new-password', 'At least 8 characters')}

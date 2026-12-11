@@ -91,8 +91,13 @@ function StatusCell({ data }: ICellRendererParams<Unit>) {
 function capabilityCell(Icon: ElementType, what: string) {
   return function CapabilityCell({ value }: ICellRendererParams<Unit, boolean>) {
     return (
-      <Box component="span" role="img" aria-label={`${what}: ${value ? 'yes' : 'no'}`} title={`${what}: ${value ? 'yes' : 'no'}`}
-        sx={{ display: 'inline-flex', verticalAlign: 'middle', color: value ? 'primary.main' : 'text.disabled', opacity: value ? 1 : 0.4 }}>
+      <Box
+        component="span"
+        role="img"
+        aria-label={`${what}: ${value ? 'yes' : 'no'}`}
+        title={`${what}: ${value ? 'yes' : 'no'}`}
+        sx={{ display: 'inline-flex', verticalAlign: 'middle', color: value ? 'primary.main' : 'text.disabled', opacity: value ? 1 : 0.4 }}
+      >
         <Icon fontSize="small" />
       </Box>
     );
@@ -119,13 +124,29 @@ export const TOGGLEABLE_COLUMNS: { id: string; label: string }[] = [
 export function unitColumns(timezone: string): ColDef<Unit>[] {
   const orgDay = (iso: string) => dayjs.utc(iso).tz(timezone).format('YYYY-MM-DD');
   const icon = (Icon: ElementType, what: string): Partial<ColDef<Unit>> => ({
-    cellRenderer: capabilityCell(Icon, what), width: 110, minWidth: 90, filter: false, headerName: what,
+    cellRenderer: capabilityCell(Icon, what),
+    width: 110,
+    minWidth: 90,
+    filter: false,
+    headerName: what,
   });
   return [
     {
-      colId: 'select', headerName: 'Select', headerComponent: SelectAllHeader, cellRenderer: RowCheckbox, pinned: 'left',
-      width: 56, minWidth: 56, maxWidth: 56, sortable: false, filter: false, resizable: false, lockVisible: true,
-      suppressMovable: true, suppressHeaderMenuButton: true, suppressHeaderFilterButton: true,
+      colId: 'select',
+      headerName: 'Select',
+      headerComponent: SelectAllHeader,
+      cellRenderer: RowCheckbox,
+      pinned: 'left',
+      width: 56,
+      minWidth: 56,
+      maxWidth: 56,
+      sortable: false,
+      filter: false,
+      resizable: false,
+      lockVisible: true,
+      suppressMovable: true,
+      suppressHeaderMenuButton: true,
+      suppressHeaderFilterButton: true,
     },
     { field: 'name', headerName: 'Name', pinned: 'left', minWidth: 170, cellRenderer: NameCell, filter: 'agTextColumnFilter' },
     { field: 'status', headerName: 'Status', width: 120, cellRenderer: StatusCell, filter: 'agTextColumnFilter' },
@@ -134,7 +155,10 @@ export function unitColumns(timezone: string): ColDef<Unit>[] {
     { field: 'model', headerName: 'Model', filter: 'agTextColumnFilter' },
     { field: 'firmware', headerName: 'Firmware', width: 120, filter: 'agTextColumnFilter' },
     {
-      field: 'lastSeenAt', headerName: 'Last seen', minWidth: 160, filter: 'agDateColumnFilter',
+      field: 'lastSeenAt',
+      headerName: 'Last seen',
+      minWidth: 160,
+      filter: 'agDateColumnFilter',
       valueFormatter: (p) => formatInOrg(p.value),
       filterParams: {
         comparator: (filterDate: Date, cell: string) => {
@@ -144,9 +168,18 @@ export function unitColumns(timezone: string): ColDef<Unit>[] {
         },
       },
     },
-    { field: 'uptimeSeconds', headerName: 'Uptime', width: 130, filter: 'agNumberColumnFilter', valueFormatter: (p) => formatDuration(p.value ?? 0) },
     {
-      field: 'supplyTempC', headerName: 'Supply °C', width: 120, filter: 'agNumberColumnFilter',
+      field: 'uptimeSeconds',
+      headerName: 'Uptime',
+      width: 130,
+      filter: 'agNumberColumnFilter',
+      valueFormatter: (p) => formatDuration(p.value ?? 0),
+    },
+    {
+      field: 'supplyTempC',
+      headerName: 'Supply °C',
+      width: 120,
+      filter: 'agNumberColumnFilter',
       valueFormatter: (p) => (typeof p.value === 'number' ? p.value.toFixed(1) : ''),
     },
     { field: 'hasHeating', ...icon(LocalFireDepartmentIcon, 'Heating') },

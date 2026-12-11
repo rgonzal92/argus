@@ -22,67 +22,200 @@ export const PERSONAS: Record<Persona, PersonaInfo> = {
   readonly: { password: 'atlas-readonly', userId: 'usr-02', roles: ['viewer'] },
 };
 
-export interface LogLine { ts_ms: number; service_name: string; line: string }
-export interface Session { role: AppRole; persona: Persona; idp: string; createdAt: string }
-export interface IdpSession { persona: Persona; createdAt: string }
-export interface Grant { persona: Persona; idp: string }
+export interface LogLine {
+  ts_ms: number;
+  service_name: string;
+  line: string;
+}
+export interface Session {
+  role: AppRole;
+  persona: Persona;
+  idp: string;
+  createdAt: string;
+}
+export interface IdpSession {
+  persona: Persona;
+  createdAt: string;
+}
+export interface Grant {
+  persona: Persona;
+  idp: string;
+}
 
 export interface Organization {
-  id: string; name: string; timezone: string; shortZone: string; address: string; contactEmail: string;
+  id: string;
+  name: string;
+  timezone: string;
+  shortZone: string;
+  address: string;
+  contactEmail: string;
   alarmDelayMinutes: number;
 }
 export interface User {
-  id: string; username: string; displayName: string; email: string; role: string; organizationId: string;
-  active: boolean; lastLoginAt: string;
+  id: string;
+  username: string;
+  displayName: string;
+  email: string;
+  role: string;
+  organizationId: string;
+  active: boolean;
+  lastLoginAt: string;
 }
 export interface UnitSettings {
-  airflowLimit: number; alias: string; commissionedAt: string; purgeDuration: string; fanSpeed: number;
-  enabledStages: string[]; tags: string[]; notes: string; ecoMode: boolean;
+  airflowLimit: number;
+  alias: string;
+  commissionedAt: string;
+  purgeDuration: string;
+  fanSpeed: number;
+  enabledStages: string[];
+  tags: string[];
+  notes: string;
+  ecoMode: boolean;
 }
 export interface Unit {
-  id: string; organizationId: string; name: string; status: UnitStatus; model: string; firmware: string;
-  zone: string; groupId: string | null; lat: number; lng: number; lastSeenAt: string; uptimeSeconds: number;
-  supplyTempC: number; setpointC: number; hasHeating: boolean; hasCooling: boolean; hasHumidity: boolean;
-  isLiveCommandTarget: boolean; mode: string; decommissioned: boolean; override: string | null;
+  id: string;
+  organizationId: string;
+  name: string;
+  status: UnitStatus;
+  model: string;
+  firmware: string;
+  zone: string;
+  groupId: string | null;
+  lat: number;
+  lng: number;
+  lastSeenAt: string;
+  uptimeSeconds: number;
+  supplyTempC: number;
+  setpointC: number;
+  hasHeating: boolean;
+  hasCooling: boolean;
+  hasHumidity: boolean;
+  isLiveCommandTarget: boolean;
+  mode: string;
+  decommissioned: boolean;
+  override: string | null;
   settings: UnitSettings;
 }
-export interface UnitCheck { id: string; unitId: string; note: string; requestedBy: string; createdAt: string }
-export interface SharedView {
-  id: string; page: string; name: string; columns: string[]; filterModel: string; owner: string;
+export interface UnitCheck {
+  id: string;
+  unitId: string;
+  note: string;
+  requestedBy: string;
+  createdAt: string;
 }
-export interface Group { id: string; organizationId: string; name: string; mode: string; unitIds: string[] }
-export interface DayPlanEntry { time: string; command: string }
-export interface DayPlan { id: string; organizationId: string; name: string; entries: DayPlanEntry[] }
+export interface SharedView {
+  id: string;
+  page: string;
+  name: string;
+  columns: string[];
+  filterModel: string;
+  owner: string;
+}
+export interface Group {
+  id: string;
+  organizationId: string;
+  name: string;
+  mode: string;
+  unitIds: string[];
+}
+export interface DayPlanEntry {
+  time: string;
+  command: string;
+}
+export interface DayPlan {
+  id: string;
+  organizationId: string;
+  name: string;
+  entries: DayPlanEntry[];
+}
 export interface ScheduledTask {
-  id: string; organizationId: string; name: string; target: string; targetLabel: string; command: string;
-  nextRunAt: string; durationMinutes: number; recurrence: { weekdays: number[]; specialDates: string[] };
-  dayPlanId: string | null; status: 'Scheduled' | 'Running' | 'Done' | 'Failed'; lastRunAt: string | null;
+  id: string;
+  organizationId: string;
+  name: string;
+  target: string;
+  targetLabel: string;
+  command: string;
+  nextRunAt: string;
+  durationMinutes: number;
+  recurrence: { weekdays: number[]; specialDates: string[] };
+  dayPlanId: string | null;
+  status: 'Scheduled' | 'Running' | 'Done' | 'Failed';
+  lastRunAt: string | null;
 }
 export interface Alert {
-  id: string; organizationId: string; unitId: string; severity: string; message: string; raisedAt: string;
-  clearedAt: string | null; kind: string; state: string; acknowledged: boolean;
+  id: string;
+  organizationId: string;
+  unitId: string;
+  severity: string;
+  message: string;
+  raisedAt: string;
+  clearedAt: string | null;
+  kind: string;
+  state: string;
+  acknowledged: boolean;
 }
 export interface ActivityEntry {
-  id: string; organizationId: string; entityType: string; entityId: string; action: string; outcome: string;
-  actor: string; source: string; at: string;
+  id: string;
+  organizationId: string;
+  entityType: string;
+  entityId: string;
+  action: string;
+  outcome: string;
+  actor: string;
+  source: string;
+  at: string;
 }
 export interface Command {
-  id: string; organizationId: string; entityType: string; targetId: string; command: string; value: string | null;
-  status: 'Queued' | 'Running' | 'Done' | 'Failed'; sentAt: string; updatedAt: string; sentBy: string;
+  id: string;
+  organizationId: string;
+  entityType: string;
+  targetId: string;
+  command: string;
+  value: string | null;
+  status: 'Queued' | 'Running' | 'Done' | 'Failed';
+  sentAt: string;
+  updatedAt: string;
+  sentBy: string;
 }
-export interface Banner { id: string; message: string; severity: string; active: boolean; updatedAt: string }
+export interface Banner {
+  id: string;
+  message: string;
+  severity: string;
+  active: boolean;
+  updatedAt: string;
+}
 export interface AlertRule {
-  id: string; organizationId: string; name: string; threshold: number; enabled: boolean; notify: string;
+  id: string;
+  organizationId: string;
+  name: string;
+  threshold: number;
+  enabled: boolean;
+  notify: string;
 }
 export interface ConfigTransfer {
-  id: string; organizationId: string; name: string; presetId: string; sourceUnitId: string;
-  targetUnitIds: string[]; status: string; createdAt: string; createdBy: string;
+  id: string;
+  organizationId: string;
+  name: string;
+  presetId: string;
+  sourceUnitId: string;
+  targetUnitIds: string[];
+  status: string;
+  createdAt: string;
+  createdBy: string;
 }
 export interface ConfigPreset {
-  id: string; name: string; model: string; description: string; airflowLimit: number; fanSpeed: number;
-  ecoMode: boolean; updatedAt: string;
+  id: string;
+  name: string;
+  model: string;
+  description: string;
+  airflowLimit: number;
+  fanSpeed: number;
+  ecoMode: boolean;
+  updatedAt: string;
 }
-export interface Preferences { colorScheme: string }
+export interface Preferences {
+  colorScheme: string;
+}
 
 export interface Collections {
   organizations: Record<string, Organization>;

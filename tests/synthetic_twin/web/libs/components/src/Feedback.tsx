@@ -29,7 +29,9 @@ export function EmptyState({ title, description, action, testId = 'EmptyState-co
   return (
     <Box data-testid={testId} sx={{ textAlign: 'center', p: 4, color: 'text.secondary' }}>
       <InboxIcon fontSize="large" aria-hidden />
-      <Typography variant="subtitle1" component="p">{title}</Typography>
+      <Typography variant="subtitle1" component="p">
+        {title}
+      </Typography>
       {description && <Typography variant="body2">{description}</Typography>}
       {action && <Box sx={{ mt: 2 }}>{action}</Box>}
     </Box>

@@ -37,12 +37,27 @@ export function BulkActions({ selectedIds, permission, onDone }: BulkActionsProp
 
   return (
     <>
-      <PermissionButton size="small" variant="outlined" permission={permission} disabled={n === 0}
-        disabledReason="Select units first" onClick={() => setDialog('mode')} data-testid="BulkActions-setMode-button">
+      <PermissionButton
+        size="small"
+        variant="outlined"
+        permission={permission}
+        disabled={n === 0}
+        disabledReason="Select units first"
+        onClick={() => setDialog('mode')}
+        data-testid="BulkActions-setMode-button"
+      >
         Set mode
       </PermissionButton>
-      <PermissionButton size="small" variant="outlined" color="error" permission={permission} disabled={n === 0}
-        disabledReason="Select units first" onClick={() => setDialog('decommission')} data-testid="BulkActions-decommission-button">
+      <PermissionButton
+        size="small"
+        variant="outlined"
+        color="error"
+        permission={permission}
+        disabled={n === 0}
+        disabledReason="Select units first"
+        onClick={() => setDialog('decommission')}
+        data-testid="BulkActions-decommission-button"
+      >
         Decommission
       </PermissionButton>
       <ConfirmDialog
@@ -55,8 +70,13 @@ export function BulkActions({ selectedIds, permission, onDone }: BulkActionsProp
         onCancel={() => setDialog(null)}
       >
         <Typography sx={{ mb: 2 }}>The new mode applies to every selected unit at once.</Typography>
-        <SelectField label="Mode" value={mode} onChange={setMode} testId="ConfirmBulkActionDialog-mode-select"
-          options={UNIT_MODES.map((m) => ({ value: m, label: m }))} />
+        <SelectField
+          label="Mode"
+          value={mode}
+          onChange={setMode}
+          testId="ConfirmBulkActionDialog-mode-select"
+          options={UNIT_MODES.map((m) => ({ value: m, label: m }))}
+        />
       </ConfirmDialog>
       <DangerConfirmDialog
         open={dialog === 'decommission'}

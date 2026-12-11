@@ -18,7 +18,10 @@ export const SystemUsersPage = observer(function SystemUsersPage() {
   const columnDefs = useMemo(() => {
     const names = new Map(orgs.map((o) => [o.id, o.name]));
     const org: ColDef<User> = {
-      field: 'organizationId', headerName: 'Organization', minWidth: 170, filter: 'agTextColumnFilter',
+      field: 'organizationId',
+      headerName: 'Organization',
+      minWidth: 170,
+      filter: 'agTextColumnFilter',
       valueFormatter: (p) => names.get(p.value) ?? p.value,
     };
     return userColumns([org], false);

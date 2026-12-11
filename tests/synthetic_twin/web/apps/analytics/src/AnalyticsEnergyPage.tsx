@@ -7,7 +7,14 @@ import { PageTitle, SummaryStatus } from './ui';
 function ShareBar({ pct }: { pct: number }) {
   const width = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
   return (
-    <svg width="100%" height="12" viewBox="0 0 100 12" preserveAspectRatio="none" aria-hidden="true" style={{ display: 'block', minWidth: 60 }}>
+    <svg
+      width="100%"
+      height="12"
+      viewBox="0 0 100 12"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+      style={{ display: 'block', minWidth: 60 }}
+    >
       <rect x="0" y="0" width="100" height="12" rx="2" fill="currentColor" opacity="0.12" />
       <rect x="0" y="0" width={width} height="12" rx="2" fill="currentColor" />
     </svg>
@@ -37,7 +44,9 @@ export const AnalyticsEnergyPage = observer(function AnalyticsEnergyPage() {
                   <TableCell>{z.zone}</TableCell>
                   <TableCell align="right">{formatNumber(z.kwh)}</TableCell>
                   <TableCell align="right">{formatNumber(z.sharePct)} %</TableCell>
-                  <TableCell sx={{ color: 'primary.main' }}><ShareBar pct={z.sharePct} /></TableCell>
+                  <TableCell sx={{ color: 'primary.main' }}>
+                    <ShareBar pct={z.sharePct} />
+                  </TableCell>
                 </TableRow>
               ))}
             </TableBody>

@@ -31,4 +31,3 @@ export function timelineOf(entries: DayPlanEntry[]): TimelineSlot[] {
     return { key: `${i}-${e.time}`, from: e.time, until: next.time, wraps, command: e.command, minutes: minutes || 24 * 60 };
   });
 }
-

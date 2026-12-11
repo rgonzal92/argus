@@ -15,7 +15,7 @@ export interface NumberFieldProps extends FieldBase {
 
 /** A number input with native `min`/`max`/`step`; the helper text shows the allowed range. */
 export function NumberField({ value, onChange, min, max, step = 1, unit, label, testId, error, helperText, ...rest }: NumberFieldProps) {
-  const range = min !== undefined && max !== undefined ? `${min} to ${max}${unit ? ` ${unit}` : ''}` : unit ?? '';
+  const range = min !== undefined && max !== undefined ? `${min} to ${max}${unit ? ` ${unit}` : ''}` : (unit ?? '');
   return (
     <TextField
       type="number"

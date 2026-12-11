@@ -29,8 +29,15 @@ export const DayPlanDetailPage = observer(function DayPlanDetailPage() {
     return (
       <Box>
         <PageTitle title="Day plan not found" />
-        <EmptyState testId="DayPlanDetail-notFound-container" title={`There is no day plan ${dayPlanId}.`}
-          action={<Button component={RouterLink} to="/schedule/day-plans" variant="outlined">All day plans</Button>} />
+        <EmptyState
+          testId="DayPlanDetail-notFound-container"
+          title={`There is no day plan ${dayPlanId}.`}
+          action={
+            <Button component={RouterLink} to="/schedule/day-plans" variant="outlined">
+              All day plans
+            </Button>
+          }
+        />
       </Box>
     );
   }
@@ -38,60 +45,89 @@ export const DayPlanDetailPage = observer(function DayPlanDetailPage() {
   const timeline = timelineOf(plan.entries);
   return (
     <Box data-testid="DayPlanDetail-container" data-itemid={plan.id}>
-      <Button component={RouterLink} to="/schedule/day-plans" size="small" startIcon={<ArrowBackIcon />} sx={{ mb: 1 }}
-        data-testid="DayPlanDetail-back-link">
+      <Button
+        component={RouterLink}
+        to="/schedule/day-plans"
+        size="small"
+        startIcon={<ArrowBackIcon />}
+        sx={{ mb: 1 }}
+        data-testid="DayPlanDetail-back-link"
+      >
         All day plans
       </Button>
       <PageTitle title={plan.name} totalCount={plan.entries.length} />
-      <TabBar name="DayPlanDetail" label="Day plan sections" tabs={TABS} value={tabId}
-        onChange={(t) => navigate(`/schedule/day-plans/${plan.id}/${t}`)} />
+      <TabBar
+        name="DayPlanDetail"
+        label="Day plan sections"
+        tabs={TABS}
+        value={tabId}
+        onChange={(t) => navigate(`/schedule/day-plans/${plan.id}/${t}`)}
+      />
       {tabId === 'entries' && (
-        <DataTable testId="DayPlanEntries-list-table" caption={`Entries of ${plan.name}`} rows={entries} rowKey={(e) => e.key}
+        <DataTable
+          testId="DayPlanEntries-list-table"
+          caption={`Entries of ${plan.name}`}
+          rows={entries}
+          rowKey={(e) => e.key}
           emptyText="This day plan has no entries"
           columns={[
             { key: 'time', header: 'Time', render: (e) => e.time },
             { key: 'command', header: 'Command', render: (e) => e.command },
-          ]} />
+          ]}
+        />
       )}
       {tabId === 'preview' && (
         <>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
             Each command holds until the next entry. Times are local to the organization ({sessionStore.timezone}).
           </Typography>
-          {timeline.length === 0
-            ? <EmptyState testId="DayPlanPreview-empty-container" title="Nothing to preview: this day plan has no entries." />
-            : (
-              <TableContainer sx={{ overflowX: 'auto', maxWidth: '100%' }}>
-                <Table size="small" data-testid="DayPlanPreview-timeline-table">
-                  <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>
-                    Timeline of {plan.name}
-                  </caption>
-                  <TableHead>
-                    <TableRow>
-                      <TableCell component="th" scope="col">From</TableCell>
-                      <TableCell component="th" scope="col">Until</TableCell>
-                      <TableCell component="th" scope="col">Command</TableCell>
-                      <TableCell component="th" scope="col">Length</TableCell>
-                      <TableCell component="th" scope="col">Share of the day</TableCell>
+          {timeline.length === 0 ? (
+            <EmptyState testId="DayPlanPreview-empty-container" title="Nothing to preview: this day plan has no entries." />
+          ) : (
+            <TableContainer sx={{ overflowX: 'auto', maxWidth: '100%' }}>
+              <Table size="small" data-testid="DayPlanPreview-timeline-table">
+                <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>
+                  Timeline of {plan.name}
+                </caption>
+                <TableHead>
+                  <TableRow>
+                    <TableCell component="th" scope="col">
+                      From
+                    </TableCell>
+                    <TableCell component="th" scope="col">
+                      Until
+                    </TableCell>
+                    <TableCell component="th" scope="col">
+                      Command
+                    </TableCell>
+                    <TableCell component="th" scope="col">
+                      Length
+                    </TableCell>
+                    <TableCell component="th" scope="col">
+                      Share of the day
+                    </TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {timeline.map((s) => (
+                    <TableRow key={s.key} data-testid="DayPlanPreview-timeline-row" data-itemid={s.from}>
+                      <TableCell>{s.from}</TableCell>
+                      <TableCell>{s.wraps ? `${s.until} next day` : s.until}</TableCell>
+                      <TableCell>{s.command}</TableCell>
+                      <TableCell>{describeMinutes(s.minutes)}</TableCell>
+                      <TableCell sx={{ minWidth: 120 }}>
+                        <Box
+                          role="img"
+                          aria-label={`${Math.round((s.minutes / 1440) * 100)} % of the day`}
+                          sx={{ height: 10, borderRadius: 1, bgcolor: 'primary.main', width: `${Math.max(2, (s.minutes / 1440) * 100)}%` }}
+                        />
+                      </TableCell>
                     </TableRow>
-                  </TableHead>
-                  <TableBody>
-                    {timeline.map((s) => (
-                      <TableRow key={s.key} data-testid="DayPlanPreview-timeline-row" data-itemid={s.from}>
-                        <TableCell>{s.from}</TableCell>
-                        <TableCell>{s.wraps ? `${s.until} next day` : s.until}</TableCell>
-                        <TableCell>{s.command}</TableCell>
-                        <TableCell>{describeMinutes(s.minutes)}</TableCell>
-                        <TableCell sx={{ minWidth: 120 }}>
-                          <Box role="img" aria-label={`${Math.round((s.minutes / 1440) * 100)} % of the day`}
-                            sx={{ height: 10, borderRadius: 1, bgcolor: 'primary.main', width: `${Math.max(2, (s.minutes / 1440) * 100)}%` }} />
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-            )}
+                  ))}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          )}
         </>
       )}
     </Box>

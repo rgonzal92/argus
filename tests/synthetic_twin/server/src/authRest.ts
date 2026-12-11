@@ -5,8 +5,18 @@ import { escapeHtml, html, json, readBody, readJson, redirect, send, cookies, tr
 import { makePdf } from './pdf';
 import { runtime } from './runtime';
 import {
-  APP_ROLES, DEVICE_SERVICE, endSignIn, log, nextId, nowIso, PERSONAS, state, userOf,
-  type AppRole, type ConfigTransfer, type Persona,
+  APP_ROLES,
+  DEVICE_SERVICE,
+  endSignIn,
+  log,
+  nextId,
+  nowIso,
+  PERSONAS,
+  state,
+  userOf,
+  type AppRole,
+  type ConfigTransfer,
+  type Persona,
 } from './state';
 
 export interface Auth {
@@ -25,7 +35,10 @@ export function setCookie(name: string, value: string): string {
 const clearCookie = (name: string): string => `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
 
 const authFrom = (persona: Persona, idp: string, source: 'UI' | 'API'): Auth => ({
-  persona, username: userOf(persona).username, source, idp,
+  persona,
+  username: userOf(persona).username,
+  source,
+  idp,
 });
 
 /** The origin's session cookie only (what pages need). */
@@ -146,8 +159,15 @@ export function handleCallback(role: AppRole, res: ServerResponse, url: URL): vo
   const grant = state.codes[code];
   delete state.codes[code];
   if (!grant || !state.idpSessions[grant.idp]) {
-    return html(res, page('Sign-in failed', '<h1 data-testid="PageTitle-title-display">Sign-in failed</h1>'
-      + '<p role="alert">The sign-in link has expired. Reload the page to try again.</p>'), 400);
+    return html(
+      res,
+      page(
+        'Sign-in failed',
+        '<h1 data-testid="PageTitle-title-display">Sign-in failed</h1>' +
+          '<p role="alert">The sign-in link has expired. Reload the page to try again.</p>',
+      ),
+      400,
+    );
   }
   const sid = newSecret();
   state.sessions[sid] = { role, persona: grant.persona, idp: grant.idp, createdAt: nowIso() };

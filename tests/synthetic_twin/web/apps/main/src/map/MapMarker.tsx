@@ -3,7 +3,12 @@ import type { Unit } from '../graphql/types';
 import { STATUS_COLORS } from './mapLayers';
 
 /** One unit marker (`MapPage-marker-button`, `data-itemid`): a round button in the unit's status colour. */
-export function MapMarker({ unit, selected, onSelect, style }: {
+export function MapMarker({
+  unit,
+  selected,
+  onSelect,
+  style,
+}: {
   unit: Unit;
   selected: boolean;
   onSelect: (unitId: string) => void;

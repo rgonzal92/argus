@@ -63,12 +63,46 @@ export interface User {
   lastLoginAt: string;
 }
 
-export interface Banner { id: string; message: string; severity: string; active: boolean; updatedAt: string }
-export interface UnitCheck { id: string; unitId: string; note: string; requestedBy: string; createdAt: string }
-export interface SharedView { id: string; page: string; name: string; columns: string[]; filterModel: string; owner: string }
-export interface Group { id: string; organizationId: string; name: string; mode: string; unitIds: string[]; unitCount: number }
-export interface DayPlanEntry { time: string; command: string }
-export interface DayPlan { id: string; organizationId: string; name: string; entries: DayPlanEntry[] }
+export interface Banner {
+  id: string;
+  message: string;
+  severity: string;
+  active: boolean;
+  updatedAt: string;
+}
+export interface UnitCheck {
+  id: string;
+  unitId: string;
+  note: string;
+  requestedBy: string;
+  createdAt: string;
+}
+export interface SharedView {
+  id: string;
+  page: string;
+  name: string;
+  columns: string[];
+  filterModel: string;
+  owner: string;
+}
+export interface Group {
+  id: string;
+  organizationId: string;
+  name: string;
+  mode: string;
+  unitIds: string[];
+  unitCount: number;
+}
+export interface DayPlanEntry {
+  time: string;
+  command: string;
+}
+export interface DayPlan {
+  id: string;
+  organizationId: string;
+  name: string;
+  entries: DayPlanEntry[];
+}
 
 export interface ScheduledTask {
   id: string;
@@ -124,12 +158,34 @@ export interface Command {
   sentBy: string;
 }
 
-export interface ReportPreview { template: string; title: string; rows: { label: string; value: string }[] }
-export interface ZoneReportStats { zones: number; compliant: number; faultSensorCount: number | null; driftMinutes: number }
-export interface AlertRule { id: string; name: string; threshold: number; enabled: boolean; notify: string }
+export interface ReportPreview {
+  template: string;
+  title: string;
+  rows: { label: string; value: string }[];
+}
+export interface ZoneReportStats {
+  zones: number;
+  compliant: number;
+  faultSensorCount: number | null;
+  driftMinutes: number;
+}
+export interface AlertRule {
+  id: string;
+  name: string;
+  threshold: number;
+  enabled: boolean;
+  notify: string;
+}
 
-export interface UnitSettingsInput extends Partial<UnitSettings> { unitId: string }
-export interface CreateGroupInput { organizationId: string; name: string; mode: string; unitIds: string[] }
+export interface UnitSettingsInput extends Partial<UnitSettings> {
+  unitId: string;
+}
+export interface CreateGroupInput {
+  organizationId: string;
+  name: string;
+  mode: string;
+  unitIds: string[];
+}
 export interface CreateScheduledTaskInput {
   organizationId: string;
   name: string;
@@ -141,8 +197,19 @@ export interface CreateScheduledTaskInput {
   specialDates: string[];
   dayPlanId?: string | null;
 }
-export interface SendCommandInput { organizationId: string; entityType: string; targetId: string; command: string; value?: string | null }
-export interface BannerInput { id?: string | null; message: string; severity: string; active: boolean }
+export interface SendCommandInput {
+  organizationId: string;
+  entityType: string;
+  targetId: string;
+  command: string;
+  value?: string | null;
+}
+export interface BannerInput {
+  id?: string | null;
+  message: string;
+  severity: string;
+  active: boolean;
+}
 
 type OrgVars = { organizationId: string };
 type IdVars = { id: string };
@@ -169,7 +236,10 @@ export type DeleteUnitCheckMutationVariables = IdVars;
 export type RunUnitDiagnosticsMutation = { runUnitDiagnostics: { jobId: string; accepted: boolean } };
 export type RunUnitDiagnosticsMutationVariables = { input: { unitId: string; depth: number } };
 export type UnitStatusUpdatedSubscription = {
-  unitStatusUpdated: Pick<Unit, 'id' | 'status' | 'lastSeenAt' | 'uptimeSeconds' | 'supplyTempC' | 'setpointC' | 'mode' | 'override' | 'decommissioned'>;
+  unitStatusUpdated: Pick<
+    Unit,
+    'id' | 'status' | 'lastSeenAt' | 'uptimeSeconds' | 'supplyTempC' | 'setpointC' | 'mode' | 'override' | 'decommissioned'
+  >;
 };
 export type UnitStatusUpdatedSubscriptionVariables = OrgVars;
 

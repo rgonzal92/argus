@@ -7,7 +7,13 @@ import type { ReportPreview } from '../graphql/types';
 /** What the PDF is made of: the preview's title and rows. */
 export type PdfReport = Pick<ReportPreview, 'title' | 'rows'>;
 
-const fileName = (title: string) => `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'report'}.pdf`;
+const fileName = (title: string) =>
+  `${
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'report'
+  }.pdf`;
 
 /**
  * "Export PDF" (`PdfPreviewDialog-container`): posts the preview to `POST /api/reports/pdf`, shows the PDF from a
@@ -49,16 +55,35 @@ export function PdfPreviewDialog({ report, onClose }: { report: PdfReport | null
 
   const title = report?.title ?? 'Report';
   return (
-    <Dialog open={report !== null} onClose={onClose} aria-labelledby={titleId} fullWidth maxWidth="md" fullScreen={narrow}
-      slotProps={{ paper: testIds('PdfPreviewDialog-container') }}>
-      <DialogTitle id={titleId} data-testid="PdfPreviewDialog-title-display">PDF: {title}</DialogTitle>
+    <Dialog
+      open={report !== null}
+      onClose={onClose}
+      aria-labelledby={titleId}
+      fullWidth
+      maxWidth="md"
+      fullScreen={narrow}
+      slotProps={{ paper: testIds('PdfPreviewDialog-container') }}
+    >
+      <DialogTitle id={titleId} data-testid="PdfPreviewDialog-title-display">
+        PDF: {title}
+      </DialogTitle>
       <DialogContent>
         {!url && !error && <LoadingSpinner name="PdfPreviewDialog" label="Making the PDF" />}
-        {error && <Alert severity="error" data-testid="PdfPreviewDialog-error-alert">{error}</Alert>}
+        {error && (
+          <Alert severity="error" data-testid="PdfPreviewDialog-error-alert">
+            {error}
+          </Alert>
+        )}
         {url && (
           <Box sx={{ height: { xs: '60vh', md: 560 }, minWidth: 0 }}>
-            <object data={url} type="application/pdf" title={`PDF preview: ${title}`} aria-label={`PDF preview: ${title}`}
-              data-testid="PdfPreviewDialog-preview-frame" style={{ width: '100%', height: '100%', border: 0 }}>
+            <object
+              data={url}
+              type="application/pdf"
+              title={`PDF preview: ${title}`}
+              aria-label={`PDF preview: ${title}`}
+              data-testid="PdfPreviewDialog-preview-frame"
+              style={{ width: '100%', height: '100%', border: 0 }}
+            >
               <p>This browser cannot show the PDF here. Use Download PDF.</p>
             </object>
           </Box>
@@ -66,12 +91,20 @@ export function PdfPreviewDialog({ report, onClose }: { report: PdfReport | null
       </DialogContent>
       <DialogActions sx={{ flexWrap: 'wrap', gap: 1 }}>
         {url && (
-          <Button component="a" href={url} download={fileName(title)} startIcon={<DownloadIcon />} variant="contained"
-            data-testid="PdfPreviewDialog-download-link">
+          <Button
+            component="a"
+            href={url}
+            download={fileName(title)}
+            startIcon={<DownloadIcon />}
+            variant="contained"
+            data-testid="PdfPreviewDialog-download-link"
+          >
             Download PDF
           </Button>
         )}
-        <Button onClick={onClose} data-testid="PdfPreviewDialog-close-button">Close</Button>
+        <Button onClick={onClose} data-testid="PdfPreviewDialog-close-button">
+          Close
+        </Button>
       </DialogActions>
     </Dialog>
   );

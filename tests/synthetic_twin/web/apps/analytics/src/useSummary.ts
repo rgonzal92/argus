@@ -30,13 +30,14 @@ export function useSummary() {
     if (data) setFetchedAt(Date.now());
   }, [data]);
   useEffect(
-    () => reaction(
-      () => bridge.revalidation.seq,
-      () => {
-        const { entities } = bridge.revalidation;
-        if (!entities || entities.includes('analytics') || entities.includes('units')) void refetch();
-      },
-    ),
+    () =>
+      reaction(
+        () => bridge.revalidation.seq,
+        () => {
+          const { entities } = bridge.revalidation;
+          if (!entities || entities.includes('analytics') || entities.includes('units')) void refetch();
+        },
+      ),
     [refetch],
   );
   const updatedAt = fetchedAt === null ? null : dayjs(fetchedAt).tz(bridge.timezone).format('YYYY-MM-DD HH:mm');

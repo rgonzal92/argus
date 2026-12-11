@@ -2,7 +2,12 @@ import { useEffect, useRef } from 'react';
 import { makeAutoObservable, reaction, runInAction } from 'mobx';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
-  isAtlasMessage, postToShell, type AtlasMessage, type AtlasMessageType, type ColorSchemeMode, type ModuleId,
+  isAtlasMessage,
+  postToShell,
+  type AtlasMessage,
+  type AtlasMessageType,
+  type ColorSchemeMode,
+  type ModuleId,
   type Persona,
 } from '@atlas/module-messaging';
 
@@ -14,8 +19,9 @@ interface MeResponse {
 }
 
 /** A message body without `source`/`moduleId` (filled in by `postToShell`); distributes over unions of types. */
-type ToShell<T extends AtlasMessageType> =
-  T extends AtlasMessageType ? Omit<Extract<AtlasMessage, { type: T }>, 'source' | 'moduleId'> & { type: T } : never;
+type ToShell<T extends AtlasMessageType> = T extends AtlasMessageType
+  ? Omit<Extract<AtlasMessage, { type: T }>, 'source' | 'moduleId'> & { type: T }
+  : never;
 
 /** A module's side of the shell protocol. Create it at import time (module scope): the shell posts `accessToken`,
  * `organizationChange` and `colorScheme` on the iframe's `load` event, which can fire before any React effect runs.
@@ -34,7 +40,10 @@ export class ModuleBridge {
   private orgFromShell = false;
   private organizations: MeResponse['organizations'] = [];
 
-  constructor(readonly moduleId: ModuleId, private readonly options: { tokenStorageKey?: string } = {}) {
+  constructor(
+    readonly moduleId: ModuleId,
+    private readonly options: { tokenStorageKey?: string } = {},
+  ) {
     makeAutoObservable(this);
     window.addEventListener('message', this.onMessage);
     void this.loadMe();
@@ -113,7 +122,10 @@ export class ModuleBridge {
 
   /** Runs `effect` whenever the active organization changes (not for the first value). */
   onOrganizationChange(effect: (organizationId: string) => void): () => void {
-    return reaction(() => this.organizationId, (id) => id && effect(id));
+    return reaction(
+      () => this.organizationId,
+      (id) => id && effect(id),
+    );
   }
 }
 
@@ -137,16 +149,17 @@ export function useShellLinkSync(bridge: ModuleBridge): void {
   const path = currentPath(location);
 
   useEffect(
-    () => reaction(
-      () => bridge.linkRequest,
-      () => {
-        const raw = bridge.takeLinkRequest();
-        if (raw === null) return;
-        const href = currentPath(new URL(raw, window.location.origin));
-        if (href !== currentPath(window.location)) navigateRef.current(href, { replace: true });
-      },
-      { fireImmediately: true },
-    ),
+    () =>
+      reaction(
+        () => bridge.linkRequest,
+        () => {
+          const raw = bridge.takeLinkRequest();
+          if (raw === null) return;
+          const href = currentPath(new URL(raw, window.location.origin));
+          if (href !== currentPath(window.location)) navigateRef.current(href, { replace: true });
+        },
+        { fireImmediately: true },
+      ),
     [bridge],
   );
 

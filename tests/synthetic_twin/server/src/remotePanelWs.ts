@@ -7,12 +7,33 @@ import { addActivity, DEVICE_SERVICE, log, state, unitsOfTarget, type Persona } 
 
 const ITEMS = ['1. Live Status', '2. Setpoints', '3. Schedules', '4. Commit Override'];
 const KEYS = new Set([
-  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-  'Up', 'Down', 'Left', 'Right', 'Enter', 'Esc', 'F1', 'F2', 'F3', 'F4',
+  '0',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  'Up',
+  'Down',
+  'Left',
+  'Right',
+  'Enter',
+  'Esc',
+  'F1',
+  'F2',
+  'F3',
+  'F4',
 ]);
 type Screen = 'menu' | 'status' | 'setpoint' | 'schedules' | 'message';
 
-export interface PanelUser { persona: Persona; username: string }
+export interface PanelUser {
+  persona: Persona;
+  username: string;
+}
 
 export function attachPanel(ws: WebSocket, unitId: string, user: PanelUser): void {
   let screen: Screen = 'menu';
@@ -60,8 +81,13 @@ export function attachPanel(ws: WebSocket, unitId: string, user: PanelUser): voi
     if (user.persona === 'readonly') return show(['NOT PERMITTED', 'READ ONLY USER', '', 'Esc=back']);
     u.override = `Hold ${u.setpointC.toFixed(1)} C`;
     addActivity({
-      organizationId: u.organizationId, entityType: 'Units', entityId: u.id, action: 'Override committed',
-      outcome: 'Done', actor: user.username, source: 'RemotePanel',
+      organizationId: u.organizationId,
+      entityType: 'Units',
+      entityId: u.id,
+      action: 'Override committed',
+      outcome: 'Done',
+      actor: user.username,
+      source: 'RemotePanel',
     });
     log(DEVICE_SERVICE, `INFO panel override committed on ${u.id} by ${user.username}`);
     publishUnit(u);
@@ -77,8 +103,13 @@ export function attachPanel(ws: WebSocket, unitId: string, user: PanelUser): voi
     if (user.persona === 'readonly') return show(['NOT PERMITTED', 'READ ONLY USER', '', 'Esc=back']);
     u.setpointC = value;
     addActivity({
-      organizationId: u.organizationId, entityType: 'Units', entityId: u.id, action: `Setpoint set to ${value} C`,
-      outcome: 'Done', actor: user.username, source: 'RemotePanel',
+      organizationId: u.organizationId,
+      entityType: 'Units',
+      entityId: u.id,
+      action: `Setpoint set to ${value} C`,
+      outcome: 'Done',
+      actor: user.username,
+      source: 'RemotePanel',
     });
     log(DEVICE_SERVICE, `INFO panel setpoint ${value} saved on ${u.id} by ${user.username}`);
     publishUnit(u);

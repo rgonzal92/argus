@@ -15,7 +15,8 @@ export interface AliasFieldProps extends FieldBase {
 export function AliasField({ value, onChange, max = ALIAS_MAX, label, testId, error, helperText, ...rest }: AliasFieldProps) {
   const over = value.length > max;
   const counter = `${value.length}/${max}`;
-  const help = error ?? (over ? `Too long (${counter}): shows as "${value.slice(0, max)}…"` : helperText ? `${helperText} (${counter})` : counter);
+  const help =
+    error ?? (over ? `Too long (${counter}): shows as "${value.slice(0, max)}…"` : helperText ? `${helperText} (${counter})` : counter);
   return (
     <TextField
       label={label}

@@ -43,8 +43,12 @@ export const GroupsListPage = observer(function GroupsListPage() {
         title="Groups"
         totalCount={rows.length}
         actions={
-          <PermissionButton variant="contained" permission={{ allowed: capabilities.canManageGroups, reason: capabilities.readOnlyReason }}
-            onClick={() => setCreating(true)} data-testid="GroupsList-create-button">
+          <PermissionButton
+            variant="contained"
+            permission={{ allowed: capabilities.canManageGroups, reason: capabilities.readOnlyReason }}
+            onClick={() => setCreating(true)}
+            data-testid="GroupsList-create-button"
+          >
             Create group
           </PermissionButton>
         }

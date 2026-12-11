@@ -11,17 +11,23 @@ export function LogoutPage() {
   };
   return (
     <Box sx={{ p: 3, maxWidth: 560 }}>
-      <Typography variant="h5" component="h1" data-testid="PageTitle-title-display" gutterBottom>Sign out</Typography>
+      <Typography variant="h5" component="h1" data-testid="PageTitle-title-display" gutterBottom>
+        Sign out
+      </Typography>
       <Typography sx={{ mb: 3 }}>Sign out of Atlas Ops? This ends your session in every module.</Typography>
       <Stack direction="row" spacing={1}>
         <Button
           variant="contained"
           data-testid="LogoutConfirmPage-confirm-button"
-          onClick={() => { window.location.href = '/auth/logout'; }}
+          onClick={() => {
+            window.location.href = '/auth/logout';
+          }}
         >
           Sign out
         </Button>
-        <Button data-testid="LogoutConfirmPage-cancel-button" onClick={cancel}>Cancel</Button>
+        <Button data-testid="LogoutConfirmPage-cancel-button" onClick={cancel}>
+          Cancel
+        </Button>
       </Stack>
     </Box>
   );

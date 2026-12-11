@@ -9,7 +9,9 @@ dayjs.extend(timezone);
 
 export function PageTitle({ children }: { children: ReactNode }) {
   return (
-    <Typography variant="h5" component="h1" data-testid="PageTitle-title-display" sx={{ mb: 2 }}>{children}</Typography>
+    <Typography variant="h5" component="h1" data-testid="PageTitle-title-display" sx={{ mb: 2 }}>
+      {children}
+    </Typography>
   );
 }
 
@@ -18,7 +20,9 @@ export function ReadonlyTooltip({ readonly, children, block }: { readonly: boole
   if (!readonly) return children;
   return (
     <Tooltip title="Read-only access: you cannot change this">
-      <Box component="span" sx={{ display: block ? 'block' : 'inline-flex' }}>{children}</Box>
+      <Box component="span" sx={{ display: block ? 'block' : 'inline-flex' }}>
+        {children}
+      </Box>
     </Tooltip>
   );
 }

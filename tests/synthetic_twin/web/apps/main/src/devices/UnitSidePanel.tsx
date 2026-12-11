@@ -21,38 +21,46 @@ const TITLES: Record<WidgetKind, string> = {
 function WidgetBody({ kind, unit }: { kind: WidgetKind; unit: Unit }) {
   if (kind === 'status') {
     return (
-      <UnitFacts items={[
-        { key: 'status', label: 'Status', value: <StatusChip status={unit.status} itemId={unit.id} testId="SidePanel-status-chip" /> },
-        { key: 'lastSeen', label: 'Last seen', value: formatInOrg(unit.lastSeenAt) },
-        { key: 'uptime', label: 'Uptime', value: formatDuration(unit.uptimeSeconds) },
-      ]} />
+      <UnitFacts
+        items={[
+          { key: 'status', label: 'Status', value: <StatusChip status={unit.status} itemId={unit.id} testId="SidePanel-status-chip" /> },
+          { key: 'lastSeen', label: 'Last seen', value: formatInOrg(unit.lastSeenAt) },
+          { key: 'uptime', label: 'Uptime', value: formatDuration(unit.uptimeSeconds) },
+        ]}
+      />
     );
   }
   if (kind === 'telemetry') {
     return (
-      <UnitFacts items={[
-        { key: 'supply', label: 'Supply', value: `${unit.supplyTempC.toFixed(1)} °C` },
-        { key: 'setpoint', label: 'Setpoint', value: `${unit.setpointC.toFixed(1)} °C` },
-        { key: 'mode', label: 'Mode', value: unit.mode },
-      ]} />
+      <UnitFacts
+        items={[
+          { key: 'supply', label: 'Supply', value: `${unit.supplyTempC.toFixed(1)} °C` },
+          { key: 'setpoint', label: 'Setpoint', value: `${unit.setpointC.toFixed(1)} °C` },
+          { key: 'mode', label: 'Mode', value: unit.mode },
+        ]}
+      />
     );
   }
   if (kind === 'facts') {
     return (
-      <UnitFacts items={[
-        { key: 'model', label: 'Model', value: unit.model },
-        { key: 'firmware', label: 'Firmware', value: unit.firmware },
-        { key: 'zone', label: 'Zone', value: unit.zone },
-      ]} />
+      <UnitFacts
+        items={[
+          { key: 'model', label: 'Model', value: unit.model },
+          { key: 'firmware', label: 'Firmware', value: unit.firmware },
+          { key: 'zone', label: 'Zone', value: unit.zone },
+        ]}
+      />
     );
   }
   const yesNo = (b: boolean) => (b ? 'Yes' : 'No');
   return (
-    <UnitFacts items={[
-      { key: 'heating', label: 'Heating', value: yesNo(unit.hasHeating) },
-      { key: 'cooling', label: 'Cooling', value: yesNo(unit.hasCooling) },
-      { key: 'humidity', label: 'Humidity', value: yesNo(unit.hasHumidity) },
-    ]} />
+    <UnitFacts
+      items={[
+        { key: 'heating', label: 'Heating', value: yesNo(unit.hasHeating) },
+        { key: 'cooling', label: 'Cooling', value: yesNo(unit.hasCooling) },
+        { key: 'humidity', label: 'Humidity', value: yesNo(unit.hasHumidity) },
+      ]}
+    />
   );
 }
 
@@ -69,24 +77,38 @@ export const UnitSidePanel = observer(function UnitSidePanel({ unit }: { unit: U
       onClose={fleetStore.closePanel}
       onAddWidget={missing.length ? setAnchor : undefined}
     >
-      <Button component={RouterLink} to={`/devices/units/${unit.id}/overview`} size="small" variant="outlined"
-        data-testid="SidePanel-openUnit-link" sx={{ alignSelf: 'flex-start' }}>
+      <Button
+        component={RouterLink}
+        to={`/devices/units/${unit.id}/overview`}
+        size="small"
+        variant="outlined"
+        data-testid="SidePanel-openUnit-link"
+        sx={{ alignSelf: 'flex-start' }}
+      >
         Open unit page
       </Button>
       {fleetStore.widgets.map((kind) => (
-        <Widget key={kind} id={kind} title={TITLES[kind]}
+        <Widget
+          key={kind}
+          id={kind}
+          title={TITLES[kind]}
           streamStatus={kind === 'status' || kind === 'telemetry' ? live : undefined}
-          onRemove={() => fleetStore.removeWidget(kind)}>
+          onRemove={() => fleetStore.removeWidget(kind)}
+        >
           <WidgetBody kind={kind} unit={unit} />
         </Widget>
       ))}
       <Menu anchorEl={anchor} open={anchor !== null} onClose={() => setAnchor(null)}>
         {missing.map((k) => (
-          <MenuItem key={k} data-testid="SidePanel-widget-menuItem" data-itemid={k}
+          <MenuItem
+            key={k}
+            data-testid="SidePanel-widget-menuItem"
+            data-itemid={k}
             onClick={() => {
               fleetStore.addWidget(k);
               setAnchor(null);
-            }}>
+            }}
+          >
             {TITLES[k]}
           </MenuItem>
         ))}

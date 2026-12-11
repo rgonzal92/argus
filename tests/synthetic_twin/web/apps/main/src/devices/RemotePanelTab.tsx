@@ -73,10 +73,22 @@ export const RemotePanelTab = observer(function RemotePanelTab({ unit }: { unit:
           role="status"
           data-testid="RemotePanel-lcd-display"
           data-connected={connected}
-          sx={{ fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 16, lineHeight: 1.5, p: 1.5, width: '22ch',
-            maxWidth: '100%', bgcolor: '#1f3b1f', color: '#c8f7c5', whiteSpace: 'pre', overflowX: 'auto' }}
+          sx={{
+            fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+            fontSize: 16,
+            lineHeight: 1.5,
+            p: 1.5,
+            width: '22ch',
+            maxWidth: '100%',
+            bgcolor: '#1f3b1f',
+            color: '#c8f7c5',
+            whiteSpace: 'pre',
+            overflowX: 'auto',
+          }}
         >
-          {lines.map((l, i) => <div key={i}>{l || ' '}</div>)}
+          {lines.map((l, i) => (
+            <div key={i}>{l || ' '}</div>
+          ))}
         </Paper>
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }} data-testid="RemotePanel-connection-display">
           {connected ? 'Connected to the unit panel' : 'Connecting to the unit panel'}
@@ -84,15 +96,26 @@ export const RemotePanelTab = observer(function RemotePanelTab({ unit }: { unit:
       </Box>
       <Box role="group" aria-label="Panel keypad" sx={{ display: 'grid', gridTemplateColumns: 'repeat(4, 56px)', gap: 1 }}>
         {KEY_ROWS.flat().map((k) => (
-          <PermissionButton key={k} variant="outlined" permission={permission} disabled={!connected} disabledReason="Not connected yet"
-            aria-label={`Key ${k}`} data-testid="RemotePanel-key-button" data-itemid={k} onClick={() => press(k)}
-            sx={{ minWidth: 0, width: 56, height: 44 }}>
+          <PermissionButton
+            key={k}
+            variant="outlined"
+            permission={permission}
+            disabled={!connected}
+            disabledReason="Not connected yet"
+            aria-label={`Key ${k}`}
+            data-testid="RemotePanel-key-button"
+            data-itemid={k}
+            onClick={() => press(k)}
+            sx={{ minWidth: 0, width: 56, height: 44 }}
+          >
             {KEY_LABELS[k] ?? k}
           </PermissionButton>
         ))}
       </Box>
       {!capabilities.canUsePanel && (
-        <Alert severity="info" sx={{ flexBasis: '100%' }}>You can watch the display; your role cannot press keys.</Alert>
+        <Alert severity="info" sx={{ flexBasis: '100%' }}>
+          You can watch the display; your role cannot press keys.
+        </Alert>
       )}
     </Box>
   );

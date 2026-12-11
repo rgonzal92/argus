@@ -30,7 +30,15 @@ const SEVERITY_COLORS: Record<string, 'error' | 'warning' | 'info'> = { Critical
 
 function SeverityCell({ data }: ICellRendererParams<Alert>) {
   if (!data) return null;
-  return <Chip size="small" label={data.severity} color={SEVERITY_COLORS[data.severity] ?? 'default'} data-testid="AlertsGrid-severity-chip" data-itemid={data.id} />;
+  return (
+    <Chip
+      size="small"
+      label={data.severity}
+      color={SEVERITY_COLORS[data.severity] ?? 'default'}
+      data-testid="AlertsGrid-severity-chip"
+      data-itemid={data.id}
+    />
+  );
 }
 
 function UnitCell({ data }: ICellRendererParams<Alert>) {
@@ -49,12 +57,17 @@ const AcknowledgeCell = observer(function AcknowledgeCell({ data }: ICellRendere
   const [acknowledgeAlert, ack] = useAcknowledgeAlertMutation();
   if (!data) return null;
   return (
-    <PermissionButton size="small" variant="outlined"
+    <PermissionButton
+      size="small"
+      variant="outlined"
       permission={{ allowed: capabilities.canSendCommands, reason: capabilities.readOnlyReason }}
-      disabled={data.acknowledged || ack.loading} disabledReason="Already acknowledged"
+      disabled={data.acknowledged || ack.loading}
+      disabledReason="Already acknowledged"
       aria-label={`Acknowledge ${data.id}`}
       onClick={() => run(() => acknowledgeAlert({ variables: { id: data.id } }), `Alert ${data.id} acknowledged`)}
-      data-testid="AlertsGrid-acknowledge-button" data-itemid={data.id}>
+      data-testid="AlertsGrid-acknowledge-button"
+      data-itemid={data.id}
+    >
       {data.acknowledged ? 'Acknowledged' : 'Acknowledge'}
     </PermissionButton>
   );
@@ -74,8 +87,23 @@ function columns(timezone: string): ColDef<Alert>[] {
     { field: 'severity', headerName: 'Severity', cellRenderer: SeverityCell, width: 120, filter: 'agTextColumnFilter' },
     { field: 'message', headerName: 'Message', flex: 2, minWidth: 220, filter: 'agTextColumnFilter' },
     { field: 'unitId', headerName: 'Unit', cellRenderer: UnitCell, minWidth: 140, filter: 'agTextColumnFilter' },
-    { field: 'raisedAt', headerName: 'Raised', minWidth: 160, sort: 'desc', valueFormatter: (p) => formatInOrg(p.value), filter: 'agDateColumnFilter', filterParams: dateFilter },
-    { field: 'clearedAt', headerName: 'Cleared', minWidth: 160, valueFormatter: (p) => (p.value ? formatInOrg(p.value) : 'Not yet'), filter: 'agDateColumnFilter', filterParams: dateFilter },
+    {
+      field: 'raisedAt',
+      headerName: 'Raised',
+      minWidth: 160,
+      sort: 'desc',
+      valueFormatter: (p) => formatInOrg(p.value),
+      filter: 'agDateColumnFilter',
+      filterParams: dateFilter,
+    },
+    {
+      field: 'clearedAt',
+      headerName: 'Cleared',
+      minWidth: 160,
+      valueFormatter: (p) => (p.value ? formatInOrg(p.value) : 'Not yet'),
+      filter: 'agDateColumnFilter',
+      filterParams: dateFilter,
+    },
     { field: 'kind', headerName: 'Kind', width: 130, filter: 'agTextColumnFilter' },
     { field: 'state', headerName: 'State', width: 110, filter: 'agTextColumnFilter' },
     { colId: 'acknowledge', headerName: 'Acknowledge', cellRenderer: AcknowledgeCell, minWidth: 160, sortable: false, filter: false },

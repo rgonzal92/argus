@@ -21,7 +21,13 @@ export function SearchField({ value, onChange, label = 'Search', testId = 'Searc
       sx={{ minWidth: 0, width: { xs: '100%', sm: 260 } }}
       slotProps={{
         htmlInput: { 'aria-label': label, 'data-testid': testId },
-        input: { startAdornment: <InputAdornment position="start"><SearchIcon fontSize="small" /></InputAdornment> },
+        input: {
+          startAdornment: (
+            <InputAdornment position="start">
+              <SearchIcon fontSize="small" />
+            </InputAdornment>
+          ),
+        },
       }}
     />
   );

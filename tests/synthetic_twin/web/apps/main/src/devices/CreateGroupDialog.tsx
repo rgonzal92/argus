@@ -24,9 +24,15 @@ const EMPTY: GroupForm = { name: '', unitIds: [], mode: 'Auto' };
  * "Create group" (`CreateGroupDialog-container`). Planted quirk 2: Cancel only closes the dialog and does not reset
  * the form, so the old input is still there when it opens again. A successful create does reset it.
  */
-export const CreateGroupDialog = observer(function CreateGroupDialog(
-  { open, onClose, units }: { open: boolean; onClose: () => void; units: Unit[] },
-) {
+export const CreateGroupDialog = observer(function CreateGroupDialog({
+  open,
+  onClose,
+  units,
+}: {
+  open: boolean;
+  onClose: () => void;
+  units: Unit[];
+}) {
   const { sessionStore } = useStores();
   const run = useRunAction();
   const [createGroup] = useCreateGroupMutation({ refetchQueries: ['Groups'] });
@@ -42,20 +48,58 @@ export const CreateGroupDialog = observer(function CreateGroupDialog(
   });
 
   return (
-    <ConfirmDialog name="CreateGroup" open={open} title="Create group" confirmLabel="Create" onConfirm={() => void create()} onCancel={onClose}>
+    <ConfirmDialog
+      name="CreateGroup"
+      open={open}
+      title="Create group"
+      confirmLabel="Create"
+      onConfirm={() => void create()}
+      onCancel={onClose}
+    >
       <Box sx={{ display: 'grid', gap: 2, pt: 1, gridTemplateColumns: 'minmax(0, 1fr)' }}>
-        <Controller name="name" control={control} render={({ field }) => (
-          <TextField label="Group name" {...field} error={Boolean(formState.errors.name)} helperText={formState.errors.name?.message}
-            fullWidth slotProps={{ htmlInput: { 'data-testid': 'CreateGroupDialog-name-input', maxLength: 60 } }} />
-        )} />
-        <Controller name="unitIds" control={control} render={({ field }) => (
-          <ChipMultiSelect label="Units" testId="CreateGroupDialog-units-input" value={field.value} onChange={field.onChange}
-            onBlur={field.onBlur} options={units.map((u) => ({ id: u.id, label: u.name }))} placeholder="Pick units" />
-        )} />
-        <Controller name="mode" control={control} render={({ field }) => (
-          <ToggleItemsField label="Mode" testId="CreateGroupDialog-mode-toggle" items={GROUP_MODES} exclusive
-            value={[field.value]} onChange={(v) => field.onChange(v[0] ?? 'Auto')} />
-        )} />
+        <Controller
+          name="name"
+          control={control}
+          render={({ field }) => (
+            <TextField
+              label="Group name"
+              {...field}
+              error={Boolean(formState.errors.name)}
+              helperText={formState.errors.name?.message}
+              fullWidth
+              slotProps={{ htmlInput: { 'data-testid': 'CreateGroupDialog-name-input', maxLength: 60 } }}
+            />
+          )}
+        />
+        <Controller
+          name="unitIds"
+          control={control}
+          render={({ field }) => (
+            <ChipMultiSelect
+              label="Units"
+              testId="CreateGroupDialog-units-input"
+              value={field.value}
+              onChange={field.onChange}
+              onBlur={field.onBlur}
+              options={units.map((u) => ({ id: u.id, label: u.name }))}
+              placeholder="Pick units"
+            />
+          )}
+        />
+        <Controller
+          name="mode"
+          control={control}
+          render={({ field }) => (
+            <ToggleItemsField
+              label="Mode"
+              testId="CreateGroupDialog-mode-toggle"
+              items={GROUP_MODES}
+              exclusive
+              value={[field.value]}
+              onChange={(v) => field.onChange(v[0] ?? 'Auto')}
+            />
+          )}
+        />
       </Box>
     </ConfirmDialog>
   );

@@ -36,7 +36,10 @@ export const AdminUsersDocument: TypedDocumentNode<T.AdminUsersQuery, T.AdminUse
 `;
 
 /** The UpdateOrganizationField mutation (admin.graphql). */
-export const UpdateOrganizationFieldDocument: TypedDocumentNode<T.UpdateOrganizationFieldMutation, T.UpdateOrganizationFieldMutationVariables> = gql`
+export const UpdateOrganizationFieldDocument: TypedDocumentNode<
+  T.UpdateOrganizationFieldMutation,
+  T.UpdateOrganizationFieldMutationVariables
+> = gql`
   mutation UpdateOrganizationField($id: ID!, $field: String!, $value: String!) {
     updateOrganizationField(id: $id, field: $field, value: $value) {
       id name timezone shortZone address contactEmail alarmDelayMinutes
@@ -123,7 +126,10 @@ export const UpdateGroupModeDocument: TypedDocumentNode<T.UpdateGroupModeMutatio
 `;
 
 /** The UpdateProfilePreferences mutation (profile.graphql). */
-export const UpdateProfilePreferencesDocument: TypedDocumentNode<T.UpdateProfilePreferencesMutation, T.UpdateProfilePreferencesMutationVariables> = gql`
+export const UpdateProfilePreferencesDocument: TypedDocumentNode<
+  T.UpdateProfilePreferencesMutation,
+  T.UpdateProfilePreferencesMutationVariables
+> = gql`
   mutation UpdateProfilePreferences($colorScheme: String!) {
     updateProfilePreferences(colorScheme: $colorScheme) { colorScheme }
   }
@@ -277,7 +283,8 @@ export const BulkUpdateUnitsDocument: TypedDocumentNode<T.BulkUpdateUnitsMutatio
 `;
 
 /** The BulkDecommissionUnits mutation (units.graphql). */
-export const BulkDecommissionUnitsDocument: TypedDocumentNode<T.BulkDecommissionUnitsMutation, T.BulkDecommissionUnitsMutationVariables> = gql`
+export const BulkDecommissionUnitsDocument: TypedDocumentNode<T.BulkDecommissionUnitsMutation, T.BulkDecommissionUnitsMutationVariables> =
+  gql`
   mutation BulkDecommissionUnits($ids: [ID!]!) {
     bulkDecommissionUnits(ids: $ids) { id status mode decommissioned }
   }

@@ -2,7 +2,11 @@ const PDF_VERSION = '1.4';
 
 /** A minimal, valid one-page PDF (version 1.4) with a title and up to 40 text lines. ASCII only. */
 export function makePdf(title: string, lines: string[]): Buffer {
-  const esc = (s: string): string => s.replace(/[^\x20-\x7e]/g, '?').replace(/([\\()])/g, '\\$1').slice(0, 90);
+  const esc = (s: string): string =>
+    s
+      .replace(/[^\x20-\x7e]/g, '?')
+      .replace(/([\\()])/g, '\\$1')
+      .slice(0, 90);
   const text = [
     'BT /F1 16 Tf 50 790 Td',
     `(${esc(title)}) Tj`,

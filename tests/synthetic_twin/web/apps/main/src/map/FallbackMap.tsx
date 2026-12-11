@@ -52,13 +52,23 @@ export function FallbackMap(props: MapViewProps) {
 
   return (
     <>
-      <canvas ref={ref} data-testid="MapCanvas-fallback-canvas" role="img" aria-label="Map of the organization's units"
-        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block' }} />
+      <canvas
+        ref={ref}
+        data-testid="MapCanvas-fallback-canvas"
+        role="img"
+        aria-label="Map of the organization's units"
+        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block' }}
+      />
       {props.shownUnits.map((u) => {
         const p = place(u.lng, u.lat, bounds);
         return (
-          <MapMarker key={u.id} unit={u} selected={u.id === props.selectedId} onSelect={props.onSelect}
-            style={{ position: 'absolute', left: `${p.left}%`, top: `${p.top}%`, transform: 'translate(-50%, -50%)' }} />
+          <MapMarker
+            key={u.id}
+            unit={u}
+            selected={u.id === props.selectedId}
+            onSelect={props.onSelect}
+            style={{ position: 'absolute', left: `${p.left}%`, top: `${p.top}%`, transform: 'translate(-50%, -50%)' }}
+          />
         );
       })}
     </>

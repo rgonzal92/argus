@@ -9,7 +9,14 @@ import { useUnitsQuery, useZoneReportStatsQuery } from '../graphql/hooks';
 import type { Unit, ZoneReportStats } from '../graphql/types';
 import { useStores } from '../stores/useStores';
 
-interface ZoneRow { zone: string; units: number; online: number; fault: number; avgSupply: number; avgSetpoint: number }
+interface ZoneRow {
+  zone: string;
+  units: number;
+  online: number;
+  fault: number;
+  avgSupply: number;
+  avgSetpoint: number;
+}
 
 function zoneRows(units: Unit[]): ZoneRow[] {
   const zones = new Map<string, Unit[]>();
@@ -30,8 +37,12 @@ function zoneRows(units: Unit[]): ZoneRow[] {
 function Stat({ label, value, testId }: { label: string; value: string; testId: string }) {
   return (
     <Paper variant="outlined" sx={{ p: 1.5, minWidth: 0 }}>
-      <Typography variant="body2" color="text.secondary">{label}</Typography>
-      <Typography variant="h6" component="p" data-testid={testId}>{value}</Typography>
+      <Typography variant="body2" color="text.secondary">
+        {label}
+      </Typography>
+      <Typography variant="h6" component="p" data-testid={testId}>
+        {value}
+      </Typography>
     </Paper>
   );
 }
@@ -76,20 +87,36 @@ export const ZoneReportsPage = observer(function ZoneReportsPage() {
         title="Zone reports"
         totalCount={rows.length}
         actions={
-          <PermissionButton variant="outlined" startIcon={<DownloadIcon />} permission={reportsView} disabled={rows.length === 0}
-            disabledReason="No zones to export" onClick={exportCsv} data-testid="ZoneReports-export-button">
+          <PermissionButton
+            variant="outlined"
+            startIcon={<DownloadIcon />}
+            permission={reportsView}
+            disabled={rows.length === 0}
+            disabledReason="No zones to export"
+            onClick={exportCsv}
+            data-testid="ZoneReports-export-button"
+          >
             Export CSV
           </PermissionButton>
         }
       />
       {statsQuery.loading && !stats && <LoadingSpinner name="ZoneReports" label="Loading zone statistics" />}
       {stats && (
-        <Box sx={{ display: 'grid', gap: 1.5, mb: 2, gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', md: 'repeat(4, minmax(0, 1fr))' } }}>
+        <Box
+          sx={{
+            display: 'grid',
+            gap: 1.5,
+            mb: 2,
+            gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', md: 'repeat(4, minmax(0, 1fr))' },
+          }}
+        >
           <Stat label="Zones" value={String(stats.zones)} testId="ZoneReports-zones-display" />
           <Stat label="Compliant zones" value={String(stats.compliant)} testId="ZoneReports-compliant-display" />
           <Stat label="Average drift" value={`${stats.driftMinutes} min`} testId="ZoneReports-driftMinutes-display" />
           <Paper variant="outlined" sx={{ p: 1.5, minWidth: 0 }}>
-            <Typography variant="body2" color="text.secondary">Sensor drift</Typography>
+            <Typography variant="body2" color="text.secondary">
+              Sensor drift
+            </Typography>
             <Typography variant="h6" component="p">
               {/* planted: null minus a field the query never selects renders NaN */}
               <span id="drift-badge" data-testid="ZoneReports-drift-badge">
@@ -99,20 +126,38 @@ export const ZoneReportsPage = observer(function ZoneReportsPage() {
           </Paper>
         </Box>
       )}
-      <Typography variant="h6" component="h2" sx={{ mb: 1 }}>Climate by zone</Typography>
+      <Typography variant="h6" component="h2" sx={{ mb: 1 }}>
+        Climate by zone
+      </Typography>
       {unitsQuery.loading && rows.length === 0 && <LoadingSpinner name="ZoneReportsTable" label="Loading zones" />}
-      {!unitsQuery.loading && rows.length === 0 && <EmptyState testId="ZoneReports-empty-container" title="This organization has no zones yet." />}
+      {!unitsQuery.loading && rows.length === 0 && (
+        <EmptyState testId="ZoneReports-empty-container" title="This organization has no zones yet." />
+      )}
       {rows.length > 0 && (
         <Table size="small" className="wide-report" data-testid="ZoneReports-zones-table" style={{ width: 600, tableLayout: 'fixed' }}>
-          <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>Climate by zone</caption>
+          <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>
+            Climate by zone
+          </caption>
           <TableHead>
             <TableRow>
-              <TableCell component="th" scope="col">Zone</TableCell>
-              <TableCell component="th" scope="col">Units</TableCell>
-              <TableCell component="th" scope="col">Online</TableCell>
-              <TableCell component="th" scope="col">Fault</TableCell>
-              <TableCell component="th" scope="col">Supply °C</TableCell>
-              <TableCell component="th" scope="col">Setpoint °C</TableCell>
+              <TableCell component="th" scope="col">
+                Zone
+              </TableCell>
+              <TableCell component="th" scope="col">
+                Units
+              </TableCell>
+              <TableCell component="th" scope="col">
+                Online
+              </TableCell>
+              <TableCell component="th" scope="col">
+                Fault
+              </TableCell>
+              <TableCell component="th" scope="col">
+                Supply °C
+              </TableCell>
+              <TableCell component="th" scope="col">
+                Setpoint °C
+              </TableCell>
             </TableRow>
           </TableHead>
           <TableBody>

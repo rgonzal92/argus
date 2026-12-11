@@ -57,60 +57,63 @@ export const ShellLayout = observer(function ShellLayout() {
     return () => window.removeEventListener('beforeunload', guard);
   }, []);
 
-  useAtlasMessages(MODULES.map((m) => moduleOrigin(m.id)), (msg, event) => {
-    const from = moduleForOrigin(event.origin);
-    if (msg.source !== 'atlas-module' || !from) return;
-    switch (msg.type) {
-      case 'link': {
-        const url = pathOf(msg.href);
-        const href = `${url.pathname}${url.search}${url.hash}`;
-        if (msg.target === '_blank') {
-          window.open(href, '_blank', 'noopener');
-        } else if (!isShellPath(url.pathname) && moduleForPath(url.pathname) === from) {
-          // The module moved itself: follow in the shell URL only, never touching the frame.
-          shell.setModulePath(from, href);
-          if (from === current.current.active && href !== current.current.path) navigate(href, { replace: true });
-        } else {
-          navigate(href);
+  useAtlasMessages(
+    MODULES.map((m) => moduleOrigin(m.id)),
+    (msg, event) => {
+      const from = moduleForOrigin(event.origin);
+      if (msg.source !== 'atlas-module' || !from) return;
+      switch (msg.type) {
+        case 'link': {
+          const url = pathOf(msg.href);
+          const href = `${url.pathname}${url.search}${url.hash}`;
+          if (msg.target === '_blank') {
+            window.open(href, '_blank', 'noopener');
+          } else if (!isShellPath(url.pathname) && moduleForPath(url.pathname) === from) {
+            // The module moved itself: follow in the shell URL only, never touching the frame.
+            shell.setModulePath(from, href);
+            if (from === current.current.active && href !== current.current.path) navigate(href, { replace: true });
+          } else {
+            navigate(href);
+          }
+          break;
         }
-        break;
+        case 'detach':
+          window.open(
+            `/detached/devices/${encodeURIComponent(msg.deviceId)}/${encodeURIComponent(msg.tabId)}`,
+            '_blank',
+            'width=1100,height=800',
+          );
+          break;
+        case 'setWindowTitle':
+          shell.setTitle(from, msg.title);
+          if (from === current.current.active) document.title = msg.title;
+          break;
+        case 'blockClose':
+          shell.tracker.block(from, msg.reason);
+          break;
+        case 'blockReleased':
+          shell.tracker.release(from);
+          break;
+        case 'organizationSwitch':
+          shell.requestOrgSwitch(msg.organizationId);
+          break;
+        case 'colorScheme':
+          shell.setColorScheme(msg.mode, from);
+          break;
+        case 'sharedSessionStorage':
+          shell.shareSessionValue(msg.key, msg.value, from);
+          break;
+        case 'cacheRevalidation':
+          if (!msg.entities || msg.entities.includes('banners')) {
+            void apollo.refetchQueries({ include: [ActiveBannersDocument] });
+          }
+          shell.broadcast({ type: 'cacheRevalidation', entities: msg.entities }, from);
+          break;
+        default:
+          break;
       }
-      case 'detach':
-        window.open(
-          `/detached/devices/${encodeURIComponent(msg.deviceId)}/${encodeURIComponent(msg.tabId)}`,
-          '_blank',
-          'width=1100,height=800',
-        );
-        break;
-      case 'setWindowTitle':
-        shell.setTitle(from, msg.title);
-        if (from === current.current.active) document.title = msg.title;
-        break;
-      case 'blockClose':
-        shell.tracker.block(from, msg.reason);
-        break;
-      case 'blockReleased':
-        shell.tracker.release(from);
-        break;
-      case 'organizationSwitch':
-        shell.requestOrgSwitch(msg.organizationId);
-        break;
-      case 'colorScheme':
-        shell.setColorScheme(msg.mode, from);
-        break;
-      case 'sharedSessionStorage':
-        shell.shareSessionValue(msg.key, msg.value, from);
-        break;
-      case 'cacheRevalidation':
-        if (!msg.entities || msg.entities.includes('banners')) {
-          void apollo.refetchQueries({ include: [ActiveBannersDocument] });
-        }
-        shell.broadcast({ type: 'cacheRevalidation', entities: msg.entities }, from);
-        break;
-      default:
-        break;
-    }
-  });
+    },
+  );
 
   return (
     <Box sx={{ height: '100dvh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>

@@ -35,7 +35,7 @@ export function SharedViewsButtonGroup(props: SharedViewsButtonGroupProps) {
   const [name, setName] = useState('');
   const active = views.find((v) => v.id === activeId);
   useEffect(() => {
-    if (editing) setName(editing.mode === 'rename' ? active?.name ?? '' : '');
+    if (editing) setName(editing.mode === 'rename' ? (active?.name ?? '') : '');
   }, [editing]); // only when the dialog opens: later renames of the view must not reset typing
 
   const save = () => {
@@ -66,17 +66,33 @@ export function SharedViewsButtonGroup(props: SharedViewsButtonGroupProps) {
           {v.name}
         </Button>
       ))}
-      <PermissionButton size="small" permission={permission} onClick={() => setEditing({ mode: 'create' })}
-        data-testid="SharedViewsButtonGroup-create-button">
+      <PermissionButton
+        size="small"
+        permission={permission}
+        onClick={() => setEditing({ mode: 'create' })}
+        data-testid="SharedViewsButtonGroup-create-button"
+      >
         Save view
       </PermissionButton>
-      <PermissionButton size="small" permission={permission} disabled={!active} disabledReason={noView}
+      <PermissionButton
+        size="small"
+        permission={permission}
+        disabled={!active}
+        disabledReason={noView}
         onClick={() => active && setEditing({ mode: 'rename', id: active.id })}
-        data-testid="SharedViewsButtonGroup-rename-button">
+        data-testid="SharedViewsButtonGroup-rename-button"
+      >
         Rename
       </PermissionButton>
-      <PermissionButton size="small" color="error" permission={permission} disabled={!active} disabledReason={noView}
-        onClick={() => setDeleting(true)} data-testid="SharedViewsButtonGroup-delete-button">
+      <PermissionButton
+        size="small"
+        color="error"
+        permission={permission}
+        disabled={!active}
+        disabledReason={noView}
+        onClick={() => setDeleting(true)}
+        data-testid="SharedViewsButtonGroup-delete-button"
+      >
         Delete
       </PermissionButton>
       <ConfirmDialog

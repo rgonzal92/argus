@@ -1,7 +1,12 @@
 import { makeAutoObservable, observable, runInAction } from 'mobx';
 import { DirtyModuleTracker, MODULES, moduleOrigin } from '@atlas/module-manager';
 import {
-  postToModule, type AtlasMessage, type AtlasMessageType, type ColorSchemeMode, type ModuleId, type Persona,
+  postToModule,
+  type AtlasMessage,
+  type AtlasMessageType,
+  type ColorSchemeMode,
+  type ModuleId,
+  type Persona,
 } from '@atlas/module-messaging';
 
 interface MeResponse {
@@ -56,7 +61,14 @@ export class ShellStore {
   constructor() {
     makeAutoObservable<ShellStore, 'token' | 'frames' | 'frameRefs' | 'loaded' | 'shared'>(this, {
       // `me` stays a plain object: its arrays go into postMessage, which cannot clone MobX proxies.
-      me: observable.ref, ready: false, tracker: false, token: false, frames: false, frameRefs: false, loaded: false, shared: false,
+      me: observable.ref,
+      ready: false,
+      tracker: false,
+      token: false,
+      frames: false,
+      frameRefs: false,
+      loaded: false,
+      shared: false,
     });
     this.ready = this.load();
   }
@@ -179,7 +191,9 @@ export class ShellStore {
     this.post(moduleId, { type: 'accessToken', token: this.token, persona: this.persona, roles: this.me.roles });
     if (this.activeOrgId) {
       this.post(moduleId, {
-        type: 'organizationChange', organizationId: this.activeOrgId, timezone: this.activeOrg?.timezone ?? 'UTC',
+        type: 'organizationChange',
+        organizationId: this.activeOrgId,
+        timezone: this.activeOrg?.timezone ?? 'UTC',
       });
     }
     this.post(moduleId, { type: 'colorScheme', mode: this.colorScheme });

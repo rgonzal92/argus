@@ -1,7 +1,11 @@
 import { useQuery, type QueryHookOptions } from '@apollo/client';
 import {
-  ActiveBannersDocument, MeDocument, OrganizationsDocument,
-  type ActiveBannersQuery, type MeQuery, type OrganizationsQuery,
+  ActiveBannersDocument,
+  MeDocument,
+  OrganizationsDocument,
+  type ActiveBannersQuery,
+  type MeQuery,
+  type OrganizationsQuery,
 } from './documents';
 
 export function useMeQuery(options?: QueryHookOptions<MeQuery>) {

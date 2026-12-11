@@ -14,12 +14,25 @@ export interface SliderFieldProps extends FieldBase {
 }
 
 /** A labelled slider showing its current value; `testId` is on the range `<input>`. */
-export function SliderField({ value, onChange, min = 0, max = 100, step = 1, unit = '', label, testId, error, helperText, ...rest }: SliderFieldProps) {
+export function SliderField({
+  value,
+  onChange,
+  min = 0,
+  max = 100,
+  step = 1,
+  unit = '',
+  label,
+  testId,
+  error,
+  helperText,
+  ...rest
+}: SliderFieldProps) {
   const labelId = useId();
   return (
     <Box sx={{ px: 1 }}>
       <Typography id={labelId} variant="body2" color={rest.disabled ? 'text.disabled' : 'text.secondary'}>
-        {label}: {value}{unit}
+        {label}: {value}
+        {unit}
       </Typography>
       <Slider
         value={value}

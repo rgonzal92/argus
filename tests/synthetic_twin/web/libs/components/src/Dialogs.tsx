@@ -33,17 +33,23 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
       maxWidth="sm"
       slotProps={{ paper: testIds(`${name}Dialog-container`) }}
     >
-      <DialogTitle id={titleId} data-testid={`${name}Dialog-title-display`}>{title}</DialogTitle>
+      <DialogTitle id={titleId} data-testid={`${name}Dialog-title-display`}>
+        {title}
+      </DialogTitle>
       <DialogContent>{children}</DialogContent>
       <DialogActions sx={{ flexWrap: 'wrap', gap: 1 }}>
-        <Button onClick={onCancel} data-testid={`${name}Dialog-cancel-button`}>{cancelLabel}</Button>
+        <Button onClick={onCancel} data-testid={`${name}Dialog-cancel-button`}>
+          {cancelLabel}
+        </Button>
         <Button
           variant="contained"
           color={props.danger ? 'error' : 'primary'}
           onClick={onConfirm}
           disabled={props.confirmDisabled || props.busy}
           data-testid={`${name}Dialog-confirm-button`}
-          startIcon={props.busy ? <CircularProgress size={16} aria-label="Working" data-testid={`${name}Dialog-confirm-spinner`} /> : undefined}
+          startIcon={
+            props.busy ? <CircularProgress size={16} aria-label="Working" data-testid={`${name}Dialog-confirm-spinner`} /> : undefined
+          }
         >
           {confirmLabel}
         </Button>

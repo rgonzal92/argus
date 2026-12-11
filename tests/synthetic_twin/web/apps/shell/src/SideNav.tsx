@@ -54,8 +54,12 @@ export const SideNav = observer(function SideNav({ moduleId }: { moduleId: Modul
         aria-label="Section"
         data-testid="SideNav-container"
         sx={{
-          height: '100%', overflowY: 'auto', overflowX: 'hidden', bgcolor: 'background.paper',
-          borderRight: 1, borderColor: 'divider',
+          height: '100%',
+          overflowY: 'auto',
+          overflowX: 'hidden',
+          bgcolor: 'background.paper',
+          borderRight: 1,
+          borderColor: 'divider',
           ...(floating && { position: 'absolute', top: 0, left: 0, zIndex: 3, width: `min(${WIDE + 28}px, 85vw)`, boxShadow: 8 }),
         }}
       >
@@ -71,12 +75,18 @@ export const SideNav = observer(function SideNav({ moduleId }: { moduleId: Modul
         </IconButton>
         {!collapsed && (
           <List id="SideNav-links" dense disablePadding>
-            {sideNavFor(moduleId, { isAdmin: shell.isAdmin }).map((item) => (item.children ? (
-              <Fragment key={item.label}>
-                <ListSubheader disableSticky sx={{ lineHeight: '32px', bgcolor: 'transparent' }}>{item.label}</ListSubheader>
-                {item.children.map((child) => link(child, true))}
-              </Fragment>
-            ) : link(item, false)))}
+            {sideNavFor(moduleId, { isAdmin: shell.isAdmin }).map((item) =>
+              item.children ? (
+                <Fragment key={item.label}>
+                  <ListSubheader disableSticky sx={{ lineHeight: '32px', bgcolor: 'transparent' }}>
+                    {item.label}
+                  </ListSubheader>
+                  {item.children.map((child) => link(child, true))}
+                </Fragment>
+              ) : (
+                link(item, false)
+              ),
+            )}
           </List>
         )}
       </Box>

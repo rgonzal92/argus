@@ -15,14 +15,22 @@ import { TASK_COMMANDS } from './calendar';
 const schema = z.object({
   name: z.string().trim().min(1, 'Give the day plan a name').max(60, 'At most 60 characters'),
   entries: z
-    .array(z.object({
-      time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm, for example 06:30'),
-      command: z.string().min(1, 'Pick a command'),
-    }))
+    .array(
+      z.object({
+        time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm, for example 06:30'),
+        command: z.string().min(1, 'Pick a command'),
+      }),
+    )
     .min(1, 'Add at least one entry'),
 });
 type PlanForm = z.infer<typeof schema>;
-const empty = (): PlanForm => ({ name: '', entries: [{ time: '06:00', command: 'Set mode Comfort' }, { time: '19:00', command: 'Set mode Eco' }] });
+const empty = (): PlanForm => ({
+  name: '',
+  entries: [
+    { time: '06:00', command: 'Set mode Comfort' },
+    { time: '19:00', command: 'Set mode Eco' },
+  ],
+});
 
 /** "Create day plan" (`CreateDayPlanDialog-container`): a name and time + command entries. */
 export const CreateDayPlanDialog = observer(function CreateDayPlanDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -44,31 +52,81 @@ export const CreateDayPlanDialog = observer(function CreateDayPlanDialog({ open,
   });
 
   return (
-    <ConfirmDialog name="CreateDayPlan" open={open} title="Create day plan" confirmLabel="Create" busy={created.loading}
-      onConfirm={() => void create()} onCancel={onClose}>
+    <ConfirmDialog
+      name="CreateDayPlan"
+      open={open}
+      title="Create day plan"
+      confirmLabel="Create"
+      busy={created.loading}
+      onConfirm={() => void create()}
+      onCancel={onClose}
+    >
       <Box sx={{ display: 'grid', gap: 2, pt: 1, gridTemplateColumns: 'minmax(0, 1fr)' }}>
-        <Controller name="name" control={control} render={({ field }) => (
-          <TextField label="Day plan name" {...field} error={Boolean(formState.errors.name)} helperText={formState.errors.name?.message}
-            fullWidth slotProps={{ htmlInput: { 'data-testid': 'CreateDayPlanDialog-name-input', maxLength: 60 } }} />
-        )} />
+        <Controller
+          name="name"
+          control={control}
+          render={({ field }) => (
+            <TextField
+              label="Day plan name"
+              {...field}
+              error={Boolean(formState.errors.name)}
+              helperText={formState.errors.name?.message}
+              fullWidth
+              slotProps={{ htmlInput: { 'data-testid': 'CreateDayPlanDialog-name-input', maxLength: 60 } }}
+            />
+          )}
+        />
         <Box role="list" aria-label="Entries" sx={{ display: 'grid', gap: 1.5 }}>
           {entries.fields.map((f, i) => (
-            <Box key={f.id} role="listitem" data-testid="CreateDayPlanDialog-entry-container" data-itemid={String(i)}
-              sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'flex-start' }}>
-              <Controller name={`entries.${i}.time`} control={control} render={({ field, fieldState }) => (
-                <TextField type="time" label={`Entry ${i + 1} time`} {...field} size="small" sx={{ width: 150 }}
-                  error={Boolean(fieldState.error)} helperText={fieldState.error?.message}
-                  slotProps={{ inputLabel: { shrink: true }, htmlInput: { 'data-testid': 'CreateDayPlanDialog-entryTime-input', 'data-itemid': String(i) } }} />
-              )} />
+            <Box
+              key={f.id}
+              role="listitem"
+              data-testid="CreateDayPlanDialog-entry-container"
+              data-itemid={String(i)}
+              sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'flex-start' }}
+            >
+              <Controller
+                name={`entries.${i}.time`}
+                control={control}
+                render={({ field, fieldState }) => (
+                  <TextField
+                    type="time"
+                    label={`Entry ${i + 1} time`}
+                    {...field}
+                    size="small"
+                    sx={{ width: 150 }}
+                    error={Boolean(fieldState.error)}
+                    helperText={fieldState.error?.message}
+                    slotProps={{
+                      inputLabel: { shrink: true },
+                      htmlInput: { 'data-testid': 'CreateDayPlanDialog-entryTime-input', 'data-itemid': String(i) },
+                    }}
+                  />
+                )}
+              />
               <Box sx={{ flex: '1 1 160px', minWidth: 0 }}>
-                <Controller name={`entries.${i}.command`} control={control} render={({ field }) => (
-                  <SelectField label={`Entry ${i + 1} command`} testId="CreateDayPlanDialog-entryCommand-select" value={field.value}
-                    onChange={field.onChange} onBlur={field.onBlur} options={options} />
-                )} />
+                <Controller
+                  name={`entries.${i}.command`}
+                  control={control}
+                  render={({ field }) => (
+                    <SelectField
+                      label={`Entry ${i + 1} command`}
+                      testId="CreateDayPlanDialog-entryCommand-select"
+                      value={field.value}
+                      onChange={field.onChange}
+                      onBlur={field.onBlur}
+                      options={options}
+                    />
+                  )}
+                />
               </Box>
               <Tooltip title={`Remove entry ${i + 1}`}>
-                <IconButton aria-label={`Remove entry ${i + 1}`} onClick={() => entries.remove(i)}
-                  data-testid="CreateDayPlanDialog-removeEntry-button" data-itemid={String(i)}>
+                <IconButton
+                  aria-label={`Remove entry ${i + 1}`}
+                  onClick={() => entries.remove(i)}
+                  data-testid="CreateDayPlanDialog-removeEntry-button"
+                  data-itemid={String(i)}
+                >
                   <DeleteIcon />
                 </IconButton>
               </Tooltip>
@@ -76,11 +134,16 @@ export const CreateDayPlanDialog = observer(function CreateDayPlanDialog({ open,
           ))}
         </Box>
         {formState.errors.entries?.message && (
-          <Typography color="error" variant="body2" role="alert">{formState.errors.entries.message}</Typography>
+          <Typography color="error" variant="body2" role="alert">
+            {formState.errors.entries.message}
+          </Typography>
         )}
         <Box>
-          <Button startIcon={<AddIcon />} onClick={() => entries.append({ time: '12:00', command: TASK_COMMANDS[0] })}
-            data-testid="CreateDayPlanDialog-addEntry-button">
+          <Button
+            startIcon={<AddIcon />}
+            onClick={() => entries.append({ time: '12:00', command: TASK_COMMANDS[0] })}
+            data-testid="CreateDayPlanDialog-addEntry-button"
+          >
             Add entry
           </Button>
         </Box>
