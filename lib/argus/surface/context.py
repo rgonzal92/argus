@@ -26,7 +26,7 @@ EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
 STORE_FILE = "argus.db"
 # Ops whose output is not booked as cli_output: no store work, a browser's own booking (snapshot.render, as
 # browser_output), or a booking of their own (map explain).
-UNBOOKED = ("ping", "admin ", "browser ", "probe", "run claim-page", "map explain")
+UNBOOKED = ("ping", "admin ", "browser ", "probe", "run claim-page", "run brief", "map explain")
 
 
 class Failure(Exception):

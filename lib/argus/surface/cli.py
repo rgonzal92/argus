@@ -16,7 +16,7 @@ READS_STDIN = 2  # can read standard input (the `-` value of --results, --resolv
 _VERBS = "goto snapshot click fill select press wait eval screenshot batch"
 _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.<module>:a_b_c
     ("cmd_run", 0, "env check,run start,run plan,run claim-page,run record-page,run status,run report"),
-    ("cmd_run", 0, "run compile-spec,inbox"),
+    ("cmd_run", 0, "run compile-spec,run brief,inbox"),
     ("cmd_run", READS_STDIN, "plan hydrate,run close"),
     ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify"),
     ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split()[:-1])),
@@ -52,6 +52,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "plan a Run's pages or settle its plan Gate; or park or answer a question",
     ),
     "run claim-page": ("<run>", "claim the Run's next page for an explorer"),
+    "run brief": ("<lease>", "a live lease's brief again, as the store stands now; the lease and its tries stay"),
     "run record-page": (
         "--lease <lease> [--verified <ids>] [--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "

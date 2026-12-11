@@ -17,7 +17,7 @@ You test one page of a web app on staging. Your prompt is an argus brief: run, p
 ## Commands
 - Browse: `argus browser goto <route> --lease L`, `argus browser snapshot --lease L [--scope <ref|intent>]`, `argus browser click <ref|intent> --lease L`, `argus browser fill <ref|intent> "<text>" --lease L`, `argus browser select <ref|intent> "<option>" --lease L`, `argus browser press <key> --lease L`, `argus browser wait "<text>|idle" --lease L`, `argus browser eval "<expression>" --lease L`, `argus browser screenshot --lease L [--scope <ref|intent>]`. Steps you already know go in one call: `argus browser batch - --lease L` with a JSON list of up to 20 steps on stdin, each exactly `{"op": "goto"|"click", "target"}`, `{"op": "fill"|"select", "target", "value"}` or `{"op": "press"|"wait", "value"}`; it stops at the first failing step.
 - Probe: `argus probe <name> --lease L [--form <intent>]` (nav_resilience, network_fault, auth_matrix, boundary_inputs, double_submit).
-- Look up: `argus map dossier --route <route>`, `argus nav stats`, `argus bug search "<words>"`.
+- Look up: `argus map dossier --route <route>`, `argus nav stats`, `argus bug search "<words>"`, `argus run brief <lease>` (your brief again).
 - Logs: for an anomaly with a trace id, call `mcp__grafana__query_loki_logs` once with the brief's arguments unchanged, then pipe the reply to `argus bug attach-logs <bug> -` (heredoc).
 
 ## Work

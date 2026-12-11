@@ -205,6 +205,25 @@ def test_heartbeat_extends_a_live_lease_only(conn: sqlite3.Connection) -> None:
     assert "lease.heartbeat" not in _types(conn, run_id)
 
 
+def test_the_brief_of_a_live_lease_is_rebuilt_and_a_stale_lease_is_refused(conn: sqlite3.Connection) -> None:
+    """The brief was printed once: to read it again a lease had to be released and the page claimed anew, which
+    spent one of its two tries."""
+    run_id, _ = _run(conn, {"/items/:itemId": 1.0})
+    claim = _claim(conn, run_id, 1_000)
+    assert "No path to open: no value for :itemId" in claim.brief
+    again = leases.brief_again(conn, claim.lease_id, route_params={"itemId": "42"}, now=1_001)
+    assert f"Open it: argus browser goto /items/42 --lease {claim.lease_id}" in again, "as the store and config are now"
+    same = leases.brief_again(conn, claim.lease_id, now=1_002)
+    assert same.splitlines()[1:-1] == claim.brief.splitlines()[1:-1], "all but the fence's fresh nonce"
+    (page,) = run_pages.for_run(conn, run_id)
+    assert (page.status, page.attempts, page.lease_id) == (P.CLAIMED, 1, claim.lease_id), "no release, no new try"
+    booked = conn.execute("SELECT count(*) FROM token_ledger WHERE run_id = ? AND kind = 'brief'", (run_id,))
+    assert booked.fetchone()[0] == 3, "each print is booked"
+    for stale, now in ((claim.lease_id, 1_000 + TTL + 1), ("lease_none", 1_003)):
+        with pytest.raises(StaleLease, match="is not live"):
+            leases.brief_again(conn, stale, now=now)
+
+
 def test_release_requeues_then_blocks_on_the_second_attempt(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     first = _claim(conn, run_id, 1_000)

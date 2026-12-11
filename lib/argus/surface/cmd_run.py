@@ -183,6 +183,16 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
         return view.claimed(conn, run_id, got, note, most)
 
 
+def run_brief(ctx: Ctx, args: Args) -> str:
+    """`run brief <lease>` (or --lease): the live lease's brief again."""
+    lease = args.opt("--lease")
+    rest = args.finish(0 if lease else 1, 0 if lease else 1)
+    g, known = ctx.config.grafana, ctx.config.app.route_params
+    with _engine(ctx) as conn:
+        text = leases.brief_again(conn, lease or rest[0], service_label=g.service_label, grafana=g, route_params=known)
+    return text + "\n"
+
+
 def run_record_page(ctx: Ctx, args: Args) -> Reply:
     """meta tells the daemon to store the lease's steps as the macros of the criteria it verified, then close its
     browser session. A failed call's status, endpoint, frame, error class and trace id go on the bug: they tell it

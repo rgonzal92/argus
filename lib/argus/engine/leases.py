@@ -141,6 +141,28 @@ def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int | None = None
         )
 
 
+def brief_again(
+    conn: sqlite3.Connection,
+    lease_id: str,
+    *,
+    service_label: str | None = None,
+    grafana: GrafanaConfig | None = None,
+    route_params: RouteParams | None = None,
+    now: int | None = None,
+) -> str:
+    """A live lease's brief, built again from the store as it is now (so it shows route values set since the
+    claim): nobody has to release a lease, and spend a try, to read its brief twice. StaleLease when not live."""
+    with db.write(conn):  # the brief books its tokens
+        page = run_pages.live_lease(conn, lease_id, now or now_ms())
+        run = runs.get(conn, page.run_id) if page else None
+        if page is None or run is None:
+            raise StaleLease(f"lease {lease_id} is not live")
+        cap = dispatcher.BRIEF_CAP[run.budget]
+        return dispatcher.brief(
+            conn, run, page, cap=cap, service_label=service_label, grafana=grafana, route_params=route_params
+        )
+
+
 def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None) -> PageQueueStatus | None:
     """Give a lease back without a result (the SubagentStop hook): the page returns to QUEUED, or is BLOCKED when
     it has been claimed MAX_ATTEMPTS times, then the Run advances (T10 when that was its last page). Returns the
