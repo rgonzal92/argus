@@ -1,6 +1,6 @@
 # Argus v2 specification (Phase 0)
 
-Status: approved 2026-12-09. Gap Card 1 answered A (all eight wheels install on the laptop); cards 2–8 are open.
+Status: approved 2026-12-09. Gap Card 1 answered A (all eight wheels install on the laptop). Cards 2 (A), 3 (D), 4 (A), 5 (A) and 8 (B) were answered on 2026-12-10 (section 15); cards 6 and 7 are open.
 
 Read with `docs/argus-roadmap.md`, `GLOSSARY.md` and `docs/adr/`. Where this document and the roadmap differ, this document wins; every difference is listed in section 1. Terms are used as `GLOSSARY.md` defines them.
 
@@ -28,7 +28,7 @@ Decisions 1–24 were made by the user on 2026-12-09. Defaults D1–D16 are mine
 | 10 | ~9.5–13.5k lines | Per-layer line budgets summing to 13,500, counted by a test (section 13); later raised to 18,000 by the user; counted as AST statements since 2026-12-10 (11,100). | user |
 | 11 | (all features equal) | Pre-approved first cuts: zstd dictionary training, the MinHash rerank tier, the pytest spec target. `ci triage` is protected. | user |
 | 12 | (no browser operations listed) | Argus owns the browser. New `browser` command family for explorers (section 8). | ADR 0003 |
-| 13 | `cdp_attach` leads; three backends | `system_channel` is first and default. `cdp_attach` is built only if Gap Cards 2 and 8 pass. The legacy adapter is cut. | user |
+| 13 | `cdp_attach` leads; three backends | `system_channel` is first and default. `cdp_attach` is built only if Gap Cards 2 and 8 pass; card 8 did not (answered B, `nat`), so it is not built. The legacy adapter is cut. | user |
 | 14 | Zscaler-TLS Jira HTTP client | Jira goes through the `acli` binary by subprocess. No REST client, no Jira credential in the vault. | user |
 | 15 | `bug publish` | Two writes, each behind an approval token: create a bug ticket, post a comment. Attachments and transitions stay manual. | user |
 | 16 | Grafana MCP | Unchanged. Installed and working in Claude Code at work (user-stated). | user |
@@ -771,7 +771,7 @@ Rules:
 
 ### 8.1 `system_channel` (default backend)
 
-- One browser per daemon: `chromium.launch(channel="chrome" | "msedge", headless=True)`. The channel values are documented by Playwright (inspected). Gap Card 4 says which one the laptop has.
+- One browser per daemon: `chromium.launch(channel="chrome" | "msedge", headless=True)`. The channel values are documented by Playwright (inspected). The laptop has Chrome only (Gap Card 4 answered A).
 - One isolated `BrowserContext` per lease and per pre-pass worker: `browser.new_context(storage_state=<the persona's state>)`, for `anon` and for a persona without a browser profile.
 - **Persona profiles** (user decision, 2026-12-10). A signed-in persona keeps its browser profile in `<data dir>/profiles/<persona>`: each folder is created `0700` without following a symlink, and one that is a symlink, not the user's, or wider than `0700` is refused, as the vault keyfile is. `launch_persistent_context(user_data_dir=<profile>, channel=<the system channel>, service_workers="block")`, with the pool's launch flags and browser folder, opens it in a browser of its own; it is called only in `integrations/browser_pool.py` (`tests/test_architecture_dag.py`). The daemon keeps that context open (warm) and shares it among the persona's leases: each lease gets its own pages, the context's events for those pages only, and its own network layer, to which the context's one route hands its pages' requests. Chrome drops a profile's session cookies when its last page closes, or the browser does (measured), so the context's first blank page stays open, and a profile reopened after a restart (lazily, on first use) gets back the session cookies of the vault's copy it lacks. Every 10 minutes a keep-alive reloads each origin of `auth.origins` in pages of its own, whose writes may reach the sign-in hosts as sign-in's may (a token refresh posts there), and exports `storage_state()` to the vault. The daemon closes a profile, and may exit idle, only once `auth.keep_warm_hours` (default 10, 1 to 24) have passed since the persona's last sign-in or use. Risk: the profile's cookies and tokens sit in a `0700` folder outside the encrypted vault, readable by any process of the user's. The data dir is in the guard's `secrets.deny_paths` and `admin setup`'s Read deny rules, so the agent cannot read it.
 - **Sign-in.** `auth login <persona>` opens the persona's profile headed (a persistent context as above), with a second window that only says what to do. The human signs in and closes the sign-in window when the app has loaded; no visit to a sign-in host is required, since a single sign-on may need none. Argus waits up to 10 minutes, and refuses when the window closed on a sign-in URL, a blank page or an error page. The cookies are also read every second and on each page load, in case the browser quits with the window. Before it sends the request the client prints `a browser window opens: sign in, wait for the app to load, then close the window`, since the reply only comes once the window is closed. It then reopens the profile headless in the daemon, visits every origin listed in `auth.origins` there (no new window; the reply's first line says so), so that each module origin has its own session, exports `storage_state()`, and stores it encrypted in the vault, replacing the persona's entry. Passwords and MFA secrets are never stored: only what the browser keeps. It then makes the `auth status` check (below) on each origin through the warm profile and prints its real verdict; the command exits 1 unless every origin's check says signed in. When one does not, argus suggests a check: while the person signed in it recorded each GET to an `auth.origins` origin that answered 2xx (origin and path only: no query, no body, no sign-in call; fetch and XHR first), and it requests up to 5 of them with the session and from a context with no cookies, and prints `suggested: [auth] check_path = "<path>"` for the first that answers 2xx with the session and, without one, 401, 403 or a redirect to a sign-in URL; or, when none does, how to pick a check by hand. It never writes `config.toml`. The reply also prints the cookies per host of the app (`auth.origins`, `app.base_url`) and `app.auth_hosts` only, each host's earliest expiry (`session only` when none expires), leaving out cookies that end within 2 minutes (sign-in nonces), with their count always shown, 0 included, and `argus keeps the profile warm until <time>`, argus's own keep-alive window. For each host the network layer refused a navigation, a form submission or a sign-in call to (resource type `document`, or a sign-in URL; host and method only) it prints `add <host> to [app] auth_hosts`: a single sign-on chain needs every host it passes through. Other writes refused for not going to a staging host (telemetry beacons and the like) are one line, `ignored: N background writes to <hosts>`: they are never sent, and their hosts are never suggested. While a sign-in waits for its window, `auth status <persona>` says so, and a second `auth login` of that persona is refused. `anon` is a built-in persona with empty state.
@@ -779,7 +779,7 @@ Rules:
 - **Expiry.** `auth status` makes one cheap authenticated request per origin, through the network layer: `auth.check_method` (`GET`, or `POST` with `auth.check_body`, for a GraphQL-only API) on `auth.check_path`, redirects not followed. A 2xx reply (whose body holds `auth.check_expect`, when set: a dotted key with a value in a JSON body, else text) is signed in; a redirect to a sign-in URL (a sign-in host, or a sign-in path segment) is signed out; anything else, a refused request included, is `check failed: <status>`, never signed in. A good check is an authenticated GET that answers 2xx only with a session: a current-user endpoint, or any page or asset the edge gates. For a GraphQL-only app: `check_method = "POST"`, `check_body` a trivial query the app answers only signed in, and `check_expect = "data"`. It prints each persona's cookies per host as `auth login` does and until when argus keeps its profile warm, and exits 1 unless every listed persona is signed in on every origin. `admin doctor` asks a running daemon the same per persona and WARNs for each one not signed in; without a daemon it reports the entry as stored, not checked. After each sign-in, keep-alive and `auth status`, `.argus/daemon.log` gets the state's masked summary: per cookie domain the cookie count and earliest expiry, per origin the localStorage key count, never a name or value. A sign-in that expires mid-Run ends the page as `error` and the Run waits at a Gate until the human signs in again. The pre-pass reads it from the page itself: a signed-in persona's page that ends on a sign-in URL (the rule `auth status` reads redirects with) is an expired sign-in.
 - **Tenant.** Switching tenant is a macro, recorded once on the laptop.
 
-### 8.2 `cdp_attach` (specified, not built unless Gap Cards 2 and 8 pass)
+### 8.2 `cdp_attach` (specified, not built: Gap Card 8 answered B)
 
 - Launch the Windows browser from WSL2 with a debugging port and a dedicated profile folder under the Windows temp directory, its path converted with `wslpath -w`. A debugging port is refused on the default profile from Chrome and Edge 136 (roadmap-stated, assumed).
 - Endpoint: `http://127.0.0.1:<port>` under mirrored networking. NAT networking is not supported: a Windows listener bound to loopback is not reachable from WSL2 without a port proxy that needs administrator rights (assumed).
@@ -950,13 +950,15 @@ The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call
 
 ### 10.3 Tool binding
 
-The tool names and argument keys come from `[grafana.tools]` in configuration. The defaults are those of the official Grafana MCP server as I recall them (assumed; Gap Card 5 settles which server is installed, and its tool list is then read from the host's own MCP listing):
+The tool names and argument keys come from `[grafana.tools]` in configuration. The defaults are those of the official Grafana MCP server, which is the one installed (Gap Card 5 answered A). They match the tool listing of a session on the laptop (read 2026-12-10), where the server runs locally with writes disabled:
 
 | Use | Tool | Arguments argus fills |
 |---|---|---|
 | List datasources | `list_datasources` | (none) |
 | Loki query | `query_loki_logs` | `datasourceUid`, `logql`, `startRfc3339`, `endRfc3339`, `limit`, `direction` |
-| Tempo trace | (taken from the installed server) | trace id, datasource id |
+| Tempo trace | None: the installed server exposes no Tempo tool, although Grafana has a Tempo datasource per environment. Its instructions mention reaching Tempo through proxied tools with dynamic discovery (not tested). | trace id, datasource id |
+
+From the same listing: `datasourceUid` and `logql` are required. `limit` defaults to 10, with a server-side maximum of 100. `direction` is `forward` or `backward` (the default). The start and end keys also accept relative times (`now-1h`), a time without an offset is read as UTC, and an omitted window is the last hour. The server also takes `queryType` (`range` or `instant`) and `stepSeconds`, which argus does not fill.
 
 ## 11. The guard
 
@@ -1098,7 +1100,9 @@ Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `js
 2. The `--no-daemon` path never imports `asyncio` or `playwright`.
 3. `hooks/guard.py` imports `json`, `os`, `re`, `sys` and `time` only (`json` loads `re` anyway, so it adds no start-up cost).
 
-`tests/test_latency_budgets.py` asserts the ceilings column on the build PC and prints what it measured (also to `argus-latency.txt` in the session's pytest temp folder); a missed ceiling is reported, never raised. On the laptop, `admin doctor --bench` prints the same table and asserts nothing: WSL2 timings are unknown until then.
+`tests/test_latency_budgets.py` asserts the ceilings column on the build PC and prints what it measured (also to `argus-latency.txt` in the session's pytest temp folder); a missed ceiling is reported, never raised. On the laptop, `admin doctor --bench` prints the same table and asserts nothing. It times four rows (`--no-daemon`, impact query, locator cache hit, bug search); the hook, thin CLI and daemon rows print `n/a`.
+
+Measured on the laptop on 2026-12-10 (WSL2, Python 3.12.3, two runs): the `--no-daemon` store command took 96.70 ms and 93.67 ms, inside its 120 ms ceiling and over the roadmap's 40 ms. The impact query took 1502.77 ms and 1621 ms against the roadmap's 5 ms; the row times `impact_of_pages` for one page on the real code map (4,098 nodes, 4,759 edges), and the cause is open (issue #1). A locator cache hit took 0.00 ms and 0.65 ms and the bug search 0.02 ms and 0.03 ms, against empty tables (0 cached locators, 0 bugs).
 
 ## 13. Statement budgets and phases
 
@@ -1196,6 +1200,8 @@ Check: open `edge://policy` (or `chrome://policy`) in the Windows browser and lo
 
 Decides: whether `cdp_attach` can ever be built (A or B, together with card 8).
 
+**Answered A (2026-12-10).** The value is absent from the registry's policy keys for both browsers, and both policy pages show it as not set. Card 8 rules `cdp_attach` out all the same.
+
 **Card 3 — Do the app's own API requests carry a trace header?**
 Check: browser DevTools, Network tab, pick one API request, read its request headers and response headers.
 - A. The request has `traceparent`.
@@ -1204,6 +1210,8 @@ Check: browser DevTools, Network tab, pick one API request, read its request hea
 - D. Some API requests have it and others do not.
 
 Decides: how often capture succeeds and how often argus adds its own header.
+
+**Answered D (2026-12-10).** GraphQL requests carry `traceparent` (the client adds it by hand); other API requests carry none, and no response showed a correlation header. So argus captures on GraphQL calls and adds its own header on the rest. Only the main frontend module's source was read.
 
 **Card 4 — Which browser is installed inside WSL2?**
 Check: `command -v google-chrome google-chrome-stable microsoft-edge microsoft-edge-stable`
@@ -1214,6 +1222,8 @@ Check: `command -v google-chrome google-chrome-stable microsoft-edge microsoft-e
 
 Decides: the `channel` value. D means `system_channel` has no browser and the backend choice is reopened.
 
+**Answered A (2026-12-10).** Chrome only, a Linux binary, major version 159: `channel = "chrome"`, the default.
+
 **Card 5 — Which Grafana MCP server is installed?**
 Check: `claude mcp list | rg -i grafana`
 - A. The official Grafana MCP server, run as a local command.
@@ -1222,6 +1232,8 @@ Check: `claude mcp list | rg -i grafana`
 - D. Nothing is listed after all.
 
 Decides: the tool names and argument keys in section 10.3.
+
+**Answered A (2026-12-10).** The official server, run locally with writes disabled. Section 10.3 holds what its tool listing showed; it exposes no Tempo tool.
 
 **Card 6 — What does the Create Bug screen require?**
 Check: open the Create dialog for a Bug in Jira and count the fields marked required.
@@ -1232,6 +1244,8 @@ Check: open the Create dialog for a Bug in Jira and count the fields marked requ
 
 Decides: whether `create_bug` Drafts need extra fields. Field names stay in untracked configuration; do not send them.
 
+**Open.** Not checked on 2026-12-10. `acli` has no read-only command for create metadata, so this needs a look at the Create dialog.
+
 **Card 7 — Can `acli` post a comment, and how does it render?**
 Check: `acli jira workitem comment --help`; then, on a ticket of your own, post one comment that contains a Markdown heading and a list, and look at it in Jira.
 - A. The command exists and Markdown renders as rich text.
@@ -1240,6 +1254,8 @@ Check: `acli jira workitem comment --help`; then, on a ticket of your own, post 
 - D. Not sure.
 
 Decides: the comment Draft's format, or (C) that comments stay manual after all.
+
+**Open; C is ruled out.** The help text was captured on 2026-12-10 (`tests/fixtures/acli/`), and no comment was posted. The help describes the body as "plain text or Atlassian Document Format (ADF)", which suggests Markdown is not converted (not confirmed). The comment argus stages is plain text with dash lists, so it does not depend on the answer today.
 
 **Card 8 — Which WSL2 networking mode is in use?**
 Check: `wslinfo --networking-mode`
@@ -1250,6 +1266,8 @@ Check: `wslinfo --networking-mode`
 
 Decides: with card 2, whether `cdp_attach` is possible (A only).
 
+**Answered B (2026-12-10).** `nat`: `cdp_attach` is not possible and is not built.
+
 ## 16. Assumptions to prove
 
 Nothing here blocks approving this spec. Each is proved, or the design changed, in the phase named.
@@ -1257,16 +1275,16 @@ Nothing here blocks approving this spec. Each is proved, or the design changed, 
 | Assumption | Where it matters | Proved in |
 |---|---|---|
 | The eight wheels install on the laptop. | ADR 0002 | Proved: Gap Card 1 answered A |
-| SQLite on the laptop is 3.38 or newer. | Section 5.1 | Phase 1, by `admin doctor` |
+| SQLite on the laptop is 3.38 or newer. | Section 5.1 | Proved on the laptop, 2026-12-10: SQLite 3.45.1 with Python 3.12.3 |
 | v1's `bugs.classification` distinguishes confirmed from suspected bugs. | Section 5.4 | Proved in Phase 1: v1 writes `CONFIRMED` or `SUSPECTED` |
 | An `ai`-mode snapshot includes the content of iframes, cross-origin ones too, with usable references. | Sections 8.3 and 14 | Proved in Phase 3: refs inside the out-of-process members frame (`f1e8`) resolve with `get_by_ref`. Origins that differ only by port also need `--enable-features=StrictOriginIsolation`, which argus adds. Any `aria_snapshot` call, in either mode, resets the frame's refs, so argus calls it only for the model's own snapshot. |
 | A new context is created in under 25 ms. | Section 8.1 | Proved in Phase 3: 2.6–3.1 ms with the network layer installed (median of 20, build PC) |
-| A headed browser window can be shown from WSL2 for sign-in, as v1's sign-in does today. | Section 8.1 | Phase 5, on the laptop |
-| A persona's sign-in survives a daemon restart and a working day in its profile (user decision, 2026-12-10), and the keep-alive keeps the staging single sign-on alive. Risk accepted: the profile's cookies and tokens sit in a `0700` folder outside the vault. | Section 8.1 | Phase 5: proved on the build PC against the twin (headless Chrome: a profile signed in with persistent cookies is signed in from a fresh pool; session cookies come back from the vault's copy; Chrome drops session cookies with a profile's last page, measured). Open on the laptop: headed sign-in into a profile from WSL2, whether the closed window takes the browser with it, and the real single sign-on's cookie lifetimes (read them with `auth status`). |
+| A headed browser window can be shown from WSL2 for sign-in, as v1's sign-in does today. | Section 8.1 | Phase 5, on the laptop. Still open: the sign-in was skipped on 2026-12-10. |
+| A persona's sign-in survives a daemon restart and a working day in its profile (user decision, 2026-12-10), and the keep-alive keeps the staging single sign-on alive. Risk accepted: the profile's cookies and tokens sit in a `0700` folder outside the vault. | Section 8.1 | Phase 5: proved on the build PC against the twin (headless Chrome: a profile signed in with persistent cookies is signed in from a fresh pool; session cookies come back from the vault's copy; Chrome drops session cookies with a profile's last page, measured). Read on the laptop on 2026-12-10 with `auth status`, the persona signed out: the earliest cookie expiry was about 7 minutes away on the app host and on the first-party auth host, about 1 h 37 min on the identity-provider host, and about 9 days 16 h on an upstream public identity provider. The persona was signed out while its app cookies were unexpired, so the server-side session ends before the cookies do, and the daemon log's one error was a browser target closed during a persona's keep-warm: both count against the keep-alive assumption. Open on the laptop: headed sign-in into a profile from WSL2, whether the closed window takes the browser with it, how long the server-side session lasts, and whether the keep-alive holds it through a working day. |
 | Installing the Playwright wheel downloads no browser unless `playwright install` is run. | D12 | Proved in Phase 3: the wheel's file list holds no browser and no install hook, and argus's browser folder stays empty through the browser tests |
-| The Chrome 136 profile rule, the loopback limit under NAT, and a dedicated profile starting signed out. | Section 8.2 | Only if `cdp_attach` is built |
-| Tool names and argument keys of the Grafana MCP server. | Section 10.3 | Gap Card 5, then the host's MCP listing |
+| The Chrome 136 profile rule, the loopback limit under NAT, and a dedicated profile starting signed out. | Section 8.2 | Not needed: `cdp_attach` is not built (Gap Card 8 answered B) |
+| Tool names and argument keys of the Grafana MCP server. | Section 10.3 | Proved for the datasource list and the Loki query: Gap Card 5 answered A, and the laptop's tool listing matches the defaults (2026-12-10). Open: no Tempo tool is exposed. |
 | A hook can answer "ask" for one command even when the session auto-approves others; hook input identifies a subagent's call. | Sections 7 and 11 | Phase 5, against the current Claude Code hooks reference |
 | A hook cannot rewrite a tool's output. | Section 11.2 | Disproved in Phase 5: a PostToolUse hook can replace a tool's output with `updatedToolOutput`. argus still scrubs where output is produced (`core/sanitize.py`); no fence depends on rewriting output. |
-| `acli` has a comment command. | Section 7 | Answered by the user's report (B11): `workitem comment create --key --body-file`. Still open from Gap Card 7: whether a plain-text body's Markdown renders, and the real `--help` text behind `tests/fixtures/acli/`. |
-| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop. The build PC is inside every ceiling (section 12.4, Phase 5 column: hook 16–18 ms, pre-gate 0.8 ms, `argus ping` through the daemon 14–16 ms, `--no-daemon ping` 67–75 ms, dispatch 0.05 ms), but not inside the roadmap's own 10 ms hook and 40 ms `--no-daemon` budgets; the laptop is not measured yet. |
+| `acli` has a comment command. | Section 7 | Answered by the user's report (B11): `workitem comment create --key --body-file`. The real `--help` text is in `tests/fixtures/acli/` since 2026-12-10. Still open from Gap Card 7: whether a plain-text body's Markdown renders. |
+| WSL2 timings stay inside the ceilings of section 12.4. | Section 12.4 | Phase 5, `admin doctor --bench` on the laptop. The build PC is inside every ceiling (section 12.4, Phase 5 column: hook 16–18 ms, pre-gate 0.8 ms, `argus ping` through the daemon 14–16 ms, `--no-daemon ping` 67–75 ms, dispatch 0.05 ms), but not inside the roadmap's own 10 ms hook and 40 ms `--no-daemon` budgets. On the laptop (2026-12-10) the `--no-daemon` store command took 96.70 ms, inside its 120 ms ceiling; `--bench` does not time the hook, `argus ping` or dispatch there. |
