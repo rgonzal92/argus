@@ -12,6 +12,7 @@ You test one page of a web app on staging. Your prompt is an argus brief: run, p
 - You never write files and never contact Jira. You never start, plan, close or report a Run, stage or publish a bug, or run admin, auth or seed commands; the guard denies them.
 - Bugs the brief lists as known are already recorded: do not report them again.
 - After 5 failed calls in a row the guard only allows `--blocked`: record that and stop.
+- Run each `argus` command alone in its Bash call: no pipe, `cd`, `&&` or redirect. If argus says the Bash sandbox blocks the daemon's socket, do what its `next:` says once; if it fails again, stop and reply with that message. The page is not blocked: never record `--blocked` for it.
 
 ## Commands
 - Browse: `argus browser goto <route> --lease L`, `argus browser snapshot --lease L [--scope <ref|intent>]`, `argus browser click <ref|intent> --lease L`, `argus browser fill <ref|intent> "<text>" --lease L`, `argus browser select <ref|intent> "<option>" --lease L`, `argus browser press <key> --lease L`, `argus browser wait "<text>|idle" --lease L`, `argus browser eval "<expression>" --lease L`, `argus browser screenshot --lease L [--scope <ref|intent>]`. Steps you already know go in one call: `argus browser batch - --lease L` with a JSON list of up to 20 steps on stdin, each exactly `{"op": "goto"|"click", "target"}`, `{"op": "fill"|"select", "target", "value"}` or `{"op": "press"|"wait", "value"}`; it stops at the first failing step.

@@ -1,5 +1,6 @@
 """`admin setup`: guard_policy.json (0600, atomic), the Claude Code permission rules (printed; merged with
---write-settings, and with --sandbox its Bash sandbox block too) and, with `--grafana -`, the datasources.
+--write-settings, which also lets argus out of the Bash sandbox; --sandbox turns that sandbox on) and, with
+`--grafana -`, the datasources.
 `admin doctor`: checks that change nothing; no asyncio or playwright, so a browser channel is found with
 shutil.which and wheels with find_spec."""
 
@@ -93,11 +94,12 @@ def _with(have: object, new: Sequence[str]) -> list[str]:
     return have + [v for v in new if v not in have]
 
 
-def sandbox_settings(existing: object, secret: Sequence[Path]) -> dict[str, Any]:
-    """Claude Code's `sandbox` settings block with its Bash sandbox on: a shell command may neither read nor write
-    the secret paths, whatever it runs (a permission `Read` rule does not bind a shell). `argus` itself is excluded:
-    it must reach its daemon, which holds the vault. Keeps the keys and list entries already there; ValueError when
-    they are not the objects and lists Claude Code expects."""
+def sandbox_settings(existing: object, secret: Sequence[Path] = ()) -> dict[str, Any]:
+    """Claude Code's `sandbox` settings block. `argus` is always excluded from the Bash sandbox: it must reach its
+    daemon, which holds the vault. With `secret` paths the sandbox is also turned on: a shell command may neither
+    read nor write them, whatever it runs (a permission `Read` rule does not bind a shell); without, it is neither
+    turned on nor off. Keeps the keys and list entries already there; ValueError when they are not the objects and
+    lists Claude Code expects."""
     box = {} if existing is None else existing
     fs = box.get("filesystem", {}) if isinstance(box, dict) else None
     if not isinstance(box, dict) or not isinstance(fs, dict):
@@ -105,6 +107,8 @@ def sandbox_settings(existing: object, secret: Sequence[Path]) -> dict[str, Any]
     paths = [str(p.resolve()) for p in secret]  # plain absolute paths: the '//' form belongs to permission rules
     fs = fs | {key: _with(fs.get(key, []), paths) for key in ("denyRead", "denyWrite")}
     excluded = _with(box.get("excludedCommands", []), ["argus", "argus *"])
+    if not secret:
+        return box | {"excludedCommands": excluded}
     preset = {"autoAllowBashIfSandboxed": False}  # a sandboxed command still asks, unless the user chose otherwise
     return preset | box | {"enabled": True, "excludedCommands": excluded, "filesystem": fs}
 
@@ -178,16 +182,15 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         try:
             old = json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}")
             merged = merge_settings(old, rules)
-            if boxed:
-                secret = [ctx.argus_dir / n for n in ("vault", "approvals", "guard_policy.json")]
-                merged["sandbox"] = sandbox_settings(merged.get("sandbox"), [*secret, ctx.data_dir])
+            secret = [*(ctx.argus_dir / n for n in ("vault", "approvals", "guard_policy.json")), ctx.data_dir]
+            merged["sandbox"] = sandbox_settings(merged.get("sandbox"), secret if boxed else ())
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
     has_store = (ctx.argus_dir / context.STORE_FILE).exists()
     stored = [s for k in ("loki", "tempo") if has_store and (s := grafana.source(ctx.db(), k))]
     exc = _exclude(ctx.workspace)
-    done = "\nBash sandbox on: shell commands cannot reach the secrets; restart Claude Code to load it" * boxed
+    done = "\nBash sandbox on: shell commands cannot reach the secrets" * boxed
     return setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc) + done
 
 
@@ -345,6 +348,8 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
     ch = cfg.browser.channel if cfg else None
     abi, tools = sandbox.landlock_abi(), sandbox.bwrap_available()
     have = "on PATH" if tools else "not both on PATH"
+    boxed, out = cli.sandbox_state(str(ctx.workspace))
+    box = '"argus *" is in sandbox.excludedCommands' if out else "Bash sandbox off in the settings files"
     return [
         chk(K.PYTHON, sys.version_info >= (3, 12), sys.version.split()[0]),
         chk(K.SQLITE, _sqlite_ok(), sqlite3.sqlite_version),
@@ -387,6 +392,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         *_guard(ctx),
         _plugin_copy(),
         chk(K.SANDBOX, tools, f"Landlock ABI {abi if abi > 0 else 'none'}, bubblewrap and socat {have}"),
+        chk(K.SANDBOX_EXCLUSION, out or not boxed, box if out or not boxed else "Bash sandbox on, argus not excluded"),
     ]
 
 
