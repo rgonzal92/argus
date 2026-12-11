@@ -1,7 +1,7 @@
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { useTheme } from '@mui/material';
 import { useMemo } from 'react';
-import Map, { Marker, NavigationControl } from 'react-map-gl/maplibre';
+import MapGL, { Marker, NavigationControl } from 'react-map-gl/maplibre';
 import type { StyleSpecification } from 'maplibre-gl';
 import { MapMarker } from './MapMarker';
 import { boundsOf, STATUS_COLORS, type MapViewProps } from './mapLayers';
@@ -43,7 +43,7 @@ export function GlMap(props: MapViewProps) {
   const style = useMemo(() => localStyle(props, dark), [props.units, props.showPoints, dark]); // eslint-disable-line react-hooks/exhaustive-deps
   const bounds = useMemo(() => boundsOf(props.units), [props.units]);
   return (
-    <Map
+    <MapGL
       initialViewState={{ bounds, fitBoundsOptions: { padding: 40 } }}
       mapStyle={style}
       attributionControl={false}
@@ -55,6 +55,6 @@ export function GlMap(props: MapViewProps) {
           <MapMarker unit={u} selected={u.id === props.selectedId} onSelect={props.onSelect} />
         </Marker>
       ))}
-    </Map>
+    </MapGL>
   );
 }
