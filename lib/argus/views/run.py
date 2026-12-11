@@ -76,7 +76,8 @@ def env_warning(conn: sqlite3.Connection, run_id: str) -> str:
 
 
 def env(report: EnvReport) -> str:
-    state, detail = "healthy" if report.healthy else "unhealthy", mask(fence(report.detail))
+    bad = "no reply from the app" if report.no_reply else "the app answered unhealthy"
+    state, detail = "healthy" if report.healthy else bad, mask(fence(report.detail))
     said = f"warning: {mask(fence(report.warning))}\n" * bool(report.warning)
     return f"env: build {report.build or 'unknown'}, {state}\n" + said + f"{detail}\n" * bool(report.detail)
 

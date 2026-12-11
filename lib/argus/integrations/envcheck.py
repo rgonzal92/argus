@@ -71,7 +71,8 @@ def _judge(a: Answer, session: bool) -> tuple[str, str]:
 
 
 def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, session: bool) -> EnvReport:
-    """Judge version and health answers into an EnvReport."""
+    """Judge version and health answers into an EnvReport. A 404 on the default health path is a warning: most
+    apps have no such path, and a path nobody chose must not hold a Run."""
     down, warn, build, why = list[str](), list[str](), None, "env.version_path is empty"
     if version is not None:
         level, why = _judge(version, session)
@@ -85,11 +86,14 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
         level, said = _judge(health, session)
         if level == "ok" and isinstance(doc := _json(health), dict) and doc.get("ok") is False:
             level, said = "failed", f'{health.url}: "ok": false'
+        if health.status == 404 and env.health_path == EnvConfig().health_path:  # the default nobody chose
+            level, said = "warn", f'{said}: health not checked; set [env] health_path to the app\'s health path, or ""'
         if said:
             (warn if level == "warn" else down).append(said)
     fix = "" if version is None else '; set [env] version_path to the app\'s version endpoint, or "" to skip it'
     warn = ([] if build else [f"build unknown ({why}): {OFF}{fix}"]) + warn
-    return EnvReport(build=build, healthy=not down, detail="; ".join(down)[:400], warning="; ".join(warn)[:400])
+    silent = any(a is not None and a.status is None for a in (version, health))
+    return EnvReport(build, not down, detail="; ".join(down)[:400], warning="; ".join(warn)[:400], no_reply=silent)
 
 
 def env_report(base_url: str, env: EnvConfig, *, timeout_s: float = 5.0) -> EnvReport:

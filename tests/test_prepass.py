@@ -135,13 +135,23 @@ def test_an_unhealthy_env_takes_t7_with_a_blocking_question_each_time(conn: sqli
     assert not prepass.apply_env(conn, run_id, down)
     assert _get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    assert (asked.run_id, asked.gate) == (run_id, "plan") and "stats is down" in asked.question
+    assert (asked.run_id, asked.gate) == (
+        run_id,
+        "plan",
+    ) and "the app answered unhealthy: stats is down" in asked.question
     assert not asked.question.startswith("[") and "env check 1" not in asked.question
     assert fsm.answer(conn, run_id, asked.decision_id, "redeployed").status is S.PREPASS_RUNNING
     assert not prepass.apply_env(conn, run_id, down)  # still down: a new question, T7 again
     assert _log(conn, run_id) == ["T7", "gate.auto_pass", "T5", "T7"]
     (again,) = decisions.open_blocking(conn, KEY, run_id)
     assert again.decision_id != asked.decision_id and again.question == asked.question
+
+
+def test_the_env_hold_says_when_the_app_gave_no_reply(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0})
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=False, detail="timed out", no_reply=True))
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    assert asked.question.startswith("env check failed on build a: no reply from the app: timed out. Answer `yes` to")
 
 
 UNKNOWN = "build unknown (https://app.staging.example.com/version: HTTP 404): build tracking is off"

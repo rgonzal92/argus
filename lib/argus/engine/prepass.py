@@ -97,8 +97,9 @@ def _hold(
 
 
 def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
-    why = f"{env.detail or 'unhealthy'}. Answer `yes` to go on anyway (argus will not hold again on this failure for"
-    why += " this build), or fix it and answer anything else to check again."
+    said = "no reply from the app" if env.no_reply else "the app answered unhealthy"
+    why = f"{said}: {env.detail or 'unhealthy'}. Answer `yes` to go on anyway (argus will not hold again on this"
+    why += " failure for this build), or fix it and answer anything else to check again."
     build = env.build or "unknown"
     _hold(conn, run, f"env check failed on build {build}: {why}", env.build, now, env.detail or "unhealthy")
 

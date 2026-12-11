@@ -405,3 +405,4 @@ class EnvReport(Struct, frozen=True):
     healthy: bool
     detail: str = ""
     warning: str = ""
+    no_reply: bool = False  # unhealthy because a request got no reply, not because the app answered badly
