@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Error, Page
+from playwright.async_api import Error, Frame, Page
 from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
@@ -225,19 +225,25 @@ class Session:
             return await self._output(page, await self._full(page), notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
-    async def eval(self, expression: str) -> str:
-        """Evaluate a JavaScript expression in the page; its JSON value, capped."""
+    async def eval(self, expression: str, scope: str | None = None) -> str:
+        """Evaluate a JavaScript expression; its JSON value, capped. In the page's own document, or with a scope
+        in the frame the element names: the document inside an iframe, or the one that holds any other element."""
         self.last_steps = []
         page = await self.lease.page()
         try:
-            value = await page.evaluate(expression)
+            where: Page | Frame = page
+            if scope is not None:
+                target = (await self._target(page, scope, offer=False))[0]
+                handle = await target.element_handle(timeout=self.timeout_ms)
+                where = (await handle.content_frame()) or (await handle.owner_frame()) or page
+            value = await where.evaluate(expression)
         except Error as e:
             raise SessionError(f"eval: {first_line(e)}") from None
         try:
             body = encode_json(value).decode()
         except TypeError:
             body = repr(value)
-        return await self._output(page, body, [])
+        return await self._output(page, body, [], cut_note=False)
 
     async def screenshot(self, scope: str | None = None) -> str:
         """Store a screenshot of the page, or of one element, in the CAS; the output names its hash."""
@@ -248,14 +254,14 @@ class Session:
             data = await (target.screenshot(timeout=self.timeout_ms) if target else page.screenshot())
         except Error as e:
             raise SessionError(f"screenshot: {first_line(e)}") from None
-        return await self._output(page, f"evidence {self.cas.put(data)}", [])
+        return await self._output(page, f"evidence {self.cas.put(data)}", [], cut_note=False)
 
     async def probe(self, name: str, form: str | None = None) -> str:
         self.last_steps = []
         if self.run_probe is None:
             raise SessionError(f"unknown probe {name!r}; registered: none")
         body = await self.run_probe(self, name, form)
-        return await self._output(await self.lease.page(), body, [])
+        return await self._output(await self.lease.page(), body, [], cut_note=False)
 
     def harvest(self, name: str, *, source_run: str | None = None) -> NavMacro | None:
         """Store the steps since the last goto as an unverified macro for the current page."""
@@ -364,7 +370,9 @@ class Session:
             return await self._output(page, "", notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
-    async def _output(self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS) -> str:
+    async def _output(
+        self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS, cut_note: bool = True
+    ) -> str:
         if self._quiet is not None:  # in a batch: the notes wait for its one output
             self._quiet += notes
             return ""
@@ -375,5 +383,11 @@ class Session:
         if len(lines) > MAX_NOTE_LINES:
             lines = [*lines[:MAX_NOTE_LINES], f"... and {len(lines) - MAX_NOTE_LINES} more"]
         return render(
-            self.conn, body, notes=[*lines, *notes], max_tokens=max_tokens, run_id=self.run_id, page_id=self.page_id
+            self.conn,
+            body,
+            notes=[*lines, *notes],
+            max_tokens=max_tokens,
+            run_id=self.run_id,
+            page_id=self.page_id,
+            cut_note=cut_note,
         )

@@ -104,10 +104,11 @@ def _verb(op: str, argc: int) -> AsyncHandler:
     """`browser <op>`, which takes `argc` positionals after the lease."""
 
     async def verb(ctx: Ctx, args: Args) -> str:
-        """`browser <op> <args> --lease L` (or the lease first); snapshot, screenshot: [--scope S]; snapshot: --depth"""
+        """`browser <op> <args> --lease L` (or the lease first); snapshot, screenshot: [--scope S]; snapshot: --depth;
+        eval: --scope S as an option only, so that a scope never takes the expression's place"""
         scoped = op in ("snapshot", "screenshot")
         lease = args.opt("--lease")
-        scope = args.opt("--scope") if scoped else None
+        scope = args.opt("--scope") if scoped or op == "eval" else None
         depth = args.int_opt("--depth", 0) if op == "snapshot" else 0
         least = argc + (lease is None)
         rest = args.finish(least, least + (scoped and scope is None))

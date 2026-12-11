@@ -8,7 +8,7 @@ import sqlite3
 from argus.core.enums import TokenKind
 from argus.core.sanitize import MASK, est_tokens
 from argus.integrations.browser_pool import Lease
-from argus.integrations.snapshot import MAX_TOKENS, MIN_TOKENS, diff, render, snapshot, strip_refs
+from argus.integrations.snapshot import CUT, MAX_TOKENS, MIN_TOKENS, diff, render, snapshot, strip_refs
 from argus.store.events import token_totals
 from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, app_url, members_frame
@@ -65,6 +65,17 @@ def test_render_caps_counts_fences_masks_and_books_tokens(conn: sqlite3.Connecti
     totals = {t.kind: t for t in token_totals(conn)}
     assert totals[TokenKind.BROWSER_OUTPUT].entries == 2
     assert MIN_TOKENS == 250 and MAX_TOKENS == 600
+
+
+def test_a_cut_snapshot_says_how_to_see_the_rest_and_no_other_output_does(conn: sqlite3.Connection) -> None:
+    """A page with a long frame was cut at the cap with a bare count of lines: it read as if the frame's rows were
+    never in the snapshot."""
+    body = "\n".join(f"- row [ref=f1e{i}]: member number {i} with a long description" for i in range(400))
+    out = render(conn, body, notes=["monitor js_error: boom"], cut_note=True).splitlines()
+    assert out[1:3] == ["monitor js_error: boom", CUT] and out[3].startswith("- row [ref=f1e0]")
+    assert "--scope <ref>" in CUT and "--depth <n>" in CUT
+    assert CUT not in render(conn, body), "an eval's value, a screenshot's hash, a probe's report"
+    assert CUT not in render(conn, "- row [ref=e1]: all of it", cut_note=True)
 
 
 def test_render_clamps_the_cap_into_its_range(conn: sqlite3.Connection) -> None:

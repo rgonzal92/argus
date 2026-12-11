@@ -381,7 +381,7 @@ class BrowserRuntime:
                 case "wait":
                     return s.wait(args[0])
                 case "eval":
-                    return s.eval(args[0])
+                    return s.eval(args[0], scope)
                 case "screenshot":
                     return s.screenshot(scope)
             raise LeaseRefused(f"unknown browser op: {op}")

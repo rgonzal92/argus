@@ -165,6 +165,26 @@ async def test_fill_select_press_wait_eval_and_screenshot(admin: Lease, twin: Tw
 
 
 @BROWSER
+async def test_eval_and_a_snapshot_can_be_scoped_into_the_cross_origin_iframe(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    """`eval` ran in the top document only, where a cross-origin frame's document cannot be read."""
+    s = _session(admin, twin, twin_store)
+    await s.goto("/members")
+    await members_frame(await admin.page()).get_by_role("link", name="Member 2").wait_for()
+    frame = _ref(await s.snapshot(depth=3), "iframe")
+    inside = await s.snapshot(scope=frame)
+    assert 'link "Member 2"' in inside, "an iframe's ref shows what is in the frame"
+    top, links = "String(window === window.top)", "String(document.querySelectorAll('a[href]').length > 1)"
+    assert '"true"' in await s.eval(top) and "null" in await s.eval("document.querySelector('#module').contentDocument")
+    for scope in (frame, _ref(inside, r'link "Member 2"')):  # the iframe itself, and an element inside it
+        assert '"false"' in await s.eval(top, scope) and '"true"' in await s.eval(links, scope)
+    assert "cut to fit" not in await s.eval("'x'.repeat(10000)", frame)
+    with pytest.raises(SessionError, match="not in the latest snapshot"):
+        await s.eval(top, "e999")
+
+
+@BROWSER
 async def test_a_password_fill_is_never_echoed_or_harvested(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     s = _session(admin, twin, twin_store)
     await s.goto("/catalog")
