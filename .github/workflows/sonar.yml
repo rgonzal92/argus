@@ -30,7 +30,11 @@ jobs:
         run: >-
           uv run pytest --cov --cov-report=xml:coverage.xml
           --ignore=tests/test_latency_budgets.py
-          -k "not test_search_latency and not test_a_guarded_context_is_created_in_under_25_ms"
+          -k "not test_search_latency
+          and not test_a_guarded_context_is_created_in_under_25_ms
+          and not test_a_warm_three_step_replay_takes_under_400_ms
+          and not test_impact_budget
+          and not test_a_sync_with_nothing_changed_stays_in_budget"
 
       - name: SonarQube Scan
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
