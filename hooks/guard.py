@@ -1,5 +1,6 @@
 """The argus guard (spec 11) for every hook event, via hooks/gate.sh; json, os, re, sys and time only (spec 12.4).
-A malformed policy denies every fenced call, a guard error denies calls that look fenced; it never approves."""
+A malformed policy denies every fenced call, a guard error denies calls that look fenced, a command nested too
+deep to read is denied whatever it looks like; it never approves."""
 
 import json
 import os
@@ -25,6 +26,12 @@ def emit(decision: str, reason: str) -> None:
 _ACLI = ["workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list"]
 _ACLI += ["workitem attachment list", "project list", "project view", "auth status", "workitem create --generate-json"]
 _MASKS = [r"(?i)(authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*\S+", r"(?i)bearer\s+[a-z0-9._-]+"]  # setup's
+_LOG_MASKS = [
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
+    r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@]+:[^/\s@]+@",
+    r"(?<!\S)(?:-u|--user|--proxy-user|--password)[ =]+\S+",
+]  # always on; a key is found inside a longer name (GITHUB_TOKEN=) and through JSON quotes ("password": "x")
+_LOG_MASKS += [r"""(?i)(?:token|api_?key|passw(?:or)?d|pwd|secret)\w*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)"""]
 _LISTS = {
     "jira.acli_read_commands": _ACLI,
     "jira.mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
@@ -184,7 +191,8 @@ def runs(c: list[str], *progs: str) -> list[list[str]]:
 
 
 def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[Doc]]:
-    """Commands, redirection targets and heredoc texts, two levels into sh -c, eval, $(...), `...` and shell input."""
+    """Commands, redirection targets and heredoc texts, four levels into sh -c, eval, $(...), `...` and shell input;
+    a body nested deeper raises, so the call fails closed."""
     cmds, pids, redirs, subs, texts = lex(text)
     for c in cmds:
         subs += [" ".join(a) for a in runs(c, "eval")]
@@ -194,10 +202,12 @@ def parse(text: str, depth: int = 0) -> tuple[list[list[str]], list[str], list[D
     own = {p: [c for c, q in zip(cmds, pids, strict=True) if q == p] for p, _ in texts}  # a heredoc's readers:
     own = {p: m if m and m[0][0] not in ("done", "fi", "}", "esac") else cmds for p, m in own.items()}  # its pipe
     fed = [t for p, t in texts if any(runs(c, *_SHELLS) or c[0] in (".", "source") for c in own[p])]  # shell input
-    subs += [t for _, t in texts] if "((" in text or "$[" in text else fed  # arithmetic: its << was read as one
+    loose = [t for _, t in texts if t not in fed] if "((" in text or "$[" in text else []  # arithmetic: its << was one
     pairs = [(t, own[p]) for p, t in texts]  # (text, the commands that may read it)
-    for s in subs if depth < 2 else []:
-        more, r, t = parse(s, depth + 1)
+    if (subs or fed) and depth >= 4:
+        raise RecursionError("commands nested too deep to check")
+    for s, d in [(s, depth + 1) for s in subs + fed] + [(s, depth) for s in loose]:  # a mis-read << nests nothing
+        more, r, t = parse(s, d)
         cmds, redirs, pairs = cmds + more, redirs + r, pairs + t
     return cmds, redirs, pairs
 
@@ -221,15 +231,17 @@ def _asks_help(a: list[str]) -> bool:
 
 
 def _operands(prog: str, a: list[str]) -> tuple[list[int], int]:
-    """Indexes of the path operands of a grep, rg, ag or find, and of a grep's pattern (-1 when -e or -f gives it)."""
+    """Indexes of the path operands of a grep, rg, ag, fd, tree or find, and of the pattern (-1: none, or -e, -f)."""
     if prog == "find":  # the paths come before the expression; -H, -L and -P may come first
         end = next((k for k, w in enumerate(a) if w[:1] in "-(!)," and w not in ("-H", "-L", "-P")), len(a))
         return [k for k in range(end) if a[k] not in ("-H", "-L", "-P")], -1
-    s = {"rg": "ABCEMTdefgjmrt", "ag": "ABCGgmpW"}.get(prog, "ABCDdefgmtJKMNO")  # short options that take a value
-    end = a.index("--") if "--" in a else len(a)
-    vals = {k + 1 for k, w in enumerate(a[:end]) if f" {w} " in _LONG or re.fullmatch(f"-[^-{s}]*[{s}]", w)}  # -rnm 1
+    kind = {"tree": "tree", "fdfind": "fd"}.get(prog, prog)  # fdfind: fd's name in Debian and Ubuntu
+    s = {"rg": "ABCEMTdefgjmrt", "ag": "ABCGgmpW", "fd": "cdEejoStxX", "tree": "LIPoHT"}.get(kind, "ABCDdefgmtJKMNO")
+    end, long = a.index("--") if "--" in a else len(a), _LONG + _OWN.get(kind, "")  # s, long: they take a value
+    vals = {k + 1 for k, w in enumerate(a[:end]) if f" {w} " in long or re.fullmatch(f"-[^-{s}]*[{s}]", w)}  # -rnm 1
     pos = [k for k, w in enumerate(a) if k not in vals and (w[:1] != "-" or w == "-" or k > end)]
-    given = prog != "ag" and any(re.match(f"--(regexp|files?)(=|$)|-[^-{s}]*[ef]", w) for w in a[:end])  # -e, -f
+    given = kind not in ("ag", "fd") and any(re.match(f"--(regexp|files?)(=|$)|-[^-{s}]*[ef]", w) for w in a[:end])
+    given = given or kind == "tree" or any(w in ("--search-path", "--base-directory") for w in a[:end])  # no pattern
     return (pos, -1) if given else (pos[1:], pos[0] if pos else -1)
 
 
@@ -248,12 +260,18 @@ _LEAD_ONLY = {("run", v) for v in ("start", "plan", "prepass", "close", "report"
 _LEAD_ONLY |= {("bug", "update"), ("plan", "hydrate")}
 _METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
-_WALKS = ("grep", "egrep", "fgrep", "rg", "ag", "find")  # with no path operand they read the folder they run in
+_WALKS = ("grep", "egrep", "fgrep", "rg", "ag", "find", "fd", "fdfind", "tree")  # no path operand: where they run
 _TREES = {"tar": "", "zip": "", "7z": "", "rsync": "", "find": "", "cp": "rRa", "scp": "r", "rg": "u.", "ag": "u."}
 _TREES |= {"grep": "rR", "egrep": "rR", "fgrep": "rR"}  # recursive readers: always, or by one of these short options
+_TREES |= {"tree": "a.", "fd": "Hu.", "fdfind": "Hu.", "mv": "", "ln": ""}  # mv, ln: their sources carry the tree
 _WIDE = " --recursive --dereference-recursive recurse --archive --hidden --unrestricted --no-ignore-hidden "  # long
 _LONG = " --after-context --before-context --context --devices --directories --regexp --file --max-count --include "
 _LONG += "--exclude --exclude-dir --glob --iglob --type --type-not --replace --max-depth --ignore-dir --and --not "
+_LONG += "--extension --exec --exec-batch --size --owner --changed-within --changed-before --min-depth --exact-depth "
+_OWN = {"fd": "--color --max-results --threads --ignore-file --path-separator --batch-size --format --newer --older "}
+_OWN |= {
+    "tree": " --charset --filelimit --timefmt --sort --gitfile --infofile "
+}  # theirs alone: grep --color takes none
 _SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish")
 _CODE = "(python|pypy|ipython|perl|ruby|node(js)?|deno|bun|php|lua(jit)?|julia|Rscript|[gmn]?awk|g?sed|sqlite|duckdb|"
 _CODE += "psql|mysql|n?vim|env|ssh|su|watch|xargs|parallel|read(array)?|mapfile|source|tar|cpio|rsync|zip|7z|sh|bash|"
@@ -306,7 +324,8 @@ class Call:
         """Fence 1 for one shell command: raw acli writes, the agents' scope, mint, and the approval token."""
         words = [["jira", *r.split()] for r in self.pol.lists["jira.acli_read_commands"]]  # leaf commands
         reads = [(r, None if r[-1][:1] == "-" else len(r)) for r in words]  # ending in an option: those words only
-        if any(all(a[:n] != r for r, n in reads) and not _asks_help(a) for a in runs(c, "acli")):  # words first
+        version = (["--version"], ["-V"], ["version"])  # exactly these words: it prints the version
+        if any(all(a[:n] != r for r, n in reads) and not _asks_help(a) and a not in version for a in runs(c, "acli")):
             return "deny", "jira.acli_write", "only listed acli reads may run, written out; writes: argus bug publish"
         lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
         for a in runs(c, "argus"):  # (family, verb) is any two adjacent non-option words: options may come first
@@ -350,33 +369,63 @@ class Call:
         return "" if data.get("draft_id") == drafts[0] else "the token was minted for another draft"
 
     def fence_staging(self, c: list[str]) -> Hit | None:
-        """Fence 2: a mutating request from a shell HTTP client goes to a staging host or nowhere."""
+        """Fence 2: a mutating request from a shell HTTP client or Python's goes to a staging host or nowhere."""
+        hit, staging = self.fence_python_http(c), self.pol.staging
         for prog in ("curl", "wget", "http", "https", "xh", "xhs"):
             for a in runs(c, prog):
-                method, urls = self.http_request(prog, a)
-                if method is None or (method in ("GET", "HEAD", "OPTIONS", "get", "head", "options")):
-                    continue
-                if any("$" in w or "`" in w or w.startswith(("--resolve", "--connect-to")) for w in a):
-                    return "deny", "staging.dynamic", f"a {method} request with a computed URL or host override"
-                for u in urls or [""]:
-                    netloc = u.split("://", 1)[-1].split("/")[0].split("?")[0].split("#")[0]
-                    if not any(host_allowed(e, netloc) for e in self.pol.staging):
-                        return "deny", "staging.host", f"{method} requests may only go to staging_hosts"
-                return PASS
-        return None
+                for method, urls in self.http_request(prog, a):  # one per request: curl --next starts another
+                    if method == "--config":
+                        return "deny", "staging.dynamic", "curl -K / --config reads the URL and method from a file"
+                    if method is None or (method in ("GET", "HEAD", "OPTIONS", "get", "head", "options")):
+                        continue
+                    if any("$" in w or "`" in w or w.startswith(("--resolve", "--connect-to")) for w in a):
+                        return "deny", "staging.dynamic", f"a {method} request with a computed URL or host override"
+                    for u in urls or [""]:
+                        netloc = u.split("://", 1)[-1].split("/")[0].split("?")[0].split("#")[0]
+                        if not any(host_allowed(e, netloc) for e in staging):
+                            return "deny", "staging.host", f"{method} requests may only go to staging_hosts"
+                    hit = hit or PASS
+        return hit
 
-    def http_request(self, prog: str, args: list[str]) -> tuple[str | None, list[str]]:
-        """(method, URL candidates) of a curl, wget, httpie or xh command."""
-        method, data, get, urls, k, httpie = None, False, False, [], 0, prog not in ("curl", "wget")
+    def fence_python_http(self, c: list[str]) -> Hit | None:
+        """Python's code (-c, or stdin from a heredoc or here-string) naming an HTTP client names only staging_hosts
+        URLs, each written out up to its path."""
+        at = [k for k, w in enumerate(c) if re.fullmatch(r"(i?python|pypy)[\d.]*t?", os.path.basename(w))]
+        a, flags = c[at[0] + 1 :] if at else [], "-[bBdEhiIOPqRsSuvVx]*"  # Python's short options that take no value
+        opts = [(k, re.fullmatch(flags + "c(.*)", w, re.S)) for k, w in enumerate(a)]
+        given = [m[1] or " ".join(a[k + 1 : k + 2]) for k, m in opts if m]  # -c's code, glued (-c'...') or next
+        # stdin (a heredoc) is code only when the first script, -, -m or -c word is `-` or there is none
+        named = [
+            re.match(flags + "[cm]|-$", w) or (w[:1] != "-" and a[k - 1 : k] not in (["-W"], ["-X"]))
+            for k, w in enumerate(a)
+        ]
+        words = (w for w, ok in zip(a, named, strict=True) if ok)
+        stdin = at and next(words, "-") == "-"
+        code = " ".join(given + [t for t, rs in self.texts if stdin and c in rs])
+        if not re.search(r"\b(urllib3?(?!\.parse\b)|http\.client|from\s+http\s+import|requests|httpx)\b", code):
+            return None
+        hosts = re.findall(r"(?i)\bhttps?://([^/\s'\"?#]*)([/?#]?)", code)  # {host}, a + or a backslash: no host
+        if hosts and all(end and any(host_allowed(e, h) for e in self.pol.staging) for h, end in hosts):
+            return PASS
+        return "deny", "staging.dynamic", "Python HTTP code may only name staging_hosts URLs, written out in full"
+
+    def http_request(self, prog: str, args: list[str]) -> list[tuple[str | None, list[str]]]:
+        """(method, URL candidates) of each request of a curl, wget, httpie or xh command; method --config: curl -K."""
+        method, data, get, urls, k, httpie = None, False, False, list[str](), 0, prog not in ("curl", "wget")
+        reqs = list[tuple[str | None, list[str]]]()
         while k < len(args):
-            w, nxt = args[k], args[k + 1] if k + 1 < len(args) else ""
+            w, nxt = args[k] if args[k] != "--next" else "-:", args[k + 1] if k + 1 < len(args) else ""
             name, eq, val = w.partition("=")
             took, in_data = 0, f" {name} " in _DATA and (not httpie or name == "--raw")  # httpie --json is a flag
             if prog == "curl" and w[:1] == "-" and w[1:2] not in ("-", ""):  # a cluster such as -sSX POST
                 for j, ch in enumerate(w[1:], 1):
-                    if ch in _CURL_SHORT:
+                    if ch == ":":  # --next, also inside a cluster (-s:): the next request starts afresh
+                        reqs.append((method or ("POST" if data and not get else None), urls))
+                        method, data, get, urls = None, False, False, list[str]()
+                    elif ch in _CURL_SHORT:
                         value, took = (w[j + 1 :], 0) if w[j + 1 :] else (nxt, 1)
                         method, data = value if ch == "X" else method, data or ch in "dFT"
+                        reqs += [("--config", [])] if ch == "K" else []
                         break
                     get = get or ch == "G"
             elif w[:1] == "-" and (name.startswith("--data") or f" {name} " in _VALUED or in_data):
@@ -384,6 +433,7 @@ class Call:
                 method = value if name in ("--request", "--method") else method
                 urls += [value] if name == "--url" else []
                 data = data or name.startswith("--data") or in_data
+                reqs += [("--config", [])] if prog == "curl" and name == "--config" else []
             elif w[:1] == "-":
                 get = get or w == "--get"
             elif httpie and method is None and not urls and (w.isupper() or "$" in w or w.upper() in _METHODS):
@@ -393,7 +443,7 @@ class Call:
             else:
                 urls.append(w)
             k += 1 + took
-        return method or ("POST" if data and not get else None), urls
+        return [*reqs, (method or ("POST" if data and not get else None), urls)]
 
     def fence_secrets(self) -> Hit | None:
         """Fence 4: no path reaches the vault, approvals, data folder or guard policy, or walks a folder holding one."""
@@ -421,7 +471,8 @@ class Call:
             for prog, o, a in ((p, o, a) for p, o in _TREES.items() for a in runs(c, p)):  # o: its short options
                 on = any(f" {w.split('=')[-1]} " in _WIDE or (w[:1] == "-" != w[1:2] and set(w) & set(o)) for w in a)
                 ps, pat = _operands(prog, a) if prog in _WALKS else ([k for k, w in enumerate(a) if w[:1] != "-"], -1)
-                up = 1 + on if "." in o else 2 * (on or not o)
+                to = prog in ("mv", "ln") and len(ps) > 1 and not any(re.match("-[^-]*t|--t|--ex", w) for w in a)
+                ps, up = ps[:-1] if to else ps, 1 + on if "." in o else 2 * (on or not o)  # a to is judged as a path
                 patterns |= {len(c) - len(a) + pat} if pat >= 0 else set()
                 got += [(a[k], up) for k in ps] + [(".", up)] * (prog in _WALKS and up > 0 and not ps)
             got += [(w, 0) for k, w in enumerate(c) if k not in patterns]
@@ -488,10 +539,12 @@ class Call:
         return "deny", "breaker", f"too many failures; run `argus run record-page --lease {lease} --blocked`"
 
     def log(self, event: str, rule: str) -> None:
-        """A line in .argus/guard/denials.log; of the input, the cwd and its first 200 characters, masked (or none)."""
+        """A line in .argus/guard/denials.log; of the input, the cwd and its first 200 characters, masked (or none):
+        with mask_patterns, and always for JWTs, URL credentials and token=, api_key=, password=, secret= values."""
         text = (self.text or field(self.inp, "file_path") or field(self.inp, "path"))[:4096]  # where a match ends
         try:
-            spans = [m.span() for p in self.pol.lists["secrets.mask_patterns"] for m in re.finditer(p, text)]
+            pats = [*_LOG_MASKS, *self.pol.lists["secrets.mask_patterns"]]
+            spans = [m.span() for p in pats for m in re.finditer(p, text)]
         except (re.error, OverflowError):
             spans = [(0, len(text))]
         hide = {k for a, b in spans for k in range(a, b)}  # overlapping matches make one masked run
@@ -511,8 +564,8 @@ class Call:
     def on_pre(self, malformed: bool) -> None:
         try:
             hits = self.hits()
-        except Exception:  # an error denies a call that looks fenced, and steps aside otherwise
-            fenced = any(m in self.tool + json.dumps(self.raw) for m in _MARKERS)
+        except Exception as e:  # an error denies a call that looks fenced (too deep: any), and steps aside otherwise
+            fenced = isinstance(e, RecursionError) or any(m in self.tool + json.dumps(self.raw) for m in _MARKERS)
             hits = [("deny", "guard.error", "the guard could not check this call")] if fenced else []
         if hits and malformed and any(h[1] != "policy.setup" for h in hits):  # setup is how a policy is fixed
             hits = [("deny", "policy", ".argus/guard_policy.json is missing or malformed; run `argus admin setup`")]
@@ -524,7 +577,8 @@ class Call:
     def on_post(self, failed: bool) -> None:
         """Fence 5's count, and the token backstop after a publish (spec 7, step 6)."""
         self.cmds, self.redirs, self.texts = parse(self.text)
-        if lease := self.lease(record=False):
+        mine = self.tool == "Bash" and any(runs(c, "argus") for c in self.cmds)  # only argus commands count
+        if mine and (lease := self.lease(record=False)):
             path = os.path.join(self.runtime_dir("leases"), lease)
             if failed:  # exclusive create, then rename over the old count
                 with open(tmp := f"{path}.{os.getpid()}.tmp", "x", encoding="utf-8") as f:
