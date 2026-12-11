@@ -54,3 +54,15 @@ def test_only_an_unhealthy_app_holds() -> None:
         session=True,
     )
     assert not said.healthy and '"ok": false' in said.detail
+    assert down.no_reply and not (sick.no_reply or said.no_reply or out.no_reply or good.no_reply)
+
+
+def test_a_404_on_the_health_path_nobody_chose_is_a_warning_not_a_hold() -> None:
+    """Most apps have no /health: the default held every Run at its first env check."""
+    version, gone = Answer(url=V, status=200, body=b'{"build": "7"}'), Answer(url=H, status=404)
+    r = assess(EnvConfig(), version, gone, session=True)
+    assert (r.build, r.healthy, r.detail, r.no_reply) == ("7", True, "", False)
+    assert r.warning == f'{H}: HTTP 404: health not checked; set [env] health_path to the app\'s health path, or ""'
+    chosen = assess(EnvConfig(health_path="/status/health"), version, gone, session=True)
+    assert not chosen.healthy and "HTTP 404" in chosen.detail, "a path somebody set must answer"
+    assert not assess(EnvConfig(), version, Answer(url=H, status=503), session=True).healthy

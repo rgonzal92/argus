@@ -189,7 +189,9 @@ def test_env_check_reads_the_build_and_health_of_the_app(ctx: Ctx) -> None:
 def test_env_check_fails_when_the_app_does_not_answer(ctx: Ctx) -> None:
     (ctx.argus_dir / "config.toml").write_text(_config("http://127.0.0.1:1"))  # nothing listens on port 1
     r = call(ctx, cmd_run.env_check, exit=1)
-    assert r.out.startswith("env: build unknown, unhealthy\n") and "127.0.0.1:1/version" in r.out
+    assert r.out.startswith("env: build unknown, no reply from the app\n") and "127.0.0.1:1/version" in r.out
+    sick = EnvReport(build="a", healthy=False, detail="HTTP 500")
+    assert view.env(sick).startswith("env: build a, the app answered unhealthy\n")
 
 
 def test_env_check_without_a_session_warns_on_a_redirect_and_passes(ctx: Ctx, twin: Twin) -> None:
