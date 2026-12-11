@@ -68,6 +68,13 @@ export const ZoneReportsPage = observer(function ZoneReportsPage() {
     console.error('Warning: Text content did not match. Server: "0" Client: "4" (hydration mismatch)');
   }, []);
 
+  useEffect(() => {
+    if (statsQuery.loading) return;
+    // planted: assumes the stats call succeeded, so a failed ZoneReportStats throws an uncaught TypeError
+    const loaded = statsQuery.data as { zoneReportStats: ZoneReportStats };
+    document.title = `Zone reports · ${loaded.zoneReportStats.zones} zones`;
+  }, [statsQuery.loading, statsQuery.data]);
+
   const exportCsv = () => {
     const lines = [
       'zone,units,online,fault,avg_supply_c,avg_setpoint_c',

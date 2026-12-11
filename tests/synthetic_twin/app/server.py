@@ -15,6 +15,7 @@ Planted defects, one per capability that must find it (spec section 14, README "
   build b renames the schedule-check button's test id                     -> locator heal
   UpdateUnitSettings accepts airflowLimit 201..299 the validator forbids  -> probe_boundary_inputs
   table.wide-report on /zone-reports overflows at 390 px                  -> pre-pass layout check
+  a failed ZoneReportStats throws an uncaught TypeError on /zone-reports -> probe_network_fault
 
 CreateUnit / DeleteUnit and CreateUnitCheck / DeleteUnitCheck (admin only) give the write probes seed recipes.
 """
