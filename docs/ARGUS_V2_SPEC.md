@@ -1067,10 +1067,10 @@ All values below are fictional.
 | Family | Commands |
 |---|---|
 | Environment | `env check`, `seed setup`, `seed teardown` |
-| Runs | `plan hydrate`, `run start`, `run plan`, `run prepass`, `run claim-page`, `run record-page`, `run close`, `run status`, `run report`, `run compile-spec`, `inbox` |
+| Runs | `plan hydrate`, `run start`, `run plan`, `run prepass`, `run claim-page`, `run brief`, `run record-page`, `run close`, `run status`, `run report`, `run compile-spec`, `inbox` |
 | Browser (new) | `browser goto`, `browser snapshot`, `browser click`, `browser fill`, `browser select`, `browser press`, `browser wait`, `browser eval`, `browser screenshot`, `browser batch`, `probe` |
 | Code map | `map sync`, `map impact`, `map dossier`, `map explain` |
-| Bugs and Jira | `bug search`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
+| Bugs and Jira | `bug search`, `bug show`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
 | CI and navigation | `ci triage`, `nav stats` |
 | Sign-in | `auth login`, `auth status` |
 | Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
