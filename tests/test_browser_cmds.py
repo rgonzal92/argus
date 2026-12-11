@@ -39,7 +39,8 @@ from argus.core.enums import (
     SignalKind,
     TokenKind,
 )
-from argus.core.models import BugObservation, MacroStep, NavMacro
+from argus.core.jsondoc import resolve_baseline
+from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, NavMacro, ProbeResult
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
@@ -47,14 +48,14 @@ from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, 
 from argus.integrations import audits, env_seed, jira, monitors, probes, runtime
 from argus.integrations.auth import KEEP_ALIVE_S, ScriptedSignIn
 from argus.integrations.browser_pool import Pool
-from argus.store import bugs, db, events, fixtures, navigation, pages, runs
+from argus.store import bugs, db, events, fixtures, navigation, pages, runs, signals
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
 from argus.surface import browser, cli
 from argus.surface.context import EXIT_FAILED, EXIT_USAGE, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_HTTP, BorrowedPool, click_sign_in, seed_recipes
+from twin_browser import BROWSER, DENY_HTTP, RESTORE_LIMITS, BorrowedPool, click_sign_in, seed_recipes
 
 acli = tw.acli  # the fake acli, serving the ticket KEY
 
@@ -381,9 +382,49 @@ async def test_seed_teardown_and_run_abort_remove_seeded_fixtures(ctx: Ctx) -> N
     assert [r[0] for r in rows] == ["TORN_DOWN", "TORN_DOWN"]
 
 
+@BROWSER
+async def test_seed_teardown_writes_a_crashed_runs_baseline_back_as_the_rows_own_persona(ctx: Ctx, twin: Twin) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    url = ctx.config.app.base_url.rstrip("/") + "/graphql"
+    body = resolve_baseline(RESTORE_LIMITS.restore.body, {"maxLoans": 5, "loanDays": 14, "visibility": "PUBLIC"}, "1")
+    args: dict[str, JsonValue] = {"method": "POST", "url": url, "body": body, "persona": "admin", "restore": True}
+    with db.write(conn):  # captured, then the Run died mid-probe; the config no longer names the restore recipe
+        fixtures.register(conn, Fixture(run_id, RESTORE_LIMITS.kind, "1", f"POST {url}", args))
+    item = twin.items["north"]["1"]
+    item["maxLoans"] = 9
+    try:
+        out = await _ok(browser.seed_teardown, ctx, run_id)
+        assert out.splitlines() == ["item_limits 1: TORN_DOWN"] and item["maxLoans"] == 5, out
+    finally:
+        item["maxLoans"] = 5
+
+
 def _reconfigure(ctx: Ctx, **changes: object) -> None:
     """Rewrite the workspace's config.toml; Ctx reads it again on its next use."""
     (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(ctx.config, **changes)))
+
+
+@BROWSER
+async def test_the_prepass_auth_matrix_carries_the_tenant_allowlist_and_the_runs_tenant(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _reconfigure(ctx, seed=msgspec.structs.replace(ctx.config.seed, allowed_tenants=("north",)))
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    seen: list[probes.Writes] = []
+    real = probes.run_auth_matrix
+
+    async def spy(w: probes.Writes, *a: object, **kw: object) -> ProbeResult:
+        seen.append(w)
+        return await real(w, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(probes, "run_auth_matrix", spy)
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin", tenant="south")
+    await browser.runtime_for(ctx).page_check(task)
+    assert [(w.allowed_tenants, w.tenant) for w in seen] == [(("north",), "south")]
 
 
 @BROWSER
@@ -796,6 +837,89 @@ async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_che
 
 
 @BROWSER
+async def test_wcag_findings_a_page_starts_with_are_its_baseline_and_only_new_ones_are_news(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    planted = ["<button class='argus-a'></button>"]
+    real = audits.wcag
+
+    async def wcag(page: Page) -> list[audits.Finding]:
+        await page.evaluate("h => document.body.insertAdjacentHTML('beforeend', h)", "".join(planted))
+        return await real(page)
+
+    monkeypatch.setattr(audits, "wcag", wcag)
+    rt = browser.runtime_for(ctx)
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
+    outcomes = [await rt.page_check(task), await rt.page_check(task)]
+    planted.append("<input class='argus-b'>")
+    outcomes.append(await rt.page_check(task))
+    wcag_hits = [[h for h in o.hits if h.kind is SignalKind.WCAG] for o in outcomes]
+    assert wcag_hits[0] == wcag_hits[1] == [], "the first look is the baseline; the same findings again are not news"
+    assert [o.result for o in outcomes] == [PrepassResult.CLEAN, PrepassResult.CLEAN, PrepassResult.ANOMALY], outcomes
+    assert len(wcag_hits[2]) == 1 and "argus-b" in wcag_hits[2][0].sig_key, wcag_hits[2]
+    stored = signals.known_keys(conn, page_id, kinds=(SignalKind.WCAG,))
+    assert any("argus-a" in k for _, k in stored), "the baseline finding is still stored, quietly"
+    with db.write(conn):
+        section = pages.ensure_page(conn, "/catalog#members")  # its findings are stored on its host page
+    task = PageTask(run_id=run_id, page_id=section, route="/catalog#members", build="a", persona="admin")
+    for _ in range(2):
+        outcome = await rt.page_check(task)
+        assert not [h for h in outcome.hits if h.kind is SignalKind.WCAG], "known on the host page: not news"
+
+
+@BROWSER
+async def test_a_page_looked_at_before_has_no_quiet_first_look(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stored look of any key (an older capture version, another persona's) means the page was audited before:
+    a WCAG finding not stored since is news, even on this key's first look."""
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    with db.write(conn):
+        signals.add_baseline(conn, page_id, "1440x900", ctx.cas.put(b"old look"), tenant="|admin")  # v1, unmasked
+    real = audits.wcag
+
+    async def wcag(page: Page) -> list[audits.Finding]:
+        await page.evaluate("document.body.insertAdjacentHTML('beforeend', \"<button class='argus-new'></button>\")")
+        return await real(page)
+
+    monkeypatch.setattr(audits, "wcag", wcag)
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
+    outcome = await browser.runtime_for(ctx).page_check(task)
+    assert [h for h in outcome.hits if h.kind is SignalKind.WCAG and "argus-new" in h.sig_key], outcome.hits
+
+
+@BROWSER
+async def test_a_changing_canvas_is_no_visual_drift(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    colors = iter(["black", "white"])
+    real = audits.screenshot
+
+    async def screenshot(page: Page) -> bytes:
+        await page.evaluate(
+            """color => { const c = document.createElement('canvas'); c.width = c.height = 400;
+            c.style = 'position:fixed;top:0;left:0;z-index:9'; const g = c.getContext('2d');
+            g.fillStyle = color; g.fillRect(0, 0, 400, 400); document.body.append(c); }""",
+            next(colors),
+        )
+        return await real(page)
+
+    monkeypatch.setattr(audits, "screenshot", screenshot)
+    rt = browser.runtime_for(ctx)
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
+    for _ in range(2):
+        outcome = await rt.page_check(task)
+        assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], outcome.hits
+
+
+@BROWSER
 async def test_each_persona_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
@@ -810,7 +934,7 @@ async def test_each_persona_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
     again = await rt.page_check(task("admin"))  # against the baseline the first admin check stored
     for persona, outcome in zip(("admin", "readonly", "admin"), (*first, again), strict=True):
         assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], (persona, outcome.hits)
-    looks = {get_baseline(conn, page_id, "1440x900", tenant=f"|{p}") for p in ("admin", "readonly")}
+    looks = {get_baseline(conn, page_id, "1440x900", tenant=f"|{p}|v2") for p in ("admin", "readonly")}
     assert None not in looks and get_baseline(conn, page_id, "1440x900") is None
 
 
@@ -918,4 +1042,4 @@ async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselini
     )
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and "open-broken" in outcome.error
-    assert get_baseline(conn, section, "1440x900", tenant="|admin") is None
+    assert get_baseline(conn, section, "1440x900", tenant="|admin|v2") is None

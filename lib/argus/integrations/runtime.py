@@ -14,6 +14,7 @@ from playwright.async_api import Error, StorageState, ViewportSize
 
 from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, Persona, SeedRecipe, WorkspaceSettings
 from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
+from argus.core.jsondoc import SeedError
 from argus.core.models import (
     BROWSER_STEP,
     EXPECT_OP,
@@ -32,7 +33,7 @@ from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
-from argus.store import bugs, events, fixtures, navigation, pages, run_pages, runs
+from argus.store import bugs, events, fixtures, navigation, pages, run_pages, runs, signals
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
@@ -74,8 +75,9 @@ def sample_path(route: str) -> str:
 
 
 def look_key(task: PageTask) -> str:
-    """The visual_baselines.tenant a page's look is kept under: '<tenant>|<persona>'."""
-    return f"{task.tenant or ''}|{task.persona}"
+    """The visual_baselines.tenant a page's look is kept under: '<tenant>|<persona>|v2'. v2: canvases masked and
+    animations stopped, so a v1 (unmasked) baseline is not compared and each page re-baselines quietly once."""
+    return f"{task.tenant or ''}|{task.persona}|v2"
 
 
 async def env_via(lease: Lease, base: str, env: EnvConfig) -> EnvReport:
@@ -108,6 +110,7 @@ def page_check(
     cas: CAS,
     recipes: Sequence[SeedRecipe] = (),
     oracles_for: Callable[[int], probes.Oracles] | None = None,
+    allowed_tenants: Sequence[str] = (),
 ) -> PageCheck:
     """Pre-pass check of one page: reach it, compare visual baseline, replay AC macros, scan, audit layout/WCAG,
     and run PREPASS_PROBES with monitors attached. A Section skips nav_resilience."""
@@ -119,7 +122,16 @@ def page_check(
         return await probes.nav_resilience(lease, base_url=base, route=sample_path(task.route))
 
     async def matrix(task: PageTask, lease: Lease) -> ProbeResult:
-        w = probes.Writes(conn, cas, pool.net_cfg.policy, recipes, base, task.run_id)
+        w = probes.Writes(
+            conn,
+            cas,
+            pool.net_cfg.policy,
+            recipes,
+            base,
+            task.run_id,
+            allowed_tenants=allowed_tenants,
+            tenant=task.tenant,
+        )
         due = oracles_for(task.page_id) if oracles_for is not None else {}
         return await probes.run_auth_matrix(
             w,
@@ -148,10 +160,11 @@ def page_check(
                         return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}")
                     await page.goto(urljoin(base, sample_path(task.route)))
             await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-            shot = await page.screenshot()
+            shot = await audits.screenshot(page)
             if task.persona != ANON and is_auth_call(pool.net_cfg.policy, page.url):
                 why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
                 return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
+            looked = signals.has_baseline(conn, task.page_id)  # before this look stores one
             look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=look_key(task))
             drift = audits.Finding(
                 kind=SignalKind.VISUAL_DRIFT,
@@ -166,7 +179,15 @@ def page_check(
                 if found and (await macros.replay(conn, lease, found, base_url=base, run_id=task.run_id)).ok:
                     passed.append(name.rsplit(":", 2)[1])  # ac:<ticket>:<AC id>:<text hash>
             await mon.scan(page)
-            audited = [*await audits.layout(page), *await audits.wcag(page)]
+            # WCAG: a page's first look ever is its baseline; after that only a finding not stored before is news.
+            # Stored where the monitor records: a Section's on its host page.
+            on = pages.page_for_path(conn, page.url) or task.page_id
+            stored = signals.known_keys(conn, on, kinds=(SignalKind.WCAG,))
+            prior = {audits.wcag_key(k) for _, k in stored if not k.startswith("locator:")}  # locators.py's own
+            wcag = await audits.wcag(page)
+            first = not looked and not prior
+            mon.record_baseline(page.url, [f for f in wcag if first or f.sig_key in prior])
+            audited = [*await audits.layout(page), *[f for f in wcag if not first and f.sig_key not in prior]]
             await mon.report(page, [drift, *audited] if look.drifted else audited)
             bad: list[BugObservation] = []
             url_less = pages.is_section(conn, task.page_id)
@@ -215,6 +236,8 @@ class BrowserRuntime:
         self._run_probe = probes.dispatcher(
             probes.ProbeEnv(
                 recipes=lambda: self._settings.config.seed.recipes,
+                restores=lambda: self._settings.config.seed.restores,
+                allowed_tenants=lambda: self._settings.config.seed.allowed_tenants,
                 oracles=lambda pid: self._intel.oracles(pid, self._settings.config.auth.personas),
                 constraints=lambda pid: self._intel.constraints(pid),
                 personas=self.auth.signed_personas,
@@ -265,6 +288,7 @@ class BrowserRuntime:
             self.cas,
             cfg.seed.recipes,
             lambda pid: self._intel.oracles(pid, cfg.auth.personas),
+            cfg.seed.allowed_tenants,
         )
         return await check(task)
 
@@ -278,18 +302,23 @@ class BrowserRuntime:
                 return await env_seed.seed(
                     self.conn, lease, recipe, base_url=self._settings.config.app.base_url, run_id=run_id
                 )
-            except env_seed.SeedError as e:
+            except SeedError as e:
                 raise LeaseRefused(str(e)) from None
 
     async def teardown(self, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
         if not (live := fixtures.live(self.conn, run_id)):
             return []
-        persona_of = {r.kind: r.persona for r in self._settings.config.seed.recipes}
+        seed_cfg = self._settings.config.seed
+        persona_of = {r.kind: r.persona for r in seed_cfg.recipes} | {r.kind: r.persona for r in seed_cfg.restores}
+
+        def persona(fx: Fixture) -> str:  # a restore row names its own, so a config edit after a crash cannot lose it
+            return str(fx.teardown_args.get("persona") or persona_of.get(fx.kind, ANON))
+
         held: dict[str, Lease] = {}
         try:
-            for persona in dict.fromkeys(persona_of.get(fx.kind, ANON) for fx in live):
-                held[persona] = await self.lease_for(persona)
-            return await env_seed.teardown(self.conn, lambda fx: held[persona_of.get(fx.kind, ANON)].network, run_id)
+            for p in dict.fromkeys(map(persona, live)):
+                held[p] = await self.lease_for(p)
+            return await env_seed.teardown(self.conn, lambda fx: held[persona(fx)].network, run_id)
         finally:
             for lease in held.values():
                 await self.release(lease)

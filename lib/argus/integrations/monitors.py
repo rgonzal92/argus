@@ -1,12 +1,14 @@
 """Passive monitors (spec section 8.6), always on for a lease: uncaught errors and promise rejections, console
 errors (a hydration warning becomes `hydration` instead), first-party HTTP responses of 400 or more, GraphQL
-`errors[]`, calls slower than 3 s and failed requests, plus `scan` after an action for visible `NaN`, `undefined`,
-`[object Object]`, raw translation keys and broken images in every frame.
+`errors[]`, a 2xx GraphQL answer that breaks the contract (`schema_drift`: not JSON, invalid JSON, or neither data
+nor errors), calls slower than 3 s and failed requests, plus `scan` after an action for visible `NaN`,
+`undefined`, `[object Object]`, raw translation keys and broken images in every frame.
 
 A hit is new once per lease for its page, kind and `sig_key` (numbers, ids and query strings normalized away). A
-new hit flushes the lease's flight recorder into the CAS and upserts a `signals` row on its page. `drain` returns
-the hits since the previous drain. Requests the network layer aborted (the deny list) or failed on purpose (an
-armed fault) are not the app's failures; the page's own reaction to a fault still is."""
+new hit flushes the lease's flight recorder into the CAS and upserts a `signals` row on its page; one matching an
+IGNORED signal only refreshes that row. `drain` returns the hits since the previous drain. Requests the network
+layer aborted (the deny list) or failed on purpose (an armed fault) are not the app's failures; the page's own
+reaction to a fault still is."""
 
 import asyncio
 import contextlib
@@ -25,13 +27,13 @@ from argus.core.enums import SignalKind
 from argus.core.fingerprint import ID_IN_TEXT, normalize_frame, normalize_route
 from argus.core.models import MonitorHit
 from argus.core.sanitize import clean, mask
-from argus.integrations.audits import Finding, run_in_frames
+from argus.integrations.audits import Finding, run_in_frames, wcag_key
 from argus.integrations.browser_pool import Lease
-from argus.integrations.netlayer import API_RESOURCE_TYPES, graphql_ops, origin_of
+from argus.integrations.netlayer import API_RESOURCE_TYPES, graphql_ops, is_auth_call, origin_of
 from argus.store import db
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page, page_for_path
-from argus.store.signals import record_signal
+from argus.store.signals import known_keys, record_signal
 from argus.store.write_queue import WriteQueue
 
 SLOW_MS = 3000
@@ -143,6 +145,18 @@ def _graphql_error(body: bytes | None) -> str | None:
     return str(first.get("message") or "") if isinstance(first, dict) else str(first)
 
 
+def _graphql_drift(body: bytes | None) -> str | None:
+    """How a 2xx JSON answer to a GraphQL call breaks the contract: 'invalid-json', or 'missing-data' for an object
+    with neither data nor errors. None when it holds, is empty, or is over JSON_CAP; a batched list is not read."""
+    if not body or len(body) > JSON_CAP:
+        return None
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return "invalid-json"
+    return "missing-data" if isinstance(doc, dict) and not doc.keys() & {"data", "errors"} else None
+
+
 class Monitor:
     """The monitors of one lease; made by `attach`. `drain` is the `Callable[[], list[MonitorHit]]` a session
     polls; `settle` waits for hits still being recorded (an evidence flush takes a screenshot)."""
@@ -164,6 +178,9 @@ class Monitor:
         self._hits: list[MonitorHit] = []
         self._seen: set[tuple[str, SignalKind, str]] = set()
         self._pages: dict[str, int | None] = {}  # normalized route -> page; None: added on the first signal
+        # page -> its IGNORED signals, (kind, key as made now) -> stored key; read once per lease (in _route), so an
+        # `bug update --ignore` made during a lease applies from the next one
+        self._known: dict[int, dict[tuple[SignalKind, str], tuple[str, bool]]] = {}  # -> (stored key, IGNORED)
         self._started: dict[Request, float] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -187,7 +204,7 @@ class Monitor:
         new: list[tuple[Finding, str | None]] = []
         for f in findings:
             fresh, route = self._claim(url, f.kind, f.sig_key)
-            if fresh:
+            if fresh and not self._quiet(route, f.kind, f.sig_key):
                 new.append((f, route))
         if not new:
             return []
@@ -205,6 +222,16 @@ class Monitor:
             for f, route in new
         ]
 
+    def record_baseline(self, url: str, findings: Iterable[Finding]) -> None:
+        """Record DOM findings that are not news (an audit's first look at a page, or findings already stored) on
+        their signals rows only: no hit and no evidence flush. Claimed, so reporting them later in the lease is
+        not news either."""
+        for f in findings:
+            fresh, route = self._claim(url, f.kind, f.sig_key)
+            if fresh and not self._quiet(route, f.kind, f.sig_key):  # a row stored under an older key is refreshed
+                key = (self._stored(route, f.kind, f.sig_key) or (f.sig_key,))[0]
+                self._record(route, f.kind, key, _one_line(f"{f.rule}: {f.message} at {f.selector}"))
+
     # -------------------------------------------------- recording
     def _first_party(self, url: str) -> bool:
         netloc = urlsplit(url).netloc.rpartition("@")[2]
@@ -212,14 +239,25 @@ class Monitor:
         return origin_of(url) in cfg.api_origins or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
 
     def _route(self, url: str) -> str | None:
-        """The normalized route of a first-party URL (None otherwise), its page looked up once."""
+        """The normalized route of a first-party URL (None otherwise), its page and that page's IGNORED signals
+        looked up once (WCAG keys as `wcag_key` makes them now, so a key stored before the collapse still
+        matches)."""
         path = urlsplit(url).path or "/"
         route = normalize_route(path)
         if not self._first_party(url):
             return None
         if route not in self._pages:
             try:
-                self._pages[route] = page_for_path(self.conn, path)
+                page_id = page_for_path(self.conn, path)
+                if page_id is not None and page_id not in self._known:
+                    ignored = known_keys(self.conn, page_id, statuses=["IGNORED"])
+                    self._known[page_id] = {
+                        (k, wcag_key(s) if k is SignalKind.WCAG else s): (s, (k, s) in ignored)
+                        for k, s in sorted(
+                            known_keys(self.conn, page_id), key=lambda r: (r in ignored, r)
+                        )  # IGNORED last: wins
+                    }
+                self._pages[route] = page_id
             except sqlite3.Error as e:
                 self.error = f"{type(e).__name__}: {e}"
                 return None
@@ -234,6 +272,19 @@ class Monitor:
             return False, route
         self._seen.add(key)
         return True, route
+
+    def _quiet(self, route: str | None, kind: SignalKind, sig_key: str) -> bool:
+        """Whether a new hit matches an IGNORED signal of its page; if so, only that row is refreshed, under its
+        stored key, so it stays IGNORED. Checked after `_claim`, so a recurrence in the lease writes nothing."""
+        got = self._stored(route, kind, sig_key)
+        if got is not None and got[1]:
+            self._record(route, kind, got[0], None)
+        return got is not None and got[1]
+
+    def _stored(self, route: str | None, kind: SignalKind, sig_key: str) -> tuple[str, bool] | None:
+        """The page's stored row for this key (a WCAG key matched as `wcag_key` makes it now): (its key, IGNORED)."""
+        page_id = self._pages.get(route) if route else None
+        return self._known[page_id].get((kind, sig_key)) if page_id is not None else None
 
     async def _flush(self, page: Page | None, reason: str) -> tuple[str, ...]:
         try:
@@ -261,21 +312,26 @@ class Monitor:
             frame_url=mask(frame_url),
             evidence_cas=evidence,
         )
-        if route is not None:
-            found, build, run_id = self._pages.get(route), self.build, self.run_id
-
-            def write(conn: sqlite3.Connection) -> None:
-                page_id = found if found is not None else ensure_page(conn, route)
-                record_signal(conn, page_id, kind, sig_key, sample=hit.message, build=build, run_id=run_id)
-
-            self.writes.put(write)
+        self._record(route, kind, sig_key, hit.message)
         self._hits.append(hit)
         return hit
+
+    def _record(self, route: str | None, kind: SignalKind, sig_key: str, sample: str | None) -> None:
+        """Queue the upsert of the hit's signals row (none off first-party pages, where route is None)."""
+        if route is None:
+            return
+        found, build, run_id = self._pages.get(route), self.build, self.run_id
+
+        def write(conn: sqlite3.Connection) -> None:
+            page_id = found if found is not None else ensure_page(conn, route)
+            record_signal(conn, page_id, kind, sig_key, sample=sample, build=build, run_id=run_id)
+
+        self.writes.put(write)
 
     def _hit(self, page: Page | None, kind: SignalKind, sig_key: str, message: str, frame_url: str = "") -> None:
         url = page.url if page is not None else ""
         fresh, route = self._claim(url, kind, sig_key)
-        if not fresh:
+        if not fresh or self._quiet(route, kind, sig_key):
             return
 
         async def record() -> None:
@@ -337,9 +393,11 @@ class Monitor:
             return
         if self.lease.network.faulted(request):
             return
-        operation = _operation(request)
-        if operation and "json" in response.headers.get("content-type", ""):
-            self._spawn(self._check_graphql(response, operation))
+        operation, ctype = _operation(request), response.headers.get("content-type", "").lower()
+        # a 2xx non-JSON answer is drift unless it streams (a subscription's events, @defer's parts)
+        streams = ctype.startswith(("text/event-stream", "multipart/"))
+        if operation and ("json" in ctype or (response.status < 300 and not streams)):
+            self._spawn(self._check_graphql(response, operation, "json" in ctype))
         elif response.status >= 400:
             self._http_error(response, operation)
 
@@ -348,20 +406,22 @@ class Monitor:
         status = response.status
         self._hit(_page_of(response.request), SignalKind.HTTP_ERROR, f"{status} {call}", f"{call} -> {status}")
 
-    async def _check_graphql(self, response: Response, operation: str) -> None:
+    async def _check_graphql(self, response: Response, operation: str, is_json: bool) -> None:
         body, size = None, response.headers.get("content-length") or "0"
         if size.isdigit() and int(size) <= JSON_CAP:  # no header (chunked): read, then capped by _graphql_error
             with contextlib.suppress(Error):  # the page or context closed meanwhile
                 body = await response.body()
-        error = _graphql_error(body)
-        if error is None:
-            if response.status >= 400:
-                self._http_error(response, operation)
-            return
+        error, status = _graphql_error(body), response.status
         call = _call_key(response.request.method, response.url, operation)
-        key = f"{response.status} {call}: {normalize_message(error)}"
-        message = f"{call} returned errors (HTTP {response.status}): {error}"
-        self._hit(_page_of(response.request), SignalKind.GRAPHQL_ERROR, key, message)
+        drift = _graphql_drift(body) if is_json else "non-json" if body else None
+        if error is not None:
+            key, message = f"{status} {call}: {normalize_message(error)}", f"{call} returned errors (HTTP {status})"
+            self._hit(_page_of(response.request), SignalKind.GRAPHQL_ERROR, key, f"{message}: {error}")
+        elif status >= 400:
+            self._http_error(response, operation)
+        elif drift and status < 300 and not is_auth_call(self.lease.network.cfg.policy, response.url, operation):
+            key, message = f"{status} {call}: {drift}", f"{call} returned {drift} (HTTP {status})"
+            self._hit(_page_of(response.request), SignalKind.SCHEMA_DRIFT, key, message)
 
 
 def attach(

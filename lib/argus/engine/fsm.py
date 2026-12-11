@@ -438,6 +438,8 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
         return f"argus run close --sweep {r}"
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
+    if s is S.CLOSED and fixtures.live(conn, r):  # T13 refuses the report while a fixture is LIVE
+        return f"argus seed teardown {r}"
     go = {S.CREATED: "plan hydrate", S.HYDRATED: "run plan", S.PREPASS_RUNNING: "run prepass", S.CLOSED: "run report"}
     go |= {S.PLANNED: "run plan --approve", S.AWAITING_PLAN_APPROVAL: "run plan --approve"}
     return f"argus {go.get(s, 'run close' if s is S.AWAITING_CLOSE_DECISION else 'run status')} {r}"

@@ -55,7 +55,7 @@ Decisions 1–24 were made by the user on 2026-12-09. Defaults D1–D16 are mine
 | D13 | 3–5 concurrent explorers | Default 3, configurable. Known risk: server-side edit locks between parallel explorers. | default |
 | D14 | Chaos probes listed under `lean` | Deterministic probes cost no tokens, so they run in every budget. | default |
 | D15 | A token may cover a direct Jira MCP write | Raw `acli` write verbs and Jira MCP write tools are denied outright. `bug publish` is the only write path (section 7). | default |
-| D16 | Probes run on cached forms | A probe that can write runs only where a seed recipe gives argus a teardown for what it creates (section 8.6). | default |
+| D16 | Probes run on cached forms | A probe that can write runs only where a seed recipe gives argus a teardown for what it creates, or a restore recipe lets it change a designated record and write its baseline back (section 8.6). | default |
 
 ## 2. How v1 does it (inspected)
 
@@ -680,8 +680,8 @@ Zero LLM tokens. It runs in every budget.
 2. For each run page, in priority order, on the browser pool:
    1. Reach the page: replay its macro, or go to its route.
    2. Resolve its cached locators and check each one is present; heal once on a miss.
-   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion. A page has one baseline per viewport, tenant and persona, since what it shows depends on who looks: `visual_baselines.tenant` holds `<tenant>|<persona>`.
-   4. Run the built-in accessibility checks: controls without an accessible name, `aria-labelledby` pointing nowhere, dialogs without a role, duplicate ids, inputs without a label.
+   3. Screenshot at 1440x900 and 390x844; compare each with its baseline; check for overflow and occlusion. Canvases, in every frame, are masked and animations stopped, so a map or chart drawn on a canvas is no drift. A page has one baseline per viewport, tenant and persona, since what it shows depends on who looks: `visual_baselines.tenant` holds `<tenant>|<persona>|v2` (v2: masked; an older unmasked baseline is not compared, so each page re-baselines once, quietly).
+   4. Run the built-in accessibility checks: controls without an accessible name, `aria-labelledby` pointing nowhere, dialogs without a role, duplicate ids, inputs without a label. Repeated rows share one Signal (`:nth-of-type(n)` in the path counts as `:nth-of-type(*)`). The findings of a page's first look ever (no stored look at any viewport, persona or capture version) are its baseline, stored as Signals without a hit; after that only a finding not stored before is a hit (a Section's are kept on its host page). Known findings never expire, so one that is fixed and comes back stays quiet.
    5. Compare each JSON response with the schema constraints of its operation.
    6. Run the probes the page is eligible for (8.6).
    7. Monitors watch throughout; any error records its trace id.
@@ -833,7 +833,7 @@ Applied to every context by route interception, for the pre-pass and for explore
 
 ### 8.6 Monitors and probes
 
-Monitors (passive, always on): uncaught script and promise errors; hydration mismatches; console errors; visible `NaN`, `undefined`, `[object Object]` or raw translation keys; broken images; HTTP status 400 or above; GraphQL `errors[]`; calls slower than 3,000 ms. A hit becomes a Signal, or evidence for a Bug when an obligation fails with it.
+Monitors (passive, always on): uncaught script and promise errors; hydration mismatches; console errors; visible `NaN`, `undefined`, `[object Object]` or raw translation keys; broken images; HTTP status 400 or above; GraphQL `errors[]`; a GraphQL 2xx answer (not 204, a sign-in call, an event stream or a multipart answer) that is not JSON, is malformed JSON, or is an object with neither `data` nor `errors` (`schema_drift`); calls slower than 3,000 ms. A hit becomes a Signal, or evidence for a Bug when an obligation fails with it. A Signal marked ignored (`bug update --ignore`) is still counted when it recurs but is never a hit; a lease reads its pages' ignored Signals once, so an ignore made during a lease applies from the next one.
 
 | Probe | Can write | What it does |
 |---|---|---|
@@ -846,12 +846,17 @@ Monitors (passive, always on): uncaught script and promise errors; hydration mis
 Rules for a probe that can write:
 
 1. It does not run until the deny list has been marked reviewed (D10).
-2. It runs only where argus can undo it: the form must belong to a seed recipe with a teardown. Elsewhere it is skipped and reported as not run.
+2. It runs only where argus can undo it: the form must belong to a seed recipe with a teardown, or (for `probe_boundary_inputs` only) to a restore recipe. Elsewhere it is skipped and reported as not run. With `[seed] allowed_tenants` set, it runs only in a Run whose `--tenant` is one of them, and is skipped before any call otherwise (the tenant is the Run's label: nothing checks the session really is that tenant).
 3. Every record it creates is entered in `fixtures_ledger` and removed in last-in-first-out order at the end of the Run. Teardown touches ledger rows only.
-4. Teardown removes each record as the persona of its kind's seed recipe (`anon` for a kind no recipe names), on one context per persona. A record it cannot remove after one retry is left `ORPHANED`; `seed teardown` and `run close --abort` list it with the call that would remove it, for the person to make.
+4. Teardown removes each record as the persona its ledger row names, else as the persona of its kind's seed or restore recipe (`anon` for a kind no recipe names), on one context per persona. A record it cannot remove after one retry is left `ORPHANED`; `seed teardown` and `run close --abort` list it with the call that would remove it, for the person to make.
 5. A create that may have landed without argus learning its id (no response, a 2xx without one, or a double click still in flight after 10 s) is logged as a `fixture.orphaned` event, and the probe reports not run.
 
-Seed recipes (the operation that creates a record, where its id is in the response, the operation that removes it) are app-specific and live in untracked configuration.
+6. A restore recipe (`[[seed.restores]]`) names a designated record that cannot be created (`target_id`), a read that returns it, where its baseline sits in the answer, and a restore call whose body, a JSON object, writes each field back as its own `{baseline.<path>}` (keeping its JSON type; a whole-object `{baseline}` is refused, since a probe must know which fields the restore undoes; only `{id}` may appear in a URL). A seed recipe that covers the same call wins. The probe reads the baseline and enters the restore call in `fixtures_ledger` as `LIVE` before its first change, runs only when every field the call sends is one the restore body writes back (or its bound id and scope, one id only), aims only where the record's id sat in a bound position, and writes the baseline back in a `finally` (one retry; up to 30 s, finished even when the probe is cancelled) before marking the row `TORN_DOWN`. A restore that fails stays `ORPHANED` with a `fixture.orphaned` event; one that never ran stays `LIVE` for `seed teardown` and `run close --abort`. One probe at a time holds a designated record in a daemon, and no baseline is read while any Run has a `LIVE` restore row for that record, nor while one is `ORPHANED`, so a crashed Run's or a failed restore's change is never taken for a baseline. A `404` or `410` from the restore counts as done.
+7. `probe_double_submit` gives the second click 1.5 s: a control that is disabled or gone after the first click is a pass (`second click blocked`), as is one too slow to render in time.
+8. `probe_boundary_inputs` reads `min`, `max` (integers and decimals), `min_length`, `max_length`, `enum`, `regex`, `required` (`""`, and `null` unless the field is `nullable`) and `type` (`email`, `uuid`, `date`, `date-time`, `uri`, `url`, `credit_card`) constraints, never changes the record's id, its kind's id key or the call's scope variables, and borrows the recipe persona's lease when the session's persona is another.
+9. A `CLOSED` Run that still has `LIVE` fixtures gets `argus seed teardown <run>` as its next step.
+
+Seed and restore recipes (the operation that creates a record, where its id is in the response, the operation that removes it; or the read and restore of a designated record) are app-specific and live in untracked configuration.
 
 ## 9. Code map
 

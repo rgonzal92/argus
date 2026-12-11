@@ -903,6 +903,16 @@ def test_next_step_for_each_state(conn: sqlite3.Connection, status: RunStatus, e
     assert fsm.next_step(conn, run_id) == expected.format(r=run_id)
 
 
+def test_next_step_on_a_closed_run_tears_its_live_fixtures_down_first(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.CLOSED)
+    fx = fixtures.register(
+        conn, Fixture(run_id=run_id, kind="item", remote_id="42", teardown_op="delete_item", teardown_args={})
+    )
+    assert fsm.next_step(conn, run_id) == f"argus seed teardown {run_id}"
+    fixtures.mark(conn, fx, FixtureStatus.TORN_DOWN)
+    assert fsm.next_step(conn, run_id) == f"argus run report {run_id}"
+
+
 def test_next_step_answers_an_open_question_first(conn: sqlite3.Connection) -> None:
     plan, close = _run_at(conn, S.AWAITING_PLAN_APPROVAL), _run_at(conn, S.AWAITING_CLOSE_DECISION)
     q, cause = _ask(conn), decisions.ask(conn, decisions.run_question(close, "cannot place bug_1"), blocking=True)

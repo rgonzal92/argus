@@ -18,15 +18,22 @@ def test_the_example_config_parses_and_sets_every_section() -> None:
     assert not missing, f"config.example.toml does not show: {sorted(missing)}"
 
 
-def test_the_commented_jira_fields_example_parses_when_uncommented() -> None:
+def _uncommented(first: str) -> str:
     text = EXAMPLE.read_text()
     lines = text.splitlines()
-    start = lines.index("# [jira.fields]")
     block = []
-    for line in lines[start:]:
+    for line in lines[lines.index(first) :]:
         if not line.startswith("# "):
             break
         block.append(line)
-    text = text.replace("\n".join(block), "\n".join(line[2:] for line in block), 1)
-    fields = parse_config(text).jira.fields.mapped()
+    return text.replace("\n".join(block), "\n".join(line[2:] for line in block), 1)
+
+
+def test_the_commented_jira_fields_example_parses_when_uncommented() -> None:
+    fields = parse_config(_uncommented("# [jira.fields]")).jira.fields.mapped()
     assert set(fields) == {"acceptance_criteria", "steps_to_reproduce", "environment", "severity", "build"}
+
+
+def test_the_commented_seed_restore_example_parses_when_uncommented() -> None:
+    seed = parse_config(_uncommented("# [seed]")).seed
+    assert seed.allowed_tenants == ("north",) and [r.kind for r in seed.restores] == ["item-limits"] and seed.recipes

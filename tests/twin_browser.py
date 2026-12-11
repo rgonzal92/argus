@@ -28,8 +28,9 @@ Fixtures (scope), all lazy: a test that asks for none of them starts no twin and
                           module's twin_store as actor 'prepass', released afterwards
 
 Helpers: `click_sign_in(persona)` is the sign-in callback; `app_url(twin, path)` and `members_frame(page)`;
-`seed_recipes(twin)` (item, reservation and member recipes, as an untracked config would hold them) and
-`new_run(store)`, a fresh `runs` row for the fixtures ledger to hang on. `BorrowedPool` is a Pool of its own
+`seed_recipes(twin)` (item, reservation and member recipes, as an untracked config would hold them),
+`RESTORE_LIMITS` (a restore recipe for item 1's loan limits on north) and `new_run(store)`, a fresh `runs` row
+for the fixtures ledger to hang on (its tenant NULL). `BorrowedPool` is a Pool of its own
 (leases, profiles, sink, net config) on the session's already-started browser.
 
 No tracked file holds the twin's ports: every host and origin above is built at run time."""
@@ -58,6 +59,7 @@ from argus.core.config import (
     GuardPolicy,
     HttpDeny,
     Persona,
+    RestoreRecipe,
     SeedCall,
     SeedRecipe,
     WorkspaceConfig,
@@ -135,6 +137,27 @@ def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
             bind_var="memberId",
         ),
     }
+
+
+RESTORE_LIMITS = RestoreRecipe(  # item 1 on north, probed in place: its maxLoans read first and written back after
+    kind="item_limits",
+    target_id="1",
+    read=_gql("CatalogItem", branch="north", id="{id}"),
+    baseline_path="data.item",
+    restore=_gql(
+        "UpdateLoanLimits",
+        branch="north",
+        input={  # every field the page's call sends, so a probe's replay changes nothing the restore misses
+            "itemId": "{id}",
+            "maxLoans": "{baseline.maxLoans}",
+            "loanDays": "{baseline.loanDays}",
+            "visibility": "{baseline.visibility}",
+        },
+    ),
+    persona="admin",
+    stands_in_for=("UpdateLoanLimits",),
+    bind_var="itemId",
+)
 
 
 def new_run(store: TwinStore) -> str:

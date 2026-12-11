@@ -1,5 +1,6 @@
-"""Probe plumbing: the values just outside each constraint, the renderer, and the `probe` command running the
-registered probes in a session. The defects the probes find are in test_defects.py."""
+"""Probe plumbing: the values just outside each constraint, aiming a captured call at a seeded or designated record,
+the renderer, and the `probe` command running the registered probes in a session (borrowing a lease of a recipe's
+persona). The defects the probes find are in test_defects.py."""
 
 import secrets
 
@@ -9,14 +10,15 @@ from playwright.async_api import StorageState
 
 from argus.codemap.impact import Constraint
 from argus.core.config import GuardPolicy
-from argus.core.enums import Severity
+from argus.core.enums import FixtureStatus, Severity
 from argus.core.models import ApiCall, BugObservation, JsonValue, ProbeResult
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease, Pool
+from argus.integrations.env_seed import teardown
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.session import Session, SessionError
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, TwinStore, seed_recipes
+from twin_browser import BROWSER, RESTORE_LIMITS, TwinStore, app_url, members_frame, new_run, seed_recipes
 
 
 def _cap(url: str, body: JsonValue, operation: str = "") -> probes._Captured:
@@ -56,7 +58,33 @@ def test_values_just_outside_each_constraint() -> None:
     assert outside("max", "10") == [11] and outside("max", "<10") == [10]
     assert outside("max_length", "3") == ["xxxx"] and outside("min_length", "2") == ["x"]
     assert outside("enum", "PUBLIC|STAFF") == [probes.NOT_IN_ENUM]
-    assert outside("required", "") == [] and outside("regex", "^a$") == [] and outside("max", "n") == []
+    assert outside("min", "0.5") == [0.49] and outside("min", ">0.5") == [0.5]
+    assert outside("max", "2.5") == [2.51] and outside("max", "<2.5") == [2.5]
+    assert outside("max", "n") == [] and outside("max", "inf") == [] and outside("min_length", "1.5") == []
+    assert outside("required", "") == ["", None]
+    assert outside("regex", "^a$") == ["!!!argus-invalid!!!"] and outside("regex", "^!") == ["argus invalid 0"]
+    assert outside("regex", ".*") == [] and outside("regex", "(") == []  # matches anything; not a pattern
+    assert (
+        outside("regex", '@"^[^<>]*$') == [] and outside("regex", "Patterns.Name") == []
+    )  # C# text as codemap keeps it
+    formats = ("email", "uuid", "date", "date-time", "uri", "URL", "credit_card")
+    bad = ["not-an-email", "not-a-uuid", "not-a-date", "not-a-datetime", "not a uri", "not a uri", "0000000000000000"]
+    assert [v for t in formats for v in outside("type", t)] == bad and outside("type", "int32") == []
+
+
+def test_aim_at_a_designated_record_needs_a_bound_position() -> None:
+    gql = "http://app.example.com/graphql"
+    same = _cap(gql, {"variables": {"branch": "south", "input": {"itemId": "1", "maxLoans": 1}}})
+    assert probes._aim(same, RESTORE_LIMITS, "UpdateLoanLimits", "1") == (
+        gql,
+        {"variables": {"branch": "north", "input": {"itemId": "1", "maxLoans": 1}}},
+    )
+    other = _cap(gql, {"variables": {"input": {"itemId": "2", "maxLoans": 1}}})
+    assert probes._aim(other, RESTORE_LIMITS, "UpdateLoanLimits", "1") is not None
+    leak = _cap(gql, {"variables": {"input": {"itemId": "2", "copyOf": "2", "maxLoans": 1}}})
+    assert probes._aim(leak, RESTORE_LIMITS, "UpdateLoanLimits", "1") is None  # item 2 is still in the call
+    unbound = _cap(gql, {"variables": {"input": {"maxLoans": 1}}})  # '1' is there, but only as a value
+    assert probes._aim(unbound, RESTORE_LIMITS, "UpdateLoanLimits", "1") is None
 
 
 def test_render_lists_findings_and_created_records() -> None:
@@ -120,3 +148,51 @@ async def test_auth_matrix_skips_borrowing_when_unreviewed_and_releases_when_rev
     finally:
         admin.network.cfg = old_cfg
     assert len(borrowed) == 2 and not set(borrowed) & set(pool.leases())
+
+
+@BROWSER
+async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
+    admin: Lease, readonly: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
+) -> None:
+    page = await admin.page()  # capture the settings form's call once, as admin
+    await page.goto(app_url(twin, "/catalog/items/1/settings"))
+    await members_frame(page).get_by_test_id("save-limits").click()
+    await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
+    await admin.network.idle()
+    borrowed: list[Lease] = []
+
+    async def lease_for(persona: str) -> Lease:
+        borrowed.append(await pool.lease(f"seeder-{secrets.token_hex(4)}", personas.get(persona), persona=persona))
+        return borrowed[-1]
+
+    async def release(lease: Lease) -> None:
+        await pool.release(lease.lease_id)
+
+    max_loans = Constraint(node="UpdateLoanLimitsInput", field="maxLoans", rule="max", value="10")
+    env = probes.ProbeEnv(
+        recipes=lambda: tuple(seed_recipes(twin).values()),
+        constraints=lambda _pid: [max_loans],
+        lease_for=lease_for,
+        release=release,
+    )
+    run_id = new_run(twin_store)
+    s = Session(
+        readonly,
+        twin_store.conn,
+        twin_store.cas,
+        base_url=twin.origin("app"),
+        run_id=run_id,
+        run_probe=probes.dispatcher(env),
+    )
+    await s.goto("/catalog/items/1/settings")
+    old_cfg: NetConfig = readonly.network.cfg
+    reviewed = msgspec.structs.replace(old_cfg.policy, deny=msgspec.structs.replace(old_cfg.policy.deny, reviewed_ms=1))
+    readonly.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed)
+    try:
+        out = await s.probe("boundary_inputs", "UpdateLoanLimits")
+    finally:
+        readonly.network.cfg = old_cfg
+    assert "probe boundary_inputs: ran" in out and "maxLoans=11 refused" in out, out  # readonly may not save it
+    assert [b.persona for b in borrowed] == ["admin"] and borrowed[0].lease_id not in pool.leases()
+    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)  # the item admin seeded
+    assert [(f.kind, st) for f, st in done] == [("item", FixtureStatus.TORN_DOWN)]

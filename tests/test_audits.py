@@ -1,14 +1,17 @@
 """Audits: the built-in WCAG checks (each one fires on a planted page, in the main frame and in an iframe),
-the overflow check at 390x844 and 1440x900 (the twin's report table overflows at 390 only), and the Pillow
-perceptual diff against a stored visual baseline."""
+the overflow check at 390x844 and 1440x900 (the twin's report table overflows at 390 only), the Pillow
+perceptual diff against a stored visual baseline, and the screenshot it compares (canvases masked in every frame)."""
 
 import asyncio
 import io
 import sqlite3
 from pathlib import Path
+from typing import cast
 
 import pytest
 from PIL import Image, ImageDraw
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
 
 from argus.core.enums import SignalKind
 from argus.core.models import Viewport
@@ -82,6 +85,87 @@ def test_a_baseline_another_process_stores_first_is_kept(tmp_path: Path, monkeyp
     other.close()
 
 
+# ---------------------------------------------------------------- masked screenshots
+
+
+CANVAS_PAGE = """<!doctype html><html><body style="margin:0">
+<div id="block" style="width:1000px;height:300px;background:white"></div>
+<iframe style="border:0;width:900px;height:500px" srcdoc="<body style='margin:0'>
+<canvas width='880' height='480'></canvas></body>"></iframe>
+</body></html>"""
+
+
+@BROWSER
+async def test_the_screenshot_masks_canvases_in_child_frames(anon: Lease) -> None:
+    page = await anon.page()
+    await page.set_viewport_size({"width": 1440, "height": 900})
+    await page.set_content(CANVAS_PAGE)
+    canvas = page.frames[-1].locator("canvas")
+    await canvas.wait_for()
+
+    async def paint(fill: str) -> None:
+        await canvas.evaluate(
+            "(c, fill) => { const g = c.getContext('2d'); g.fillStyle = fill; g.fillRect(0, 0, 880, 480) }", fill
+        )
+
+    await paint("black")
+    raw, masked = await page.screenshot(), await audits.screenshot(page)
+    await paint("white")
+    assert audits.changed_ratio(raw, await page.screenshot()) > DRIFT_RATIO  # unmasked, the canvas alone drifts
+    assert audits.changed_ratio(masked, await audits.screenshot(page)) == 0.0
+    await page.evaluate("document.getElementById('block').style.background = 'navy'")
+    assert audits.changed_ratio(masked, await audits.screenshot(page)) > DRIFT_RATIO  # the rest of the page counts
+
+
+class _Frame:
+    def __init__(self, name: str, detached: bool = False) -> None:
+        self.name, self.detached = name, detached
+
+    def is_detached(self) -> bool:
+        return self.detached
+
+    def locator(self, selector: str) -> tuple[str, str]:
+        return self.name, selector
+
+
+class _Page:
+    """Fails its first `fails` screenshots as a frame detaching mid-call would; the child frame is gone after one."""
+
+    def __init__(self, fails: int) -> None:
+        self.fails, self.masks = fails, list[object]()
+        self.frames = [_Frame("main"), _Frame("child"), _Frame("gone", detached=True)]
+
+    def locator(self, selector: str) -> tuple[str, str]:
+        return "page", selector
+
+    async def screenshot(self, *, mask: list[object], animations: str) -> bytes:
+        assert animations == "disabled"
+        self.masks.append(mask)
+        if len(self.masks) <= self.fails:
+            self.frames = self.frames[:1]
+            raise PlaywrightError("Frame was detached")
+        return b"png"
+
+
+@pytest.mark.parametrize(
+    ("fails", "masks"),
+    [
+        (0, [[("main", "canvas"), ("child", "canvas")]]),
+        (1, [[("main", "canvas"), ("child", "canvas")], [("main", "canvas")]]),  # the frames are listed again
+        (2, [[("main", "canvas"), ("child", "canvas")], [("main", "canvas")], [("page", "canvas")]]),
+    ],
+)
+def test_a_frame_detaching_mid_screenshot_retries_then_masks_the_main_frame(fails: int, masks: list[object]) -> None:
+    page = _Page(fails)
+    assert asyncio.run(audits.screenshot(cast(Page, page))) == b"png"
+    assert page.masks == masks
+
+
+def test_a_screenshot_that_keeps_failing_raises() -> None:
+    with pytest.raises(PlaywrightError):
+        asyncio.run(audits.screenshot(cast(Page, _Page(fails=3))))
+
+
 # ---------------------------------------------------------------- WCAG
 
 
@@ -123,6 +207,30 @@ async def test_each_wcag_check_fires_on_a_planted_page(anon: Lease) -> None:
     in_frame = [(f.rule, f.selector) for f in found if f.frame_url != page.url]
     assert in_frame == [("control-name", "body > button")]
     assert all(f.message for f in found)
+
+
+@BROWSER
+async def test_sibling_wcag_findings_share_a_sig_key_but_keep_their_selectors(anon: Lease) -> None:
+    page = await anon.page()
+    await page.set_content('<body><nav><button class="icon"></button><button class="icon"></button></nav></body>')
+    found = await wcag(page)
+    assert sorted(f.selector for f in found) == [
+        "body > nav > button.icon:nth-of-type(1)",
+        "body > nav > button.icon:nth-of-type(2)",
+    ]
+    assert {f.sig_key for f in found} == {"control-name /blank body > nav > button.icon:nth-of-type(*)"}
+
+
+def test_only_wcag_sig_keys_collapse_sibling_positions() -> None:
+    assert audits.wcag_key("label div:nth-of-type(12) > input:nth-of-type(3)") == (
+        "label div:nth-of-type(*) > input:nth-of-type(*)"
+    )
+    assert audits.wcag_key(audits.wcag_key("a:nth-of-type(2)")) == "a:nth-of-type(*)"  # idempotent
+    assert audits.wcag_key("label #id") == "label #id"
+    selector = "body > table:nth-of-type(2)"
+    for kind in (SignalKind.OVERFLOW, SignalKind.BAD_TEXT, SignalKind.BROKEN_IMAGE):
+        f = audits.Finding(kind=kind, rule="r", selector=selector, frame_url="http://app.example.com/a", message="m")
+        assert f.sig_key == f"r /a {selector}"  # a layout or text finding keeps its exact position
 
 
 @BROWSER

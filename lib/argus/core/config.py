@@ -174,13 +174,55 @@ class SeedRecipe(_Cfg, frozen=True):
             raise ValueError(f"seed.recipes[{self.kind}]: teardown must name the record with '{{id}}'")
 
 
-class SeedConfig(_Cfg, frozen=True):
-    recipes: tuple[SeedRecipe, ...] = ()
+class RestoreRecipe(_Cfg, frozen=True):
+    """How to probe a designated record that cannot be created: read a baseline, let the probe change the record,
+    write the baseline back (spec section 8.6). App-specific: it lives in the untracked `.argus/config.toml` only."""
+
+    kind: str  # fixtures_ledger.kind of the restore row
+    target_id: str  # the designated test record; '{id}' in read and restore
+    read: SeedCall  # GET or POST that returns the record
+    baseline_path: str  # dotted path to the baseline in the read response's JSON ('.': all of it)
+    restore: SeedCall  # a JSON object body writing each field back: '"maxLoans": "{baseline.maxLoans}"'
+    persona: str  # the configured persona that reads and restores it
+    tenant: str = ""  # the tenant the record belongs to; one of seed.allowed_tenants when that is set
+    warm_route: str = ""
+    stands_in_for: tuple[str, ...] = ()  # operation names or 'METHOD /path' a write probe may aim at this record
+    bind_var: str = ""  # body key holding the record's id, e.g. 'itemId'
 
     def __post_init__(self) -> None:
-        kinds = [r.kind for r in self.recipes]
+        where = f"seed.restores[{self.kind}]"
+        if not self.kind or not self.target_id or _CONTROL.search(self.target_id + self.tenant):
+            raise ValueError(f"{where}: kind and target_id are required, without control characters")
+        if self.read.method not in ("GET", "POST"):
+            raise ValueError(f"{where}: read must be a GET or POST")
+        if not self.baseline_path or (self.baseline_path != "." and "" in self.baseline_path.split(".")):
+            raise ValueError(f"{where}: baseline_path must be '.' or a dotted path such as 'data.item'")
+        body = encode_json(self.restore.body)  # per field, so a probe knows which fields the restore undoes
+        if (
+            not isinstance(self.restore.body, dict)
+            or b"{baseline." not in body
+            or b"{baseline}" in body
+            or "{baseline" in self.restore.url
+        ):
+            raise ValueError(f"{where}: restore must write each field back in its body ('{{baseline.<path>}}')")
+        if not self.stands_in_for:
+            raise ValueError(f"{where}: stands_in_for names the calls a probe may aim at the record")
+
+
+class SeedConfig(_Cfg, frozen=True):
+    allowed_tenants: tuple[str, ...] = ()  # when set, write probes run only in a Run of one of these tenants
+    recipes: tuple[SeedRecipe, ...] = ()
+    restores: tuple[RestoreRecipe, ...] = ()
+
+    def __post_init__(self) -> None:
+        both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.recipes, *self.restores)
+        kinds = [r.kind for r in both]
         if len(kinds) != len(set(kinds)):
-            raise ValueError("seed.recipes: each kind may have one recipe")
+            raise ValueError("seed.recipes, seed.restores: each kind may have one recipe")
+        if any(not t or _CONTROL.search(t) for t in self.allowed_tenants):
+            raise ValueError("seed.allowed_tenants: an entry is empty or has a control character")
+        if self.allowed_tenants and (bad := [r.kind for r in self.restores if r.tenant not in self.allowed_tenants]):
+            raise ValueError(f"seed.restores{bad}: tenant must be one of seed.allowed_tenants")
 
 
 class BrowserConfig(_Cfg, frozen=True):
@@ -334,12 +376,14 @@ class WorkspaceConfig(_Cfg, frozen=True):
         if self.retention_days < 1:
             raise ValueError("retention_days: must be at least 1")
         personas = {p.name for p in self.auth.personas}
-        for r in self.seed.recipes:
+        both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.seed.recipes, *self.seed.restores)
+        for r in both:
+            where = f"seed.{'recipes' if isinstance(r, SeedRecipe) else 'restores'}[{r.kind}]"
             if r.persona not in personas:
-                raise ValueError(f"seed.recipes[{r.kind}]: persona {r.persona!r} is not in auth.personas")
-            for call in (r.create, r.teardown):
+                raise ValueError(f"{where}: persona {r.persona!r} is not in auth.personas")
+            for call in (r.create, r.teardown) if isinstance(r, SeedRecipe) else (r.read, r.restore):
                 if not call.url.startswith("/"):
-                    _check_url(f"seed.recipes[{r.kind}]", call.url, self.app.staging_hosts)
+                    _check_url(where, call.url, self.app.staging_hosts)
 
 
 def parse_config(text: str) -> WorkspaceConfig:

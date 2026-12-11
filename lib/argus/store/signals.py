@@ -98,6 +98,27 @@ def for_pages(conn: sqlite3.Connection, page_ids: Collection[int], *, limit: int
     return _signals(rows)
 
 
+def known_keys(
+    conn: sqlite3.Connection,
+    page_id: int,
+    *,
+    kinds: Collection[SignalKind] = (),
+    statuses: Collection[SignalStatus] = (),
+) -> set[tuple[SignalKind, str]]:
+    """The (kind, sig_key) of every signal stored on the page, of these kinds and statuses only when given."""
+    rows = conn.execute(
+        "SELECT kind, sig_key FROM signals WHERE page_id = :page"
+        " AND (json_array_length(:kinds) = 0 OR kind IN (SELECT value FROM json_each(:kinds)))"
+        " AND (json_array_length(:statuses) = 0 OR status IN (SELECT value FROM json_each(:statuses)))",
+        {
+            "page": page_id,
+            "kinds": msgspec.json.encode(list(kinds)).decode(),
+            "statuses": msgspec.json.encode(list(statuses)).decode(),
+        },
+    )
+    return {(SignalKind(kind), key) for kind, key in rows}
+
+
 def set_status(conn: sqlite3.Connection, signal_id: int, status: SignalStatus, *, bug_id: str | None = None) -> bool:
     """IGNORED hides a signal from `active` (a recurring hit stays ignored); PROMOTED links it to the bug it became
     and needs `bug_id`; ACTIVE restores it and drops the link. False when there is no such signal."""
@@ -202,3 +223,8 @@ def add_baseline(
         (page_id, viewport, tenant, image_cas, build, ts_ms or now_ms()),
     )
     return None if cur.rowcount == 1 else get_baseline(conn, page_id, viewport, tenant=tenant)
+
+
+def has_baseline(conn: sqlite3.Connection, page_id: int) -> bool:
+    """Does the page have a stored look, at any viewport, tenant or persona, or of an older capture version?"""
+    return conn.execute("SELECT 1 FROM visual_baselines WHERE page_id = ? LIMIT 1", (page_id,)).fetchone() is not None

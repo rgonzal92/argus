@@ -1,14 +1,17 @@
 """The planted-defect matrix (spec section 14), each defect found through the integrations API against the twin,
-plus the write-probe rules: no write before the deny list is reviewed (D10), none without a seed recipe to undo it
-(D16), and every record a probe creates is in the fixtures ledger and gone after teardown.
+plus the write-probe rules: no write before the deny list is reviewed (D10), none outside seed.allowed_tenants,
+none without a seed recipe to undo it or a restore recipe to write the designated record's baseline back (D16),
+and every record a probe creates is in the fixtures ledger and gone after teardown.
 
 Two rows of the matrix are proved where their capability is tested, and are not repeated here:
   renamed test id   tests/test_locators.py::test_a_renamed_test_id_heals_through_role_and_name_across_builds
   390 px overflow   tests/test_audits.py::test_layout_flags_the_report_table_at_390_only"""
 
 import asyncio
+import dataclasses
 import re
 import time
+from typing import Any
 
 import msgspec
 import pytest
@@ -21,7 +24,7 @@ from argus.core.enums import MacroOp, SignalKind
 from argus.core.models import Locator, MacroStep, NavMacro
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease
-from argus.integrations.env_seed import seed, teardown, watch_creates
+from argus.integrations.env_seed import seed, send, teardown, watch_creates
 from argus.integrations.monitors import attach
 from argus.integrations.session import Session
 from argus.store import db, events, fixtures
@@ -30,7 +33,7 @@ from argus.store.navigation import save_locator, save_macro
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import SERVICES, Twin
 from synthetic_twin.grafana_stub import query_loki
-from twin_browser import BROWSER, TwinStore, app_url, members_frame, new_run, seed_recipes
+from twin_browser import BROWSER, RESTORE_LIMITS, TwinStore, _gql, app_url, members_frame, new_run, seed_recipes
 
 ORACLES = {"DELETE /api/members/:memberId": frozenset({"readonly"})}  # who must be refused, besides anon
 
@@ -356,6 +359,117 @@ async def test_double_submit_is_not_judged_while_the_second_click_is_in_flight(
         twin.reservations.pop(rid)
 
 
+@BROWSER
+async def test_double_submit_passes_a_control_that_disables_itself(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
+    reserve = _reserve_macro(twin_store, "reserve item 1, the confirm button guarded")
+    await admin.context.add_init_script(  # every frame: the confirm button disables itself once clicked
+        "addEventListener('click', e => { if (e.target.id === 'go') setTimeout(() => { e.target.disabled = true; }); },"
+        " true);"
+    )
+    started = time.monotonic()
+    result = await probes.double_submit(_writes(twin_store, reviewed, recipes, base, run_id), admin, reserve)
+    assert time.monotonic() - started < 5, "the second click waits DOUBLE_CLICK_MS, not Playwright's 30 s"
+    assert result.ran and not result.findings and "second click blocked" in result.reason, result.reason
+    assert len(result.created_ids) == 2  # the check's record and the first click's
+    await _torn_down(twin_store, admin, run_id)
+
+
+# ---------------------------------------------------------------- probing a designated record in place
+
+
+async def _save_limits(lease: Lease, twin: Twin) -> None:
+    """Capture the settings form's UpdateLoanLimits call once, on item 1 (its limit stays 5)."""
+    page = await lease.page()
+    await page.goto(app_url(twin, "/catalog/items/1/settings"))
+    await members_frame(page).get_by_test_id("save-limits").click()
+    await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
+    await lease.network.idle()
+
+
+def _ledger(store: TwinStore, run_id: str) -> list[tuple[str, str]]:
+    rows = store.conn.execute(
+        "SELECT kind, status FROM fixtures_ledger WHERE run_id = ? ORDER BY fixture_id", (run_id,)
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
+@BROWSER
+async def test_boundary_inputs_probes_a_designated_record_in_place_and_restores_it(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, base, item = new_run(twin_store), twin.origin("app"), twin.items["north"]["1"]
+    await _save_limits(admin, twin)
+    settings = impact.constraints(twin_store.conn, _page_id(twin_store, "/catalog/items/:itemId/settings"))
+    nullable = [
+        impact.Constraint(node="LimitsInput", field="maxLoans", rule=r, value="") for r in ("required", "nullable")
+    ]
+    other_tenant = msgspec.structs.replace(RESTORE_LIMITS, tenant="south")
+    w = probes.Writes(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[other_tenant])
+    refused = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=settings)
+    assert not refused.ran and "tenant 'south'" in refused.reason and not _ledger(twin_store, run_id)
+
+    w = dataclasses.replace(w, restores=[RESTORE_LIMITS])
+    result = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[*settings, *nullable])
+    assert result.ran and result.created_ids == (), result.reason  # nothing created: the record was changed in place
+    assert "MaxLoans = 11 (max 10)" in {f.symptom.split(" was accepted")[0] for f in result.findings}
+    assert "maxLoans='' refused" in result.reason and "maxLoans=None" not in result.reason  # null is allowed
+    assert "LoanDays=61 accepted" in result.reason and "ItemId" not in result.reason  # written back / the bound id
+    assert (item["maxLoans"], item["loanDays"], item["visibility"]) == (5, 14, "PUBLIC")
+    assert _ledger(twin_store, run_id) == [("item_limits", "TORN_DOWN")]
+
+    # a restore that does not write back every field the call sends would leave the others changed: refused
+    partial = msgspec.structs.replace(
+        RESTORE_LIMITS,
+        kind="item_max",
+        restore=_gql("UpdateLoanLimits", branch="north", input={"itemId": "{id}", "maxLoans": "{baseline.maxLoans}"}),
+    )
+    w = dataclasses.replace(w, restores=[partial])
+    result = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=settings)
+    assert not result.ran and "also writes ['loandays']" in result.reason, result.reason
+    assert _ledger(twin_store, run_id) == [("item_limits", "TORN_DOWN")]  # nothing read, nothing changed
+
+
+@BROWSER
+async def test_boundary_inputs_restores_the_record_when_the_probe_dies_midway(
+    admin: Lease,
+    twin: Twin,
+    twin_store: TwinStore,
+    reviewed: GuardPolicy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id, base, item = new_run(twin_store), twin.origin("app"), twin.items["north"]["1"]
+    await _save_limits(admin, twin)
+
+    async def dies_after_landing(*args: Any) -> tuple[int, bytes]:
+        await send(*args)
+        assert item["maxLoans"] == 11  # the bad value landed on the designated record
+        raise RuntimeError("the probe died midway")
+
+    monkeypatch.setattr(probes, "send", dies_after_landing)  # the probe's sends only: the restore's stay real
+    max_loans = impact.Constraint(node="LimitsInput", field="maxLoans", rule="max", value="10")
+    w = probes.Writes(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[RESTORE_LIMITS])
+    with pytest.raises(RuntimeError, match="died midway"):
+        await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[max_loans])
+    assert item["maxLoans"] == 5 and _ledger(twin_store, run_id) == [("item_limits", "TORN_DOWN")]
+
+
+@BROWSER
+async def test_a_seed_recipe_wins_over_a_restore_recipe(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
+    await _save_limits(admin, twin)
+    max_loans = impact.Constraint(node="LimitsInput", field="maxLoans", rule="max", value="10")
+    w = probes.Writes(twin_store.conn, twin_store.cas, reviewed, recipes, base, run_id, restores=[RESTORE_LIMITS])
+    result = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[max_loans])
+    assert result.ran and len(result.created_ids) == 1 and result.findings, result.reason
+    assert _ledger(twin_store, run_id) == [("item", "LIVE")] and twin.items["north"]["1"]["maxLoans"] == 5
+    await _torn_down(twin_store, admin, run_id)
+
+
 # ---------------------------------------------------------------- the read-only probes
 
 
@@ -416,3 +530,30 @@ async def test_write_probes_refuse_without_a_seed_recipe(
     result = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[])
     assert not result.ran and "no seed recipe" in result.reason
     assert len([c for c in admin.network.calls if c.is_write]) == writes and not fixtures.live(twin_store.conn, run_id)
+
+
+@BROWSER
+async def test_write_probes_fail_closed_outside_the_allowed_tenants(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
+    macro = NavMacro(name="m", target_page_id=_page_id(twin_store, "/catalog"), steps=(), writes=True)
+
+    def in_tenant(run_tenant: str | None, tenant: str | None) -> probes.Writes:
+        with db.write(twin_store.conn):
+            twin_store.conn.execute("UPDATE runs SET tenant = ? WHERE run_id = ?", (run_tenant, run_id))
+        w = _writes(twin_store, reviewed, recipes, base, run_id)
+        return dataclasses.replace(w, restores=[RESTORE_LIMITS], allowed_tenants=("north",), tenant=tenant)
+
+    for run_tenant, tenant in ((None, None), ("south", None), ("north", "south")):  # the Writes' own tenant wins
+        w = in_tenant(run_tenant, tenant)
+        results = [
+            await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[]),
+            await probes.double_submit(w, admin, macro),
+            await probes.auth_matrix(w, {"admin": admin}, captured_as="admin", oracles=ORACLES),
+        ]
+        assert [(r.ran, "is not in seed.allowed_tenants" in r.reason) for r in results] == [(False, True)] * 3
+    assert not fixtures.live(twin_store.conn, run_id) and not admin.network.calls  # nothing read, seeded or sent
+
+    allowed = await probes.boundary_inputs(in_tenant("north", None), admin, target="NoSuchCall", constraints=[])
+    assert not allowed.ran and "no captured call" in allowed.reason  # past the gate

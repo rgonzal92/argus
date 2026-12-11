@@ -1,15 +1,18 @@
 """The five probes (spec section 8.6), each returning a ProbeResult.
 
 `nav_resilience` and `network_fault` only read. `boundary_inputs`, `double_submit` and `auth_matrix` (which only
-replays writes) can write: they report `ran=False` and why until the deny list is marked reviewed (D10), and unless
-a seed recipe covers the call they aim at (D16). They then work on records the recipe seeded, and every record they
-create is in the fixtures ledger for `env_seed.teardown`.
+replays writes) can write: they report `ran=False` and why until the deny list is marked reviewed (D10), outside
+the Run's tenant when seed.allowed_tenants is set, and unless a seed recipe covers the call they aim at (D16). They
+then work on records the recipe seeded, and every record they create is in the fixtures ledger for
+`env_seed.teardown`. With no seed recipe, `boundary_inputs` may instead change a restore recipe's designated record
+in place: its baseline is captured (and ledgered) first and written back when the probe ends.
 
 A write probe replays a captured call: the masked request sample the network layer keeps in the CAS for each
 `sensitive` call shape, aimed at the seeded record. Constraints and the expected-denied oracles are passed in,
 because integrations cannot import the code map: `BrowserRuntime` reads both through `PageIntel`. `dispatcher`
 returns a `Session` probe runner for a `ProbeEnv`."""
 
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,21 +21,22 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, WebError
 
-from argus.core.config import ANON, GuardPolicy, SeedRecipe
-from argus.core.enums import MacroOp, Severity
+from argus.core.config import ANON, GuardPolicy, RestoreRecipe, SeedRecipe
+from argus.core.enums import FixtureStatus, MacroOp, Severity
 from argus.core.fingerprint import normalize_error_class, normalize_route
-from argus.core.models import ApiCall, BugObservation, JsonValue, NavMacro, ProbeResult
+from argus.core.jsondoc import SeedError, leaf_keys, parse_json, value_at
+from argus.core.models import ApiCall, BugObservation, JsonValue, NavMacro, ProbeResult, encode_json
 from argus.integrations.audits import run_in_frames
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import (
-    SeedError,
     accepted,
+    aenter,
     call_matches,
-    enter,
-    parse_json,
+    capture_baseline,
+    restore_finally,
     seed,
     send,
-    value_at,
+    target_lock,
     watch_creates,
 )
 from argus.integrations.locators import LocatorMiss, resolve
@@ -40,6 +44,7 @@ from argus.integrations.macros import first_line, page_id_of, replay, run_step
 from argus.integrations.monitors import INVARIANTS_JS
 from argus.integrations.netlayer import Blocked, FaultKind
 from argus.integrations.session import ProbeRunner, Session, SessionError
+from argus.store import runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page
@@ -47,13 +52,27 @@ from argus.store.signals import sensitive_calls
 
 QUIET_MS = 300
 SETTLE_MS = 10_000  # how long double_submit waits for its double click's calls before it gives up judging
+DOUBLE_CLICK_MS = 1_500  # how long the second click waits for its control; a guarded one stays disabled or goes
 NOT_IN_ENUM = "argus-not-in-enum"
+NOT_MATCHING = ("!!!argus-invalid!!!", "argus invalid 0", "")  # the first a regex rule refuses is tried
+BAD_FORMATS = {
+    "email": "not-an-email",
+    "uuid": "not-a-uuid",
+    "date": "not-a-date",
+    "date-time": "not-a-datetime",
+    "uri": "not a uri",
+    "url": "not a uri",
+    "credit_card": "0000000000000000",
+}
+_NOT_A_PATTERN = re.compile(r'@?".*|[A-Za-z_][\w.]*', re.S)  # C# verbatim text or a named constant, as codemap keeps it
+_RESTORED = re.compile(r'"((?:[^"\\]|\\.)*)":"(?:[^"\\]|\\.)*\{baseline')  # a JSON key whose string takes a baseline
 Oracles = Mapping[str, frozenset[str]]  # call key (operation or 'METHOD /path') -> personas that must be refused
 
 
 class Bound(Protocol):
-    """A schema constraint shaped like codemap.impact.Constraint: rule min, max, min_length, max_length or enum;
-    a min or max value starting with '>' or '<' is exclusive."""
+    """A schema constraint shaped like codemap.impact.Constraint: rule min, max, min_length, max_length, enum,
+    required, nullable, regex or type (a format: email, uuid, date, ...); a min or max value starting with '>' or
+    '<' is exclusive."""
 
     @property
     def field(self) -> str: ...
@@ -65,8 +84,9 @@ class Bound(Protocol):
 
 @dataclass(frozen=True)
 class Writes:
-    """What a write probe needs: the store, the policy it checks for D10, the recipes for D16, and the Run whose
-    ledger takes the records it creates."""
+    """What a write probe needs: the store, the policy it checks for D10, the recipes for D16 (restore recipes for
+    records changed in place), the tenants writes may go to (none: any) and the Run's tenant (None: read from the
+    Run), and the Run whose ledger takes the records it creates."""
 
     conn: sqlite3.Connection
     cas: CAS
@@ -74,6 +94,9 @@ class Writes:
     recipes: Sequence[SeedRecipe]
     base_url: str
     run_id: str | None
+    restores: Sequence[RestoreRecipe] = ()
+    allowed_tenants: Sequence[str] = ()
+    tenant: str | None = None
 
 
 # ---------------------------------------------------------------- shared
@@ -83,10 +106,19 @@ def _not_run(probe: str, reason: str, created: tuple[str, ...] = ()) -> ProbeRes
     return ProbeResult(probe=probe, ran=False, reason=reason, created_ids=created)
 
 
+def _tenant(w: Writes) -> str | None:
+    run = runs.get(w.conn, w.run_id) if w.tenant is None and w.run_id else None
+    return run.tenant if run else w.tenant
+
+
 def _gate(probe: str, w: Writes) -> ProbeResult | str:
-    """D10: the Run id a write probe may go on with, or why it must not run."""
+    """D10 and the tenant allowlist: the Run id a write probe may go on with, or why it must not run. Checked
+    before anything is read, seeded or sent."""
     if w.policy.deny.reviewed_ms <= 0:
         return _not_run(probe, "the deny list has not been reviewed (admin setup --deny-reviewed); no write probe runs")
+    # shortcut: this compares the Run's --tenant label to the allowlist; nothing proves the session is that tenant.
+    if w.allowed_tenants and w.run_id and (tenant := _tenant(w)) not in w.allowed_tenants:
+        return _not_run(probe, f"tenant {tenant or '(none)'!r} is not in seed.allowed_tenants; no write probe runs")
     return w.run_id or _not_run(probe, "a write probe needs a Run to ledger its records")
 
 
@@ -109,13 +141,21 @@ class _Captured:
         return self.call.operation or f"{self.call.method} {self.call.path_pattern}"
 
 
-def _covering(recipes: Sequence[SeedRecipe], cap: _Captured, creates: bool = True) -> tuple[SeedRecipe, str] | None:
+def _covering[R: SeedRecipe | RestoreRecipe](
+    recipes: Sequence[R], cap: _Captured, creates: bool = True
+) -> tuple[R, str] | None:
     """The recipe a write may aim at, and its entry: one it stands in for, or (`creates`) one that creates it."""
     for r in recipes:
-        for key in (*r.stands_in_for, *(r.created_by if creates else ())):
+        for key in (*r.stands_in_for, *(r.created_by if creates and isinstance(r, SeedRecipe) else ())):
             if call_matches(key, cap.call.method, cap.url, cap.call.operation):
                 return r, key
     return None
+
+
+def _cover(w: Writes, cap: _Captured) -> tuple[SeedRecipe, str] | tuple[RestoreRecipe, str] | None:
+    """What boundary_inputs aims a call at: a seed recipe's temporary record first, else a restore recipe's
+    designated one; never through a call that creates (the records each value adds could not all be ledgered)."""
+    return _covering(w.recipes, cap, creates=False) or _covering(w.restores, cap)
 
 
 def _captured(conn: sqlite3.Connection, cas: CAS, page_id: int | None, target: str = "") -> list[_Captured]:
@@ -151,10 +191,19 @@ def _scalars(doc: JsonValue, key: str = "") -> set[str]:
     return {str(doc)} if not key and isinstance(doc, str | int) and not isinstance(doc, bool) else set()
 
 
-def _aim(cap: _Captured, recipe: SeedRecipe, key: str, remote_id: str) -> tuple[str, JsonValue] | None:
-    """The captured call aimed at the seeded record: the seeded id in the path parameters the recipe entry names
-    ('DELETE /api/members/:memberId') and the body under bind_var, 'id' and '<kind>Id', the create call's scalar
-    variables (its scope, a branch say) over the captured ones. None unless no captured id is left in the call."""
+def _scope(recipe: SeedRecipe | RestoreRecipe) -> dict[str, JsonValue]:
+    """The scalar variables of the call that creates (or reads) the record but its own id: its scope, a branch say."""
+    made = recipe.create.body if isinstance(recipe, SeedRecipe) else recipe.read.body
+    scope = made.get("variables") if isinstance(made, dict) else None
+    items = scope.items() if isinstance(scope, dict) else ()
+    return {k: v for k, v in items if not isinstance(v, dict | list) and "{id}" not in str(v)}
+
+
+def _aim(cap: _Captured, recipe: SeedRecipe | RestoreRecipe, key: str, remote_id: str) -> tuple[str, JsonValue] | None:
+    """The captured call aimed at the record: its id in the path parameters the recipe entry names
+    ('DELETE /api/members/:memberId') and the body under bind_var, 'id' and '<kind>Id', the recipe's scope over the
+    captured one. None while a captured id other than the record's is left in the call, or, for a designated record
+    (whose short pinned id any value may equal), when the call had no position to bind its id in."""
     parts, (_, sep, route) = urlsplit(cap.url), key.partition(" ")
     segs, want = parts.path.split("/"), route.split("/") if sep and route.startswith("/") else []
     params = {i for i, part in enumerate(want) if part[:1] == ":" and i < len(segs)}
@@ -162,11 +211,11 @@ def _aim(cap: _Captured, recipe: SeedRecipe, key: str, remote_id: str) -> tuple[
     url = parts._replace(path="/".join(remote_id if i in params else s for i, s in enumerate(segs))).geturl()
     for k in {recipe.bind_var, "id", f"{recipe.kind}Id"} - {""}:
         old, body = old | _scalars(body, k), _set_key(body, k, remote_id)
-    scope = recipe.create.body.get("variables") if isinstance(recipe.create.body, dict) else None
-    for k, v in scope.items() if isinstance(scope, dict) else ():
-        body = body if isinstance(v, dict | list) else _set_key(body, k, v)
+    for k, v in _scope(recipe).items():
+        body = _set_key(body, k, v)
     now = _scalars(body) | set(urlsplit(url).path.split("/"))
-    return (url, body) if remote_id in now and not old & now else None
+    bound = old or isinstance(recipe, SeedRecipe)
+    return (url, body) if bound and remote_id in now and not (old - {remote_id}) & now else None
 
 
 # ---------------------------------------------------------------- read-only probes
@@ -294,7 +343,7 @@ async def auth_matrix(
             notes.append(f"{cap.key}: {persona} {status}")
             ok = accepted(status, raw)
             if ok and creates and (rid := value_at(parse_json(raw), recipe.id_path)):
-                created.append(enter(w.conn, recipe, rid, w.base_url, run).remote_id)
+                created.append((await aenter(w.conn, recipe, rid, w.base_url, run)).remote_id)
             elif ok and creates:
                 notes.append(f"{cap.key} as {persona}: created a record with no readable id; remove it by hand")
             if ok and (persona == ANON or persona in denied):
@@ -306,55 +355,42 @@ async def auth_matrix(
     )
 
 
-def _outside(b: Bound) -> list[tuple[JsonValue, str]]:
+def _outside(b: Bound) -> Sequence[tuple[JsonValue, str]]:
     """Values just outside one constraint, each with how it is outside."""
-    if b.rule == "enum":
-        return [(NOT_IN_ENUM, f"enum {b.value}")]
-    exclusive = b.value.startswith(("<", ">"))
-    try:
-        n = int(b.value.lstrip("<>"))
-    except ValueError:
+    if b.rule in ("enum", "required", "type"):
+        bad = BAD_FORMATS.get(b.value.lower())
+        values: dict[str, list[JsonValue]] = {
+            "enum": [NOT_IN_ENUM],
+            "required": ["", None],
+            "type": [bad] if bad else [],
+        }
+        return [(v, f"{b.rule} {b.value}".strip()) for v in values[b.rule]]
+    if b.rule == "regex":
+        try:
+            pattern = re.compile(b.value)
+        except re.error:
+            return []
+        if _NOT_A_PATTERN.fullmatch(b.value):  # not the validator's real pattern: every probe value would "pass"
+            return []
+        return [(v, f"regex {b.value}") for v in NOT_MATCHING if pattern.search(v) is None][:1]
+    n = parse_json(b.value.lstrip("<>").encode())  # a JSON number: an integer stays one; no 'inf' or 'nan'
+    if isinstance(n, bool) or not isinstance(n, int if b.rule.endswith("_length") else int | float):
         return []
-    out: dict[str, list[tuple[JsonValue, str]]] = {
-        "min": [(n if exclusive else n - 1, f"min {b.value}")],
-        "max": [(n if exclusive else n + 1, f"max {b.value}")],
-        "max_length": [("x" * (n + 1), f"max_length {n}")],
-        "min_length": [("x" * (n - 1), f"min_length {n}")] if n > 0 else [],
+    exclusive, step = b.value.startswith(("<", ">")), 1 if isinstance(n, int) else 0.01
+    bounds: dict[str, list[tuple[JsonValue, str]]] = {
+        "min": [(n if exclusive else round(n - step, 6), f"min {b.value}")],
+        "max": [(n if exclusive else round(n + step, 6), f"max {b.value}")],
+        "max_length": [("x" * (int(n) + 1), f"max_length {n}")],
+        "min_length": [("x" * (int(n) - 1), f"min_length {n}")] if n > 0 else [],
     }
-    return out.get(b.rule, [])
+    return bounds.get(b.rule, [])
 
 
-async def boundary_inputs(
-    w: Writes, lease: Lease, *, target: str, constraints: Sequence[Bound], seeder: Lease | None = None
-) -> ProbeResult:
-    """Replay the captured `target` call (an operation or 'METHOD /path') on a seeded record, once per value just
-    outside each constraint on one of its body fields. An accepted value is a finding. `seeder` is a lease of the
-    recipe's persona when `lease` is not one."""
-    run = _gate("boundary_inputs", w)
-    if isinstance(run, ProbeResult):
-        return run
-    caps = _captured(w.conn, w.cas, None, target)
-    if not caps:
-        return _not_run("boundary_inputs", f"no captured call for {target!r}")
-    cap = caps[-1]
-    cover = _covering(w.recipes, cap, creates=False)
-    if cover is None:  # never a call that creates: the records each value adds could not all be ledgered
-        return _not_run("boundary_inputs", f"no seed recipe stands in for {cap.key}; its writes could not be undone")
-    recipe, key = cover
-    tries = sorted(
-        {(b.field, v, why) for b in constraints if _has_key(cap.body, b.field) for v, why in _outside(b)}, key=str
-    )
-    if not tries:
-        return _not_run("boundary_inputs", f"no constraint names a field of {cap.key}")
-    try:
-        fx = await seed(w.conn, seeder or lease, recipe, base_url=w.base_url, run_id=run)
-    except SeedError as e:
-        return _not_run("boundary_inputs", str(e))
-    if (aimed := _aim(cap, recipe, key, fx.remote_id)) is None:
-        return _not_run("boundary_inputs", f"{cap.key}: the seeded id cannot replace the captured one", (fx.remote_id,))
-    url, body = aimed
-    findings: list[BugObservation] = []
-    notes: list[str] = []
+async def _fuzz(
+    lease: Lease, cap: _Captured, aimed: tuple[str, JsonValue], tries: Sequence[tuple[str, JsonValue, str]]
+) -> tuple[list[BugObservation], list[str]]:
+    """Send the aimed call once per (field, value, why), the value in place of the field's: accepted is a finding."""
+    (url, body), findings, notes = aimed, list[BugObservation](), list[str]()
     for name, value, why in tries:
         try:
             status, raw = await send(lease.network, cap.call.method, url, _set_key(body, name, value))
@@ -366,16 +402,91 @@ async def boundary_inputs(
         if ok:
             title, symptom = f"{cap.key} accepts {name} outside {why}", f"{name} = {value} ({why}) was accepted"
             findings.append(_bug(cap.call.path_pattern, title, symptom, Severity.MEDIUM, status))
-    reason = "; ".join(notes)
+    return findings, notes
+
+
+async def boundary_inputs(
+    w: Writes, lease: Lease, *, target: str, constraints: Sequence[Bound], seeder: Lease | None = None
+) -> ProbeResult:
+    """Replay the captured `target` call (an operation or 'METHOD /path') once per value just outside each
+    constraint on one of its body fields: on a record a seed recipe seeds, else in place on a restore recipe's
+    designated record, captured first and written back when the probe ends, changing only fields its restore
+    writes back. Never a bound id or scope field, nor null for a nullable one. An accepted value is a finding.
+    `seeder` is a lease of the recipe's persona when `lease` is not one."""
+    run = _gate("boundary_inputs", w)
+    if isinstance(run, ProbeResult):
+        return run
+    caps = _captured(w.conn, w.cas, None, target)
+    if not caps:
+        return _not_run("boundary_inputs", f"no captured call for {target!r}")
+    cap, cover = caps[-1], _cover(w, caps[-1])
+    if cover is None:
+        return _not_run("boundary_inputs", f"no seed recipe stands in for {cap.key}; its writes could not be undone")
+    recipe, key = cover
+    if isinstance(recipe, RestoreRecipe) and recipe.tenant and recipe.tenant != _tenant(w):
+        return _not_run("boundary_inputs", f"{recipe.kind} belongs to tenant {recipe.tenant!r}, not the Run's")
+    ids = {k.lower() for k in (recipe.bind_var, "id", f"{recipe.kind}Id") if k}
+    fixed = ids | {k.lower() for k in _scope(recipe)}
+    nullable = {b.field.lower() for b in constraints if b.rule == "nullable"}
+    only = (  # on a designated record: only fields its restore writes back
+        {k.lower() for k in _RESTORED.findall(encode_json(recipe.restore.body).decode())}
+        if isinstance(recipe, RestoreRecipe)
+        else None
+    )
+    tries = sorted(
+        {
+            (b.field, v, why)
+            for b in constraints
+            if _has_key(cap.body, b.field) and (f := b.field.lower()) not in fixed and (only is None or f in only)
+            for v, why in _outside(b)
+            if v is not None or f not in nullable
+        },
+        key=str,
+    )
+    if not tries:
+        return _not_run("boundary_inputs", f"no constraint names a field of {cap.key} the probe may change")
+    on = seeder or lease
+    if isinstance(recipe, RestoreRecipe):
+        if (aimed := _aim(cap, recipe, key, recipe.target_id)) is None:
+            return _not_run("boundary_inputs", f"{cap.key}: {recipe.kind} {recipe.target_id} cannot replace its record")
+        # every value the call sends lands on the record: each must be one the restore writes back, and one id only
+        leaves = leaf_keys(aimed[1])
+        if (extra := set(leaves) - (only or set()) - fixed - {"operationname", "query"}) or sum(
+            map(ids.__contains__, leaves)
+        ) > 1:
+            why = f"also writes {sorted(extra)}" if extra else "names another record's id too"
+            return _not_run("boundary_inputs", f"{cap.key} {why}, which {recipe.kind}'s restore does not undo")
+        async with target_lock(recipe.kind, recipe.target_id):
+            try:
+                fx = await capture_baseline(w.conn, on, recipe, base_url=w.base_url, run_id=run)
+            except SeedError as e:
+                return _not_run("boundary_inputs", str(e))
+            try:
+                findings, notes = await _fuzz(lease, cap, aimed, tries)
+            finally:
+                restored = await restore_finally(w.conn, on.network, fx)
+        notes += [] if restored is FixtureStatus.TORN_DOWN else [f"{fx.kind} {fx.remote_id} not restored: {restored}"]
+    else:
+        try:
+            fx = await seed(w.conn, on, recipe, base_url=w.base_url, run_id=run)
+        except SeedError as e:
+            return _not_run("boundary_inputs", str(e))
+        if (aimed := _aim(cap, recipe, key, fx.remote_id)) is None:
+            return _not_run(
+                "boundary_inputs", f"{cap.key}: the seeded id cannot replace the captured one", (fx.remote_id,)
+            )
+        findings, notes = await _fuzz(lease, cap, aimed, tries)
+    created = () if isinstance(recipe, RestoreRecipe) else (fx.remote_id,)  # a designated record is not created
     return ProbeResult(
-        probe="boundary_inputs", ran=True, reason=reason, findings=tuple(findings), created_ids=(fx.remote_id,)
+        probe="boundary_inputs", ran=True, reason="; ".join(notes), findings=tuple(findings), created_ids=created
     )
 
 
 async def double_submit(w: Writes, lease: Lease, macro: NavMacro, *, build: str | None = None) -> ProbeResult:
     """Under `watch_creates`: replay a write macro once (booked, so verified), which must create what a recipe's
     `created_by` lists; replay it up to its last click, which must write nothing; click that twice in quick
-    succession. More than one record is a finding. A create whose id cannot be read fails the probe, and so does a
+    succession. More than one record is a finding; a second click that finds its control disabled or gone within
+    DOUBLE_CLICK_MS is a guarded form (a pass). A create whose id cannot be read fails the probe, and so does a
     double click whose calls are still in flight after SETTLE_MS: both are logged as fixture.orphaned."""
     run = _gate("double_submit", w)
     if isinstance(run, ProbeResult):
@@ -385,7 +496,7 @@ async def double_submit(w: Writes, lease: Lease, macro: NavMacro, *, build: str 
     if not macro.writes or last < 0 or not creating:
         why = "does not write" if not macro.writes else "has no click" if last < 0 else "has no recipe to undo it"
         return _not_run("double_submit", f"macro {macro.name!r} {why}")
-    submit, pid, once, why = macro.steps[last].target, macro.target_page_id, 0, ""
+    submit, pid, once, why, blocked = macro.steps[last].target, macro.target_page_id, 0, "", ""
     async with watch_creates(w.conn, lease, creating, base_url=w.base_url, run_id=run) as watch:
         try:
             first = await replay(w.conn, lease, macro, base_url=w.base_url, build=build, run_id=run, allow_writes=True)
@@ -404,7 +515,10 @@ async def double_submit(w: Writes, lease: Lease, macro: NavMacro, *, build: str 
                 page = await lease.page()
                 found = await resolve(w.conn, page, page_id_of(w.conn, page) or pid, submit, build=build)
                 await found.target.click()
-                await found.target.click()
+                try:  # shortcut: a second render slower than DOUBLE_CLICK_MS also reads as blocked (a pass)
+                    await found.target.click(timeout=DOUBLE_CLICK_MS)
+                except Error:
+                    blocked = "second click blocked (control disabled or gone); "
                 if not await lease.network.idle(QUIET_MS, SETTLE_MS):  # a create landing later would go unledgered
                     watch.missed.append(f"{macro.name}: the double click was still in flight after {SETTLE_MS} ms")
         except (LocatorMiss, Error, TimeoutError) as e:
@@ -417,7 +531,7 @@ async def double_submit(w: Writes, lease: Lease, macro: NavMacro, *, build: str 
     title = f"submitting twice creates {len(twice)} {'/'.join(sorted({f.kind for f in twice}))} records"
     symptom = f"two quick clicks on {submit!r} created {', '.join(f.remote_id for f in twice)}"
     bug = _bug(normalize_route((await lease.page()).url), title, symptom, Severity.HIGH)
-    reason = f"{len(twice)} record(s) created by the double click, {once} by the check"
+    reason = f"{blocked}{len(twice)} record(s) created by the double click, {once} by the check"
     findings = (bug,) if len(twice) > 1 else ()
     return ProbeResult(probe="double_submit", ran=True, reason=reason, findings=findings, created_ids=ids)
 
@@ -437,7 +551,8 @@ def render(result: ProbeResult) -> str:
 @dataclass(frozen=True)
 class ProbeEnv:
     """What the `probe` command needs beyond its session: the recipes, a page's oracles and constraints, the
-    personas to replay as (anon included), a lease for each, and how to give that lease back after the probe."""
+    personas to replay as (anon included), a lease for each, how to give that lease back after the probe, the
+    restore recipes and the tenants writes may go to."""
 
     recipes: Sequence[SeedRecipe] | Callable[[], Sequence[SeedRecipe]] = ()
     oracles: Callable[[int], Oracles] = lambda _page_id: {}
@@ -445,6 +560,8 @@ class ProbeEnv:
     personas: Sequence[str] | Callable[[], Sequence[str]] = (ANON,)
     lease_for: Callable[[str], Awaitable[Lease]] | None = None
     release: Callable[[Lease], Awaitable[None]] | None = None
+    restores: Sequence[RestoreRecipe] | Callable[[], Sequence[RestoreRecipe]] = ()
+    allowed_tenants: Sequence[str] | Callable[[], Sequence[str]] = ()
 
 
 PROBE_NAMES = ("nav_resilience", "network_fault", "auth_matrix", "boundary_inputs", "double_submit")
@@ -474,6 +591,11 @@ async def run_auth_matrix(
                 await release(lease)
 
 
+def _now[T](value: Sequence[T] | Callable[[], Sequence[T]]) -> Sequence[T]:
+    """A ProbeEnv setting as of now: a callable is read afresh, so a config reload reaches the next probe."""
+    return value() if callable(value) else value
+
+
 def dispatcher(env: ProbeEnv) -> ProbeRunner:
     """Return a `Session` probe runner bound to `env`. The form argument names: for nav_resilience the route
     (default: the current one); for network_fault the call to fail; for boundary_inputs the call to aim at.
@@ -483,8 +605,20 @@ def dispatcher(env: ProbeEnv) -> ProbeRunner:
         return urlsplit((await s.lease.page()).url).path or "/"
 
     def writes(s: Session) -> Writes:
-        recipes = env.recipes() if callable(env.recipes) else env.recipes
-        return Writes(s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id)
+        recipes, restores, tenants = _now(env.recipes), _now(env.restores), _now(env.allowed_tenants)
+        return Writes(s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id, restores, tenants)
+
+    async def boundary(s: Session, target: str, bounds: Sequence[Bound]) -> ProbeResult:
+        """boundary_inputs, on a borrowed lease of the covering recipe's persona when the session is another."""
+        w = writes(s)
+        caps = _captured(w.conn, w.cas, None, target) if isinstance(_gate("boundary_inputs", w), str) else []
+        persona = cover[0].persona if caps and (cover := _cover(w, caps[-1])) else s.lease.persona
+        seeder = await env.lease_for(persona) if persona != s.lease.persona and env.lease_for else None
+        try:
+            return await boundary_inputs(w, s.lease, target=target, constraints=bounds, seeder=seeder)
+        finally:
+            if seeder is not None and env.release is not None:
+                await env.release(seeder)
 
     async def run(s: Session, name: str, form: str | None) -> str:
         match name:
@@ -496,13 +630,12 @@ def dispatcher(env: ProbeEnv) -> ProbeRunner:
                     return render(_not_run("network_fault", why))
                 return render(await network_fault(s.lease, base_url=s.base_url, route=await here(s), match=form))
             case "auth_matrix":
-                personas = env.personas() if callable(env.personas) else env.personas
                 due = env.oracles(s.page_id) if s.page_id is not None else {}
                 return render(
                     await run_auth_matrix(
                         writes(s),
                         s.lease,
-                        personas=personas,
+                        personas=_now(env.personas),
                         lease_for=env.lease_for,
                         release=env.release,
                         oracles=due,
@@ -512,8 +645,7 @@ def dispatcher(env: ProbeEnv) -> ProbeRunner:
             case "boundary_inputs":
                 if not form or s.page_id is None:
                     return render(_not_run("boundary_inputs", "name the call to aim at, on a stored page"))
-                bounds = env.constraints(s.page_id)
-                return render(await boundary_inputs(writes(s), s.lease, target=form, constraints=bounds))
+                return render(await boundary(s, form, env.constraints(s.page_id)))
             case "double_submit":
                 macro = macro_for_page(s.conn, s.page_id) if s.page_id is not None else None
                 if macro is None:

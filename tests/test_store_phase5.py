@@ -99,6 +99,28 @@ def test_set_status_ignores_and_promotes(conn: sqlite3.Connection) -> None:
     assert signals.set_status(conn, 999, "IGNORED") is False
 
 
+def test_known_keys_filters_by_kind_and_status(conn: sqlite3.Connection) -> None:
+    dash, members = ensure_page(conn, "/dashboard"), ensure_page(conn, "/members")
+    nan = signals.record_signal(conn, dash, SignalKind.BAD_TEXT, "NaN|badge", ts_ms=10)
+    signals.record_signal(conn, dash, SignalKind.WCAG, "label|input", ts_ms=20)
+    signals.record_signal(conn, dash, SignalKind.WCAG, "control-name|button", ts_ms=30)
+    signals.record_signal(conn, members, SignalKind.WCAG, "label|other-page", ts_ms=40)
+    ignored = signals.record_signal(conn, dash, SignalKind.JS_ERROR, "TypeError|x", ts_ms=50)
+    signals.set_status(conn, ignored, "IGNORED")
+    signals.set_status(conn, nan, "PROMOTED", bug_id=_bug(conn, dash))
+    wcag = {(SignalKind.WCAG, "label|input"), (SignalKind.WCAG, "control-name|button")}
+    every = wcag | {(SignalKind.BAD_TEXT, "NaN|badge"), (SignalKind.JS_ERROR, "TypeError|x")}
+    assert signals.known_keys(conn, dash) == every  # every kind and status of this page only
+    assert signals.known_keys(conn, dash, kinds=(SignalKind.WCAG,)) == wcag
+    assert signals.known_keys(conn, dash, statuses=["IGNORED"]) == {(SignalKind.JS_ERROR, "TypeError|x")}
+    assert signals.known_keys(conn, dash, kinds=(SignalKind.WCAG, SignalKind.BAD_TEXT), statuses=["PROMOTED"]) == {
+        (SignalKind.BAD_TEXT, "NaN|badge")
+    }
+    assert signals.known_keys(conn, dash, kinds=(SignalKind.WCAG,), statuses=["IGNORED"]) == set()
+    assert all(type(k) is SignalKind for k, _ in signals.known_keys(conn, dash))
+    assert signals.known_keys(conn, 999) == set()
+
+
 @pytest.mark.parametrize(
     ("status", "bug_id"), [("PROMOTED", None), ("IGNORED", "bug_x"), ("ACTIVE", "bug_x"), ("DELETED", None)]
 )

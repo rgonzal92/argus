@@ -184,8 +184,16 @@ A record argus created in the app for a Run and must remove afterwards.
 _Avoid_: test data, seed (noun)
 
 **Seed recipe**:
-The steps that create one kind of fixture and the steps that remove it again. A probe that changes app data runs only where a seed recipe exists.
+The steps that create one kind of fixture and the steps that remove it again. A probe that changes app data runs only where a seed recipe or a restore recipe exists.
 _Avoid_: factory, setup script
+
+**Restore recipe**:
+For a designated test record that cannot be created: the read that captures its Baseline and the call that writes the Baseline back after a probe has changed it. A seed recipe for the same call is preferred.
+_Avoid_: rollback, snapshot
+
+**Baseline**:
+A designated record's values as a restore recipe read them before a probe changed the record; entered in the fixtures ledger before the first change. (A page's visual baseline is its stored screenshot; say which.)
+_Avoid_: backup
 
 ### Jira boundary
 

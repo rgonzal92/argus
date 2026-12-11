@@ -5,7 +5,9 @@ The DOM checks are plain functions evaluated in every frame, the cross-origin on
 (`frame.evaluate`), so a page's Content-Security-Policy never blocks them and nothing is fetched from a CDN. They
 read the DOM only: no accessibility snapshot is taken, so the model's element refs are never reset."""
 
+import contextlib
 import io
+import re
 import sqlite3
 
 import msgspec
@@ -24,6 +26,7 @@ LIMIT = 50  # findings per frame and check
 THUMB_WIDTH = 160  # pixels; both images are compared at this width, the baseline's aspect ratio kept
 PIXEL_TOLERANCE = 24  # grey levels a thumbnail pixel may move before it counts as changed
 DRIFT_RATIO = 0.02  # the share of changed thumbnail pixels that counts as visual drift
+_NTH = re.compile(r":nth-of-type\(\d+\)")
 
 
 class Finding(msgspec.Struct, frozen=True, kw_only=True):
@@ -38,8 +41,17 @@ class Finding(msgspec.Struct, frozen=True, kw_only=True):
 
     @property
     def sig_key(self) -> str:
-        """Rule, frame route, viewport and selector: stable across ids, query strings and runs."""
-        return " ".join(p for p in (self.rule, normalize_route(self.frame_url), self.viewport, self.selector) if p)
+        """Rule, frame route, viewport and selector: stable across ids, query strings and runs. A WCAG key goes
+        through `wcag_key`, so unnamed siblings share one signal; `selector` stays exact."""
+        key = " ".join(p for p in (self.rule, normalize_route(self.frame_url), self.viewport, self.selector) if p)
+        return wcag_key(key) if self.kind is SignalKind.WCAG else key
+
+
+# shortcut: a genuinely new same-type sibling (one more unnamed toolbar button) shares its neighbours' key.
+def wcag_key(sig_key: str) -> str:
+    """A WCAG sig_key with sibling positions collapsed (`:nth-of-type(3)` reads `:nth-of-type(*)`), for keys made
+    now and keys stored before the collapse alike. A layout or text finding keeps its exact position."""
+    return _NTH.sub(":nth-of-type(*)", sig_key)
 
 
 # Helpers every DOM check gets: a short CSS path to an element and a visibility test.
@@ -187,6 +199,17 @@ async def layout(page: Page, viewports: tuple[Viewport, ...] = VIEWPORTS) -> lis
         if before is not None:
             await page.set_viewport_size(before)
     return found
+
+
+async def screenshot(page: Page) -> bytes:
+    """The page with animations stopped and every <canvas> masked, in each attached frame: a chart or WebGL canvas
+    repaints on its own, so it is not drift. A frame detaching mid-call fails it: the frames are listed again once,
+    then only the main frame's canvases are masked."""
+    for _ in range(2):
+        with contextlib.suppress(Error):
+            mask = [f.locator("canvas") for f in page.frames if not f.is_detached()]  # listed again on a retry
+            return await page.screenshot(mask=mask, animations="disabled")
+    return await page.screenshot(mask=[page.locator("canvas")], animations="disabled")
 
 
 class DiffResult(msgspec.Struct, frozen=True, kw_only=True):

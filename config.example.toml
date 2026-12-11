@@ -107,6 +107,21 @@ routes = ["/admin/purge*"]
 graphql_operations = ["PurgeAllRecords"]
 http = [{ method = "POST", path = "/api/commands/*" }]
 
+# Optional: the only tenants write probes may run in (a Run's --tenant), and a designated record they may change
+# in place when no recipe below can create one: its baseline is read first and written back after (spec D16).
+# [seed]
+# allowed_tenants = ["north"]
+# [[seed.restores]]
+# kind = "item-limits"
+# target_id = "1"
+# persona = "admin"
+# tenant = "north"
+# stands_in_for = ["UpdateLoanLimits"]
+# bind_var = "itemId"
+# baseline_path = "data.catalogItem"
+# read = { method = "POST", url = "/graphql", body = { query = "query CatalogItem { catalogItem(id: \"{id}\") { maxLoans } }" } }
+# restore = { method = "POST", url = "/graphql", body = { operationName = "UpdateLoanLimits", variables = { itemId = "{id}", maxLoans = "{baseline.maxLoans}" } } }
+
 # Optional: how write probes create and remove a record of their own (spec D16).
 [[seed.recipes]]
 kind = "item"

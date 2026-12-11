@@ -2,6 +2,7 @@ import enum
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -249,10 +250,15 @@ def test_search_latency(conn: sqlite3.Connection) -> None:
             )
     bugs.search(conn, "badge shows NaN")
     runs = []
-    for _ in range(30):
-        t = time.perf_counter()
-        bugs.search(conn, "the overdue badge displays NaN", fingerprint="0" * 64)
-        runs.append(time.perf_counter() - t)
+    tracer = sys.gettrace()  # CI runs under --cov: its tracer, not the search, dominates a sub-millisecond call
+    sys.settrace(None)
+    try:
+        for _ in range(30):
+            t = time.perf_counter()
+            bugs.search(conn, "the overdue badge displays NaN", fingerprint="0" * 64)
+            runs.append(time.perf_counter() - t)
+    finally:
+        sys.settrace(tracer)
     assert min(runs) < 0.0015
 
 

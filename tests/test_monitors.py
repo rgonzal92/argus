@@ -1,7 +1,8 @@
 """Passive monitors (spec section 8.6) against the twin: the dashboard's hydration warning becomes a `hydration`
 signal and not also a console error, its NaN badge is found by scanning the module iframe, a forbidden mutation
-is a GraphQL error, deny-list aborts are not request failures, and every hit is deduplicated, carries recorder
-evidence and has a signals row."""
+is a GraphQL error, a 2xx GraphQL answer that breaks the contract is schema drift, deny-list aborts are not
+request failures, and every hit is deduplicated, carries recorder evidence and has a signals row. An IGNORED
+signal and a baseline finding only refresh their row: no hit, no evidence."""
 
 import asyncio
 import json
@@ -9,17 +10,20 @@ import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
-from playwright.async_api import Page
+from playwright.async_api import Page, Route
 
 from argus.core.enums import SignalKind
 from argus.core.models import MonitorHit
 from argus.integrations import monitors
+from argus.integrations.audits import Finding
 from argus.integrations.browser_pool import Lease
 from argus.integrations.monitors import Monitor, attach, normalize_message
 from argus.integrations.netlayer import Net
-from argus.store import db
+from argus.store import db, signals
+from argus.store.cas import CAS
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, DENY_ROUTE, TwinStore, app_url, members_frame
@@ -275,6 +279,242 @@ async def test_the_monitor_looks_a_page_up_once_per_route_misses_included(
     for path in ("/catalog/items/1", "/catalog/items/2", "/nowhere/1", "/nowhere/2"):
         mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
     assert lookups == ["/catalog/items/1", "/nowhere/1"]
+
+
+def _plant_ignored(store: TwinStore, route: str, keys: list[tuple[SignalKind, str]]) -> int:
+    page_id = page_for_path(store.conn, route)
+    assert page_id is not None
+    with db.write(store.conn):
+        for kind, key in keys:
+            signals.set_status(store.conn, signals.record_signal(store.conn, page_id, kind, key, ts_ms=1), "IGNORED")
+    return page_id
+
+
+def _rows(store: TwinStore, page_id: int, kind: SignalKind) -> dict[str, tuple[str, int]]:
+    rows = store.conn.execute(
+        "SELECT sig_key, status, last_seen_ms FROM signals WHERE page_id = ? AND kind = ?", (page_id, kind.value)
+    )
+    return {r["sig_key"]: (r["status"], r["last_seen_ms"]) for r in rows}
+
+
+@BROWSER
+async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_wcag = "control-name /catalog body > nav > button:nth-of-type(3)"  # stored before positions collapsed
+    page_id = _plant_ignored(
+        twin_store,
+        "/catalog",
+        [
+            (SignalKind.WCAG, old_wcag),
+            (SignalKind.BAD_TEXT, "NaN /catalog #quiet"),
+            (SignalKind.CONSOLE_ERROR, "quiet #"),
+        ],
+    )
+    reads: list[int] = []
+
+    def counted(conn: sqlite3.Connection, pid: int, **kw: Any) -> set[tuple[SignalKind, str]]:
+        reads.append(pid)
+        return signals.known_keys(conn, pid, **kw)
+
+    monkeypatch.setattr(monitors, "known_keys", counted)
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog"))
+    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await _settle(admin.network)
+    await mon.settle()
+    mon.drain()
+    reasons: list[str] = []
+    flush = admin.recorder.flush
+
+    async def counted_flush(cas: CAS, p: Page | None, reason: str) -> tuple[str, ...]:
+        reasons.append(reason)
+        return await flush(cas, p, reason)
+
+    monkeypatch.setattr(admin.recorder, "flush", counted_flush)
+
+    def found(kind: SignalKind, rule: str, selector: str) -> Finding:
+        return Finding(kind=kind, rule=rule, selector=selector, frame_url=page.url, message="planted")
+
+    loud = found(SignalKind.BAD_TEXT, "undefined", "#loud")
+    quiet = [found(SignalKind.WCAG, "control-name", "body > nav > button:nth-of-type(1)")]
+    quiet.append(found(SignalKind.BAD_TEXT, "NaN", "#quiet"))
+    hits = await mon.report(page, [*quiet, loud])
+    assert [h.sig_key for h in hits] == [loud.sig_key] and mon.drain() == hits
+    await page.evaluate("console.error('quiet 7'); console.error('loud 8')")
+    seen: list[MonitorHit] = []
+    async with asyncio.timeout(5):  # the console events arrive in order: once 'loud' is in, 'quiet' was handled
+        while not _of(seen, SignalKind.CONSOLE_ERROR, lambda h: "loud" in h.message):
+            await asyncio.sleep(0.05)
+            await mon.settle()
+            seen += mon.drain()
+    assert not _of(seen, SignalKind.CONSOLE_ERROR, lambda h: "quiet" in h.message)
+    assert reasons == ["1 finding(s), the first bad_text", "console_error: loud 8"]  # no flush for an ignored hit
+    assert reads == [page_id, page_id]  # the page's stored and ignored keys: read once per lease
+
+    await mon.settle()
+    wcag_rows = _rows(twin_store, page_id, SignalKind.WCAG)
+    assert wcag_rows[old_wcag][0] == "IGNORED" and wcag_rows[old_wcag][1] > 1  # refreshed under its stored key
+    assert quiet[0].sig_key not in wcag_rows  # no ACTIVE twin of the ignored row under the collapsed key
+    for kind, key in ((SignalKind.BAD_TEXT, "NaN /catalog #quiet"), (SignalKind.CONSOLE_ERROR, "quiet #")):
+        status, last_seen = _rows(twin_store, page_id, kind)[key]
+        assert status == "IGNORED" and last_seen > 1
+    assert _rows(twin_store, page_id, SignalKind.BAD_TEXT)[loud.sig_key][0] == "ACTIVE"
+
+
+@BROWSER
+async def test_baseline_findings_are_stored_without_a_hit_or_evidence(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = app_url(twin, "/catalog/items/5")
+
+    def found(rule: str, selector: str) -> Finding:
+        return Finding(kind=SignalKind.WCAG, rule=rule, selector=selector, frame_url=url, message="planted")
+
+    baseline = [found("control-name", "body > i:nth-of-type(1)"), found("control-name", "body > i:nth-of-type(2)")]
+    baseline.append(found("label", "#baseline"))
+    old = baseline[0].sig_key.replace("(*)", "(4)")  # stored, and ignored, before positions collapsed
+    page_id = _plant_ignored(twin_store, "/catalog/items/1", [(SignalKind.WCAG, old)])
+    mon = _monitor(admin, twin_store)
+
+    async def no_flush(cas: CAS, page: Page | None, reason: str) -> tuple[str, ...]:
+        raise AssertionError(f"a baseline finding flushed the recorder: {reason}")
+
+    monkeypatch.setattr(admin.recorder, "flush", no_flush)
+    mon.record_baseline(url, baseline)
+    await mon.settle()
+    assert mon.drain() == []
+    rows = _rows(twin_store, page_id, SignalKind.WCAG)
+    assert rows[old][0] == "IGNORED" and rows[old][1] > 1  # the ignored one refreshed under its stored key
+    assert baseline[0].sig_key not in rows  # ... and not stored again under the collapsed key
+    assert rows[baseline[2].sig_key][0] == "ACTIVE"
+    assert all(not mon._claim(url, f.kind, f.sig_key)[0] for f in baseline)  # claimed: a report of them is not news
+
+
+@BROWSER
+async def test_of_two_old_rows_one_key_now_names_the_ignored_one_wins(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    url = app_url(twin, "/catalog/items/5")
+    f = Finding(
+        kind=SignalKind.WCAG, rule="control-name", selector="body > u:nth-of-type(1)", frame_url=url, message="m"
+    )
+    ignored, active = (f.sig_key.replace("(*)", f"({n})") for n in (3, 5))
+    page_id = _plant_ignored(twin_store, "/catalog/items/1", [(SignalKind.WCAG, ignored)])
+    with db.write(twin_store.conn):
+        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, active, ts_ms=1)
+    mon = _monitor(admin, twin_store)
+    mon.record_baseline(url, [f])
+    await mon.settle()
+    rows = _rows(twin_store, page_id, SignalKind.WCAG)
+    assert rows[ignored][0] == "IGNORED" and rows[ignored][1] > 1 and rows[active] == ("ACTIVE", 1)
+
+
+@BROWSER
+async def test_a_baseline_finding_refreshes_an_active_row_stored_before_positions_collapsed(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    url = app_url(twin, "/catalog/items/5")
+    f = Finding(
+        kind=SignalKind.WCAG, rule="control-name", selector="body > s:nth-of-type(2)", frame_url=url, message="m"
+    )
+    old = f.sig_key.replace("(*)", "(2)")
+    page_id = page_for_path(twin_store.conn, "/catalog/items/1")
+    assert page_id is not None
+    with db.write(twin_store.conn):  # ACTIVE (or PROMOTED: filed as a bug), keyed the old way
+        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old, ts_ms=1)
+    mon = _monitor(admin, twin_store)
+    mon.record_baseline(url, [f])
+    await mon.settle()
+    rows = {k: v for k, v in _rows(twin_store, page_id, SignalKind.WCAG).items() if "body > s:" in k}  # shared twin
+    assert set(rows) == {old} and rows[old] == ("ACTIVE", rows[old][1]) and rows[old][1] > 1  # no second, (*) row
+
+
+# ---------------------------------------------------------------- GraphQL contract drift in a 2xx answer
+
+# operation -> (status, content-type, body) the routed /graphql answers with
+ANSWERS: dict[str, tuple[int, str, str]] = {
+    "DriftHtml": (200, "text/html; charset=utf-8", "<!doctype html><title>Gateway</title><p>try again</p>"),
+    "DriftBadJson": (200, "application/json", '{"data": {"items": ['),
+    "DriftEmpty": (200, "Application/JSON", "{}"),  # the content type is compared lowercased
+    "FineNull": (200, "application/json", '{"data": null}'),
+    "FineBatch": (200, "application/json", '[{"data": {}}, {"data": {}}]'),
+    "FineNoContent": (204, "text/html", ""),
+    "FineEmptyHtml": (200, "text/html", ""),
+    "FineStream": (200, "text/event-stream", 'data: {"data": {}}\n\n'),
+    "FineDefer": (200, 'multipart/mixed; boundary="-"', '---\r\ncontent-type: application/json\r\n\r\n{"data": {}}'),
+    "SignInPersona": (200, "text/html", "<!doctype html><title>Sign in</title>"),  # an auth call shows its page
+}
+
+
+@BROWSER
+async def test_a_2xx_graphql_answer_that_breaks_the_contract_is_schema_drift(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog"))
+    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await _settle(admin.network)
+    await mon.settle()
+    mon.drain()
+
+    async def answer(route: Route) -> None:
+        op = json.loads(route.request.post_data or "{}").get("operationName", "")
+        if op == "DriftToLogin":  # the session ran out: the gateway sends the call to the sign-in host
+            await route.fulfill(status=302, headers={"location": f"{twin.origin('login')}/login"})
+            return
+        status, ctype, body = ANSWERS[op]
+        await route.fulfill(status=status, headers={"content-type": ctype}, body=body)
+
+    await page.route(app_url(twin, "/graphql"), answer)
+    await page.evaluate(
+        """async (ops) => {
+             for (const op of ops) {
+               const body = JSON.stringify({operationName: op, query: `query ${op} { items { id } }`});
+               await fetch('/graphql', {method: 'POST', headers: {'content-type': 'application/json'}, body})
+                 .then((r) => r.text()).catch(() => null);
+             }
+           }""",
+        [*ANSWERS, "DriftToLogin"],
+    )
+    await _settle(admin.network)
+    await mon.settle()
+    hits = mon.drain()
+    drift = sorted(h.sig_key for h in _of(hits, SignalKind.SCHEMA_DRIFT))
+    assert drift == [
+        "200 POST /graphql DriftBadJson: invalid-json",
+        "200 POST /graphql DriftEmpty: missing-data",
+        "200 POST /graphql DriftHtml: non-json",
+    ], hits
+    assert (
+        "returned non-json (HTTP 200)" in _of(hits, SignalKind.SCHEMA_DRIFT, lambda h: "Html" in h.sig_key)[0].message
+    )
+    assert not _of(hits, SignalKind.HTTP_ERROR) and not _of(hits, SignalKind.GRAPHQL_ERROR), hits
+    stored = {k for kind, k in _signals(twin_store, "/catalog") if kind == "schema_drift"}
+    assert set(drift) <= stored
+
+
+@pytest.mark.parametrize(
+    ("body", "drift"),
+    [
+        (b'[{"data": {}}, {"errors": [{"message": "x"}]}]', None),  # a batched answer is not looked into
+        (b'{"data": null}', None),
+        (b'{"errors": [{"message": "denied"}]}', None),
+        (b'{"data": {"items": []}, "extensions": {}}', None),
+        (b"{}", "missing-data"),
+        (b'{"extensions": {"cost": 1}}', "missing-data"),
+        (b"{bad", "invalid-json"),
+        (b"<!doctype html>", "invalid-json"),
+        (b"\xff\xfe", "invalid-json"),
+        (b"", None),
+        (None, None),
+        (b'{"x": "' + b"a" * monitors.JSON_CAP + b'"}', None),  # over the cap: not read
+    ],
+)
+def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(body: bytes | None, drift: str | None) -> None:
+    assert monitors._graphql_drift(body) == drift
 
 
 # ---------------------------------------------------------------- errors inside a 200 GraphQL answer

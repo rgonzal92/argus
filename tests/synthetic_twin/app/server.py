@@ -115,7 +115,14 @@ class Twin:
         self.tokens: dict[str, str] = {}
         self.items = {
             b: {
-                str(i): {"id": str(i), "name": f"{b.title()} tool {i}", "available": 3, "maxLoans": 5, "loanDays": 14}
+                str(i): {
+                    "id": str(i),
+                    "name": f"{b.title()} tool {i}",
+                    "available": 3,
+                    "maxLoans": 5,
+                    "loanDays": 14,
+                    "visibility": "PUBLIC",
+                }
                 for i in range(1, 4)
             }
             for b in BRANCHES
@@ -303,6 +310,7 @@ class Twin:
                     {"errors": [{"message": "invalid input", "extensions": {"code": "BAD_USER_INPUT"}}]}
                 )
             item["maxLoans"] = max_loans
+            item.update({k: inp[k] for k in ("loanDays", "visibility") if k in inp})  # the page sends them too
             data = {"updateLoanLimits": {"itemId": item["id"], "maxLoans": max_loans, "loanDays": item["loanDays"]}}
         elif op == "RequestRepair":  # defect: accepted now, fails later in a background job
             task = asyncio.get_running_loop().create_task(self._repair_job(str(inp.get("itemId")), trace))

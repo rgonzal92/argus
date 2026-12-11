@@ -8,11 +8,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from argus.core import minhash, observability, sanitize, traceparent
-from argus.core.config import host_allowed, parse_config, parse_policy
+from argus.core.config import RestoreRecipe, SeedCall, host_allowed, parse_config, parse_policy
 from argus.core.enums import BudgetMode, SignalKind
 from argus.core.fingerprint import bug_fingerprint, normalize_error_class, normalize_frame, normalize_route
 from argus.core.ids import new_id
-from argus.core.models import MonitorHit, ProbeResult
+from argus.core.models import JsonValue, MonitorHit, ProbeResult
 
 # ---------------------------------------------------------------- fingerprint
 
@@ -463,6 +463,82 @@ def test_phase3_config_rejects(old: str, new: str) -> None:
     assert old in PHASE3
     with pytest.raises(ValueError):
         parse_config(PHASE3.replace(old, new, 1))
+
+
+RESTORE = """
+[[seed.restores]]
+kind = "item-limits"
+target_id = "1"
+persona = "admin"
+tenant = "north"
+stands_in_for = ["UpdateLoanLimits"]
+baseline_path = "data.catalogItem"
+[seed.restores.read]
+method = "POST"
+url = "/graphql"
+body = { operationName = "CatalogItem", variables = { id = "{id}" } }
+[seed.restores.restore]
+method = "POST"
+url = "/graphql"
+body = { operationName = "UpdateLoanLimits", variables = { itemId = "{id}", maxLoans = "{baseline.maxLoans}" } }
+"""
+TENANTS = '[seed]\nallowed_tenants = ["north"]\n'
+
+
+def test_config_reads_restore_recipes_and_the_tenant_allowlist() -> None:
+    seed = parse_config(PHASE3.replace("[[seed.recipes]]", TENANTS + "[[seed.recipes]]", 1) + RESTORE).seed
+    (r,) = seed.restores
+    assert seed.allowed_tenants == ("north",) and (r.kind, r.target_id, r.tenant) == ("item-limits", "1", "north")
+    assert r.read.method == "POST" and r.baseline_path == "data.catalogItem" and seed.recipes[0].kind == "item"
+
+
+def test_a_restore_body_is_an_object_of_fields() -> None:
+    def recipe(body: JsonValue) -> RestoreRecipe:
+        call = SeedCall(method="POST", url="/graphql", body=body)
+        return RestoreRecipe("k", "1", SeedCall("GET", "/x/{id}"), ".", call, "admin", stands_in_for=("X",))
+
+    assert recipe({"input": {"maxLoans": "{baseline.maxLoans}"}}).kind == "k"
+    for body in ("{baseline.input}", {"input": "{baseline}"}, ["{baseline.x}"]):
+        with pytest.raises(ValueError, match="each field"):
+            recipe(body)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('kind = "item-limits"', 'kind = "item"'),  # a kind both a recipe and a restore use
+        ('maxLoans = "{baseline.maxLoans}"', "maxLoans = 5"),  # restores nothing it read
+        (
+            'url = "/graphql"\nbody = { operationName = "UpdateLoanLimits"',
+            'url = "/x/{baseline.id}"\nbody = { operationName = "UpdateLoanLimits"',
+        ),
+        (
+            'method = "POST"\nurl = "/graphql"\nbody = { operationName = "CatalogItem"',
+            'method = "PUT"\nurl = "/graphql"\nbody = { operationName = "CatalogItem"',
+        ),
+        ('stands_in_for = ["UpdateLoanLimits"]\nbaseline_path', "stands_in_for = []\nbaseline_path"),
+        ('persona = "admin"\ntenant', 'persona = "nobody"\ntenant'),
+        (
+            'url = "/graphql"\nbody = { operationName = "CatalogItem"',
+            'url = "http://elsewhere.example.org/graphql"\nbody = { operationName = "CatalogItem"',
+        ),
+        ('tenant = "north"', 'tenant = "south"'),  # outside seed.allowed_tenants
+        ('baseline_path = "data.catalogItem"', 'baseline_path = "data..item"'),
+        ('target_id = "1"', 'target_id = ""'),
+        ('maxLoans = "{baseline.maxLoans}"', 'maxLoans = "{baseline}"'),  # whole-object: which fields does it undo?
+    ],
+)
+def test_restore_recipes_reject(old: str, new: str) -> None:
+    text = PHASE3.replace("[[seed.recipes]]", TENANTS + "[[seed.recipes]]", 1) + RESTORE
+    assert old in text
+    with pytest.raises(ValueError):
+        parse_config(text.replace(old, new, 1))
+
+
+def test_an_empty_or_control_character_tenant_is_rejected() -> None:
+    for bad in ('[""]', '["no\\nrth"]'):
+        with pytest.raises(ValueError, match="allowed_tenants"):
+            parse_config(PHASE3.replace("[[seed.recipes]]", f"[seed]\nallowed_tenants = {bad}\n[[seed.recipes]]", 1))
 
 
 def test_duplicate_recipe_kinds_are_rejected() -> None:
