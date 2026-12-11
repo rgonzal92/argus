@@ -7,25 +7,33 @@ Never call an injected function inside a store write: integrations helpers open 
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Protocol
 
-from argus.core.enums import PrepassResult
-from argus.core.fingerprint import content_hash
-from argus.core.models import BugObservation, MonitorHit, Struct
+from argus.core.models import (
+    BROWSER_STEP,
+    ENV_WARNING,
+    EXPECT_OP,
+    NET_TRACE,
+    BugObservation,
+    EnvReport,
+    PageOutcome,
+    PageTask,
+    ac_macro_name,
+    ac_macro_prefix,
+)
 
-BROWSER_STEP = "browser.step"  # one browser command an explorer ran; bug reverify replays them
-EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bug reverify waits for it
-NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sweep queries by it
-
-
-def ac_macro_prefix(ticket_key: str) -> str:
-    """What the names of every macro recorded for the ticket's acceptance criteria start with."""
-    return f"ac:{ticket_key}:"
-
-
-def ac_macro_name(ticket_key: str, ac_id: str, text: str) -> str:
-    """The name of the macro recorded for an acceptance criterion, 'ac:<ticket>:<AC id>:<hash of its text>';
-    replaying it cleanly verifies the criterion. AC ids are positional, so the text's hash keeps a macro recorded
-    for a criterion's old text from verifying its rewrite."""
-    return f"{ac_macro_prefix(ticket_key)}{ac_id}:{content_hash(text.encode())[:8]}"
+__all__ = [
+    "BROWSER_STEP",
+    "ENV_WARNING",
+    "EXPECT_OP",
+    "NET_TRACE",
+    "CodeFacts",
+    "EnvReport",
+    "Hit",
+    "PageCheck",
+    "PageOutcome",
+    "PageTask",
+    "ac_macro_name",
+    "ac_macro_prefix",
+]
 
 
 class Hit(Protocol):
@@ -72,43 +80,4 @@ class CodeFacts(Protocol):
         ...
 
 
-class PageTask(Struct, frozen=True):
-    """One run page for the pre-pass check."""
-
-    run_id: str
-    page_id: int
-    route: str
-    build: str | None
-    persona: str
-    tenant: str | None = None
-    macro: str | None = None  # the page's macro, replayed to reach it; else the check goes to the route
-    ac_macros: tuple[str, ...] = ()  # macros recorded for the page's open acceptance criteria (ac_macro_name)
-
-
-class PageOutcome(Struct, frozen=True):
-    """What the pre-pass check found on one page."""
-
-    result: PrepassResult
-    hits: tuple[MonitorHit, ...] = ()  # the dispatch decision reads these, not the signals table
-    findings: tuple[BugObservation, ...] = ()
-    ac_passed: tuple[str, ...] = ()  # ids of the acceptance criteria whose macro and assertion passed
-    trace_ids: tuple[str, ...] = ()
-    evidence_cas: tuple[str, ...] = ()
-    error: str = ""  # why the page could not be checked, when result is ERROR
-    auth_expired: bool = False  # the persona's sign-in expired: the page is an ERROR and the Run waits for a new one
-
-
 PageCheck = Callable[[PageTask], Awaitable[PageOutcome]]
-
-
-ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
-
-
-class EnvReport(Struct, frozen=True):
-    """`env check`: the deployed Build and service health. Unhealthy holds a Run (T7, `detail` says why); a warning
-    does not (an unknown Build turns build tracking off)."""
-
-    build: str | None
-    healthy: bool
-    detail: str = ""
-    warning: str = ""

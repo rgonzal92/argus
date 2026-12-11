@@ -2,18 +2,19 @@
 registered probes in a session. The defects the probes find are in test_defects.py."""
 
 import secrets
-from collections.abc import Iterator
 
 import msgspec
 import pytest
 from playwright.async_api import StorageState
 
 from argus.codemap.impact import Constraint
+from argus.core.config import GuardPolicy
 from argus.core.enums import Severity
 from argus.core.models import ApiCall, BugObservation, JsonValue, ProbeResult
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.session import PROBES, Session
+from argus.integrations.netlayer import NetConfig
+from argus.integrations.session import Session, SessionError
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403
 from twin_browser import BROWSER, TwinStore, seed_recipes
@@ -48,15 +49,6 @@ def test_aim_binds_the_route_parameter_the_id_keys_and_the_recipes_scope(twin: T
     assert probes._aim(unbound, item, "UpdateItem", "105") is None
 
 
-@pytest.fixture
-def registered(twin: Twin) -> Iterator[None]:
-    saved = dict(PROBES)
-    probes.register(probes.ProbeEnv(recipes=tuple(seed_recipes(twin).values())))
-    yield
-    PROBES.clear()
-    PROBES.update(saved)
-
-
 def test_values_just_outside_each_constraint() -> None:
     def outside(rule: str, value: str) -> list[object]:
         return [v for v, _ in probes._outside(Constraint(node="V", field="f", rule=rule, value=value))]
@@ -75,21 +67,30 @@ def test_render_lists_findings_and_created_records() -> None:
 
 
 @BROWSER
-async def test_the_probe_command_runs_registered_probes(
-    admin: Lease, twin: Twin, twin_store: TwinStore, registered: None
-) -> None:
-    assert set(PROBES) >= {"nav_resilience", "network_fault", "auth_matrix", "boundary_inputs", "double_submit"}
-    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id)
+async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    assert set(probes.PROBE_NAMES) >= {
+        "nav_resilience",
+        "network_fault",
+        "auth_matrix",
+        "boundary_inputs",
+        "double_submit",
+    }
+    runner = probes.dispatcher(probes.ProbeEnv(recipes=tuple(seed_recipes(twin).values())))
+    s = Session(
+        admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id, run_probe=runner
+    )
     await s.goto("/catalog")
     assert "probe nav_resilience: ran (back, forward and reload held)" in await s.probe("nav_resilience")
     assert "probe network_fault: not run (name the call" in await s.probe("network_fault")
     assert "unhandled" in await s.probe("network_fault", "CatalogItems")
     refused = await s.probe("boundary_inputs", "UpdateLoanLimits")  # the pool's policy is not reviewed
     assert "probe boundary_inputs: not run (the deny list has not been reviewed" in refused
+    with pytest.raises(SessionError, match="unknown probe 'no_such_probe'"):
+        await s.probe("no_such_probe")
 
 
 @BROWSER
-async def test_the_auth_matrix_command_releases_the_leases_it_borrows(
+async def test_auth_matrix_skips_borrowing_when_unreviewed_and_releases_when_reviewed(
     admin: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
 ) -> None:
     borrowed: list[str] = []
@@ -102,13 +103,21 @@ async def test_the_auth_matrix_command_releases_the_leases_it_borrows(
     async def release(lease: Lease) -> None:
         await pool.release(lease.lease_id)
 
-    saved = dict(PROBES)
-    probes.register(probes.ProbeEnv(personas=("readonly", "anon"), lease_for=lease_for, release=release))
+    runner = probes.dispatcher(probes.ProbeEnv(personas=("readonly", "anon"), lease_for=lease_for, release=release))
+    s = Session(
+        admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id, run_probe=runner
+    )
+    await s.goto("/catalog")
+    assert "the deny list has not been reviewed" in await s.probe("auth_matrix")
+    assert borrowed == []  # unreviewed deny list: no extra Persona Leases opened
+
+    old_cfg: NetConfig = admin.network.cfg
+    reviewed_policy: GuardPolicy = msgspec.structs.replace(
+        old_cfg.policy, deny=msgspec.structs.replace(old_cfg.policy.deny, reviewed_ms=1)
+    )
+    admin.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed_policy)
     try:
-        s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id)
-        await s.goto("/catalog")
-        assert "probe auth_matrix: not run" in await s.probe("auth_matrix")
+        assert "probe auth_matrix: not run (no sensitive call" in await s.probe("auth_matrix")
     finally:
-        PROBES.clear()
-        PROBES.update(saved)
+        admin.network.cfg = old_cfg
     assert len(borrowed) == 2 and not set(borrowed) & set(pool.leases())

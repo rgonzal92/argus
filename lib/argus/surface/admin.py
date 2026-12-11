@@ -10,18 +10,19 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 
 import msgspec
 
 from argus.codemap.impact import MapFacts
 from argus.core import policy as pol
 from argus.core.auth import PersonaAuthStatus
-from argus.core.config import channel_installed, parse_policy
-from argus.core.models import DoctorCheck
+from argus.core.config import WorkspaceConfig, channel_installed, parse_policy
+from argus.core.models import DoctorCheck, GrafanaSource
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, grafana, navigation, pages
 from argus.surface import cli, context
@@ -65,6 +66,59 @@ def _ignored(ws: Path) -> bool | None:
     return None if r is None or r.returncode not in (0, 1) else r.returncode == 0
 
 
+def settings_rules(cfg: WorkspaceConfig, argus_dir: Path, data_dir: Path) -> dict[str, list[str]]:
+    """Claude Code allow/ask/deny permission rules for `admin setup`."""
+    g = cfg.grafana
+    allow = ["Bash(argus:*)", g.mcp_name(g.tools.list_datasources), g.mcp_name(g.tools.query_loki)]
+    secret = [argus_dir / "vault", argus_dir / "approvals", data_dir]
+    deny = [f"Read(/{d.resolve()}/**)" for d in secret] + [f"Read(/{(argus_dir / 'guard_policy.json').resolve()})"]
+    return {"allow": allow, "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"], "deny": deny}
+
+
+def merge_settings(existing: object, rules: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Add missing permission rules without removing existing entries; ValueError on malformed JSON."""
+    perms = existing.get("permissions", {}) if isinstance(existing, dict) else None
+    if not isinstance(perms, dict) or not all(isinstance(perms.get(k, []), list) for k in rules):
+        raise ValueError("expected a JSON object whose permissions hold lists of rules")
+    merged = {k: perms.get(k, []) + [r for r in rules[k] if r not in perms.get(k, [])] for k in rules}
+    return {**existing, "permissions": perms | merged} if isinstance(existing, dict) else {}
+
+
+def _named(name: str, uid: str) -> str:
+    return f"{name!r} (uid {uid})" if name else f"uid {uid}"
+
+
+def grafana_sources(doc: object, service_label: str, picks: Sequence[str] = ()) -> list[tuple[GrafanaSource, str]]:
+    """Select one Loki and one Tempo source from a list_datasources reply."""
+    items = doc.get("datasources") if isinstance(doc, dict) else doc
+    usable = [d for d in items if isinstance(d, dict) and d.get("uid")] if isinstance(items, list) else []
+    found = {(str(d["uid"]), str(d.get("name") or "")): d["type"] for d in usable if d.get("type") in ("loki", "tempo")}
+    if not found:
+        raise ValueError("no Loki or Tempo datasource in the list")
+    if unknown := [p for p in picks if not any(p in s for s in found)]:
+        raise ValueError(f"{', '.join(unknown)} names no Loki or Tempo datasource in the list")
+    out = []
+    for kind in sorted(set(found.values())):
+        every = [s for s, k in found.items() if k == kind]
+        chosen = [s for s in every if set(s) & set(picks)] if len(every) > 1 else every
+        if len(chosen) != 1:
+            listed = "; ".join(_named(name, uid) for uid, name in every)
+            raise ValueError(f"{len(every)} {kind} datasources, pick one with --uid <uid> or --name <name>: {listed}")
+        out.append((GrafanaSource(kind=kind, datasource_uid=chosen[0][0], service_label=service_label), chosen[0][1]))
+    return out
+
+
+def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:
+    """Validate [jira.fields] ids against Jira's exported field list."""
+    items = export if isinstance(export, list) else []
+    names = {d["id"]: str(d.get("name", "")) for d in items if isinstance(d, dict) and isinstance(d.get("id"), str)}
+    if not names:
+        return False, "not checked: expected a JSON list of {id, name}"
+    if missing := [f"{r} = {f}" for r, f in mapped.items() if f not in names]:
+        return False, f"not in Jira's field list: {', '.join(missing)}"
+    return True, ", ".join(f"{r} = {f} ({names[f]})" for r, f in mapped.items())
+
+
 def admin_setup(ctx: Ctx, args: Args) -> str:
     source, picks = args.opt("--grafana"), args.many("--uid") + args.many("--name")
     reviewed, write = args.flag("--deny-reviewed"), args.flag("--write-settings")
@@ -74,7 +128,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         raise Usage("--uid and --name pick a datasource for --grafana -")
     if source is not None:
         try:
-            found = pol.grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
+            found = grafana_sources(json.loads(args.stdin()), cfg.grafana.service_label, picks)
         except ValueError as e:
             how = "pipe the list_datasources reply to argus admin setup --grafana - [--uid <uid> | --name <name>]"
             raise Refused(f"--grafana: {e}", next_step=how) from None
@@ -89,11 +143,11 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         previous = None
     text, reviewed_ms = pol.guard_policy(cfg, previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None)
     write_file(path, text)
-    rules = pol.settings_rules(cfg, ctx.argus_dir, ctx.data_dir)
+    rules = settings_rules(cfg, ctx.argus_dir, ctx.data_dir)
     if write:
         try:
             old = json.loads(settings.read_text(encoding="utf-8") if settings.exists() else "{}")
-            merged = pol.merge_settings(old, rules)
+            merged = merge_settings(old, rules)
         except ValueError as e:
             raise Refused(f"{settings}: {e}", next_step="fix it, or add the printed rules by hand") from None
         write_file(settings, json.dumps(merged, indent=2) + "\n")
@@ -218,7 +272,7 @@ def _jira_fields(ctx: Ctx, mapped: dict[str, str]) -> DoctorCheck:
         return chk(K.JIRA_FIELDS, True, "none mapped")
     path = ctx.argus_dir / pol.FIELD_EXPORT
     try:
-        ok, detail = pol.jira_fields(mapped, json.loads(path.read_text(encoding="utf-8")))
+        ok, detail = jira_fields(mapped, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         ok, detail = False, f"not checked: no {path}"
     except (OSError, ValueError) as e:

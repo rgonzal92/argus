@@ -38,11 +38,10 @@ from argus.core.enums import (
 from argus.core.models import BugObservation, MonitorHit, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, prepass, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
-from argus.integrations import jira
+from argus.integrations import jira, runtime
 from argus.integrations.browser_pool import Pool
 from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
-from argus.surface import browser
 from synthetic_twin.app.server import Twin
 from synthetic_twin.grafana_stub import query_loki
 from twin_browser import *  # noqa: F403
@@ -232,7 +231,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
     conn, cas = store
     facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
-    check, look = browser.page_check(pool, personas, app_url(twin, ""), conn, cas), _browser_look(pool, personas, twin)
+    check, look = runtime.page_check(pool, personas, app_url(twin, ""), conn, cas), _browser_look(pool, personas, twin)
 
     run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=2)
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "a")
@@ -255,7 +254,7 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     conn, cas = store
     facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
-    check = browser.page_check(pool, personas, app_url(twin, ""), conn, cas)
+    check = runtime.page_check(pool, personas, app_url(twin, ""), conn, cas)
     assert prepass.apply_env(conn, run_id, _env(twin))  # the pre-pass starts on build a and is interrupted
     first, *rest = prepass.pending(conn, run_id)
     assert prepass.record(conn, run_id, first.page_id, await check(first), facts=facts)

@@ -7,8 +7,8 @@ create is in the fixtures ledger for `env_seed.teardown`.
 
 A write probe replays a captured call: the masked request sample the network layer keeps in the CAS for each
 `sensitive` call shape, aimed at the seeded record. Constraints and the expected-denied oracles are passed in,
-because integrations cannot import the code map: surface/browser.py reads both from it per page. `register` puts
-each probe into `session.PROBES` with a renderer."""
+because integrations cannot import the code map: `BrowserRuntime` reads both through `PageIntel`. `dispatcher`
+returns a `Session` probe runner for a `ProbeEnv`."""
 
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -39,7 +39,7 @@ from argus.integrations.locators import LocatorMiss, resolve
 from argus.integrations.macros import first_line, page_id_of, replay, run_step
 from argus.integrations.monitors import INVARIANTS_JS
 from argus.integrations.netlayer import Blocked, FaultKind
-from argus.integrations.session import PROBES, Session
+from argus.integrations.session import ProbeRunner, Session, SessionError
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page
@@ -447,10 +447,37 @@ class ProbeEnv:
     release: Callable[[Lease], Awaitable[None]] | None = None
 
 
-def register(env: ProbeEnv) -> None:
-    """Fill session.PROBES. The form argument names: for nav_resilience the route (default: the current one); for
-    network_fault the call to fail; for boundary_inputs the call to aim at. auth_matrix and double_submit work on
-    the current page's captured calls and its macro."""
+PROBE_NAMES = ("nav_resilience", "network_fault", "auth_matrix", "boundary_inputs", "double_submit")
+
+
+async def run_auth_matrix(
+    w: Writes,
+    primary: Lease,
+    *,
+    personas: Sequence[str],
+    lease_for: Callable[[str], Awaitable[Lease]] | None,
+    release: Callable[[Lease], Awaitable[None]] | None,
+    oracles: Oracles,
+    page_id: int | None = None,
+) -> ProbeResult:
+    """Run auth_matrix, opening extra Persona leases only when the deny list has been reviewed."""
+    me, leases = primary.persona, {primary.persona: primary}
+    others = list(dict.fromkeys(p for p in personas if p != me)) if w.policy.deny.reviewed_ms and lease_for else []
+    try:
+        for p in others:
+            assert lease_for is not None
+            leases[p] = await lease_for(p)
+        return await auth_matrix(w, leases, captured_as=me, oracles=oracles, page_id=page_id)
+    finally:
+        for p, lease in leases.items():
+            if p != me and release is not None:
+                await release(lease)
+
+
+def dispatcher(env: ProbeEnv) -> ProbeRunner:
+    """Return a `Session` probe runner bound to `env`. The form argument names: for nav_resilience the route
+    (default: the current one); for network_fault the call to fail; for boundary_inputs the call to aim at.
+    auth_matrix and double_submit work on the current page's captured calls and its macro."""
 
     async def here(s: Session) -> str:
         return urlsplit((await s.lease.page()).url).path or "/"
@@ -459,40 +486,40 @@ def register(env: ProbeEnv) -> None:
         recipes = env.recipes() if callable(env.recipes) else env.recipes
         return Writes(s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id)
 
-    async def nav(s: Session, form: str | None) -> str:
-        return render(await nav_resilience(s.lease, base_url=s.base_url, route=form or await here(s)))
+    async def run(s: Session, name: str, form: str | None) -> str:
+        match name:
+            case "nav_resilience":
+                return render(await nav_resilience(s.lease, base_url=s.base_url, route=form or await here(s)))
+            case "network_fault":
+                if not form:
+                    why = "name the call to fail: an operation or 'METHOD /path-glob'"
+                    return render(_not_run("network_fault", why))
+                return render(await network_fault(s.lease, base_url=s.base_url, route=await here(s), match=form))
+            case "auth_matrix":
+                personas = env.personas() if callable(env.personas) else env.personas
+                due = env.oracles(s.page_id) if s.page_id is not None else {}
+                return render(
+                    await run_auth_matrix(
+                        writes(s),
+                        s.lease,
+                        personas=personas,
+                        lease_for=env.lease_for,
+                        release=env.release,
+                        oracles=due,
+                        page_id=s.page_id,
+                    )
+                )
+            case "boundary_inputs":
+                if not form or s.page_id is None:
+                    return render(_not_run("boundary_inputs", "name the call to aim at, on a stored page"))
+                bounds = env.constraints(s.page_id)
+                return render(await boundary_inputs(writes(s), s.lease, target=form, constraints=bounds))
+            case "double_submit":
+                macro = macro_for_page(s.conn, s.page_id) if s.page_id is not None else None
+                if macro is None:
+                    return render(_not_run("double_submit", "no macro leads to this page"))
+                return render(await double_submit(writes(s), s.lease, macro, build=s.build))
+            case _:
+                raise SessionError(f"unknown probe {name!r}; registered: {', '.join(sorted(PROBE_NAMES))}")
 
-    async def fault(s: Session, form: str | None) -> str:
-        if not form:
-            return render(_not_run("network_fault", "name the call to fail: an operation or 'METHOD /path-glob'"))
-        return render(await network_fault(s.lease, base_url=s.base_url, route=await here(s), match=form))
-
-    async def matrix(s: Session, _form: str | None) -> str:
-        leases, me = {s.lease.persona: s.lease}, s.lease.persona
-        personas = env.personas() if callable(env.personas) else env.personas
-        try:
-            for p in personas:
-                if p not in leases and env.lease_for is not None:
-                    leases[p] = await env.lease_for(p)
-            due = env.oracles(s.page_id) if s.page_id is not None else {}
-            result = await auth_matrix(writes(s), leases, captured_as=me, oracles=due, page_id=s.page_id)
-        finally:
-            for p, lease in leases.items():
-                if p != me and env.release is not None:
-                    await env.release(lease)
-        return render(result)
-
-    async def boundary(s: Session, form: str | None) -> str:
-        if not form or s.page_id is None:
-            return render(_not_run("boundary_inputs", "name the call to aim at, on a stored page"))
-        return render(await boundary_inputs(writes(s), s.lease, target=form, constraints=env.constraints(s.page_id)))
-
-    async def double(s: Session, _form: str | None) -> str:
-        macro = macro_for_page(s.conn, s.page_id) if s.page_id is not None else None
-        if macro is None:
-            return render(_not_run("double_submit", "no macro leads to this page"))
-        return render(await double_submit(writes(s), s.lease, macro, build=s.build))
-
-    PROBES.update(
-        nav_resilience=nav, network_fault=fault, auth_matrix=matrix, boundary_inputs=boundary, double_submit=double
-    )
+    return run

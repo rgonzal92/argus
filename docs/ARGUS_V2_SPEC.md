@@ -1109,10 +1109,10 @@ Counted as physical lines of every `.py` file under the directory, by a test tha
 | `lib/argus/core/` | 1,615 |
 | `lib/argus/store/` | 2,735 |
 | `lib/argus/codemap/` | 2,655² |
-| `lib/argus/integrations/` | 4,270¹ |
+| `lib/argus/integrations/` | 4,840¹ ³ |
 | `lib/argus/engine/` | 3,215 |
-| `lib/argus/views/` | 1,050¹ ² |
-| `lib/argus/surface/` | 2,460¹ |
+| `lib/argus/views/` | 1,020¹ ² ³ |
+| `lib/argus/surface/` | 1,920¹ ³ |
 | **Total** | **18,000** |
 | `hooks/` (separate) | 590 |
 
@@ -1121,6 +1121,8 @@ History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, in
 ¹ (user-approved rebalance rule) The work-PC fixes (sign-in check and suggestion, per-host cookies, refused-write triage, session env check) moved 130 lines from integrations (4,400 to 4,270) to views (960 to 1,040, +80) and surface (2,410 to 2,460, +50); the total is unchanged at 18,000.
 
 ² (user-approved rebalance rule) The mapper batch printed whole (its own token cap, trimmed rows, filters and the reason breakdown) moved 10 lines from codemap (2,665 to 2,655) to views (1,040 to 1,050); the total is unchanged at 18,000.
+
+³ (user-approved rebalance rule) Moving Persona sign-in, Warm profile, BrowserRuntime supervision, and cookie-less env check out of `surface/` into `integrations/` moved 570 lines from surface (2,460 to 1,920, -540) and views (1,050 to 1,020, -30) into integrations (4,270 to 4,840, +570); the total is unchanged at 18,000.
 
 A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 

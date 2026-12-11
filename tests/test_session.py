@@ -14,7 +14,7 @@ from argus.core.sanitize import est_tokens
 from argus.integrations import session as session_module
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import replay
-from argus.integrations.session import Session, SessionError
+from argus.integrations.session import ProbeRunner, Session, SessionError
 from argus.integrations.snapshot import MAX_TOKENS
 from argus.store import db
 from argus.store.events import token_totals
@@ -26,9 +26,15 @@ from twin_browser import BROWSER, DENY_ROUTE, TwinStore, members_frame
 
 
 def _session(
-    lease: Lease, twin: Twin, store: TwinStore, drain: Callable[[], list[MonitorHit]] | None = None
+    lease: Lease,
+    twin: Twin,
+    store: TwinStore,
+    drain: Callable[[], list[MonitorHit]] | None = None,
+    run_probe: ProbeRunner | None = None,
 ) -> Session:
-    return Session(lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=store.run_id, drain=drain)
+    return Session(
+        lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=store.run_id, drain=drain, run_probe=run_probe
+    )
 
 
 def _ref(text: str, pattern: str) -> str:
@@ -194,19 +200,17 @@ async def test_goto_replays_the_pages_verified_macro(admin: Lease, twin: Twin, t
 
 
 @BROWSER
-async def test_probes_come_from_the_registry(
-    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_probes_use_the_injected_probe_runner(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     s = _session(admin, twin, twin_store)
     with pytest.raises(SessionError, match="unknown probe 'nav_resilience'"):
         await s.probe("nav_resilience")
 
-    async def fake(session: Session, form: str | None) -> str:
-        return f"ran on {form}"
+    async def fake(session: Session, name: str, form: str | None) -> str:
+        return f"ran {name} on {form}"
 
-    probe: Callable[[Session, str | None], Awaitable[str]] = fake
-    monkeypatch.setitem(session_module.PROBES, "fake", probe)
-    assert "ran on save form" in await s.probe("fake", "save form")
+    probe: Callable[[Session, str, str | None], Awaitable[str]] = fake
+    s2 = _session(admin, twin, twin_store, run_probe=probe)
+    assert "ran fake on save form" in await s2.probe("fake", "save form")
 
 
 @BROWSER

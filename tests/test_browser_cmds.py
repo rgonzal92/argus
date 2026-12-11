@@ -23,6 +23,7 @@ from playwright.async_api import Page, StorageState
 
 import test_engine_e2e as e2e
 import twin_workspace as tw
+from argus.codemap import impact
 from argus.codemap.impact import MapFacts
 from argus.core.auth import PersonaAuthStatus
 from argus.core.config import ANON, EnvConfig, GuardPolicy, JiraFields, Persona, SeedCall, SeedConfig, WorkspaceConfig
@@ -32,7 +33,7 @@ from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
-from argus.integrations import audits, env_seed, jira, monitors, probes
+from argus.integrations import audits, env_seed, jira, monitors, probes, runtime
 from argus.integrations.auth import KEEP_ALIVE_S, ScriptedSignIn
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
@@ -69,7 +70,9 @@ async def ctx(
     try:
         yield c
     finally:
-        await browser.shutdown()
+        if c.browser is not None:
+            await c.browser.close()
+            c.browser = None
         c.close()
 
 
@@ -303,15 +306,15 @@ def test_oracles_name_the_personas_an_authorize_guard_refuses(ctx: Ctx) -> None:
     conn = ctx.db()
     members, settings = (pages.page_for_path(conn, r) for r in ("/members", "/catalog/items/1/settings"))
     assert members is not None and settings is not None
-    found = browser.oracles(conn, members, (*ROLES, Persona(name="nobody-knows")))
+    found = impact.oracles(conn, members, (*ROLES, Persona(name="nobody-knows")))
     assert found["DELETE /api/members/:p"] == {"readonly"}  # [Authorize(Roles = "admin")], readonly is a viewer
     assert "GET /api/members" not in found and "POST /api/members" not in found  # no guard
-    staff = browser.oracles(conn, settings, (*ROLES, Persona(name="fixer", roles=("staff",))))
+    staff = impact.oracles(conn, settings, (*ROLES, Persona(name="fixer", roles=("staff",))))
     assert staff == {  # [Authorize(Roles = "staff")] on the resolver and on the REST action it calls
         "RequestRepair": {"admin", "readonly"},
         "POST /api/items/:p/repairs": {"admin", "readonly"},
     }
-    assert browser.oracles(conn, members, (Persona(name="admin"), Persona(name="readonly"))) == {}  # no roles
+    assert impact.oracles(conn, members, (Persona(name="admin"), Persona(name="readonly"))) == {}  # no roles
 
 
 async def _with_roles_and_reviewed_deny_list(ctx: Ctx, twin_policy: GuardPolicy) -> None:
@@ -330,7 +333,7 @@ async def test_the_probe_command_finds_readonly_deleting_a_member_from_the_roles
     doomed = fixtures.live(ctx.db(), run_id)[0].remote_id
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/members")
-    frame = (await browser.hub_for(ctx).sessions[lease].lease.page()).frame_locator("#module")
+    frame = (await browser.runtime_for(ctx).sessions[lease].lease.page()).frame_locator("#module")
     await frame.locator(f"[data-testid=delete-member][data-id='{doomed}']").click()  # the admin deletes one
     await frame.locator("#del").click()
     await frame.locator(f"[data-id='{doomed}']").wait_for(state="detached")
@@ -349,7 +352,7 @@ async def test_the_probe_command_aims_boundary_inputs_at_the_pages_constraints(
     run_id, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/catalog/items/1/settings")
-    frame = (await browser.hub_for(ctx).sessions[lease].lease.page()).frame_locator("#module")
+    frame = (await browser.runtime_for(ctx).sessions[lease].lease.page()).frame_locator("#module")
     await frame.get_by_test_id("save-limits").click()  # captures the UpdateLoanLimits call
     await frame.get_by_role("status").filter(has_text="Saved").wait_for()
     out = await _ok(browser.probe, ctx, lease, "boundary_inputs", "UpdateLoanLimits")
@@ -362,17 +365,15 @@ NEVER = "new Promise(() => {})"  # a script that never settles
 
 
 @BROWSER
-async def test_a_command_that_never_settles_times_out_and_frees_the_lease(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(browser, "COMMAND_S", 1.0)
+async def test_a_command_that_never_settles_times_out_and_frees_the_lease(ctx: Ctx) -> None:
+    rt = browser.runtime_for(ctx, command_s=1.0)
     _, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/catalog")
     async with asyncio.timeout(10):
         r = await _call(browser.browser_eval, ctx, lease, NEVER)
         assert r.exit == EXIT_FAILED and "did not finish within 1 s" in r.err, r.err
-        assert browser.hub_for(ctx).fails[lease] == 1  # counts towards the breaker
+        assert rt.fails[lease] == 1  # counts towards the breaker
         assert "42" in await _ok(browser.browser_eval, ctx, lease, "6 * 7")  # the lease's lock is free again
 
 
@@ -381,15 +382,15 @@ async def test_stopping_the_sessions_ends_a_command_in_flight_and_refuses_new_on
     _, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    rt = browser.runtime_for(ctx)
     hung = asyncio.ensure_future(_call(browser.browser_eval, ctx, lease, NEVER))
     await asyncio.sleep(0.3)
     async with asyncio.timeout(10):
-        await browser.stop_sessions()
+        await rt.stop_sessions()
         assert (await hung).exit == EXIT_FAILED
-    hub = browser.hub_for(ctx)
-    assert not hub.sessions and lease not in (await hub.pool()).leases()
+    assert not rt.sessions and lease not in (await rt.pool()).leases()
     r = await _call(browser.browser_goto, ctx, lease, "/catalog")
-    assert r.exit == EXIT_FAILED and "stopping" in r.err and not hub.sessions
+    assert r.exit == EXIT_FAILED and "stopping" in r.err and not rt.sessions
 
 
 @BROWSER
@@ -398,18 +399,18 @@ async def test_a_session_that_fails_to_open_leaks_no_context_and_its_lock_is_rea
 ) -> None:
     _, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
-    hub = browser.hub_for(ctx)
+    rt = browser.runtime_for(ctx)
 
     def boom(*_: object, **__: object) -> None:
         raise RuntimeError("monitors failed to attach")
 
     monkeypatch.setattr(monitors, "attach", boom)
     with pytest.raises(RuntimeError, match="attach"):
-        await hub.run(lease, "snapshot", [], lambda s: s.snapshot())
-    assert lease not in hub.sessions and lease not in (await hub.pool()).leases()
+        await rt.command(lease, "snapshot")
+    assert lease not in rt.sessions and lease not in (await rt.pool()).leases()
     leases.release(ctx.db(), lease, reason="test")
-    await hub.drop_dead(now_ms())
-    assert lease not in hub._locks
+    await rt.drop_dead(now_ms())
+    assert lease not in rt._locks
 
 
 @BROWSER
@@ -422,7 +423,8 @@ async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/catalog")
     assert page_id is not None
-    pool = await browser.hub_for(ctx).pool()
+    rt = browser.runtime_for(ctx)
+    pool = await rt.pool()
     assert pool.net_cfg.policy.deny.reviewed_ms
     real, made = pool.lease, [0]
 
@@ -433,8 +435,8 @@ async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
         return await real(lease_id, *a, **kw)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pool, "lease", second_extra_fails)
-    states = {"admin": browser.hub_for(ctx).state("admin"), "readonly": None, ANON: None}
-    check = browser.page_check(pool, states, ctx.config.app.base_url, conn, ctx.cas)
+    states = {"admin": rt.auth.state("admin"), "readonly": None, ANON: None}
+    check = runtime.page_check(pool, states, ctx.config.app.base_url, conn, ctx.cas)
     task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
     with pytest.raises(RuntimeError, match="no context"):
         await check(task)
@@ -447,11 +449,11 @@ async def test_drop_dead_closes_the_sessions_of_dead_leases(ctx: Ctx) -> None:
     live, dead = claims["/catalog"].lease_id, claims["/dashboard"].lease_id
     await _ok(browser.browser_goto, ctx, live, "/catalog")
     await _ok(browser.browser_goto, ctx, dead, "/dashboard")
-    hub = browser.hub_for(ctx)
-    assert await hub.drop_dead(now_ms()) == []
+    rt = browser.runtime_for(ctx)
+    assert await rt.drop_dead(now_ms()) == []
     leases.release(ctx.db(), dead, reason="test")
-    assert await hub.drop_dead(now_ms()) == [dead]
-    assert sorted(hub.sessions) == [live] and dead not in (await hub.pool()).leases()
+    assert await rt.drop_dead(now_ms()) == [dead]
+    assert sorted(rt.sessions) == [live] and dead not in (await rt.pool()).leases()
 
 
 @BROWSER
@@ -459,12 +461,12 @@ async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_s
     _, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/catalog")
-    hub = browser.hub_for(ctx)
-    await hub.finish(lease, [f"ac:DEMO-7:AC-{2}"], source_run="run_x")
+    rt = browser.runtime_for(ctx)
+    await rt.finish(lease, [f"ac:DEMO-7:AC-{2}"], source_run="run_x")
     macro = navigation.macro_by_name(ctx.db(), f"ac:DEMO-7:AC-{2}")
     assert macro is not None and [s.target for s in macro.steps] == ["/catalog"]
-    assert lease not in hub.sessions and lease not in (await hub.pool()).leases()
-    await hub.finish("lease_never_used", [f"ac:DEMO-7:AC-{1}"], source_run="run_x")  # no session: nothing to store
+    assert lease not in rt.sessions and lease not in (await rt.pool()).leases()
+    await rt.finish("lease_never_used", [f"ac:DEMO-7:AC-{1}"], source_run="run_x")  # no session: nothing to store
     assert navigation.macro_by_name(ctx.db(), f"ac:DEMO-7:AC-{1}") is None
 
 
@@ -472,7 +474,7 @@ async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_s
 async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
     ctx: Ctx, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     ctx.vault.delete("readonly")
     before = await _call(browser.auth_status, ctx, "readonly")
     assert before.exit == EXIT_FAILED and "readonly: not signed in" in before.out
@@ -514,10 +516,10 @@ async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx) -> None:
         await go.wait()
         await _signs_in_and_closes(page)
 
-    hub = browser.hub_for(ctx, waiter=ScriptedSignIn(slow_person, wait_close=True))
+    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(slow_person, wait_close=True))
     login = asyncio.ensure_future(_call(browser.auth_login, ctx, "readonly"))
     for _ in range(200):
-        if hub.auth.is_signing_in("readonly"):
+        if rt.auth.is_signing_in("readonly"):
             break
         await asyncio.sleep(0.02)
     during = await _call(browser.auth_status, ctx, "readonly")
@@ -540,7 +542,7 @@ async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
     auth = msgspec.structs.replace(twin_ws.auth, check_path="/no-such-path")  # the twin answers it 404
     (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(ctx.config, auth=auth)))
     before = (ctx.argus_dir / "config.toml").read_bytes()
-    browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and f"readonly {auth.origins[0]}: check failed: 404" in r.out
     assert 'suggested: [auth] check_path = "/catalog"' in r.out  # the shell: 200 signed in, 302 to sign-in without
@@ -566,7 +568,7 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(
         await page.wait_for_timeout(300)
         await page.close()
 
-    browser.hub_for(ctx, waiter=ScriptedSignIn(gives_up, wait_close=True))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(gives_up, wait_close=True))
     r = await _call(browser.auth_login, ctx, "readonly")
     login = f"127.0.0.1:{twin.ports['login']}"
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
@@ -578,20 +580,20 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(
 
 @BROWSER
 async def test_the_hub_keeps_a_signed_in_persona_warm_then_lets_it_cool(ctx: Ctx) -> None:
-    hub = browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
+    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     await _ok(browser.auth_login, ctx, "readonly")
     now = time.monotonic()
-    assert hub.warm(now) == ["readonly"]
+    assert rt.warm(now) == ["readonly"]
     ctx.vault.put("readonly", b"{}")  # the keep-alive must write the state over this
-    await hub.keep_warm(now + 1)  # too soon for a keep-alive
+    await rt.keep_warm(now + 1)  # too soon for a keep-alive
     assert ctx.vault.get("readonly") == b"{}"
-    await hub.keep_warm(now + KEEP_ALIVE_S + 2)
+    await rt.keep_warm(now + KEEP_ALIVE_S + 2)
     state = json.loads(ctx.vault.get("readonly"))
     assert {"idp_sid", "app_sid"} <= {c["name"] for c in state["cookies"]}
     later = now + ctx.config.auth.keep_warm_hours * 3600 + 1  # no sign-in or use since: it cools down
-    assert hub.warm(later) == []
-    await hub.keep_warm(later)
-    assert (await hub.pool()).warm() == []
+    assert rt.warm(later) == []
+    await rt.keep_warm(later)
+    assert (await rt.pool()).warm() == []
 
 
 @BROWSER
@@ -617,11 +619,11 @@ async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_che
 
     for name in ("perceptual_diff", "wcag"):
         spy(audits, name)
-    for name in browser.PREPASS_PROBES:
+    for name in runtime.PREPASS_PROBES:
         spy(probes, name)
     for page_id, route in ((section, "/catalog#members"), (catalog, "/catalog")):
         task = PageTask(run_id=run_id, page_id=page_id, route=route, build="a", persona="admin")
-        outcome = await browser.hub_for(ctx).page_check(task)
+        outcome = await browser.runtime_for(ctx).page_check(task)
         assert outcome.result is not PrepassResult.ERROR and not outcome.auth_expired, outcome
     assert ran == [
         *("perceptual_diff", "wcag", "auth_matrix"),  # the Section: no URL of its own to reload
@@ -637,7 +639,7 @@ async def test_each_persona_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
     assert page_id is not None
     for persona in ("admin", "readonly", "admin"):
         task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona=persona)
-        outcome = await browser.hub_for(ctx).page_check(task)
+        outcome = await browser.runtime_for(ctx).page_check(task)
         assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], (persona, outcome.hits)
     looks = {get_baseline(conn, page_id, "1440x900", tenant=f"|{p}") for p in ("admin", "readonly")}
     assert None not in looks and get_baseline(conn, page_id, "1440x900") is None
@@ -649,8 +651,8 @@ async def test_a_page_check_that_lands_on_sign_in_reports_an_expired_sign_in(ctx
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/catalog")
     assert page_id is not None
-    pool, base = await browser.hub_for(ctx).pool(), ctx.config.app.base_url
-    check = browser.page_check(pool, {"admin": None}, base, conn, ctx.cas)  # admin, but with no sign-in state
+    pool, base = await browser.runtime_for(ctx).pool(), ctx.config.app.base_url
+    check = runtime.page_check(pool, {"admin": None}, base, conn, ctx.cas)  # admin, but with no sign-in state
     task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
     outcome = await check(task)
     assert (outcome.result, outcome.auth_expired) == (PrepassResult.ERROR, True), outcome
@@ -670,7 +672,7 @@ async def test_a_page_check_passes_a_criterion_by_its_id_when_its_macro_replays(
         step = MacroStep(op=MacroOp.GOTO, target="/catalog")
         navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
     task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin", ac_macros=(name,))
-    outcome = await browser.hub_for(ctx).page_check(task)
+    outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.ac_passed == (f"AC-{2}",), outcome
 
 
@@ -687,7 +689,7 @@ async def _closes_on(page: Page, url: str | None) -> None:
 
 @BROWSER
 async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(ctx: Ctx) -> None:
-    browser.hub_for(ctx, waiter=ScriptedSignIn(_signs_in_and_closes, wait_close=True))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(_signs_in_and_closes, wait_close=True))
     ctx.vault.delete("readonly")
     await _ok(browser.auth_login, ctx, "readonly")
     out = await _ok(browser.auth_status, ctx, "readonly")  # both the app and the members origin
@@ -697,7 +699,7 @@ async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(
 @BROWSER
 @pytest.mark.parametrize("url", [None, "about:blank"])  # closed on the sign-in screen, or on a blank page
 async def test_auth_login_refuses_a_window_closed_before_signing_in(ctx: Ctx, url: str | None) -> None:
-    browser.hub_for(ctx, waiter=ScriptedSignIn(lambda page: _closes_on(page, url), wait_close=True))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(lambda page: _closes_on(page, url), wait_close=True))
     ctx.vault.delete("readonly")
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
@@ -706,7 +708,7 @@ async def test_auth_login_refuses_a_window_closed_before_signing_in(ctx: Ctx, ur
 
 @BROWSER
 async def test_auth_login_gives_up_when_the_window_stays_open(ctx: Ctx) -> None:
-    browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly"), wait_close=True, timeout_s=0.5))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly"), wait_close=True, timeout_s=0.5))
     ctx.vault.delete("readonly")
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and "not closed within 0.5 s" in r.err
@@ -730,7 +732,7 @@ async def test_policy_reload_and_unsigned_personas_on_a_running_hub(ctx: Ctx) ->
     probe_out = await _ok(browser.probe, ctx, lease, "auth_matrix")
     assert "probe auth_matrix:" in probe_out
     # Explorer API traffic during the session recorded net.trace events for the Run's backend sweep.
-    await browser.hub_for(ctx).drop(lease)
+    await browser.runtime_for(ctx).drop(lease)
     assert events.of_type(ctx.db(), NET_TRACE, run_id=run_id)
 
 
@@ -745,6 +747,6 @@ async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselini
     task = PageTask(
         run_id=run_id, page_id=section, route="/catalog#broken-tab", build="a", persona="admin", macro="open-broken"
     )
-    outcome = await browser.hub_for(ctx).page_check(task)
+    outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and "open-broken" in outcome.error
     assert get_baseline(conn, section, "1440x900", tenant="|admin") is None

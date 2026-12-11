@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import msgspec
 
@@ -49,12 +49,6 @@ def admin_daemon_stop(ctx: Ctx, args: Args) -> Reply:
 
 def _refused(reason: str) -> Reply:
     return context.reply_for(context.Failure(reason))
-
-
-def _browser() -> Any:
-    """surface/browser.py once a browser op has loaded it (through cli.resolve), else None: the daemon imports it
-    never itself, so it starts without playwright and a daemon that ran no browser op has no hub to tend."""
-    return sys.modules.get(cli.OPS["browser goto"][0].partition(":")[0])
 
 
 async def _tend(chore: str, call: Awaitable[object]) -> None:
@@ -112,19 +106,19 @@ class Daemon:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), min(30.0, self.idle_s / 4))
                 warm = False
-                if (browser := _browser()) is not None:
-                    hub = browser.hub_for(self.ctx)
-                    await _tend("drop dead sessions", hub.drop_dead(now_ms()))
-                    await _tend("keep personas warm", hub.keep_warm(time.monotonic()))
-                    warm = bool(hub.warm(time.monotonic()))  # a warm persona's browser keeps the daemon up
+                if (rt := self.ctx.browser) is not None:
+                    await _tend("drop dead sessions", rt.drop_dead(now_ms()))
+                    await _tend("keep personas warm", rt.keep_warm(time.monotonic()))
+                    warm = bool(rt.warm(time.monotonic()))  # a warm persona's browser keeps the daemon up
                 if not self.busy and not warm and time.monotonic() - self.last > self.idle_s:
                     self.stop()
-            if (browser := _browser()) is not None:  # a browser command in flight may never end on its own
-                await _tend("stop sessions", browser.stop_sessions())
+            if (rt := self.ctx.browser) is not None:  # a browser command in flight may never end on its own
+                await _tend("stop sessions", rt.stop_sessions())
             while self.busy:
                 await asyncio.sleep(0.02)
-            if (browser := _browser()) is not None:
-                await _tend("shutdown", browser.shutdown())  # sessions, then the pool
+            if (rt := self.ctx.browser) is not None:
+                await _tend("shutdown", rt.close())  # sessions, then the pool
+                self.ctx.browser = None
         finally:
             os.close(lock)
         return 0
@@ -172,9 +166,9 @@ class Daemon:
             reply = await asyncio.to_thread(context.invoke, handler, self.ctx, req.argv, stdin=stdin, cwd=cwd)
         if reply.meta.get("stop"):
             self.stop()
-        if isinstance(lease := reply.meta.get("lease"), str) and (browser := _browser()) is not None:
+        if isinstance(lease := reply.meta.get("lease"), str) and (rt := self.ctx.browser) is not None:
             names, run = reply.meta.get("ac_macros"), str(reply.meta.get("run"))
-            done = browser.hub_for(self.ctx).finish(lease, names if isinstance(names, list) else [], source_run=run)
+            done = rt.finish(lease, names if isinstance(names, list) else [], source_run=run)
             await _tend(f"finish lease {lease}", done)
         return reply
 

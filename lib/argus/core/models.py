@@ -24,6 +24,7 @@ from argus.core.enums import (
     SignalKind,
     TokenKind,
 )
+from argus.core.fingerprint import content_hash
 
 # msgspec cannot decode recursive aliases, so nesting below the first level is Any.
 JsonValue = str | int | float | bool | None | list[Any] | dict[str, Any]
@@ -316,3 +317,54 @@ class RawTicket(Struct, frozen=True):
 
     raw: JsonValue
     fields: dict[str, str] = {}
+
+
+BROWSER_STEP = "browser.step"  # one browser command an explorer ran; bug reverify replays them
+EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bug reverify waits for it
+NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sweep queries by it
+ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
+
+
+def ac_macro_prefix(ticket_key: str) -> str:
+    """What the names of every macro recorded for the ticket's acceptance criteria start with."""
+    return f"ac:{ticket_key}:"
+
+
+def ac_macro_name(ticket_key: str, ac_id: str, text: str) -> str:
+    """Macro name for an acceptance criterion, 'ac:<ticket>:<AC id>:<hash of its text>'."""
+    return f"{ac_macro_prefix(ticket_key)}{ac_id}:{content_hash(text.encode())[:8]}"
+
+
+class PageTask(Struct, frozen=True):
+    """One run page for the pre-pass check."""
+
+    run_id: str
+    page_id: int
+    route: str
+    build: str | None
+    persona: str
+    tenant: str | None = None
+    macro: str | None = None
+    ac_macros: tuple[str, ...] = ()
+
+
+class PageOutcome(Struct, frozen=True):
+    """What the pre-pass check found on one page."""
+
+    result: PrepassResult
+    hits: tuple[MonitorHit, ...] = ()
+    findings: tuple[BugObservation, ...] = ()
+    ac_passed: tuple[str, ...] = ()
+    trace_ids: tuple[str, ...] = ()
+    evidence_cas: tuple[str, ...] = ()
+    error: str = ""
+    auth_expired: bool = False
+
+
+class EnvReport(Struct, frozen=True):
+    """`env check`: deployed Build and service health."""
+
+    build: str | None
+    healthy: bool
+    detail: str = ""
+    warning: str = ""

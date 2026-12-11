@@ -16,7 +16,7 @@ from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
 from argus.store import coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 
-LEASE_TTL_MS = 180_000
+LEASE_TTL_MS = run_pages.LEASE_TTL_MS
 MAX_EXPLORERS = fsm.MAX_EXPLORERS
 MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
 CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", "page.recorded", fsm.RELEASED_EVENT
@@ -119,19 +119,14 @@ def claim(
         )
 
 
-def _live(conn: sqlite3.Connection, lease_id: str, now: int) -> RunPage | None:
-    """The lease's page while the lease runs and its Run is neither REPORTED nor ABORTED."""
-    page = next((p for p in run_pages.live_leases(conn, now) if p.lease_id == lease_id), None)
-    run = runs.get(conn, page.run_id) if page else None
-    return page if run and run.status not in fsm.TERMINAL else None
-
-
 def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int | None = None, ttl_ms: int = LEASE_TTL_MS) -> bool:
     """Push a live lease's expiry to now + ttl_ms (every browser command does). False when the lease is not live,
     including one that expired before any claim re-queued it, or one of a terminal Run. Logs nothing."""
     now = now or now_ms()
     with db.write(conn):
-        return _live(conn, lease_id, now) is not None and run_pages.heartbeat(conn, lease_id, now=now, ttl_ms=ttl_ms)
+        return run_pages.live_lease(conn, lease_id, now) is not None and run_pages.heartbeat(
+            conn, lease_id, now=now, ttl_ms=ttl_ms
+        )
 
 
 def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None) -> PageQueueStatus | None:
@@ -174,7 +169,7 @@ def record_page(
     Run-wide one such as drift or the backend sweep); either way nothing is written."""
     now = now or now_ms()
     with db.write(conn):
-        page = _live(conn, lease_id, now)
+        page = run_pages.live_lease(conn, lease_id, now)
         if page is None:
             raise StaleLease(f"lease {lease_id} is not live")
         mine = {o.obligation_id: o for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}

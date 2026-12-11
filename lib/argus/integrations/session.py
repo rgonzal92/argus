@@ -9,7 +9,7 @@ previous command (from the `drain` callable the session was given) and the netwo
 through `snapshot.render`. The steps since the last goto, and whether a write call went out since, are kept for
 `harvest`; goto never replays a macro that writes.
 
-Probes are looked up in `PROBES`, which the probes module fills; with none registered, `probe` says so."""
+Probes are run through the `run_probe` callback passed to `Session`; with none given, `probe` says so."""
 
 import sqlite3
 from collections.abc import Awaitable, Callable
@@ -20,6 +20,7 @@ from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, encode_json
+from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
@@ -33,8 +34,7 @@ from argus.store.pages import resolve_page
 
 Drain = Callable[[], list[MonitorHit]]  # the monitor hits since the last call
 Settle = Callable[[], Awaitable[None]]  # finish pending monitor flushes before draining or closing
-Probe = Callable[["Session", str | None], Awaitable[str]]  # (session, form intent) -> the findings, as text
-PROBES: dict[str, Probe] = {}  # probe name -> handler, registered by the probes module
+ProbeRunner = Callable[["Session", str, str | None], Awaitable[str]]  # (session, name, form) -> rendered findings
 Found = tuple[Target, Resolved | None, Locator | None]  # an element, its resolved intent, or the anchors of its ref
 SETTLE_QUIET_MS = 100  # an action counts as settled after this long without a request in flight
 ACTION_TIMEOUT_MS = 5_000
@@ -60,12 +60,14 @@ class Session:
         actor: str = "explorer",
         drain: Drain | None = None,
         settle: Settle | None = None,
+        run_probe: ProbeRunner | None = None,
         timeout_ms: int = ACTION_TIMEOUT_MS,
     ) -> None:
         self.lease, self.conn, self.cas, self.base_url = lease, conn, cas, base_url
         self.run_id, self.build, self.actor = run_id, build, actor
-        self.drain, self.settle, self.timeout_ms = drain, settle, timeout_ms
+        self.drain, self.settle, self.run_probe, self.timeout_ms = drain, settle, run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
+        self.last_step: MacroStep | None = None  # step recorded by the latest command (secrets masked); None if none
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
         self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
@@ -78,6 +80,7 @@ class Session:
     # ---------------------------------------------------------------- commands
     async def goto(self, target: str) -> str:
         """Open a route (replaying the page's verified macro when one leads there and never writes) or a URL."""
+        self.last_step = None
         page = await self.lease.page()
         url = urljoin(self.base_url, target)
         started, notes, self._wrote = now_ms(), [], False
@@ -99,12 +102,14 @@ class Session:
         except Error as e:
             notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
+        self.last_step = MacroStep(op=MacroOp.GOTO, target=target)
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
         return await self._output(page, await self._full(page), notes)
 
     async def snapshot(self, scope: str | None = None, depth: int | None = None) -> str:
         """The page, or the subtree of one element (ref or intent), with refs. A scoped or shallow snapshot
         replaces the refs of the frames it covers."""
+        self.last_step = None
         page = await self.lease.page()
         if scope is None and depth is None:
             return await self._output(page, await self._full(page), [])
@@ -125,17 +130,21 @@ class Session:
         return await self._act(MacroOp.SELECT, element, option)
 
     async def press(self, key: str) -> str:
+        self.last_step = None
         page = await self.lease.page()
         before, started = self._shown or await self._full(page), now_ms()
         try:
             await page.keyboard.press(key)
         except Error as e:
             raise SessionError(f"press {key}: {first_line(e)}") from None
-        self.steps.append(Taken(MacroStep(op=MacroOp.PRESS, value=key), started))
+        step = MacroStep(op=MacroOp.PRESS, value=key)
+        self.steps.append(Taken(step, started))
+        self.last_step = step
         return await self._changes(page, before, [])
 
     async def wait(self, what: str) -> str:
         """Wait for visible text in any frame, or for the network to settle ('idle'); then a snapshot."""
+        self.last_step = None
         page = await self.lease.page()
         started, notes = now_ms(), []
         if what == "idle":
@@ -146,11 +155,14 @@ class Session:
                 await wait_for_text(page, what, self.timeout_ms)
             except TimeoutError as e:
                 raise SessionError(str(e)) from None
-        self.steps.append(Taken(MacroStep(op=MacroOp.WAIT, value=what), started))
+        step = MacroStep(op=MacroOp.WAIT, value=what)
+        self.steps.append(Taken(step, started))
+        self.last_step = step
         return await self._output(page, await self._full(page), notes)
 
     async def eval(self, expression: str) -> str:
         """Evaluate a JavaScript expression in the page; its JSON value, capped."""
+        self.last_step = None
         page = await self.lease.page()
         try:
             value = await page.evaluate(expression)
@@ -164,6 +176,7 @@ class Session:
 
     async def screenshot(self, scope: str | None = None) -> str:
         """Store a screenshot of the page, or of one element, in the CAS; the output names its hash."""
+        self.last_step = None
         page = await self.lease.page()
         target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
@@ -173,10 +186,10 @@ class Session:
         return await self._output(page, f"evidence {self.cas.put(data)}", [])
 
     async def probe(self, name: str, form: str | None = None) -> str:
-        handler = PROBES.get(name)
-        if handler is None:
-            raise SessionError(f"unknown probe {name!r}; registered: {', '.join(sorted(PROBES)) or 'none'}")
-        body = await handler(self, form)
+        self.last_step = None
+        if self.run_probe is None:
+            raise SessionError(f"unknown probe {name!r}; registered: none")
+        body = await self.run_probe(self, name, form)
         return await self._output(await self.lease.page(), body, [])
 
     def harvest(self, name: str, *, source_run: str | None = None) -> NavMacro | None:
@@ -237,6 +250,7 @@ class Session:
         return found_intent.target, found_intent, None
 
     async def _act(self, op: MacroOp, element: str, value: str = "") -> str:
+        self.last_step = None
         page = await self.lease.page()
         before = self._shown or await self._full(page)
         target, found, offered = await self._target(page, element)
@@ -269,6 +283,8 @@ class Session:
                 intent = None
         if intent is not None:
             self.steps.append(Taken(MacroStep(op=op, target=intent, value=value), started, secret))
+        shown = MASK if op is MacroOp.FILL and (intent is None or secret) else value
+        self.last_step = MacroStep(op=op, target=intent or element, value=shown)
         return await self._changes(page, before, notes)
 
     async def _changes(self, page: Page, before: str, notes: list[str]) -> str:

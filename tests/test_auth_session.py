@@ -28,7 +28,7 @@ from argus.core.config import AuthConfig, GuardPolicy, parse_config
 from argus.core.models import encode_json
 from argus.integrations.auth import summarize, verdict
 from argus.integrations.browser_pool import ProfileError, profile_dir
-from argus.surface import cli
+from argus.surface import admin, cli
 from argus.surface.context import Ctx
 from argus.views import setup
 
@@ -299,7 +299,7 @@ def test_the_guard_denies_reading_a_profile(ws: test_guard.Ws) -> None:
     ws.write_policy(json.loads(pol.guard_policy(cfg, None, data)[0]))
     (data / "profiles" / "admin").mkdir(parents=True)
     assert ws.pre("Read", {"file_path": str(data / "profiles" / "admin" / "Preferences")}) == "deny"
-    rules = pol.settings_rules(cfg, ws.root / ".argus", data)
+    rules = admin.settings_rules(cfg, ws.root / ".argus", data)
     assert f"Read(/{data.resolve()}/**)" in rules["deny"]
 
 

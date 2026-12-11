@@ -12,6 +12,7 @@ from argus.core.enums import PageQueueStatus, PageReason, PrepassResult
 from argus.core.ids import new_id
 from argus.core.models import RunPage
 
+LEASE_TTL_MS = 180_000
 _SELECT = (
     "SELECT rp.run_id, rp.page_id, p.route_pattern AS route, rp.reason, rp.priority, rp.status, rp.attempts,"
     " rp.prepass, rp.lease_id, rp.lease_expires_ms, rp.result_cas FROM run_pages rp JOIN pages p USING (page_id)"
@@ -94,6 +95,17 @@ def live_leases(conn: sqlite3.Connection, now: int) -> list[RunPage]:
         f"{_SELECT} WHERE rp.status = 'CLAIMED' AND rp.lease_expires_ms > ? ORDER BY rp.lease_expires_ms", (now,)
     )
     return [_page(r) for r in rows]
+
+
+def live_lease(conn: sqlite3.Connection, lease_id: str, now: int) -> RunPage | None:
+    """The lease's page while the lease runs past `now` and its Run is neither REPORTED nor ABORTED."""
+    row = conn.execute(
+        f"{_SELECT} JOIN runs r ON r.run_id = rp.run_id"
+        " WHERE rp.lease_id = ? AND rp.status = 'CLAIMED' AND rp.lease_expires_ms > ?"
+        " AND r.status NOT IN ('REPORTED', 'ABORTED')",
+        (lease_id, now),
+    ).fetchone()
+    return _page(row) if row else None
 
 
 def claim_next(conn: sqlite3.Connection, run_id: str, *, now: int, ttl_ms: int) -> RunPage | None:

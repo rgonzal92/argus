@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from functools import cached_property
 from pathlib import Path
 from threading import local
-from typing import cast
+from typing import Protocol, cast
 
 import msgspec
 
@@ -132,6 +132,17 @@ class Args:
         return self._stdin
 
 
+class BrowserLifecycle(Protocol):
+    """The daemon's browser runtime, attached to Ctx on first browser op so daemon.py imports no playwright."""
+
+    def warm(self, now: float | None = None) -> list[str]: ...
+    async def keep_warm(self, now: float | None = None) -> None: ...
+    async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None: ...
+    async def drop_dead(self, now: int) -> list[str]: ...
+    async def stop_sessions(self) -> None: ...
+    async def close(self) -> None: ...
+
+
 class Ctx:
     """One workspace: the folder holding `.argus/`. Long-lived on the daemon, so files are re-read when they change
     and each thread gets its own store connection."""
@@ -146,6 +157,7 @@ class Ctx:
         self._local = local()
         self.notices: list[str] = []  # what opening the store did; the next reply carries it on stderr
         self._files: dict[str, tuple[tuple[int, int], object]] = {}
+        self.browser: BrowserLifecycle | None = None
 
     @classmethod
     def find(cls, start: Path, *, data_dir: Path | None = None) -> "Ctx":

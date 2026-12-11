@@ -14,8 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -23,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from argus.surface import cli, daemon
-from argus.surface.context import Args, Ctx, Reply
+from argus.surface.context import Args, BrowserLifecycle, Ctx, Reply
 
 V = "test-version"
 GATE = threading.Event()
@@ -117,17 +116,18 @@ def recorded(ctx: Ctx, args: Args) -> Reply:
     return Reply(out="recorded\n", meta={"lease": "L1", "run": "R1", "ac_macros": [f"ac:DEMO-7:AC-{1}"]})
 
 
-class FakeHub:
-    """browser.BrowserHub's part the daemon calls."""
+class FakeRuntime:
+    """BrowserLifecycle test double attached directly to ctx.browser."""
 
-    def __init__(self, broken: bool = False) -> None:
+    def __init__(self, *, broken: bool = False) -> None:
         self.calls: list[tuple[object, ...]] = []
         self.warm_personas: list[str] = []  # a persona kept warm keeps the daemon up
         self.broken = broken
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
+        self.closed = False
 
-    async def finish(self, lease_id: str, ac_macros: list[str], *, source_run: str) -> None:
-        self.calls.append(("finish", lease_id, ac_macros, source_run))
+    async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
+        self.calls.append(("finish", lease_id, list(ac_macros), source_run))
         if self.broken:
             raise RuntimeError("the browser is gone")
 
@@ -137,34 +137,27 @@ class FakeHub:
             raise RuntimeError("the browser is gone")
         return []
 
-    async def keep_warm(self, now: float) -> None:
+    async def keep_warm(self, now: float | None = None) -> None:
         self.calls.append(("keep_warm",))
         if self.broken:
             raise RuntimeError("the browser is gone")
 
-    def warm(self, now: float) -> list[str]:
+    def warm(self, now: float | None = None) -> list[str]:
         return self.warm_personas
 
+    async def stop_sessions(self) -> None:
+        self.calls.append(("stop_sessions",))
+        self.stopped.set()
 
-def fake_browser(hub: FakeHub, closed: list[bool]) -> types.ModuleType:
-    async def stop_sessions() -> None:
-        hub.calls.append(("stop_sessions",))
-        hub.stopped.set()
-
-    async def shutdown() -> None:
-        hub.calls.append(("shutdown",))
-        closed.append(True)
-
-    fake = types.ModuleType(BROWSER)
-    fake.hub_for = lambda ctx: hub  # type: ignore[attr-defined]
-    fake.stop_sessions = stop_sessions  # type: ignore[attr-defined]
-    fake.shutdown = shutdown  # type: ignore[attr-defined]
-    return fake
+    async def close(self) -> None:
+        self.calls.append(("shutdown",))
+        self.closed = True
 
 
 async def hung_command(ctx: Ctx, args: Args) -> str:
-    """A browser command that never ends on its own: it ends when the hub's sessions are stopped."""
-    await sys.modules[BROWSER].hub_for(ctx).stopped.wait()
+    """A browser command that never ends on its own: it ends when the runtime's sessions are stopped."""
+    assert isinstance(ctx.browser, FakeRuntime)
+    await ctx.browser.stopped.wait()
     return "ended by the stop\n"
 
 
@@ -173,10 +166,15 @@ BROWSER = cli.OPS["browser goto"][0].partition(":")[0]
 
 @contextmanager
 def running(
-    ws: Path, *, expected_uid: int | None = None, idle_s: float = 900.0
+    ws: Path,
+    *,
+    expected_uid: int | None = None,
+    idle_s: float = 900.0,
+    browser: BrowserLifecycle | None = None,
 ) -> Iterator[tuple[daemon.Daemon, list[int]]]:
     """A daemon serving in a thread of this process, so monkeypatched OPS reach it."""
     d = daemon.Daemon(ws, version=V, expected_uid=expected_uid, idle_s=idle_s)
+    d.ctx.browser = browser
     result: list[int] = []
     t = threading.Thread(target=lambda: result.append(asyncio.run(d.serve())), daemon=True)
     t.start()
@@ -351,47 +349,42 @@ def test_sigterm_stops_it_gracefully(ws: Path) -> None:
 def test_a_recorded_lease_harvests_and_drops_its_session_and_the_hub_closes_on_exit(
     ws: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    hub, closed = FakeHub(), list[bool]()
-    monkeypatch.setitem(sys.modules, BROWSER, fake_browser(hub, closed))  # a browser op loaded it
+    rt = FakeRuntime()
     monkeypatch.setitem(cli.OPS, "test record", ("test_daemon:recorded", 0))
-    with running(ws, idle_s=0.4) as (d, _):  # the watchdog ticks every idle_s / 4
+    with running(ws, idle_s=0.4, browser=rt) as (d, _):  # the watchdog ticks every idle_s / 4
         reply = ask(d.path, request("test record"))
         assert reply and reply["out"] == "recorded\n"
-        assert ("finish", "L1", [f"ac:DEMO-7:AC-{1}"], "R1") in hub.calls
-        wait_for(lambda: ("drop_dead",) in hub.calls)
-    assert closed == [True]  # on the way out, after the drain
+        assert ("finish", "L1", [f"ac:DEMO-7:AC-{1}"], "R1") in rt.calls
+        wait_for(lambda: ("drop_dead",) in rt.calls)
+    assert rt.closed and d.ctx.browser is None  # on the way out, after the drain
 
 
 def test_a_stop_closes_the_browser_sessions_before_it_waits_for_requests_in_flight(
     ws: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    hub, closed = FakeHub(), list[bool]()
-    monkeypatch.setitem(sys.modules, BROWSER, fake_browser(hub, closed))
+    rt = FakeRuntime()
     monkeypatch.setitem(cli.OPS, "test hang", ("test_daemon:hung_command", 0))
     in_flight: list[dict[str, object] | None] = []
-    with running(ws) as (d, result):
+    with running(ws, browser=rt) as (d, result):
         t = threading.Thread(target=lambda: in_flight.append(ask(d.path, request("test hang"))))
         t.start()
         wait_for(lambda: d.busy > 0)
         assert ask(d.path, request("admin daemon-stop"))
         t.join(10)
     assert result == [0] and in_flight == [{"ok": True, "out": "ended by the stop\n", "err": "", "exit": 0}]
-    chores = [c for c in hub.calls if c not in (("drop_dead",), ("keep_warm",))]
-    assert chores == [("stop_sessions",), ("shutdown",)] and closed == [True]
+    chores = [c for c in rt.calls if c not in (("drop_dead",), ("keep_warm",))]
+    assert chores == [("stop_sessions",), ("shutdown",)] and rt.closed
 
 
-def test_it_stays_up_while_a_persona_is_kept_warm_then_exits_when_idle(
-    ws: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    hub, closed = FakeHub(), list[bool]()
-    hub.warm_personas = ["admin"]
-    monkeypatch.setitem(sys.modules, BROWSER, fake_browser(hub, closed))
-    with running(ws, idle_s=0.2) as (d, result):  # the watchdog ticks every idle_s / 4
-        wait_for(lambda: hub.calls.count(("keep_warm",)) >= 6)  # well past idle_s: still serving
+def test_it_stays_up_while_a_persona_is_kept_warm_then_exits_when_idle(ws: Path) -> None:
+    rt = FakeRuntime()
+    rt.warm_personas = ["admin"]
+    with running(ws, idle_s=0.2, browser=rt) as (d, result):  # the watchdog ticks every idle_s / 4
+        wait_for(lambda: rt.calls.count(("keep_warm",)) >= 6)  # well past idle_s: still serving
         assert not result and listening(d.path)
-        hub.warm_personas = []  # the persona cooled down
+        rt.warm_personas = []  # the persona cooled down
         wait_for(lambda: bool(result), timeout=5)
-    assert result == [0] and closed == [True]
+    assert result == [0] and rt.closed
 
 
 def test_a_daemon_without_a_browser_op_never_loads_the_browser(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -400,17 +393,17 @@ def test_a_daemon_without_a_browser_op_never_loads_the_browser(ws: Path, monkeyp
     with running(ws, idle_s=0.2) as (d, _):
         assert ask(d.path, request("test record"))
         time.sleep(0.1)  # a watchdog tick or two
+        assert d.ctx.browser is None
     assert BROWSER not in sys.modules
 
 
 def test_a_failing_hub_chore_neither_loses_the_reply_nor_stops_the_daemon(
     ws: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    hub = FakeHub(broken=True)
-    monkeypatch.setitem(sys.modules, BROWSER, fake_browser(hub, []))
+    rt = FakeRuntime(broken=True)
     monkeypatch.setitem(cli.OPS, "test record", ("test_daemon:recorded", 0))
-    with running(ws, idle_s=0.4) as (d, result):
-        wait_for(lambda: hub.calls.count(("drop_dead",)) >= 2)  # the watchdog went on after a failed reap
+    with running(ws, idle_s=0.4, browser=rt) as (d, result):
+        wait_for(lambda: rt.calls.count(("drop_dead",)) >= 2)  # the watchdog went on after a failed reap
         reply = ask(d.path, request("test record"))
         assert reply and reply["out"] == "recorded\n" and listening(d.path)
     assert result == [0]

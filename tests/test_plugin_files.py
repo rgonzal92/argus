@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from argus.surface import browser, cli
+from argus.surface import cli
 from argus.surface.context import Args, Ctx, Failure
 from conftest import ROOT
 
@@ -255,7 +255,8 @@ def parse_ctx(tmp_path: Path) -> Iterator[Ctx]:
     (tmp_path / "ws" / ".argus" / "guard_policy.json").write_text('{"version": 1}', encoding="utf-8")
     ctx = Ctx(tmp_path / "ws", data_dir=tmp_path / "data")
     yield ctx
-    asyncio.run(browser.shutdown())  # a handler may have made the module's hub for this workspace
+    if ctx.browser is not None:
+        asyncio.run(ctx.browser.close())
     ctx.close()
 
 

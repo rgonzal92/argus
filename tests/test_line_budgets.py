@@ -6,10 +6,10 @@ BUDGETS = {  # total 18,000: the 13,500 split scaled by 4/3, then rebalanced (sp
     "core": 1615,
     "store": 2735,
     "codemap": 2655,
-    "integrations": 4270,
+    "integrations": 4840,
     "engine": 3215,
-    "views": 1050,
-    "surface": 2460,
+    "views": 1020,
+    "surface": 1920,
 }
 HOOKS_BUDGET = 590
 
