@@ -109,7 +109,7 @@ async def resolve(
     """The element an intent names on this page, healing its locator once when its first anchor misses."""
     loc = get_locator(conn, page_id, intent)
     if loc is None:
-        raise LocatorMiss(f"no locator for intent {intent!r} on this page")
+        raise LocatorMiss(f"no locator for intent {intent!r} on this page: name the element by its ref in a snapshot")
     anchors = _anchors(frame_root(page, loc.frame_chain), loc)
     if not anchors:
         raise LocatorMiss(f"intent {intent!r} has no anchors")

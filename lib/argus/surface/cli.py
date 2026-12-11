@@ -84,7 +84,10 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "browser select": ("<ref> <option> --lease <lease>", "choose an option"),
     "browser press": ("<key> --lease <lease>", "press a key"),
     "browser wait": ("<text|idle> --lease <lease>", "wait for text, or for the network to settle"),
-    "browser eval": ("<expression> --lease <lease>", "evaluate a JavaScript expression in the page"),
+    "browser eval": (
+        "<expression> --lease <lease> [--scope <ref>]",
+        "evaluate a JavaScript expression in the page, or in the frame a ref names (an iframe's ref: inside it)",
+    ),
     "browser screenshot": ("--lease <lease> [--scope <ref>]", "a screenshot of the page or one element"),
     "browser batch": (
         "- --lease <lease>",

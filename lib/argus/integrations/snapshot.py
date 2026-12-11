@@ -26,6 +26,10 @@ from argus.store.events import record_tokens
 MIN_TOKENS, MAX_TOKENS = 250, 600
 SNAPSHOT_TIMEOUT_MS = 10_000
 NO_CHANGE = "(no change in the page structure)"
+CUT = (  # a long page reads as if a frame's rows were missing: they were cut, and this is how to see them
+    "[cut to fit: a snapshot with --scope <ref> shows that part whole (an iframe's ref: what is in the frame);"
+    " --depth <n> shows fewer levels]"
+)
 _REF = re.compile(r" \[ref=(?:f\d+)?e\d+\]")
 MASKED_INPUTS = "input[type=password i], input[autocomplete*=password i]"
 
@@ -84,10 +88,13 @@ def render(
     max_tokens: int = MAX_TOKENS,
     run_id: str | None = None,
     page_id: int | None = None,
+    cut_note: bool = False,
 ) -> str:
     """One browser output. Notes (monitor hits, refusals, offered intents) come first, so the cap trims the body
-    and never them; the cap is kept within 250 to 600 tokens."""
+    and never them; the cap is kept within 250 to 600 tokens. With `cut_note` (a snapshot), a body over the cap
+    is led by how to see the rest."""
     cap = min(max(max_tokens, MIN_TOKENS), MAX_TOKENS)
-    out = for_model("\n".join([*notes, body]), cap)
+    how = [CUT] if cut_note and est_tokens("\n".join([*notes, body])) > cap else []
+    out = for_model("\n".join([*notes, *how, body]), cap)
     record_tokens(conn, TokenKind.BROWSER_OUTPUT, est_tokens(out), run_id=run_id, page_id=page_id)
     return out

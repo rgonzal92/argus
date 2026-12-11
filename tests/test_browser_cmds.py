@@ -197,6 +197,10 @@ async def test_a_batch_runs_its_steps_with_one_output_and_stops_at_the_first_fai
     assert {t.kind: t.entries for t in events.token_totals(conn)}[TokenKind.BROWSER_OUTPUT] == booked + 1
     value = "(document.querySelector('#module')?.contentDocument ?? document).querySelector('#maxLoans').value"
     assert '"7"' in await _ok(browser.browser_eval, ctx, lease, value)
+    field = tw.ref(await _ok(browser.browser_snapshot, ctx, lease), r'spinbutton "Max loans"')
+    own = "document.querySelector('#maxLoans').value"  # in the frame that holds the field, wherever that is
+    assert '"7"' in await _ok(browser.browser_eval, ctx, own, "--lease", lease, "--scope", field)
+    assert (await _call(browser.browser_eval, ctx, lease, field, own)).exit == 2, "a scope is an option, never a place"
 
     r = await _batch(ctx, lease, [steps[0], {"op": "click", "target": "e9999"}, {"op": "press", "value": "Tab"}])
     assert r.exit == 0 and "batch: 1 of 3 steps ran" in r.out and "batch stopped at step 2 of 3 (click)" in r.out
