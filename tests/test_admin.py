@@ -488,6 +488,32 @@ def test_setup_sandbox_on_a_fresh_settings_file_does_not_let_sandboxed_bash_skip
     assert json.loads(_settings(ctx).read_text())["sandbox"] == doc["sandbox"], "a plain run leaves the block alone"
 
 
+def test_write_settings_lets_argus_out_of_a_sandbox_without_turning_it_on(ctx: Ctx) -> None:
+    """A sandbox the human turned on with /sandbox shut argus in: `--write-settings` wrote permission rules only."""
+    assert 'sandbox.excludedCommands would get (with --write-settings) "argus" and "argus *"' in call(ctx).out
+    r = call(ctx, "--write-settings")
+    assert 'sandbox.excludedCommands now holds "argus" and "argus *"' in r.out and "restart" not in r.out
+    assert json.loads(_settings(ctx).read_text())["sandbox"] == {"excludedCommands": ["argus", "argus *"]}
+    mine = {"enabled": True, "network": {"allowedDomains": ["a.example.com"]}, "filesystem": {"denyRead": ["/keep"]}}
+    _settings(ctx).write_text(json.dumps({"sandbox": mine}))
+    call(ctx, "--write-settings")
+    assert json.loads(_settings(ctx).read_text())["sandbox"] == mine | {"excludedCommands": ["argus", "argus *"]}
+
+
+def test_doctor_fails_when_the_bash_sandbox_is_on_and_argus_is_not_excluded(ctx: Ctx) -> None:
+    call(ctx)
+    line = _line(call(ctx, doctor=True).out, "sandbox exclusion")
+    assert line.startswith("PASS") and "sandbox off" in line
+    _settings(ctx).parent.mkdir()
+    _settings(ctx).write_text('{"sandbox": {"enabled": true}}')
+    r = call(ctx, doctor=True)
+    line = _line(r.out, "sandbox exclusion")
+    assert r.exit == 1 and line.startswith("FAIL") and line.endswith(": argus admin setup --write-settings")
+    call(ctx, "--write-settings")
+    line = _line(call(ctx, doctor=True).out, "sandbox exclusion")
+    assert line.startswith("PASS") and "sandbox.excludedCommands" in line
+
+
 def test_setup_sandbox_refuses_without_the_tools_or_without_write_settings(
     ctx: Ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:

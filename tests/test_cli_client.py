@@ -2,6 +2,7 @@
 and what it loads. Fake handlers are put in cli.OPS with monkeypatch."""
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -295,8 +296,9 @@ def test_op_help_loads_no_handler_module(ws: Path) -> None:
 def test_a_sandbox_that_blocks_the_socket_is_one_line_and_a_next_step(
     ws: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], where: str
 ) -> None:
-    """Right after `admin setup --write-settings --sandbox`, before Claude Code restarts, its sandbox refuses the
-    daemon's socket: a traceback said nothing of that."""
+    """Claude Code's Bash sandbox refuses the daemon's socket: a traceback said nothing of that, and a restart,
+    which the next step once named, changes nothing."""
+    monkeypatch.setenv("HOME", str(ws.parent))
 
     class _Refused:
         def __init__(self, *_: object) -> None:
@@ -315,5 +317,57 @@ def test_a_sandbox_that_blocks_the_socket_is_one_line_and_a_next_step(
     monkeypatch.setattr("argus.surface.cli.socket.socket", _Refused)
     assert cli.main(["run", "status"]) == 3
     err = capsys.readouterr().err
-    assert err.startswith("argus: Claude Code's Bash sandbox blocks the daemon's socket\nnext: restart Claude Code")
-    assert "Traceback" not in err
+    assert err.startswith("argus: Claude Code's Bash sandbox blocks the daemon's socket: no sandbox.excludedCommands")
+    assert err.count("\n") == 2 and "\nnext: " in err and "restart" not in err and "Traceback" not in err
+
+
+def _settings_files(ws: Path, docs: tuple[object, object, object]) -> None:
+    """Write Claude Code's local, shared and user settings files (None: no file; a str: its text as it is)."""
+    paths = [ws / cli._SETTINGS[0], ws / cli._SETTINGS[1], ws.parent / cli._SETTINGS[1]]
+    for path, doc in zip(paths, docs, strict=True):
+        path.unlink(missing_ok=True)
+        if doc is not None:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(doc if isinstance(doc, str) else json.dumps({"sandbox": doc}), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("docs", "state"),
+    [
+        ((None, None, None), (False, False)),
+        (({"enabled": True}, None, None), (True, False)),
+        (({"enabled": False}, None, {"enabled": True}), (False, False)),  # the local file outranks the user's
+        ((None, {"enabled": True}, {"enabled": False}), (True, False)),
+        (({"enabled": True}, None, {"excludedCommands": ["argus", "argus *"]}), (True, True)),  # the lists are one
+        (({"excludedCommands": ["argus"]}, None, {"enabled": True}), (True, False)),  # bare `argus` takes no arguments
+        (("{ not json", {"excludedCommands": 5}, "[]"), (False, False)),
+    ],
+)
+def test_the_sandbox_state_is_read_from_the_three_settings_files_by_rank(
+    ws: Path, monkeypatch: pytest.MonkeyPatch, docs: tuple[object, object, object], state: tuple[bool, bool]
+) -> None:
+    monkeypatch.setenv("HOME", str(ws.parent))
+    _settings_files(ws, docs)
+    assert cli.sandbox_state(str(ws)) == state
+
+
+@pytest.mark.parametrize(
+    ("excluded", "why", "step"),
+    [
+        (False, "no sandbox.excludedCommands entry lets argus out", "`! argus admin setup --write-settings`"),
+        (True, "this Bash call still ran sandboxed", "run argus alone in the Bash call"),
+    ],
+)
+def test_a_blocked_socket_names_the_missing_exclusion_or_the_call_shape(
+    ws: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], excluded: bool, why: str, step: str
+) -> None:
+    def refuse(*_: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setenv("HOME", str(ws.parent))
+    monkeypatch.setattr("argus.surface.cli.socket.socket", refuse)
+    _settings_files(ws, ({"enabled": True, "excludedCommands": ["argus *"] * excluded}, None, None))
+    assert cli.main(["admin", "setup", "--write-settings"]) == 3, "even an op that needs no daemon is stopped"
+    reason, next_step = capsys.readouterr().err.splitlines()
+    assert reason.startswith("argus: Claude Code's Bash sandbox blocks the daemon's socket: ") and why in reason
+    assert next_step.startswith("next: ") and step in next_step

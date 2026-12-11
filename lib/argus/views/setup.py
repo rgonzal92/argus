@@ -59,6 +59,8 @@ def setup_report(
     how = "merged into" if wrote else "proposed for (not written; --write-settings merges them, never removes)"
     lines = [f"wrote {policy} (deny list {review})", f"permission rules {how} {settings}:"]
     lines += [f"  {kind} {rule}" for kind, found in rules.items() for rule in found]
+    held = "now holds" if wrote else "would get (with --write-settings)"
+    lines += [f'sandbox.excludedCommands {held} "argus" and "argus *": the Bash sandbox, when on, lets argus out']
     lines += [f"added .argus/ to {excluded}: git ignores argus's files here"] if excluded else []
     if stored:
         return "\n".join([*lines, "grafana sources kept: " + ", ".join(f"{s.kind} {s.datasource_uid}" for s in stored)])
@@ -96,6 +98,7 @@ class CheckKind(StrEnum):
     GUARD_SELF_TEST = "guard self-test"
     PLUGIN_COPY = "plugin copy"
     SANDBOX = "sandbox"
+    SANDBOX_EXCLUSION = "sandbox exclusion"
 
 
 _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
@@ -137,6 +140,10 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
     CheckKind.SANDBOX: (
         "WARN",
         "Bash runs unconfined: sudo apt install bubblewrap socat, then argus admin setup --write-settings --sandbox",
+    ),
+    CheckKind.SANDBOX_EXCLUSION: (
+        "FAIL",
+        "argus cannot reach its daemon from Claude Code's Bash: argus admin setup --write-settings",
     ),
 }
 

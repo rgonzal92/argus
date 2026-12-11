@@ -208,10 +208,33 @@ def version() -> str:
     return f"{zlib.crc32(f'{head(os.path.dirname(os.path.dirname(PKG)))}:{st.st_size}:{st.st_mtime_ns}'.encode()):08x}"
 
 
-SANDBOXED = (
-    "argus: Claude Code's Bash sandbox blocks the daemon's socket\n"
-    "next: restart Claude Code to load its new settings, which let the argus command out of the sandbox\n"
+SANDBOXED = "argus: Claude Code's Bash sandbox blocks the daemon's socket"  # main adds why, and the next step
+_SETTINGS = (".claude/settings.local.json", ".claude/settings.json")  # Claude Code's, the higher rank first
+_SHUT_IN = (
+    ": no sandbox.excludedCommands entry lets argus out of it\n"
+    "next: ask the human to type `! argus admin setup --write-settings` at the Claude Code prompt (or to turn the"
+    " sandbox off with /sandbox), then run this command again\n"
 )
+_NOT_ALONE = (
+    ": argus is in sandbox.excludedCommands, but this Bash call still ran sandboxed\n"
+    "next: run argus alone in the Bash call (no pipe, cd, &&, redirect, heredoc, $(...) or VAR= prefix); a call that"
+    " must feed it standard input is retried outside the sandbox (dangerouslyDisableSandbox)\n"
+)
+
+
+def sandbox_state(ws: str) -> tuple[bool, bool]:
+    """(Claude Code's Bash sandbox is on, a sandbox.excludedCommands entry lets argus out of it), from the
+    workspace's local and shared settings and then the user's: `enabled` is that of the first file that sets it,
+    the excluded commands are every file's together. A missing or malformed file counts as empty."""
+    on, out = None, False
+    for path in (*(os.path.join(ws, s) for s in _SETTINGS), os.path.expanduser(f"~/{_SETTINGS[1]}")):
+        try:
+            box = json.loads(_text(path) or "{}").get("sandbox", {})
+            on = box.get("enabled") if on is None else on
+            out = out or "argus *" in box.get("excludedCommands", [])
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return on is True, out
 
 
 def ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | None:
@@ -219,7 +242,7 @@ def ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | Non
     for i in range(tries):
         try:
             s = socket.socket(socket.AF_UNIX)
-        except PermissionError:  # a Bash sandbox turned on mid-session: argus is let out only once its settings load
+        except PermissionError:  # the sandbox's seccomp filter refuses socket(AF_UNIX) itself
             return "", SANDBOXED, 3
         with s:
             try:
@@ -274,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd = [sys.executable, "-I", "-m", "argus.surface.daemon", ws]  # -I: nothing importable from the cwd
             os.posix_spawn(cmd[0], cmd, os.environ, file_actions=files)
             reply = ask(path, request, tries=250)  # up to 5 s
+    if reply is not None and reply[1] == SANDBOXED:  # the settings files tell a missing exclusion from a call shape
+        reply = "", SANDBOXED + (_NOT_ALONE if sandbox_state(ws)[1] else _SHUT_IN), 3
     if reply is None and daemon_only(op):
         why = f"argus: {op} runs on the daemon only, and no daemon could serve it\n"
         reply = "", why + "next: drop --no-daemon, or see .argus/daemon.log\n", 3
