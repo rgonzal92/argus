@@ -82,9 +82,11 @@ def env(report: EnvReport) -> str:
     return f"env: build {report.build or 'unknown'}, {state}\n" + said + f"{detail}\n" * bool(report.detail)
 
 
-def reverified(conn: sqlite3.Connection, run_id: str, bug_id: str, state: str, again: bool | None) -> str:
-    """`bug reverify`: the bug's status after the replay, whether it failed the same way, and the Run's status."""
-    return status(conn, run_id, head=f"bug {bug_id}: {state} (reproduced: {'to check' if again is None else again})")
+def reverified(conn: sqlite3.Connection, run_id: str, bug_id: str, state: str, again: bool | None, why: str) -> str:
+    """`bug reverify`: the bug's status after the replay, the verdict (with no verdict, why), and the Run's status."""
+    none = f"could not be checked: {mask(why) or 'there are no steps to replay'}"
+    verdict = none if again is None else "reproduced" if again else "not reproduced"
+    return status(conn, run_id, head=f"bug {bug_id}: {state}, {verdict}")
 
 
 def paused(run_id: str, max_s: int, left: int) -> str:

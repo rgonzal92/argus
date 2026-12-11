@@ -369,6 +369,7 @@ class ReproPlan(Struct, frozen=True):
     steps: tuple[MacroStep, ...] = ()
     expect_texts: tuple[str, ...] = ()
     match_keys: tuple[str, ...] = ()
+    skip_reason: str = ""  # why a browser cannot check it; set where `steps` is empty
 
 
 class PageTask(Struct, frozen=True):

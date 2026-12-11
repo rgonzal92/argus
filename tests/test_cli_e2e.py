@@ -203,7 +203,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         macro = navigation.macro_by_name(conn, ac_macro_name(KEY, ac2.ref, ac2.text))
         assert macro is not None and [s.target for s in macro.steps][:1] == ["/catalog"]
     out = ws.out("bug", "reverify", bug_id)
-    assert f"bug {bug_id}: CONFIRMED (reproduced: True)" in out, out
+    assert f"bug {bug_id}: CONFIRMED, reproduced\n" in out, out
     assert next_step(out) == f"argus run close --sweep {run_id}"
 
     calls = ws.out("run", "close", "--sweep", run_id)

@@ -158,6 +158,7 @@ def observe(
 
 
 _STEP_OPS = frozenset(op.value for op in MacroOp)
+SWEEP_ACTOR = "coordinator"  # who the backend sweep's sightings are recorded by: no explorer, and not the pre-pass
 
 
 def latest_sighting(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = None) -> Event | None:
@@ -169,14 +170,14 @@ def latest_sighting(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None
 def repro_plan(
     conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = None, route_params: RouteParams | None = None
 ) -> ReproPlan | None:
-    """Typed reproduction plan for `bug_id`'s latest Sighting (Explorer steps since its last goto, or Pre-pass/sweep
-    fallback loading the page's route with `route_params` filled in; no step when one of its ':name' parts has no
-    value). None when no Sighting, Run, or Bug exists."""
+    """Typed reproduction plan for `bug_id`'s latest Sighting: an Explorer's steps since its last goto, or for a
+    pre-pass sighting the page's route with `route_params` filled in. No steps, and a `skip_reason`, when the
+    explorer never went anywhere, when a ':name' part has no value, or when the backend sweep found the bug: its
+    error is in the logs, and no page shows it. None when no Sighting, Run, or Bug exists."""
     ev = latest_sighting(conn, bug_id, run_id=run_id)
     if ev is None or (run := runs.get(conn, ev.run_id)) is None or (bug := bugs.get(conn, bug_id)) is None:
         return None
-    steps: list[MacroStep] = []
-    texts: list[str] = []
+    steps, texts, why = list[MacroStep](), list[str](), ""
     if lease_id := ev.payload.get("lease_id"):
         raw = [
             e.payload
@@ -192,11 +193,16 @@ def repro_plan(
                 steps.append(
                     MacroStep(op=MacroOp(op), target=str(s.get("target") or ""), value=str(s.get("value") or ""))
                 )
+        why = "" if steps else "its explorer recorded no goto, so there are no steps to replay"
+    elif ev.actor == SWEEP_ACTOR:
+        why = f"the backend sweep found it in the logs, which no page shows: read `argus bug show {bug_id}` and decide"
     elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
         path, unset = sample_path(route, route_params or {})
         steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
+        names = ", ".join(f":{n}" for n in unset)
+        why = f"no value for {names} under [app.route_params] in .argus/config.toml" if unset else ""
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
-    return ReproPlan(ev.run_id, bug_id, run.persona, run.build, bug.page_id, tuple(steps), tuple(texts), keys)
+    return ReproPlan(ev.run_id, bug_id, run.persona, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why)
 
 
 def record_reverify(
@@ -358,7 +364,7 @@ def record_sweep(
             outcome = ObligationStatus.FAILED
             for page_id, obs, own, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own first
                 found.append(
-                    observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor="coordinator")
+                    observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor=SWEEP_ACTOR)
                 )
             found = list(dict.fromkeys(found))
         if outcome is not ObligationStatus.OPEN:  # an own-change bug, when the sweep found one

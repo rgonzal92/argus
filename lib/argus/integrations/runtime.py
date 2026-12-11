@@ -394,9 +394,13 @@ class BrowserRuntime:
     async def probe(self, lease_id: str, name: str, form: str | None = None) -> str:
         return await self._exec(lease_id, "probe", lambda s: s.probe(name, form))
 
-    async def reproduce(self, plan: ReproPlan) -> bool | None:
-        if not plan.steps or not (plan.expect_texts or plan.match_keys):
-            return None
+    async def reproduce(self, plan: ReproPlan) -> tuple[bool | None, str]:
+        """Replay the plan in a fresh context: whether the recorded failure showed again, or None and why no
+        verdict could be reached."""
+        if not plan.steps:
+            return None, plan.skip_reason
+        if not (plan.expect_texts or plan.match_keys):
+            return None, "nothing was recorded to look for (no --expect-text, no failed call's status or endpoint)"
         async with self.fresh(plan.persona) as lease:
             mon = monitors.attach(lease, self.conn, self.cas, run_id=plan.run_id, build=plan.build)
             base = self._settings.config.app.base_url
@@ -412,8 +416,9 @@ class BrowserRuntime:
                             run_id=plan.run_id,
                         )
                         await lease.network.idle(quiet_ms=300)
-                except (locators.LocatorMiss, Error, TimeoutError):
-                    return None
+                except (locators.LocatorMiss, Error, TimeoutError) as e:
+                    did = " ".join(x for x in (step.op.value, step.target, step.value) if x)
+                    return None, f"the step `{did}` failed: {macros.first_line(e)}"
                 page = await lease.page()
                 try:
                     for text in plan.expect_texts:
@@ -427,7 +432,7 @@ class BrowserRuntime:
             finally:  # a step that failed still waits for the hits being recorded
                 with contextlib.suppress(Exception):
                     await mon.settle()
-        return (bool(plan.expect_texts) and shown) or hit
+        return (bool(plan.expect_texts) and shown) or hit, ""
 
     async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
