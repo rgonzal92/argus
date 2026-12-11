@@ -12,7 +12,7 @@ import pytest
 from conftest import ROOT
 
 DENY_TERMS = Path(os.environ.get("ARGUS_DENY_TERMS", "~/.local/share/qa-sdet-brain/deny-terms.txt")).expanduser()
-SKIP = {"uv.lock"}  # public package index URLs only
+SKIP = {"uv.lock", "tests/synthetic_twin/package-lock.json"}  # public package index URLs only
 URL_HOST = re.compile(r"\b(?:https?|wss?)://(?:[^/\s@]*@)?([A-Za-z0-9.-]+)")
 BARE_HOST = re.compile(
     r"(?<![\w./-])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|net|org|io|dev|cloud|internal|corp|local|test|ai|co|us))\b",
@@ -21,7 +21,8 @@ BARE_HOST = re.compile(
 EMAIL = re.compile(r"\b[\w.+-]+@([\w-]+(?:\.[\w-]+)+)\b")
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,14})-\d+\b")
-PUBLIC_KEY_PREFIXES = {"ADR", "SHA", "UTF", "ISO", "RFC", "PEP", "CVE", "DEMO", "PROJ", "TOOL"}
+# UNIT: the synthetic twin's live-command unit, TEST-UNIT-01
+PUBLIC_KEY_PREFIXES = {"ADR", "SHA", "UTF", "ISO", "RFC", "PEP", "CVE", "DEMO", "PROJ", "TOOL", "UNIT"}
 HOME = re.compile(r"/(?:home|Users)/(?!you\b)[^\s/`'\")]+")
 OK_IPS = {"127.0.0.1", "127.0.0.2", "0.0.0.0"}  # loopback: the redirect tests need a second origin
 RESERVED_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})

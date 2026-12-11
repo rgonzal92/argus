@@ -13,3 +13,6 @@ build/
 .coverage.*
 coverage.xml
 .scannerwork/
+
+# the synthetic twin's npm workspace (tests/synthetic_twin)
+node_modules/
