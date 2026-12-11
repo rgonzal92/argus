@@ -609,6 +609,24 @@ def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ct
     assert last(out) == f"next: nothing: {run_id} is REPORTED"
 
 
+def test_a_sweep_whose_replies_hold_no_lines_passes_and_files_no_bug(ctx: Ctx) -> None:
+    """Thirteen Grafana replies with `"data": []`, piped as JSON strings, once came back FAILED with a bug whose
+    symptom was a reply's own text; piped as objects they were refused."""
+    run_id, conn = explored(ctx), ctx.db()
+    empty = {"data": [], "hints": ["widen the time range"], "metadata": {"linesReturned": 0}}
+    unknown = json.dumps([empty, '{"status": "success"}']).encode()
+    bad = call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=unknown, exit=2)
+    assert "--results: not a Loki reply: an object with keys ['status']" in bad.err
+    (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert sweep.status is ObligationStatus.OPEN, "a refused input records nothing"
+
+    replies = [empty if n % 2 else json.dumps(empty) for n in range(13)]
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=json.dumps(replies).encode())
+    (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert "sweep VERIFIED" in out and sweep.status is ObligationStatus.VERIFIED and sweep.bug_id is None
+    assert bugs.run_sightings(conn, run_id) == []
+
+
 def test_sweep_lines_fail_the_sweep_with_a_bug(ctx: Ctx) -> None:
     run_id, conn = explored(ctx), ctx.db()
     trace = events.trace_ids(conn, run_id)[0]

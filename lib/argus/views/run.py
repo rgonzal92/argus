@@ -128,7 +128,8 @@ def sweep_calls(run_id: str, queries: Sequence[LogQuery], source: GrafanaSource 
     lines = [
         f"backend sweep of {run_id}: make these {len(queries)} call(s), in order:",
         *(f"{name} {encode_json(bind_loki(q, t, source.datasource_uid)).decode()}" for q in queries),
-        "Then pipe a JSON list of the calls' raw replies, in this order, to:",
+        "Then pipe one JSON list, one item per call in this order, each the call's reply exactly as returned (the"
+        " JSON object or the same JSON as a string; a reply with no lines too), to:",
     ]
     return ended("\n".join(lines), back)
 

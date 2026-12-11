@@ -252,14 +252,16 @@ class Finding(NamedTuple):
 
 
 def _log_lines(reply: JsonValue) -> list[str]:
-    """Extract log lines from one Grafana MCP Loki reply (text, JSON text, list, MCP content, line dict, pairs, or
-    Loki streams). Text that is JSON but no reply shape, such as one JSON log line, is kept as the line it is; a
-    dict with a log record's level, msg or message is that record, whatever other keys it has."""
+    """Extract log lines from one Grafana MCP Loki reply: plain text (its lines), or JSON as an object or as text:
+    a list, an MCP content item, the tool's {data: [entries]} (an empty or null `data` holds no lines), a line
+    entry, pairs, or Loki streams. A dict with a log record's level, msg or message is that record, whatever other
+    keys it has. JSON of any other shape is no reply: ValueError, never one "log line" a bug is filed from."""
     if isinstance(reply, str):
         try:
-            return _log_lines(json.loads(reply))
+            doc = json.loads(reply)
         except ValueError:
             return [line for line in reply.splitlines() if line.strip()]
+        return _log_lines(doc)
     if isinstance(reply, list):
         return [line for r in reply for line in _log_lines(r)]
     if not isinstance(reply, dict):
@@ -270,12 +272,15 @@ def _log_lines(reply: JsonValue) -> list[str]:
         return [line]
     if isinstance(pairs := reply.get("values"), list):
         return [str(v[1]) for v in pairs if isinstance(v, list) and len(v) == 2]
+    if "data" in reply and isinstance(data := reply["data"], list | None):  # Go writes an empty list as null
+        return _log_lines(data)
     text = "text" if reply.get("type") == "text" else None  # an MCP content item
     if key := next((k for k in ("content", "result", "streams") if k in reply), text):
         return _log_lines(reply[key])
     if isinstance(data := reply.get("data"), dict) and "result" in data:
         return _log_lines(data["result"])
-    raise ValueError(f"--results: no log lines in a reply with keys {sorted(reply)[:8]}")
+    keys = sorted(reply)[:8]
+    raise ValueError(f"--results: not a Loki reply: an object with keys {keys}; pipe each call's reply as returned")
 
 
 def parse_loki_results(data: bytes) -> list[list[str]] | None:
