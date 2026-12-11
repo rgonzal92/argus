@@ -1122,16 +1122,18 @@ Each budget is the layer's measured count on 2026-12-10 plus 10%, rounded up to 
 
 | Layer | Measured Statements | Budget (+10%) | Physical Lines (reference) |
 |---|---|---|---|
-| `lib/argus/core/` | 1,002 | 1,125 | 1,632 |
+| `lib/argus/core/` | 1,002 | 1,134 | 1,632 |
 | `lib/argus/store/` | 935 | 1,050 | 2,154 |
 | `lib/argus/codemap/` | 1,731 | 1,925 | 2,653 |
 | `lib/argus/integrations/` | 2,940 | 3,250 | 4,813 |
 | `lib/argus/engine/` | 1,567 | 1,725 | 2,580 |
 | `lib/argus/views/` | 516 | 575 | 919 |
 | `lib/argus/surface/` | 1,308 | 1,450 | 1,922 |
-| **Total** | **9,999** | **11,100** | **16,673** |
+| **Total** | **9,999** | **11,109** | **16,673** |
 | `hooks/` (separate) | 480 | 550 | 589 |
 | Any one file (ceiling) | 480 (`hooks/guard.py`) | 600 | — |
+
+Raised since, each with the user's sign-off and by the least that fits: core 1,125 to 1,134 on 2026-12-11 (route parameter values, and one field each for the failed calls of a page check, an env check with no reply and a reverify that was skipped).
 
 History (physical-line era, before 2026-12-10): the budgets counted physical lines. The total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface, each with the user's sign-off. The user then raised the total to 18,000, scaling every layer by 4/3. Three user-approved rebalances followed, each keeping the total at 18,000: the work-PC fixes (130 lines from integrations to views and surface), the whole mapper batch (10 lines from codemap to views), and moving Persona sign-in, Warm profile, BrowserRuntime supervision and the cookie-less env check into `integrations/` (570 lines from surface and views). The last line budgets were core 1,615, store 2,735, codemap 2,655, integrations 4,840, engine 3,215, views 1,020, surface 1,920, and hooks 590. Line counting pushed code into crammed one-liners, so the user replaced it with statement counting.
 
