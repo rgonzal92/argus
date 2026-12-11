@@ -1,0 +1,8 @@
+{
+  "name": "@atlas/server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/index.js"
+  }
+}

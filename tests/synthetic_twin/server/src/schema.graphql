@@ -1,0 +1,227 @@
+# Atlas Ops GraphQL schema. The server executes it; the web apps' operations are written against it;
+# gateway/Schema/schema.graphql mirrors it for the code map. Timestamps are ISO-8601 UTC strings.
+
+enum UnitStatus { Online Offline Fault }
+
+type Organization {
+  id: ID!
+  name: String!
+  timezone: String!
+  shortZone: String!
+  address: String!
+  contactEmail: String!
+  alarmDelayMinutes: Int!
+}
+
+type User {
+  id: ID!
+  username: String!
+  displayName: String!
+  email: String!
+  role: String!
+  organizationId: ID!
+  active: Boolean!
+  lastLoginAt: String!
+}
+
+type Preferences { colorScheme: String! }
+type Me { user: User!, persona: String!, roles: [String!]!, preferences: Preferences! }
+type Banner { id: ID!, message: String!, severity: String!, active: Boolean!, updatedAt: String! }
+
+type UnitSettings {
+  airflowLimit: Int!
+  alias: String!
+  commissionedAt: String!
+  purgeDuration: String!
+  fanSpeed: Int!
+  enabledStages: [String!]!
+  tags: [String!]!
+  notes: String!
+  ecoMode: Boolean!
+}
+
+type Unit {
+  id: ID!
+  organizationId: ID!
+  name: String!
+  status: UnitStatus!
+  model: String!
+  firmware: String!
+  zone: String!
+  groupId: ID
+  lat: Float!
+  lng: Float!
+  lastSeenAt: String!
+  uptimeSeconds: Int!
+  supplyTempC: Float!
+  setpointC: Float!
+  hasHeating: Boolean!
+  hasCooling: Boolean!
+  hasHumidity: Boolean!
+  isLiveCommandTarget: Boolean!
+  mode: String!
+  decommissioned: Boolean!
+  override: String
+  settings: UnitSettings!
+}
+
+type UnitCheck { id: ID!, unitId: ID!, note: String!, requestedBy: String!, createdAt: String! }
+type DiagnosticsResult { jobId: ID!, accepted: Boolean! }
+type SharedView { id: ID!, page: String!, name: String!, columns: [String!]!, filterModel: String!, owner: String! }
+type Group { id: ID!, organizationId: ID!, name: String!, mode: String!, unitIds: [ID!]!, unitCount: Int! }
+type DayPlanEntry { time: String!, command: String! }
+type DayPlan { id: ID!, organizationId: ID!, name: String!, entries: [DayPlanEntry!]! }
+type Recurrence { weekdays: [Int!]!, specialDates: [String!]! }
+
+type ScheduledTask {
+  id: ID!
+  organizationId: ID!
+  name: String!
+  target: String!        # "all", "unit:<id>" or "group:<id>"
+  targetLabel: String!
+  command: String!
+  nextRunAt: String!
+  durationMinutes: Int!
+  recurrence: Recurrence!
+  dayPlanId: ID
+  status: String!        # Scheduled | Running | Done | Failed
+  lastRunAt: String
+}
+
+type Alert {
+  id: ID!
+  organizationId: ID!
+  unitId: ID!
+  severity: String!      # Critical | Major | Minor
+  message: String!
+  raisedAt: String!
+  clearedAt: String
+  kind: String!          # Automated | Manual
+  state: String!         # Active | Cleared
+  acknowledged: Boolean!
+}
+
+type ActivityEntry {
+  id: ID!
+  organizationId: ID!
+  entityType: String!    # Units | Groups | Tasks | Commands | Admin
+  entityId: ID!
+  action: String!
+  outcome: String!       # Done | Failed
+  actor: String!
+  source: String!        # UI | Scheduler | RemotePanel | API
+  at: String!
+}
+
+type Command {
+  id: ID!
+  organizationId: ID!
+  entityType: String!    # Unit | Group
+  targetId: ID!
+  command: String!
+  value: String
+  status: String!        # Queued | Running | Done | Failed
+  sentAt: String!
+  updatedAt: String!
+  sentBy: String!
+}
+
+type ReportRow { label: String!, value: String! }
+type ReportPreview { template: String!, title: String!, rows: [ReportRow!]! }
+# faultSensorCount is null for zones with no sensors: the page's drift badge subtracts a field the query never
+# asks for (calibratedCount), so it renders NaN. Planted on purpose.
+type ZoneReportStats { zones: Int!, compliant: Int!, faultSensorCount: Int, driftMinutes: Int! }
+type AlertRule { id: ID!, name: String!, threshold: Float!, enabled: Boolean!, notify: String! }
+type SaveResult { ok: Boolean! }
+type ZoneEnergy { zone: String!, kwh: Float!, sharePct: Float! }
+type AnalyticsSummary { organizationId: ID!, onlinePct: Float!, faultCount: Int!, energyKwh: Float!, byZone: [ZoneEnergy!]! }
+
+input UnitSettingsInput {
+  unitId: ID!
+  airflowLimit: Int
+  alias: String
+  commissionedAt: String
+  purgeDuration: String
+  fanSpeed: Int
+  enabledStages: [String!]
+  tags: [String!]
+  notes: String
+  ecoMode: Boolean
+}
+input CreateUnitInput { organizationId: ID!, name: String! }
+input CreateUnitCheckInput { unitId: ID!, note: String! }
+input RunUnitDiagnosticsInput { unitId: ID!, depth: Int! }
+input SharedViewInput { page: String!, name: String!, columns: [String!]!, filterModel: String! }
+input CreateGroupInput { organizationId: ID!, name: String!, mode: String!, unitIds: [ID!]! }
+input DayPlanEntryInput { time: String!, command: String! }
+input CreateDayPlanInput { organizationId: ID!, name: String!, entries: [DayPlanEntryInput!]! }
+input CreateScheduledTaskInput {
+  organizationId: ID!
+  name: String!
+  target: String!
+  command: String!
+  nextRunAt: String!
+  durationMinutes: Int!
+  weekdays: [Int!]!
+  specialDates: [String!]!
+  dayPlanId: ID
+}
+input SendCommandInput { organizationId: ID!, entityType: String!, targetId: ID!, command: String!, value: String }
+input AlertRuleInput { id: ID!, name: String!, threshold: Float!, enabled: Boolean!, notify: String! }
+input BannerInput { id: ID, message: String!, severity: String!, active: Boolean! }
+
+type Query {
+  me: Me!
+  organizations: [Organization!]!
+  activeBanners: [Banner!]!
+  units(organizationId: ID!, search: String): [Unit!]!
+  unit(id: ID!): Unit
+  sharedViews(page: String!): [SharedView!]!
+  groups(organizationId: ID!): [Group!]!
+  group(id: ID!): Group
+  scheduledTasks(organizationId: ID!): [ScheduledTask!]!
+  dayPlans(organizationId: ID!): [DayPlan!]!
+  dayPlan(id: ID!): DayPlan
+  alerts(organizationId: ID!): [Alert!]!
+  reportPreview(template: String!, organizationId: ID!, from: String!, to: String!): ReportPreview!
+  zoneReportStats(organizationId: ID!): ZoneReportStats!
+  activityHistory(organizationId: ID!, entityType: String): [ActivityEntry!]!
+  commandHistory(organizationId: ID!): [Command!]!
+  adminOrganization(id: ID!): Organization
+  adminAlertRules(organizationId: ID!): [AlertRule!]!
+  adminUsers(organizationId: ID!): [User!]!
+  systemOrganizations: [Organization!]!
+  systemUsers: [User!]!
+  systemBanners: [Banner!]!
+  analyticsSummary(organizationId: ID!): AnalyticsSummary!
+}
+
+type Mutation {
+  updateUnitSettings(input: UnitSettingsInput!): Unit!
+  createUnit(input: CreateUnitInput!): Unit!
+  deleteUnit(id: ID!): Boolean!
+  bulkUpdateUnits(ids: [ID!]!, mode: String!): [Unit!]!
+  bulkDecommissionUnits(ids: [ID!]!): [Unit!]!
+  createUnitCheck(input: CreateUnitCheckInput!): UnitCheck!
+  deleteUnitCheck(id: ID!): Boolean!
+  runUnitDiagnostics(input: RunUnitDiagnosticsInput!): DiagnosticsResult!
+  saveSharedView(input: SharedViewInput!): SharedView!
+  renameSharedView(id: ID!, name: String!): SharedView!
+  deleteSharedView(id: ID!): Boolean!
+  createGroup(input: CreateGroupInput!): Group!
+  updateGroupMode(id: ID!, mode: String!): Group!
+  createScheduledTask(input: CreateScheduledTaskInput!): ScheduledTask!
+  createDayPlan(input: CreateDayPlanInput!): DayPlan!
+  acknowledgeAlert(id: ID!): Alert!
+  sendCommand(input: SendCommandInput!): Command!
+  updateOrganizationField(id: ID!, field: String!, value: String!): Organization!
+  saveAdminAlertRules(organizationId: ID!, rules: [AlertRuleInput!]!): SaveResult!
+  saveSystemBanner(input: BannerInput!): Banner!
+  updateProfilePreferences(colorScheme: String!): Preferences!
+  changePassword(current: String!, next: String!): SaveResult!
+}
+
+type Subscription {
+  unitStatusUpdated(organizationId: ID!): Unit!
+  commandUpdated(organizationId: ID!): Command!
+}
