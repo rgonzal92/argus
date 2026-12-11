@@ -1,6 +1,6 @@
-"""argus's acli write commands against the `--help` output of acli itself (tests/fixtures/acli). The fixtures are
-reconstructed until the real output replaces them (each file's first line says how); then an acli release that
-renames a command or a flag argus passes fails here, not at a publish."""
+"""argus's acli commands against the `--help` output of acli itself (tests/fixtures/acli). The fixtures were
+captured on the work laptop (each file's first line says when and how), so an acli release that renames a command
+or a flag argus passes fails here, once its help is captured again, not at a publish."""
 
 import re
 from pathlib import Path
@@ -24,7 +24,7 @@ class Help(NamedTuple):
 
 def parse_help(text: str) -> Help:
     """A cobra-style `--help`: the Usage line, the Available Commands list and the Flags sections."""
-    lines = [line for line in text.splitlines() if not line.startswith("#")]  # the reconstruction header
+    lines = [line for line in text.splitlines() if not line.startswith("#")]  # the capture header, example titles
     path: list[str] = []
     commands: set[str] = set()
     flags: set[str] = set()
@@ -53,7 +53,7 @@ def _split(argv: list[str], path: list[str]) -> list[str]:
     return [w for w in rest if w.startswith("-")]
 
 
-@pytest.mark.parametrize("name", ["workitem_comment", "workitem_comment_create", "workitem_create"])
+@pytest.mark.parametrize("name", ["workitem_comment", "workitem_comment_create", "workitem_create", "workitem_view"])
 def test_each_fixture_parses(name: str) -> None:
     found = _help(name)
     assert found.path[:2] == ["jira", "workitem"] and "--help" in found.flags
@@ -111,4 +111,11 @@ def test_the_bug_publish_runs_create_with_flags_it_has(tmp_path: Path) -> None:
     leaf = _help("workitem_create")
     flags = _split(jira._create_argv(tmp_path / "bug.json"), leaf.path)
     assert flags == ["--from-json"] and set(flags) <= leaf.flags
-    assert "--generate-json" in leaf.flags  # what prints the create JSON's template (custom fields, B21)
+    assert "--generate-json" in leaf.flags  # what generates the create JSON's template (custom fields, B21)
+
+
+def test_the_view_read_passes_flags_view_has() -> None:
+    leaf = _help("workitem_view")
+    assert leaf.path == ["jira", "workitem", "view"]
+    for argv in (jira._view_argv("DEMO-7"), jira._view_argv("DEMO-7", ["customfield_10001"])):
+        assert argv[:3] == leaf.path and {w for w in argv if w.startswith("-")} <= leaf.flags

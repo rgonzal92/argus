@@ -39,8 +39,9 @@ class JiraError(Exception):
 
 
 def _view_argv(key: str, fields: Sequence[str] = ()) -> list[str]:
-    # UNVERIFIED: `--fields <a,b>` is assumed to make view return those fields, custom ones included (its default
-    # set holds none). Passed only when [jira.fields] maps one, so an unmapped workspace runs the verified form.
+    # `--fields <a,b>` returns those fields (view's help: "any work item field"; its default set holds no custom
+    # one). UNVERIFIED for custom field ids: not run yet. Passed only when [jira.fields] maps one, so an unmapped
+    # workspace runs the verified form.
     more = ["--fields", ",".join(dict.fromkeys([*VIEW_FIELDS, *fields]))] if fields else []
     return ["jira", "workitem", "view", key, *more, "--json"]
 

@@ -24,7 +24,7 @@ _ACLI_READS = [
     "project list",
     "project view",
     "auth status",
-    "workitem create --generate-json",  # prints a template; ends in an option: those words only
+    "workitem create --generate-json",  # generates a template, no Jira write; ends in an option: those words only
 ]
 JIRA: dict[str, list[str]] = {
     "acli_read_commands": _ACLI_READS,
