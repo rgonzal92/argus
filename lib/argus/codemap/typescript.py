@@ -75,7 +75,12 @@ def ts_context(root: Path, repo_id: str, names: CodemapNames) -> TsContext:
 Imported = tuple[str, str, bool]
 
 
-def _str(node: SgNode | None) -> str | None:
+def parse(text: str, rel_path: str) -> SgNode:
+    """Parse TypeScript or TSX source once into an ast-grep root node."""
+    return SgRoot(text, "tsx" if rel_path.endswith((".tsx", ".jsx", ".js")) else "typescript").root()
+
+
+def string_literal(node: SgNode | None) -> str | None:
     """The value of a string literal, or of a template literal (substitutions become ':p')."""
     if node is None:
         return None
@@ -88,7 +93,7 @@ def _str(node: SgNode | None) -> str | None:
     return None
 
 
-def _args(call: SgNode) -> list[SgNode]:
+def call_args(call: SgNode) -> list[SgNode]:
     a = call.field("arguments")
     return [c for c in a.children() if c.is_named()] if a else []
 
@@ -123,11 +128,11 @@ def resolve_spec(spec: str, rel_path: str, ctx: TsContext, files: set[str]) -> t
     return None, "missing_file" if spec.startswith(".") else "unknown_alias"
 
 
-def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
+def read_imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
     """Imported names, plus the file's import specs and re-exports recorded on `facts`."""
     out: dict[str, Imported] = {}
     for imp in root.find_all(kind="import_statement"):
-        spec = _str(imp.field("source")) or ""
+        spec = string_literal(imp.field("source")) or ""
         facts.imports.append(spec)
         clause = next((c for c in imp.children() if c.kind() == "import_clause"), None)
         for c in clause.children() if clause else []:
@@ -138,7 +143,9 @@ def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
                     ids = [i.text() for i in s.children() if i.kind() == "identifier"]
                     out[ids[-1]] = ("@" + spec, ids[0], False)
     for exp in root.find_all(kind="export_statement"):
-        if (source := _str(exp.field("source"))) is None:  # import X from './X'; export { X }, or export default X
+        if (
+            source := string_literal(exp.field("source"))
+        ) is None:  # import X from './X'; export { X }, or export default X
             pairs = [
                 (s.field("name"), s.field("alias") or s.field("name")) for s in exp.find_all(kind="export_specifier")
             ]
@@ -159,8 +166,8 @@ def _imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
             facts.reexports.setdefault("*", []).append(source)
     for call in root.find_all(kind="call_expression"):
         if call.field("function") and call.field("function").kind() == "import":  # type: ignore[union-attr]
-            args = _args(call)
-            dyn = _str(args[0]) if args else None
+            args = call_args(call)
+            dyn = string_literal(args[0]) if args else None
             if dyn is None or ":p" in dyn:
                 facts.unresolved.append((args[0].text() if args else "import()", "dynamic_import"))
                 facts.tally("import", False)
@@ -183,7 +190,7 @@ def _jsx(node: SgNode | None, tsx: bool) -> list[SgNode]:
 
 def _wrapped(call: SgNode) -> list[SgNode]:
     """The arguments of a higher-order call, those of the calls among them included."""
-    return [w for a in _args(call) for w in (_wrapped(a) if a.kind() == "call_expression" else [a])]
+    return [w for a in call_args(call) for w in (_wrapped(a) if a.kind() == "call_expression" else [a])]
 
 
 def _styled(node: SgNode) -> SgNode | None:
@@ -220,12 +227,11 @@ def _jsx_attrs(el: SgNode) -> dict[str, SgNode | None]:
 
 
 class _File:
-    def __init__(self, text: str, rel: str, lang: str, ctx: TsContext) -> None:
+    def __init__(self, root: SgNode, rel: str, tsx: bool, ctx: TsContext) -> None:
         self.rel, self.ctx, self.facts = rel, ctx, FileFacts(nodes=[], unresolved=[])
         self.key = file_key(ctx.repo_id, rel)
-        self.tsx = lang == "tsx"
-        self.root = SgRoot(text, lang).root()
-        self.imports = _imports(self.root, self.facts)
+        self.tsx, self.root = tsx, root
+        self.imports = read_imports(self.root, self.facts)
         self.local_components: set[str] = set()
 
     def comp_target(self, name: str) -> tuple[str, bool] | None:
@@ -285,7 +291,7 @@ class _File:
                     comp = self.facts.node("component", name, self.line(body), default=name in defaults)
                     self.facts.tally("component-def")
                     self._component_body(comp, body)
-                    base = _args(styled) if (styled := _styled(body)) and styled.kind() == "call_expression" else []
+                    base = call_args(styled) if (styled := _styled(body)) and styled.kind() == "call_expression" else []
                     if base and (target := self.comp_target(base[0].text())):  # styled(Base): renders Base
                         comp.refs.append(("renders", target[0], ""))
                 elif body.kind() == "call_expression" and (f := body.field("function")) and f.text() == "gql":
@@ -308,7 +314,7 @@ class _File:
     def _wrapper(self, hook: str, body: SgNode) -> None:
         """A hook that passes a document to a GraphQL hook re-exports it under its own name, for `?hook:` refs."""
         for call in body.find_all(kind="call_expression") if GENERATED_HOOK.match(hook) else []:
-            fn, args = call.field("function"), _args(call)
+            fn, args = call.field("function"), call_args(call)
             if fn is not None and fn.text() in GQL_HOOKS and args and args[0].kind() == "identifier":
                 doc = args[0].text()
                 spec, name, _ = self.imports.get(doc, ("@./" + os.path.basename(self.rel), doc, False))
@@ -320,7 +326,7 @@ class _File:
         if node.kind() == "enum_declaration":
             body = node.find(kind="enum_body")
             values = [
-                (_str(a.find(kind="string")) or a.text())
+                (string_literal(a.find(kind="string")) or a.text())
                 for a in (body.children() if body else [])
                 if a.kind() in ("enum_assignment", "property_identifier")
             ]
@@ -330,7 +336,9 @@ class _File:
             if union is None or union.kind() != "union_type":
                 return
             values = [
-                v for lt in union.find_all(kind="literal_type") if (v := _str(lt.find(kind="string"))) is not None
+                v
+                for lt in union.find_all(kind="literal_type")
+                if (v := string_literal(lt.find(kind="string"))) is not None
             ]
         if values:
             self.facts.node("validator", name, self.line(node)).constraints.append(("", "enum", "|".join(values)))
@@ -372,8 +380,8 @@ class _File:
         return keys
 
     def _rest(self, call: SgNode) -> str | None:
-        fn, args = call.field("function"), _args(call)
-        path = _str(args[0]) if args else None
+        fn, args = call.field("function"), call_args(call)
+        path = string_literal(args[0]) if args else None
         if fn is None or not path or not path.startswith("/"):
             self.facts.tally("rest-call", False, n=fn is not None and fn.text() == "fetch")
             return None
@@ -381,7 +389,7 @@ class _File:
             method = "GET"
             for pair in args[1].find_all(kind="pair") if len(args) > 1 else []:
                 if pair.field("key") and pair.field("key").text() == "method":  # type: ignore[union-attr]
-                    method = _str(pair.field("value")) or "GET"
+                    method = string_literal(pair.field("value")) or "GET"
             return rest_key(method, path)
         if fn.kind() == "member_expression" and (prop := fn.field("property")) and prop.text() in HTTP_VERBS:
             return rest_key(prop.text(), path)
@@ -400,14 +408,16 @@ class _File:
                 self.facts.node("overlay", f"{comp.name}.{tag}", self.line(el))
                 self.facts.tally("overlay")
             if tag in names.guard_components:
-                value = next((_str(v) for v in attrs.values() if _str(v)), "")
+                value = next((string_literal(v) for v in attrs.values() if string_literal(v)), "")
                 guard = self.facts.node("guard", f"{tag}:{value}", self.line(el))
                 comp.refs.append(("guards", f"node:{self.key}#guard#{guard.name}", ""))
                 self.facts.tally("guard", bool(value))
             target = self.comp_target(tag)
             self.facts.tally("component-use", target is not None)
             if target:
-                variant = ",".join(sorted(k if (s := _str(v)) is None else f"{k}={s}" for k, v in attrs.items()))
+                variant = ",".join(
+                    sorted(k if (s := string_literal(v)) is None else f"{k}={s}" for k, v in attrs.items())
+                )
                 comp.refs.append(("renders", target[0], variant))
         for call in body.find_all(kind="call_expression"):
             self._component_call(comp, call)
@@ -444,11 +454,11 @@ class _File:
                 self.facts.tally("guard-branch")
 
     def _component_call(self, comp: NodeFact, call: SgNode) -> None:
-        fn, args = call.field("function"), _args(call)
+        fn, args = call.field("function"), call_args(call)
         if fn is None:
             return
         text = fn.text()
-        lit = _str(args[0]) if args else None
+        lit = string_literal(args[0]) if args else None
         if text in GQL_HOOKS:  # useLazyQuery(X.y) names no document, and no operation 'Lazy' either
             self.facts.tally("gql-hook", bool(args) and args[0].kind() == "identifier")
             if args and args[0].kind() == "identifier":
@@ -500,9 +510,9 @@ class _File:
             paths = [
                 _jsx_attrs(a).get("path") for a in el.ancestors() if a.kind() == "jsx_element" and _tag(a) == "Route"
             ]
-            prefix = [_str(p) or "" for p in paths]
+            prefix = [string_literal(p) or "" for p in paths]
             attrs = _jsx_attrs(el)
-            path = route_join(*reversed(prefix), _str(attrs.get("path")) or "")
+            path = route_join(*reversed(prefix), string_literal(attrs.get("path")) or "")
             target = attrs.get("element") or attrs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
             tag = _tag(inner) if inner else (target.text().strip("{}") if target else "")
@@ -516,8 +526,8 @@ class _File:
             if "path" not in pairs or not ({"element", "Component"} & pairs.keys()):
                 continue
             paths = [self._pairs(a).get("path") for a in obj.ancestors() if a.kind() == "object"]
-            prefix = [_str(p) or "" for p in paths]
-            path = route_join(*reversed(prefix), _str(pairs["path"]) or "")
+            prefix = [string_literal(p) or "" for p in paths]
+            path = route_join(*reversed(prefix), string_literal(pairs["path"]) or "")
             target = pairs.get("element") or pairs.get("Component")
             inner = next(iter(_jsx(target, self.tsx)), None)
             tag = _tag(inner) if inner else (target.text() if target else "")
@@ -547,7 +557,7 @@ class _File:
 
 def _literal(node: SgNode | None) -> bool:
     """No value, or a static one."""
-    return node is None or _str(node) is not None
+    return node is None or string_literal(node) is not None
 
 
 def add_operation(facts: FileFacts, op: graphql.Operation, **attrs: Any) -> None:
@@ -562,9 +572,9 @@ def add_operation(facts: FileFacts, op: graphql.Operation, **attrs: Any) -> None
             node.constraints.append((var, "required", ""))
 
 
-def extract(text: str, rel_path: str, ctx: TsContext) -> FileFacts:
-    lang = "tsx" if rel_path.endswith((".tsx", ".jsx", ".js")) else "typescript"
-    f = _File(text, rel_path, lang, ctx)
+def extract(text: str, rel_path: str, ctx: TsContext, *, root: SgNode | None = None) -> FileFacts:
+    tsx = rel_path.endswith((".tsx", ".jsx", ".js"))
+    f = _File(root if root is not None else parse(text, rel_path), rel_path, tsx, ctx)
     f.declarations()
     f.routes()
     f.facts.tally("import", n=len(f.facts.imports))

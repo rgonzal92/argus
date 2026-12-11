@@ -86,3 +86,12 @@ def leaf_keys(doc: JsonValue) -> list[str]:
             for k in ((leaf_keys(v) or [key.lower()]) if isinstance(v, dict | list) else [key.lower()])
         ]
     return [k for v in doc for k in leaf_keys(v)] if isinstance(doc, list) else []
+
+
+def restored_keys(doc: JsonValue) -> frozenset[str]:
+    """Lower-cased object keys whose string value carries a '{baseline...}' placeholder, at any depth."""
+    if isinstance(doc, dict):
+        return frozenset().union(
+            *(({k.lower()} if isinstance(v, str) and _BASELINE.search(v) else restored_keys(v)) for k, v in doc.items())
+        )
+    return frozenset().union(*(restored_keys(v) for v in doc)) if isinstance(doc, list) else frozenset()

@@ -32,6 +32,7 @@ TEST_ID, ROLE, SELECTOR, COMPONENT = "test_id", "role", "stable_selector", "comp
 SETTLE_MS = 1_000  # how long a miss waits for any anchor to render before healing
 INTENT_CAP = 60
 REF = re.compile(r"(?:f\d+)?e\d+")
+LOCATOR_WCAG_PREFIX = "locator:"  # SignalKind.WCAG key prefix for a11y regressions noticed while healing a Locator
 _LINE = re.compile(r'^\s*- (?P<role>[\w-]+) "(?P<name>(?:[^"\\]|\\.)*)".*\[ref=(?P<ref>(?:f\d+)?e\d+)\]')
 # The facts of one element that make anchors: its test id, and an id that does not look generated.
 _FACTS = r"""el => ({
@@ -168,7 +169,7 @@ async def _heal(
                 conn,
                 loc.page_id,
                 SignalKind.WCAG,
-                f"locator:{loc.intent}",
+                f"{LOCATOR_WCAG_PREFIX}{loc.intent}",
                 sample=f"{loc.intent}: no element has role {loc.aria_role} named {loc.aria_name!r} any more",
                 build=build,
                 run_id=run_id,

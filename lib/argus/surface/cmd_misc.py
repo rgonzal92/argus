@@ -162,8 +162,8 @@ def bug_attach_logs(ctx: Ctx, args: Args) -> str:
     conn = ctx.db()
     if dash != "-":
         raise Usage("usage: bug attach-logs BUG [--run RUN] - (the logs on standard input)")
-    seen = [e.run_id for e in events.of_type(conn, triage.BUG_OBSERVED) if e.payload.get("bug_id") == bug_id]
-    run_id = run_id or next(reversed(seen), None)
+    seen = triage.latest_sighting(conn, bug_id)
+    run_id = run_id or (seen.run_id if seen is not None else None)
     if (bug := bugs.get(conn, bug_id)) is None or run_id is None or runs.get(conn, run_id) is None:
         raise Refused(f"no bug {bug_id}, or no Run for it", next_step=f"argus bug attach-logs {bug_id} --run <run> -")
     data = mask_json(clean(args.stdin().decode("utf-8", errors="replace"))).encode()

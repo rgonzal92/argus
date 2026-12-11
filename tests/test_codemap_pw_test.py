@@ -10,11 +10,11 @@ from typing import Any
 
 import pytest
 
-from argus.codemap import impact, pwtest, sync
+from argus.codemap import impact, pwtest, sync, typescript
 from argus.core.allowlists import CLEAN_DIAG_KEYS, RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig, parse_config
 from argus.store import db
-from argus.store.pages import ensure_page
+from argus.store.pages import best_route, ensure_page
 from conftest import ROOT
 
 TWIN = ROOT / "tests" / "synthetic_twin"
@@ -138,7 +138,7 @@ def test_a_dynamic_suite_title_is_missed_and_its_tests_keep_the_rest_of_the_path
 )
 def test_best_route(path: str, best: str | None) -> None:
     patterns = ["/", "/catalog", "/catalog/items/:itemId", "/catalog/items/new", "/catalog/items/:itemId/settings"]
-    assert pwtest.best_route(path, [*patterns, "/members/*"]) == best
+    assert best_route(path, [*patterns, "/members/*"]) == best
 
 
 def test_spec_files_only() -> None:
@@ -341,3 +341,72 @@ def test_candidate_is_linear_on_adversarial_input() -> None:
     start = time.perf_counter()
     assert not pwtest._CANDIDATE.fullmatch("Aa" + "A" * 20_000 + "!")
     assert time.perf_counter() - start < 1
+
+
+def test_inherit_page_objects_walks_three_hops_handles_cycles_and_persists_pom_test_ids(tmp_path: Path) -> None:
+    conn = db.connect(tmp_path / "argus.db")
+    with db.write(conn):
+        conn.execute("INSERT INTO repos(repo_id, root, role) VALUES ('e2e', 'e2e', 'tests')")
+        conn.execute(
+            "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms)"
+            " VALUES ('e2e', 'tests/shop.spec.ts', 'h', 'ts', 1)"
+        )
+        nid = conn.execute(
+            "INSERT INTO code_nodes(repo_id, rel_path, kind, name, terms, line, attrs)"
+            " VALUES ('e2e', 'tests/shop.spec.ts', 'e2e_test', 'opens', 'opens', 1, '{}')"
+        ).lastrowid
+        assert nid is not None
+        modules: dict[tuple[str, str], dict[str, Any]] = {
+            ("e2e", "tests/shop.spec.ts"): {"imports": ["./barrel"]},
+            ("e2e", "pom/index.ts"): {"imports": ["./Page"]},
+            ("e2e", "pom/Page.ts"): {
+                "imports": ["./nav"],
+                "pw_refs": {"routes": ["/catalog"], "test_ids": ["grid"]},
+            },
+            ("e2e", "pom/nav.ts"): {
+                "imports": ["./Page", "./far"],
+                "pw_refs": {"operations": ["DashboardStats"], "test_ids": ["menu"]},
+            },
+            ("e2e", "pom/far.ts"): {"pw_refs": {"test_ids": ["too-far"]}},
+        }
+        edges = {
+            ("tests/shop.spec.ts", "./barrel"): "pom/index.ts",
+            ("pom/index.ts", "./Page"): "pom/Page.ts",
+            ("pom/Page.ts", "./nav"): "pom/nav.ts",
+            ("pom/nav.ts", "./Page"): "pom/Page.ts",
+            ("pom/nav.ts", "./far"): "pom/far.ts",
+        }
+        inherited = pwtest.inherit_page_objects(
+            conn, [(nid, "e2e", "tests/shop.spec.ts", {})], modules, lambda _r, f, s: edges.get((f, s))
+        )
+        assert inherited == {nid: [("covers", "?url:/catalog", ""), ("covers", "?op:DashboardStats", "")]}
+        attrs = json.loads(conn.execute("SELECT attrs FROM code_nodes WHERE node_id = ?", (nid,)).fetchone()[0])
+        assert attrs["pom_test_ids"] == ["grid", "menu"]
+        # Dropping the import clears stale pom_test_ids on the next resolve.
+        pwtest.inherit_page_objects(conn, [(nid, "e2e", "tests/shop.spec.ts", attrs)], {}, lambda *_: None)
+        cleared = json.loads(conn.execute("SELECT attrs FROM code_nodes WHERE node_id = ?", (nid,)).fetchone()[0])
+        assert cleared["pom_test_ids"] == []
+    conn.close()
+
+
+def test_sync_parses_tests_repo_page_object_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    real_parse = typescript.parse
+
+    def counted(text: str, rel_path: str) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_parse(text, rel_path)
+
+    monkeypatch.setattr(typescript, "parse", counted)
+    pom = tmp_path / "CatalogPage.ts"
+    pom.write_text("export class CatalogPage { open() { return '/catalog'; } }\n")
+    task = sync._Task(
+        repo_id="e2e",
+        rel="pom/CatalogPage.ts",
+        path=str(pom),
+        ts=typescript.TsContext(repo_id="e2e", root=str(tmp_path)),
+        tests=True,
+    )
+    _, _, _, _, facts = sync._parse(task)
+    assert calls == 1 and facts.pw_refs == {"routes": ["/catalog"]}

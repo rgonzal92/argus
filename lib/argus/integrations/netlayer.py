@@ -206,6 +206,12 @@ class Shape(msgspec.Struct, frozen=True, kw_only=True):
     auth: bool
     first_party: bool
     sensitive: bool
+    staging: bool = False
+    noise: bool = False
+
+    @property
+    def call_key(self) -> str:
+        return f"{self.method} {self.path_pattern}" + (f" {self.operation}" if self.operation else "")
 
 
 def is_auth_call(policy: GuardPolicy, url: str, operation: str = "") -> bool:
@@ -220,6 +226,11 @@ def is_auth_call(policy: GuardPolicy, url: str, operation: str = "") -> bool:
     )
 
 
+def _is_staging(cfg: NetConfig, url: str) -> bool:
+    netloc = urlsplit(url).netloc.rpartition("@")[2]
+    return origin_of(url) in cfg.api_origins or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
+
+
 def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape:
     m = method.upper()
     parts = urlsplit(url)
@@ -228,6 +239,8 @@ def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape
     is_write = (operation in cfg.mutations or ops[0][1]) if ops else m not in READ_METHODS
     auth = is_auth_call(cfg.policy, url, operation)
     first_party = origin_of(url) in cfg.api_origins
+    netloc = parts.netloc.rpartition("@")[2]
+    staging = first_party or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
     return Shape(
         method=m,
         path_pattern=normalize_route(parts.path or "/"),
@@ -236,6 +249,8 @@ def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape
         auth=auth,
         first_party=first_party,
         sensitive=first_party and is_write and not auth,
+        staging=staging,
+        noise=is_noise(cfg, m, url),
     )
 
 
@@ -341,7 +356,7 @@ class _Pending:
 class Net:
     """The network layer of one context; made by `install`."""
 
-    def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None) -> None:
+    def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = None) -> None:
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
         self.calls: deque[CallRecord] = deque(maxlen=500)
@@ -350,8 +365,33 @@ class Net:
         self._inflight: set[Request] = set()
         self._pending: dict[Request, _Pending] = {}
         self._faulted: weakref.WeakSet[Request] = weakref.WeakSet()
+        self._blocked: weakref.WeakSet[Request] = weakref.WeakSet()
+        self._shapes: weakref.WeakKeyDictionary[Request, Shape] = weakref.WeakKeyDictionary()
+        self._allowed_writes = 0
         self._last_activity = time.monotonic()
         self.sink_error = ""  # the last error writing to the sink, if any
+
+    def _next_hop(
+        self,
+        resp: APIResponse,
+        method: str,
+        url: str,
+        body: bytes | None,
+        origin: str,
+        headers: dict[str, str] | None,
+        base_headers: dict[str, str],
+    ) -> tuple[str, str, bytes | None, dict[str, str] | None] | None:
+        """If `resp` is a 3xx with Location, return (how, next_url, next_body, next_headers) after stripping own
+        headers across origins; None otherwise."""
+        location = resp.headers.get("location") if 300 <= resp.status < 400 else None
+        if not location:
+            return None
+        nxt = urljoin(url, location)
+        to_get = (resp.status == 303 and method != "HEAD") or (resp.status in (301, 302) and method == "POST")
+        how, data = ("GET", None) if to_get else (method, body)
+        if origin_of(nxt) != origin:
+            headers = {k: v for k, v in (base_headers if headers is None else headers).items() if k not in _OWN_HEADERS}
+        return how, nxt, data, headers
 
     # -------------------------------------------------- route handler
     async def _route(self, route: Route, request: Request) -> None:
@@ -376,7 +416,7 @@ class Net:
         origin = origin_of(url)
         headers = None  # set when a traceparent is added
         if origin in self.cfg.api_origins and request.resource_type in API_RESOURCE_TYPES:
-            shape = classify(self.cfg, method, url, body)
+            shape = self.shape(request)
             if auth := request.headers.get("authorization"):
                 self.bearer[origin] = auth
             own = request.headers.get("traceparent")
@@ -395,7 +435,7 @@ class Net:
             pending = _Pending(
                 time.monotonic(), shape, tp.trace_id if tp else None, own is None, _page_url(request), sample
             )
-            if not is_noise(self.cfg, method, url):  # a poll or a trace export: kept out of the call log
+            if not shape.noise:  # a poll or a trace export: kept out of the call log
                 self._pending[request] = pending
             fault = next((f for f in self._faults if f.hits < f.times and f.matches(shape, urlsplit(url).path)), None)
             if fault is not None:
@@ -435,23 +475,18 @@ class Net:
                 await route.continue_()  # gets through; upgrade once Playwright hands over headers before the body
                 return
             try:
-                location = resp.headers.get("location") if 300 <= resp.status < 400 else None
-                if nxt := (urljoin(url, location) if location else ""):  # the absolute target, or ''
-                    to_get = (resp.status == 303 and method != "HEAD") or (
-                        resp.status in (301, 302) and method == "POST"
-                    )
-                    how, data = ("GET", None) if to_get else (method, body)
-                    block = check(self.cfg.policy, how, nxt, data, signing_in=self.cfg.signing_in)
-                    if block is not None:
+                if (hop := self._next_hop(resp, method, url, body, origin, headers, request.headers)) is not None:
+                    how, nxt, data, next_headers = hop
+                    if (block := check(self.cfg.policy, how, nxt, data, signing_in=self.cfg.signing_in)) is not None:
                         self._record_block(block, request)
                         await route.abort("blockedbyclient")
                         return
                     if how not in READ_METHODS:
-                        if origin_of(nxt) != origin:  # as the browser does on a hop to another origin
-                            headers = {k: v for k, v in (headers or request.headers).items() if k not in _OWN_HEADERS}
-                        url = nxt
+                        url, headers = nxt, next_headers
                         continue
-                await route.fulfill(response=resp, headers={**resp.headers, "location": nxt} if nxt else None)
+                    await route.fulfill(response=resp, headers={**resp.headers, "location": nxt})
+                    return
+                await route.fulfill(response=resp)
                 return
             finally:  # the browser holds the body until it is disposed
                 with contextlib.suppress(Error):
@@ -460,6 +495,7 @@ class Net:
 
     def _record_block(self, block: Block, request: Request | None) -> None:
         if request is not None:
+            self._blocked.add(request)
             block = msgspec.structs.replace(block, resource=_resource(request))
         self.blocks.append(block)
         if self.sink is not None:
@@ -476,11 +512,13 @@ class Net:
     # -------------------------------------------------- events
     def _on_request(self, request: Request) -> None:
         """A request idle() waits for: not noise, and not one the route handler is about to block."""
-        method, url, cfg = request.method, request.url, self.cfg
-        if is_noise(cfg, method, url) or check(
-            cfg.policy, method, url, request.post_data_buffer, signing_in=cfg.signing_in
+        shape = self.shape(request)
+        if shape.noise or check(
+            self.cfg.policy, shape.method, request.url, request.post_data_buffer, signing_in=self.cfg.signing_in
         ):
             return
+        if shape.is_write:
+            self._allowed_writes += 1
         self._inflight.add(request)
         self._last_activity = time.monotonic()
 
@@ -538,10 +576,30 @@ class Net:
             self._to_sink(lambda: _record_call(sink, p, status))
 
     # -------------------------------------------------- public
+    def shape(self, request: Request) -> Shape:
+        """Cached classification of `request` under `self.cfg`, computed at most once per Request identity."""
+        if (found := self._shapes.get(request)) is None:
+            found = classify(self.cfg, request.method, request.url, request.post_data_buffer)
+            self._shapes[request] = found
+        return found
+
+    def is_staging(self, url: str) -> bool:
+        """Whether `url` targets a Staging host or first-party API origin under `self.cfg`."""
+        return _is_staging(self.cfg, url)
+
+    @property
+    def allowed_writes(self) -> int:
+        """Monotonic count of allowed, non-noise write requests issued in this Lease's context."""
+        return self._allowed_writes
+
     def drain_blocks(self) -> list[Block]:
         out = list(self.blocks)
         self.blocks.clear()
         return out
+
+    def blocked(self, request: Request) -> bool:
+        """Whether this network layer refused or failed-closed this exact `request`."""
+        return request in self._blocked
 
     def faulted(self, request: Request) -> bool:
         """Whether argus failed this request on purpose (an armed fault), so its error is not the app's."""
@@ -609,19 +667,17 @@ class Net:
         )
         target = url
         for hop in range(hops + 1):
-            block = check(self.cfg.policy, method, target, body, signing_in=self.cfg.signing_in)
-            if block is not None:
+            if (block := check(self.cfg.policy, method, target, body, signing_in=self.cfg.signing_in)) is not None:
                 self._record_block(block, None)
                 raise Blocked(block)
             resp = await self.ctx.request.fetch(
                 target, method=shape.method, headers=hdrs, data=body, max_redirects=0, timeout=timeout_ms
             )
-            if hop == hops or not (300 <= resp.status < 400 and "location" in resp.headers):
+            if hop == hops or (nxt := self._next_hop(resp, shape.method, target, body, origin, hdrs, hdrs)) is None:
                 break
-            target = urljoin(target, resp.headers["location"])
+            _, target, _, next_hdrs = nxt
+            hdrs = next_hdrs if next_hdrs is not None else hdrs
             await resp.dispose()
-            if origin_of(target) != origin:
-                hdrs = {k: v for k, v in hdrs.items() if k not in _OWN_HEADERS}
         corr = {h: resp.headers[h] for h in CORRELATION_HEADERS if h in resp.headers}
         trace = tp or own
         self._append_call(shape, url, resp.status, start, trace.trace_id if trace else None, tp is not None, corr)

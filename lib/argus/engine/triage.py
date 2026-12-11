@@ -19,13 +19,22 @@ from typing import NamedTuple
 from argus.core import observability, sanitize
 from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationKind, ObligationStatus, ResolvedBy, Severity
 from argus.core.fingerprint import bug_fingerprint
-from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
+from argus.core.models import (
+    EXPECT_OP,
+    Bug,
+    BugObservation,
+    Event,
+    JsonValue,
+    MacroStep,
+    ReproPlan,
+    RunRecord,
+    sample_path,
+)
 from argus.core.observability import LogQuery
 from argus.engine import fsm
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
-from argus.engine.ports import unplaced_question as unplaced_question
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, pages, run_pages, runs
 from argus.store.db import now_ms
 
@@ -139,26 +148,50 @@ def observe(
         bugs.mark_regressed(conn, bug_id, build=run.build)  # changes nothing unless the bug is FIXED
     _sight(conn, run, bug_id, _bug(conn, bug_id).strikes, bool(own_change), trace_id, evidence_cas)
     if own_change is None:
-        decisions.ask(conn, unplaced_question(run_id, bug_id), page_id=page_id, blocking=True)
+        question = f"The code map cannot place bug {bug_id}: is it the ticket's own change?"
+        decisions.ask(conn, question, page_id=page_id, blocking=True, run_id=run_id, gate="close", bug_id=bug_id)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
     return bug_id
 
 
-def steps_for(conn: sqlite3.Connection, run_id: str, bug_id: str) -> list[dict[str, JsonValue]]:
-    """The browser.step payloads a reverify replays: those of the lease of the bug's latest explorer sighting in
-    this Run, from that lease's last goto before the sighting up to the sighting. Empty when no explorer saw it or
-    the lease never went to a route, so the steps cannot be replayed (the bug stays "to check")."""
+_STEP_OPS = frozenset(op.value for op in MacroOp)
+
+
+def latest_sighting(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = None) -> Event | None:
+    """The latest `bug.observed` event for `bug_id` (across all Runs, or in `run_id`), or None."""
     seen = [e for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id) if e.payload.get("bug_id") == bug_id]
-    seen = [e for e in seen if e.payload.get("lease_id")]
-    if not seen:
-        return []
-    lease_id, until = seen[-1].payload["lease_id"], seen[-1].seq
-    steps = [e.payload for e in events.of_type(conn, BROWSER_STEP, run_id=run_id) if e.seq < until]
-    steps = [s for s in steps if s.get("lease_id") == lease_id]
-    gotos = [i for i, s in enumerate(steps) if s.get("op") == MacroOp.GOTO.value]
-    return steps[gotos[-1] :] if gotos else []
+    return seen[-1] if seen else None
+
+
+def repro_plan(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = None) -> ReproPlan | None:
+    """Typed reproduction plan for `bug_id`'s latest Sighting (Explorer steps since its last goto, or Pre-pass/sweep
+    fallback loading the page's sample route). None when no Sighting, Run, or Bug exists."""
+    ev = latest_sighting(conn, bug_id, run_id=run_id)
+    if ev is None or (run := runs.get(conn, ev.run_id)) is None or (bug := bugs.get(conn, bug_id)) is None:
+        return None
+    steps: list[MacroStep] = []
+    texts: list[str] = []
+    if lease_id := ev.payload.get("lease_id"):
+        raw = [
+            e.payload
+            for e in events.of_type(conn, BROWSER_STEP, run_id=ev.run_id)
+            if e.seq < ev.seq and e.payload.get("lease_id") == lease_id
+        ]
+        gotos = [i for i, s in enumerate(raw) if s.get("op") == MacroOp.GOTO.value]
+        for s in raw[gotos[-1] :] if gotos else ():
+            op = str(s.get("op") or "")
+            if op == EXPECT_OP:
+                texts.append(str(s.get("value")))
+            elif op in _STEP_OPS:
+                steps.append(
+                    MacroStep(op=MacroOp(op), target=str(s.get("target") or ""), value=str(s.get("value") or ""))
+                )
+    elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
+        steps.append(MacroStep(op=MacroOp.GOTO, target=sample_path(route)))
+    keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
+    return ReproPlan(ev.run_id, bug_id, run.persona, run.build, bug.page_id, tuple(steps), tuple(texts), keys)
 
 
 def record_reverify(

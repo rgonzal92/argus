@@ -349,7 +349,9 @@ def test_a_standalone_answer_to_a_runs_own_question_is_refused_with_the_run_form
     applies them."""
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     with db.write(ctx.db()):
-        asked = decisions.ask(ctx.db(), decisions.run_question(run_id, "is bug_x this change's own?"), blocking=True)
+        asked = decisions.ask(
+            ctx.db(), "is bug_x this change's own?", run_id=run_id, gate="close", bug_id="bug_x", blocking=True
+        )
     err = call(ctx, cmd_run.run_plan, "--answer", str(asked), "yes", exit=1).err
     assert f"decision {asked} is {run_id}'s own question" in err
     assert last(err) == f'next: argus run plan {run_id} --answer {asked} "<answer>"'
@@ -371,7 +373,7 @@ def test_an_answered_standalone_decision_is_recalled_by_a_later_runs_dossier(ctx
     for k in ids.keys() - {"open"}:
         ok(ctx, cmd_run.run_plan, "--answer", str(ids[k]), f"answer-{k}")
     with db.write(ctx.db()):  # a Run's own question, answered: no other Run recalls it
-        own = decisions.ask(ctx.db(), decisions.run_question("run_old1", "Is the dashboard stale?"), ticket_key=KEY)
+        own = decisions.ask(ctx.db(), "Is the dashboard stale?", ticket_key=KEY, run_id="run_old1", gate="plan")
         decisions.answer(ctx.db(), own, "answer-scoped")
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "acme"))
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
@@ -467,8 +469,12 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
     assert all(o.status is ObligationStatus.OPEN for o in coverage.for_run(conn, run_id) if o.obligation_id in rest)
     page = next(p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id)
     assert page.status is PageQueueStatus.BLOCKED
-    steps = triage.steps_for(conn, run_id, bug.bug_id)  # bug reverify replays these: reach the page, wait for NaN
-    assert [(s["op"], s["value"]) for s in steps] == [("goto", ""), ("expect", "NaN")]
+    plan = triage.repro_plan(conn, bug.bug_id, run_id=run_id)  # bug reverify replays these: reach page, wait for NaN
+    assert (
+        plan is not None
+        and [(s.op, s.value) for s in plan.steps] == [(MacroOp.GOTO, "")]
+        and plan.expect_texts == ("NaN",)
+    )
 
 
 def test_record_page_keeps_a_failed_calls_status_endpoint_frame_class_and_trace(ctx: Ctx) -> None:

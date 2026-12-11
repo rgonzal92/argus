@@ -16,7 +16,7 @@ from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketS
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, decisions, events, grafana, pages, run_pages, runs
+from argus.store import bugs, db, events, grafana, pages, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import checked_base, env_report
@@ -117,24 +117,23 @@ def _park(ctx: Ctx, args: Args, question: str) -> str:
     args.finish(0, 0)
     if not question or (key is not None and not TICKET_KEY_RE.fullmatch(key)):
         raise Usage("--ask takes a question; --ticket takes a ticket key")
-    with _engine(ctx) as conn, db.write(conn):
+    with _engine(ctx) as conn:
         page_id = None if page is None else pages.page_id(conn, page)
         if page is not None and page_id is None:
             raise Refused(f"no page with route pattern {page!r} in the code map", next_step="argus map sync")
-        asked = decisions.ask(conn, question, page_id=page_id, ticket_key=key, tenant=tenant, assumption=assumed)
+        asked = fsm.park(conn, question, page_id=page_id, ticket_key=key, tenant=tenant, assumption=assumed)
     return view.ended(f"decision {asked} parked", f'argus run plan --answer {asked} "<answer>"')
 
 
 def _answer(ctx: Ctx, decision: str, text: str) -> str:
     if not decision.isdecimal() or not text.strip():
         raise Usage("--answer takes a decision id and the answer's text")
-    with _engine(ctx) as conn, db.write(conn):
-        asked = decisions.get(conn, int(decision))
-        if asked and (run_id := decisions.scoped_run(asked.question)):  # its effects come with the Run's form only
-            step = f'argus run plan {run_id} --answer {decision} "<answer>"'
-            raise Refused(f"decision {decision} is {run_id}'s own question: answer it through the Run", next_step=step)
-        if not decisions.answer(conn, int(decision), text):
-            raise Refused(f"no decision {decision}")
+    with _engine(ctx) as conn:
+        try:
+            fsm.answer_standalone(conn, int(decision), text)
+        except fsm.RunScopedDecision as e:
+            step = f'argus run plan {e.run_id} --answer {e.decision_id} "<answer>"'
+            raise Refused(str(e), next_step=step) from None
     return f"decision {decision} answered\n"
 
 

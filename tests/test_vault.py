@@ -1,17 +1,16 @@
 """The vault: ChaCha20-Poly1305 files under a Scrypt key held in a 0600 keyfile (spec section 8.1)."""
 
 import os
-import signal
 import stat
 import subprocess
 import sys
 import textwrap
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from argus.integrations.vault import Vault, VaultError
+from test_fs import at_once
 
 
 @pytest.fixture
@@ -141,21 +140,6 @@ def test_keyfile_is_never_world_readable_even_under_a_loose_umask(tmp_path: Path
     assert stat.S_IMODE((tmp_path / "vault").stat().st_mode) == 0o700
 
 
-def _at_once(call: Callable[[], object]) -> None:
-    """Run `call`, failing instead of hanging when it blocks (opening a FIFO for reading waits for a writer)."""
-
-    def hung(*_: object) -> None:
-        pytest.fail("the call blocked")  # not an OSError, which the code under test may catch
-
-    old = signal.signal(signal.SIGALRM, hung)
-    signal.alarm(5)
-    try:
-        call()
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
-
-
 def test_a_symlinked_vault_directory_or_keyfile_folder_is_refused(tmp_path: Path) -> None:
     for name in ("vault-real", "data-real"):
         (tmp_path / name).mkdir(mode=0o700)
@@ -191,8 +175,8 @@ def test_a_fifo_for_an_entry_or_the_keyfile_fails_at_once(vault: Vault, tmp_path
     vault.put("admin", b"x")
     os.mkfifo(tmp_path / "vault" / "fifo.bin")
     with pytest.raises(VaultError, match="fifo"):
-        _at_once(lambda: vault.get("fifo"))
+        at_once(lambda: vault.get("fifo"))
     (tmp_path / "data2").mkdir(mode=0o700)
     os.mkfifo(tmp_path / "data2" / "vault.key", 0o600)
     with pytest.raises(VaultError, match=r"vault\.key"):
-        _at_once(lambda: Vault(tmp_path / "vault", tmp_path / "data2").get("admin"))
+        at_once(lambda: Vault(tmp_path / "vault", tmp_path / "data2").get("admin"))

@@ -8,9 +8,11 @@ Two rows of the matrix are proved where their capability is tested, and are not 
   390 px overflow   tests/test_audits.py::test_layout_flags_the_report_table_at_390_only"""
 
 import asyncio
+import contextlib
 import dataclasses
 import re
 import time
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import msgspec
@@ -24,7 +26,7 @@ from argus.core.enums import MacroOp, SignalKind
 from argus.core.models import Locator, MacroStep, NavMacro
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease
-from argus.integrations.env_seed import seed, send, teardown, watch_creates
+from argus.integrations.env_seed import BorrowLease, WriteEnv, seed, send, teardown, watch_creates
 from argus.integrations.monitors import attach
 from argus.integrations.session import Session
 from argus.store import db, events, fixtures
@@ -47,8 +49,33 @@ def _session(lease: Lease, twin: Twin, store: TwinStore, run_id: str) -> Session
     return Session(lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=run_id)
 
 
-def _writes(store: TwinStore, policy: GuardPolicy, recipes: list[SeedRecipe], base: str, run_id: str) -> probes.Writes:
-    return probes.Writes(store.conn, store.cas, policy, recipes, base, run_id)
+def _fixed_leases(leases: Mapping[str, Lease]) -> BorrowLease:
+    @contextlib.asynccontextmanager
+    async def borrow(persona: str) -> AsyncIterator[Lease]:
+        yield leases[persona]
+
+    return borrow
+
+
+def _writes(
+    store: TwinStore,
+    policy: GuardPolicy,
+    recipes: list[SeedRecipe],
+    base: str,
+    run_id: str,
+    *,
+    leases: Mapping[str, Lease] | None = None,
+) -> WriteEnv:
+    return WriteEnv(
+        store.conn,
+        store.cas,
+        policy,
+        recipes,
+        base,
+        run_id,
+        personas=tuple(leases) if leases is not None else (),
+        borrow=_fixed_leases(leases) if leases is not None else None,
+    )
 
 
 def _ref(text: str, pattern: str) -> str:
@@ -83,9 +110,7 @@ async def test_hydration_and_the_nan_badge_are_found_by_the_monitors(
     await page.goto(app_url(twin, "/dashboard"))
     await members_frame(page).locator("#overdue").filter(has_text="NaN").wait_for()
     await admin.network.idle()
-    await mon.scan(page)
-    await mon.settle()
-    kinds = {(h.kind, "NaN" in h.sig_key) for h in mon.drain()}
+    kinds = {(h.kind, "NaN" in h.sig_key) for h in await mon.collect(page)}
     assert {(SignalKind.HYDRATION, False), (SignalKind.BAD_TEXT, True)} <= kinds
 
 
@@ -100,9 +125,7 @@ async def test_an_explorers_session_reports_the_nan_badge_and_a_broken_image_wit
         twin_store.cas,
         base_url=twin.origin("app"),
         run_id=twin_store.run_id,
-        drain=mon.drain,
-        settle=mon.settle,
-        scan=mon.scan,
+        monitor=mon,
     )  # as BrowserRuntime.session wires it
     seen = await s.goto("/dashboard")
     page = await admin.page()
@@ -136,9 +159,15 @@ async def test_readonly_deleting_a_member_is_found_by_the_auth_matrix(
     await admin.network.idle()
 
     result = await probes.auth_matrix(
-        _writes(twin_store, reviewed, list(recipes.values()), base, run_id),
-        {"admin": admin, "readonly": readonly, "anon": anon},
-        captured_as="admin",
+        _writes(
+            twin_store,
+            reviewed,
+            list(recipes.values()),
+            base,
+            run_id,
+            leases={"admin": admin, "readonly": readonly, "anon": anon},
+        ),
+        admin,
         oracles=ORACLES,
         page_id=_page_id(twin_store, "/members"),
     )
@@ -407,7 +436,7 @@ async def test_boundary_inputs_probes_a_designated_record_in_place_and_restores_
         impact.Constraint(node="LimitsInput", field="maxLoans", rule=r, value="") for r in ("required", "nullable")
     ]
     other_tenant = msgspec.structs.replace(RESTORE_LIMITS, tenant="south")
-    w = probes.Writes(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[other_tenant])
+    w = WriteEnv(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[other_tenant])
     refused = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=settings)
     assert not refused.ran and "tenant 'south'" in refused.reason and not _ledger(twin_store, run_id)
 
@@ -450,7 +479,7 @@ async def test_boundary_inputs_restores_the_record_when_the_probe_dies_midway(
 
     monkeypatch.setattr(probes, "send", dies_after_landing)  # the probe's sends only: the restore's stay real
     max_loans = impact.Constraint(node="LimitsInput", field="maxLoans", rule="max", value="10")
-    w = probes.Writes(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[RESTORE_LIMITS])
+    w = WriteEnv(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[RESTORE_LIMITS])
     with pytest.raises(RuntimeError, match="died midway"):
         await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[max_loans])
     assert item["maxLoans"] == 5 and _ledger(twin_store, run_id) == [("item_limits", "TORN_DOWN")]
@@ -463,7 +492,7 @@ async def test_a_seed_recipe_wins_over_a_restore_recipe(
     run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
     await _save_limits(admin, twin)
     max_loans = impact.Constraint(node="LimitsInput", field="maxLoans", rule="max", value="10")
-    w = probes.Writes(twin_store.conn, twin_store.cas, reviewed, recipes, base, run_id, restores=[RESTORE_LIMITS])
+    w = WriteEnv(twin_store.conn, twin_store.cas, reviewed, recipes, base, run_id, restores=[RESTORE_LIMITS])
     result = await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[max_loans])
     assert result.ran and len(result.created_ids) == 1 and result.findings, result.reason
     assert _ledger(twin_store, run_id) == [("item", "LIVE")] and twin.items["north"]["1"]["maxLoans"] == 5
@@ -509,7 +538,7 @@ async def test_write_probes_refuse_before_the_deny_list_is_reviewed(
     results = [
         await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[]),
         await probes.double_submit(w, admin, macro),
-        await probes.auth_matrix(w, {"admin": admin}, captured_as="admin", oracles=ORACLES),
+        await probes.auth_matrix(w, admin, oracles=ORACLES),
     ]
     assert [(r.ran, "not been reviewed" in r.reason) for r in results] == [(False, True)] * 3
     assert not fixtures.live(twin_store.conn, run_id) and not admin.network.calls
@@ -539,7 +568,7 @@ async def test_write_probes_fail_closed_outside_the_allowed_tenants(
     run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
     macro = NavMacro(name="m", target_page_id=_page_id(twin_store, "/catalog"), steps=(), writes=True)
 
-    def in_tenant(run_tenant: str | None, tenant: str | None) -> probes.Writes:
+    def in_tenant(run_tenant: str | None, tenant: str | None) -> WriteEnv:
         with db.write(twin_store.conn):
             twin_store.conn.execute("UPDATE runs SET tenant = ? WHERE run_id = ?", (run_tenant, run_id))
         w = _writes(twin_store, reviewed, recipes, base, run_id)
@@ -550,7 +579,7 @@ async def test_write_probes_fail_closed_outside_the_allowed_tenants(
         results = [
             await probes.boundary_inputs(w, admin, target="UpdateLoanLimits", constraints=[]),
             await probes.double_submit(w, admin, macro),
-            await probes.auth_matrix(w, {"admin": admin}, captured_as="admin", oracles=ORACLES),
+            await probes.auth_matrix(w, admin, oracles=ORACLES),
         ]
         assert [(r.ran, "is not in seed.allowed_tenants" in r.reason) for r in results] == [(False, True)] * 3
     assert not fixtures.live(twin_store.conn, run_id) and not admin.network.calls  # nothing read, seeded or sent

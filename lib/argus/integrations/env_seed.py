@@ -1,35 +1,44 @@
-"""Environment seeding (spec section 8.6): records argus creates in the app, and their removal.
+"""Staging write-Probe target provisioning and Fixture lifecycle (spec section 8.6).
 
-`seed` creates one record from a seed recipe through the network layer (opening the recipe's warm route first),
-reads its id at the recipe's `id_path` and enters it in `fixtures_ledger` with its teardown call resolved.
-`watch_creates` does the same for records the page itself creates while it runs, for any call a recipe lists in
-`created_by`. `teardown` removes a Run's LIVE fixtures newest first: a 2xx without a GraphQL errors[], a 404 or a
-410 marks a fixture TORN_DOWN, anything else ORPHANED after one retry. Teardown only touches what the ledger holds.
-
-A designated record that cannot be created (a restore recipe) is probed in place: `capture_baseline` reads it and
-enters the call that writes that baseline back as a LIVE fixture before anything changes it, so `teardown` after a
-crash restores it like any other fixture; `restore_finally` writes it back when the probe ends. A record some Run
-still holds LIVE is never captured: its value may be a probe's, not the baseline."""
+`WriteEnv` is the single Staging write gate (Deny list review, `seed.allowed_tenants`, Run id) and target
+provisioner for write Probes: `provision` aims a captured call at a freshly seeded Fixture or a Baseline-protected
+designated record (holding a per-record lock and restoring in `finally`, even on cancel); `matrix` replays captured
+sensitive calls across lazily borrowed Persona Leases with leak-free cleanup; `watch_creates` ledgers records a
+Page's UI creates. `seed` and `teardown` manage explicit Fixtures and crashed-Baseline restores."""
 
 import asyncio
 import contextlib
 import sqlite3
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Sequence
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import msgspec
 from playwright.async_api import APIResponse, Error, Response
 
-from argus.core.config import RestoreRecipe, SeedCall, SeedRecipe
+from argus.core.config import ANON, GuardPolicy, RestoreRecipe, SeedCall, SeedRecipe
 from argus.core.enums import FixtureStatus
 from argus.core.fingerprint import normalize_route
-from argus.core.jsondoc import MISSING, SeedError, parse_json, raw_at, resolve_baseline, value_at
-from argus.core.models import Fixture, JsonValue, encode_json
+from argus.core.jsondoc import (
+    MISSING,
+    SeedError,
+    leaf_keys,
+    parse_json,
+    raw_at,
+    resolve_baseline,
+    restored_keys,
+    value_at,
+)
+from argus.core.models import ApiCall, Fixture, JsonValue, encode_json
 from argus.integrations.browser_pool import Lease
-from argus.integrations.netlayer import Blocked, Net, classify
-from argus.store import events, fixtures
+from argus.integrations.macros import first_line
+from argus.integrations.netlayer import Blocked, Net
+from argus.store import events, fixtures, runs
+from argus.store.cas import CAS
+from argus.store.signals import sensitive_calls
 from argus.store.write_queue import awrite
 
 GONE = frozenset({404, 410})  # the record is already gone: nothing left to remove
@@ -39,6 +48,47 @@ RESTORE_S = 30.0  # how long a probe waits for its restore; past that the LIVE r
 _LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
 )
+BorrowLease = Callable[[str], AbstractAsyncContextManager[Lease]]
+_Cap = tuple[ApiCall, str, JsonValue, str]  # (call, url, body, key)
+
+
+class WriteRefused(SeedError):
+    """Staging write gate, recipe coverage, Tenant rule, Restore safety, or aiming refused a write Probe."""
+
+    def __init__(self, reason: str, *, created_ids: tuple[str, ...] = ()) -> None:
+        super().__init__(reason)
+        self.created_ids = created_ids
+
+
+@dataclass
+class ProvisionedTarget:
+    """One captured write call aimed at a seeded Fixture or Baseline-protected designated record."""
+
+    call: ApiCall
+    url: str
+    body: JsonValue
+    key: str
+    mutable_fields: frozenset[str]
+    created_ids: tuple[str, ...] = ()
+    warnings: list[str] = field(default_factory=list)
+
+    def with_field(self, key: str, value: JsonValue) -> JsonValue:
+        return _set_key(self.body, key, value)
+
+
+@dataclass(frozen=True)
+class Replay:
+    """One completed auth-matrix replay of a covered sensitive call as another Persona."""
+
+    call: ApiCall
+    url: str
+    key: str
+    persona: str
+    status: int
+    accepted: bool
+
+    def matches(self, oracle_key: str) -> bool:
+        return call_matches(oracle_key, self.call.method, self.url, self.call.operation)
 
 
 def _route_key(path: str) -> str:
@@ -54,9 +104,82 @@ def call_matches(key: str, method: str, url: str, operation: str) -> bool:
     return bool(operation) and key == operation
 
 
+def _set_key(doc: JsonValue, key: str, value: JsonValue) -> JsonValue:
+    if isinstance(doc, dict):
+        return {k: value if k.lower() == key.lower() else _set_key(v, key, value) for k, v in doc.items()}
+    return [_set_key(v, key, value) for v in doc] if isinstance(doc, list) else doc
+
+
+def _scalars(doc: JsonValue, key: str = "") -> set[str]:
+    if isinstance(doc, dict):
+        return set[str]().union(*(_scalars(v, "" if k.lower() == key.lower() else key) for k, v in doc.items()))
+    if isinstance(doc, list):
+        return set[str]().union(*(_scalars(v, key) for v in doc))
+    return {str(doc)} if not key and isinstance(doc, str | int) and not isinstance(doc, bool) else set()
+
+
+def _scope(recipe: SeedRecipe | RestoreRecipe) -> dict[str, JsonValue]:
+    made = recipe.create.body if isinstance(recipe, SeedRecipe) else recipe.read.body
+    scope = made.get("variables") if isinstance(made, dict) else None
+    return {
+        k: v
+        for k, v in (scope.items() if isinstance(scope, dict) else ())
+        if not isinstance(v, dict | list) and "{id}" not in str(v)
+    }
+
+
+def _id_keys(recipe: SeedRecipe | RestoreRecipe) -> set[str]:
+    return {k for k in (recipe.bind_var, "id", f"{recipe.kind}Id") if k}
+
+
+def _aim(cap: _Cap, recipe: SeedRecipe | RestoreRecipe, key: str, remote_id: str) -> tuple[str, JsonValue] | None:
+    parts, (_, sep, route) = urlsplit(cap[1]), key.partition(" ")
+    segs, want = parts.path.split("/"), route.split("/") if sep and route.startswith("/") else []
+    params = {i for i, part in enumerate(want) if part[:1] == ":" and i < len(segs)}
+    old, body = {segs[i] for i in params}, cap[2]
+    url = parts._replace(path="/".join(remote_id if i in params else s for i, s in enumerate(segs))).geturl()
+    for k in _id_keys(recipe):
+        old, body = old | _scalars(body, k), _set_key(body, k, remote_id)
+    for k, v in _scope(recipe).items():
+        body = _set_key(body, k, v)
+    now = _scalars(body) | set(urlsplit(url).path.split("/"))
+    return (
+        (url, body)
+        if (old or isinstance(recipe, SeedRecipe)) and remote_id in now and not (old - {remote_id}) & now
+        else None
+    )
+
+
+def _covering[R: SeedRecipe | RestoreRecipe](
+    recipes: Sequence[R], cap: _Cap, creates: bool = True
+) -> tuple[R, str] | None:
+    return next(
+        (
+            (r, k)
+            for r in recipes
+            for k in (*r.stands_in_for, *(r.created_by if creates and isinstance(r, SeedRecipe) else ()))
+            if call_matches(k, cap[0].method, cap[1], cap[0].operation)
+        ),
+        None,
+    )
+
+
+def _captured(conn: sqlite3.Connection, cas: CAS, page_id: int | None, target: str = "") -> list[_Cap]:
+    out: list[_Cap] = []
+    for c in sensitive_calls(conn, page_id):
+        sample = parse_json(cas.get(c.request_cas)) if c.request_cas else None
+        if (
+            isinstance(sample, dict)
+            and isinstance(url := sample.get("url"), str)
+            and (not target or call_matches(target, c.method, url, c.operation))
+        ):
+            body = parse_json(sample["body"].encode()) if isinstance(sample.get("body"), str) else None
+            out.append((c, url, body, c.operation or f"{c.method} {c.path_pattern}"))
+    return out
+
+
 async def aenter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
-    """Enter a created record in the ledger with the recipe's teardown call, its '{id}' resolved. Waits for the
-    write lock without blocking the event loop."""
+    """Enter a created record in the ledger with the recipe's teardown call, its '{id}' resolved."""
     call = recipe.teardown
     url = urljoin(base_url, call.url.replace("{id}", remote_id))
     args: dict[str, JsonValue] = {
@@ -85,9 +208,7 @@ async def send(net: Net, method: str, url: str, body: JsonValue = None) -> tuple
 
 
 async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, base_url: str, run_id: str) -> Fixture:
-    """Create one record as the recipe says, on a lease of the recipe's persona, and enter it in the ledger. A create
-    that went out but may have landed without argus learning its id (no response, or a 2xx without one) is logged
-    as a fixture.orphaned event before the SeedError; a refused or never-sent one is not."""
+    """Create one record as the recipe says, on a Lease of the recipe's Persona, and enter it in the ledger."""
     await _warm(lease, base_url, recipe.warm_route)
     call: SeedCall = recipe.create
     url = urljoin(base_url, call.url)
@@ -98,9 +219,9 @@ async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, ba
     except Error as e:
         await _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} got no response ({e})")
         raise SeedError(f"seed {recipe.kind}: {e}") from None
-    remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None  # an id: it exists
+    remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None
     if remote_id is None:
-        if accepted(status, raw):  # an id-less GraphQL errors[] is a refusal: nothing was created
+        if accepted(status, raw):
             await _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} returned no id")
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")
     return await aenter(conn, recipe, remote_id, base_url, run_id)
@@ -113,26 +234,20 @@ async def _warm(lease: Lease, base_url: str, route: str) -> None:
 
 
 async def _orphaned(conn: sqlite3.Connection, run_id: str, *missed: str) -> None:
-    """A record argus may have created, or changed, and cannot undo: the person undoes it by hand."""
     async with awrite(conn):
         events.append(conn, run_id, "daemon", "fixture.orphaned", {"missed": list(missed)})
 
 
 @contextlib.asynccontextmanager
-async def target_lock(kind: str, target_id: str) -> AsyncIterator[None]:
-    """Hold a designated record from its capture to its restore, so no other probe on this event loop captures a
-    probe's value as the baseline. Each loop has its own locks (a lock is bound to the loop that first uses it)."""
+async def _target_lock(kind: str, target_id: str) -> AsyncIterator[None]:
     locks = _LOCKS.setdefault(asyncio.get_running_loop(), {})
     async with locks.setdefault((kind, target_id), asyncio.Lock()):
         yield
 
 
-async def capture_baseline(
+async def _capture_baseline(
     conn: sqlite3.Connection, lease: Lease, recipe: RestoreRecipe, *, base_url: str, run_id: str
 ) -> Fixture:
-    """Read the designated record on a lease of the recipe's persona and enter the call that writes its baseline
-    back as a LIVE fixture, before anything changes it. SeedError when the read fails or has no baseline, or while
-    any Run holds the record LIVE (checked before the read, and again as the row goes in)."""
     tid, read, call, where = recipe.target_id, recipe.read, recipe.restore, f"restore {recipe.kind} {recipe.target_id}"
     held = SeedError(f"{where}: a Run holds it LIVE or ORPHANED, its value may be a probe's; restore it first")
     if fixtures.live_target(conn, recipe.kind, tid):
@@ -151,20 +266,14 @@ async def capture_baseline(
     if got is MISSING or got is None:
         raise SeedError(f"{where}: HTTP {status}, no baseline at {recipe.baseline_path!r}")
     url = urljoin(base_url, call.url.replace("{id}", tid))
-    fx = Fixture(
-        run_id,
-        recipe.kind,
-        tid,
-        f"{call.method} {url}",
-        {
-            "method": call.method,
-            "url": url,
-            "body": resolve_baseline(call.body, got, tid),
-            "persona": recipe.persona,  # teardown after a crash replays it as this persona
-            "restore": True,  # fixtures.remote_ids leaves the designated record out of the log sweep
-        },
-        tenant=recipe.tenant or None,
-    )
+    args: dict[str, JsonValue] = {
+        "method": call.method,
+        "url": url,
+        "body": resolve_baseline(call.body, got, tid),
+        "persona": recipe.persona,
+        "restore": True,
+    }
+    fx = Fixture(run_id, recipe.kind, tid, f"{call.method} {url}", args, tenant=recipe.tenant or None)
     async with awrite(conn):
         if fixtures.live_target(conn, recipe.kind, tid):
             raise held
@@ -178,15 +287,13 @@ class CreateWatch:
         self, conn: sqlite3.Connection, net: Net, recipes: Sequence[SeedRecipe], *, base_url: str, run_id: str
     ) -> None:
         self.conn, self.network, self.recipes, self.base_url, self.run_id = conn, net, recipes, base_url, run_id
-        self.created: list[Fixture] = []
-        self.missed: list[str] = []  # creating calls whose response carried no id
-        self._tasks: set[asyncio.Task[None]] = set()
+        self.created, self.missed, self._tasks = list[Fixture](), list[str](), set[asyncio.Task[None]]()
 
     def _on_response(self, response: Response) -> None:
         req = response.request
         if self.network.faulted(req) or not 200 <= response.status < 300:
             return
-        shape = classify(self.network.cfg, req.method, req.url, req.post_data_buffer)
+        shape = self.network.shape(req)
         for recipe in self.recipes:
             if any(call_matches(k, shape.method, req.url, shape.operation) for k in recipe.created_by):
                 self._spawn(self._record(response, recipe))
@@ -199,15 +306,15 @@ class CreateWatch:
             raw = b""
         if not 200 <= response.status < 300:
             return
-        if (remote_id := value_at(parse_json(raw), recipe.id_path)) is None:  # an id: created, even beside errors[]
-            if accepted(response.status, raw):  # an id-less GraphQL errors[] is a refusal: nothing was created
+        if (remote_id := value_at(parse_json(raw), recipe.id_path)) is None:
+            if accepted(response.status, raw):
                 self.missed.append(
                     f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path} returned no id"
                 )
         else:
             try:
                 self.created.append(await aenter(self.conn, recipe, remote_id, self.base_url, self.run_id))
-            except (sqlite3.Error, SeedError) as e:  # settle() would drop it: the person removes it by hand
+            except (sqlite3.Error, SeedError) as e:
                 self.missed.append(f"{recipe.kind} {remote_id}: created, not ledgered ({e})")
 
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
@@ -224,8 +331,7 @@ class CreateWatch:
 async def watch_creates(
     conn: sqlite3.Connection, lease: Lease, recipes: Sequence[SeedRecipe], *, base_url: str, run_id: str
 ) -> AsyncIterator[CreateWatch]:
-    """Ledger every record the lease's pages create, by a call a recipe lists in `created_by`, until the block ends
-    and its responses are read. A create whose response holds no id goes to `missed` and a fixture.orphaned event."""
+    """Ledger every record the Lease's pages create via a recipe's `created_by` calls."""
     watch = CreateWatch(conn, lease.network, recipes, base_url=base_url, run_id=run_id)
     lease.context.on("response", watch._on_response)
     try:
@@ -247,9 +353,7 @@ async def _undo(net: Net, fx: Fixture) -> bool:
     return accepted(status, raw) or status in GONE
 
 
-async def restore_one(conn: sqlite3.Connection, net: Net, fx: Fixture) -> FixtureStatus:
-    """Undo one fixture (a removal, or a baseline written back), retrying once, and mark it TORN_DOWN or ORPHANED;
-    an orphaned restore is logged as fixture.orphaned with the call to make by hand."""
+async def _restore_one(conn: sqlite3.Connection, net: Net, fx: Fixture) -> FixtureStatus:
     status = FixtureStatus.TORN_DOWN if await _undo(net, fx) or await _undo(net, fx) else FixtureStatus.ORPHANED
     async with awrite(conn):
         fixtures.mark(conn, fx.fixture_id, status)
@@ -258,23 +362,191 @@ async def restore_one(conn: sqlite3.Connection, net: Net, fx: Fixture) -> Fixtur
     return status
 
 
-async def restore_finally(conn: sqlite3.Connection, net: Net, fx: Fixture) -> FixtureStatus:
-    """`restore_one` for a probe's `finally`: run to its end even when the probe is cancelled meanwhile (the cancel
-    goes on after it), within RESTORE_S. Past that it is stopped and the fixture stays LIVE for `teardown`."""
-    task = asyncio.get_running_loop().create_task(restore_one(conn, net, fx))
+async def _restore_finally(
+    conn: sqlite3.Connection, net: Net, fx: Fixture, *, timeout_s: float = RESTORE_S
+) -> FixtureStatus:
+    task = asyncio.get_running_loop().create_task(_restore_one(conn, net, fx))
     try:
-        await asyncio.wait({task}, timeout=RESTORE_S)
+        await asyncio.wait({task}, timeout=timeout_s)
     except asyncio.CancelledError:
-        await asyncio.wait({task}, timeout=RESTORE_S)  # the lease the restore runs on stays open until it is done
+        await asyncio.wait({task}, timeout=timeout_s)
         raise
     finally:
-        task.cancel()  # a no-op once it is done
+        task.cancel()
     return task.result() if task.done() and not task.cancelled() else FixtureStatus.LIVE
 
 
 async def teardown(
     conn: sqlite3.Connection, net_for: Callable[[Fixture], Net], run_id: str
 ) -> list[tuple[Fixture, FixtureStatus]]:
-    """Remove the Run's LIVE fixtures, last created first, each through `net_for(fixture)`: a lease of the persona
-    of the recipe of its kind (a restore fixture names its persona in its teardown_args)."""
-    return [(fx, await restore_one(conn, net_for(fx), fx)) for fx in fixtures.live(conn, run_id)]
+    """Remove the Run's LIVE Fixtures, newest first, each through `net_for(fixture)`."""
+    return [(fx, await _restore_one(conn, net_for(fx), fx)) for fx in fixtures.live(conn, run_id)]
+
+
+class Matrix:
+    """Auth-matrix replay stream over covered sensitive calls, lazily borrowing extra Persona Leases."""
+
+    def __init__(
+        self, env: "WriteEnv", run_id: str, primary: Lease, caps: Sequence[_Cap], stack: contextlib.AsyncExitStack
+    ) -> None:
+        self._env, self._run_id, self._primary, self._caps, self._stack = env, run_id, primary, caps, stack
+        self._held, self.notes, self.created_ids, self.replays = {primary.persona: primary}, list[str](), list[str](), 0
+
+    async def _lease(self, persona: str) -> Lease:
+        if persona not in self._held:
+            if self._env.borrow is None:
+                raise KeyError(persona)
+            self._held[persona] = await self._stack.enter_async_context(self._env.borrow(persona))
+        return self._held[persona]
+
+    async def __aiter__(self) -> AsyncIterator[Replay]:
+        env, others = self._env, tuple(dict.fromkeys(p for p in self._env.personas if p != self._primary.persona))
+        for cap in self._caps:
+            if (cover := _covering(env.recipes, cap)) is None:
+                self.notes.append(f"{cap[3]}: skipped, no seed recipe covers it")
+                continue
+            recipe, key = cover
+            creates = key in recipe.created_by
+            for persona in others:
+                try:
+                    target_lease = await self._lease(persona)
+                    seeder = None if creates else await self._lease(recipe.persona)
+                except KeyError as e:
+                    self.notes.append(f"{cap[3]} as {persona}: not replayed ({first_line(e)})")
+                    continue
+                url, body = cap[1], cap[2]
+                try:
+                    if seeder is not None:
+                        fx = await seed(env.conn, seeder, recipe, base_url=env.base_url, run_id=self._run_id)
+                        self.created_ids.append(fx.remote_id)
+                        if (aimed := _aim(cap, recipe, key, fx.remote_id)) is None:
+                            raise SeedError("the seeded id could not replace the captured one")
+                        url, body = aimed
+                    await _warm(target_lease, env.base_url, recipe.warm_route)
+                    status, raw = await send(target_lease.network, cap[0].method, url, body)
+                except (SeedError, Blocked, Error) as e:
+                    self.notes.append(f"{cap[3]} as {persona}: not replayed ({first_line(e)})")
+                    continue
+                self.replays += 1
+                self.notes.append(f"{cap[3]}: {persona} {status}")
+                ok = accepted(status, raw)
+                if ok and creates and (rid := value_at(parse_json(raw), recipe.id_path)):
+                    self.created_ids.append((await aenter(env.conn, recipe, rid, env.base_url, self._run_id)).remote_id)
+                elif ok and creates:
+                    self.notes.append(f"{cap[3]} as {persona}: created a record with no readable id; remove it by hand")
+                yield Replay(cap[0], cap[1], cap[3], persona, status, ok)
+
+
+@dataclass(frozen=True)
+class WriteEnv:
+    """Single Staging write gate and target provisioner for write Probes."""
+
+    conn: sqlite3.Connection
+    cas: CAS
+    policy: GuardPolicy
+    recipes: Sequence[SeedRecipe]
+    base_url: str
+    run_id: str | None
+    restores: Sequence[RestoreRecipe] = ()
+    allowed_tenants: Sequence[str] = ()
+    tenant: str | None = None
+    personas: Sequence[str] = (ANON,)
+    borrow: BorrowLease | None = None
+    restore_s: float = RESTORE_S
+
+    def _tenant(self) -> str | None:
+        run = runs.get(self.conn, self.run_id) if self.tenant is None and self.run_id else None
+        return run.tenant if run else self.tenant
+
+    def _gate(self) -> str:
+        if self.policy.deny.reviewed_ms <= 0:
+            raise WriteRefused("the deny list has not been reviewed (admin setup --deny-reviewed); no write probe runs")
+        # shortcut: this compares the Run's --tenant label to the allowlist; nothing proves the session is that tenant.
+        if self.allowed_tenants and self.run_id and (tenant := self._tenant()) not in self.allowed_tenants:
+            raise WriteRefused(f"tenant {tenant or '(none)'!r} is not in seed.allowed_tenants; no write probe runs")
+        if not self.run_id:
+            raise WriteRefused("a write probe needs a Run to ledger its records")
+        return self.run_id
+
+    @contextlib.asynccontextmanager
+    async def provision(
+        self, lease: Lease, target: str, *, fields: Collection[str] | None = None
+    ) -> AsyncIterator[ProvisionedTarget]:
+        """Gate, cover, aim, and provision one captured write target (Seed recipe preferred over Restore recipe)."""
+        run = self._gate()
+        if not (caps := _captured(self.conn, self.cas, None, target)):
+            raise WriteRefused(f"no captured call for {target!r}")
+        cap = caps[-1]
+        cover: tuple[SeedRecipe | RestoreRecipe, str] | None = _covering(self.recipes, cap, creates=False) or _covering(
+            self.restores, cap
+        )
+        if cover is None:
+            raise WriteRefused(f"no seed recipe stands in for {cap[3]}; its writes could not be undone")
+        recipe, key = cover
+        if isinstance(recipe, RestoreRecipe) and recipe.tenant and recipe.tenant != self._tenant():
+            raise WriteRefused(f"{recipe.kind} belongs to tenant {recipe.tenant!r}, not the Run's")
+        ids = {k.lower() for k in _id_keys(recipe)}
+        fixed = ids | {k.lower() for k in _scope(recipe)}
+        only = restored_keys(recipe.restore.body) if isinstance(recipe, RestoreRecipe) else None
+        mutable = frozenset(k for k in leaf_keys(cap[2]) if k not in fixed and (only is None or k in only))
+        if fields is not None and not ({f.lower() for f in fields} & mutable):
+            raise WriteRefused(f"no constraint names a field of {cap[3]} the probe may change")
+        restore_aimed: tuple[str, JsonValue] | None = None
+        if isinstance(recipe, RestoreRecipe):
+            if (restore_aimed := _aim(cap, recipe, key, recipe.target_id)) is None:
+                raise WriteRefused(f"{cap[3]}: {recipe.kind} {recipe.target_id} cannot replace its record")
+            leaves = leaf_keys(restore_aimed[1])
+            extra = set(leaves) - (only or set()) - fixed - {"operationname", "query"}
+            if extra or sum(map(ids.__contains__, leaves)) > 1:
+                why = f"also writes {sorted(extra)}" if extra else "names another record's id too"
+                raise WriteRefused(f"{cap[3]} {why}, which {recipe.kind}'s restore does not undo")
+        async with contextlib.AsyncExitStack() as stack:
+            on = (
+                await stack.enter_async_context(self.borrow(recipe.persona))
+                if recipe.persona != lease.persona and self.borrow is not None
+                else lease
+            )
+            if isinstance(recipe, RestoreRecipe):
+                assert restore_aimed is not None
+                await stack.enter_async_context(_target_lock(recipe.kind, recipe.target_id))
+                try:
+                    fx = await _capture_baseline(self.conn, on, recipe, base_url=self.base_url, run_id=run)
+                except SeedError as e:
+                    raise WriteRefused(str(e)) from None
+                out = ProvisionedTarget(cap[0], restore_aimed[0], restore_aimed[1], cap[3], mutable)
+                try:
+                    yield out
+                finally:
+                    if (
+                        restored := await _restore_finally(self.conn, on.network, fx, timeout_s=self.restore_s)
+                    ) is not FixtureStatus.TORN_DOWN:
+                        out.warnings.append(f"{fx.kind} {fx.remote_id} not restored: {restored}")
+            else:
+                try:
+                    fx = await seed(self.conn, on, recipe, base_url=self.base_url, run_id=run)
+                except SeedError as e:
+                    raise WriteRefused(str(e)) from None
+                await stack.aclose()
+                if (aimed := _aim(cap, recipe, key, fx.remote_id)) is None:
+                    raise WriteRefused(
+                        f"{cap[3]}: the seeded id cannot replace the captured one", created_ids=(fx.remote_id,)
+                    )
+                yield ProvisionedTarget(cap[0], aimed[0], aimed[1], cap[3], mutable, created_ids=(fx.remote_id,))
+
+    @contextlib.asynccontextmanager
+    async def matrix(self, primary: Lease, *, page_id: int | None = None) -> AsyncIterator[Matrix]:
+        """Gate and stream auth-matrix replays across lazily borrowed Persona Leases."""
+        run = self._gate()
+        if not (caps := _captured(self.conn, self.cas, page_id)):
+            raise WriteRefused("no sensitive call has been captured here")
+        async with contextlib.AsyncExitStack() as stack:
+            yield Matrix(self, run, primary, caps, stack)
+
+    @contextlib.asynccontextmanager
+    async def watch_creates(self, lease: Lease) -> AsyncIterator[CreateWatch]:
+        """Gate and watch UI-created records covered by `created_by` recipes."""
+        run = self._gate()
+        if not (creating := [r for r in self.recipes if r.created_by]):
+            raise WriteRefused("has no recipe to undo it")
+        async with watch_creates(self.conn, lease, creating, base_url=self.base_url, run_id=run) as watch:
+            yield watch

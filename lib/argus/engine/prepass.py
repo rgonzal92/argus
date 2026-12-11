@@ -17,12 +17,11 @@ apply_env puts the pages the expiry left in error back in the queue. The only en
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
 
 import msgspec
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, ResolvedBy, RunStatus
-from argus.core.models import JsonValue, RunRecord
+from argus.core.models import Decision, JsonValue, RunRecord
 from argus.engine import dispatcher, fsm, triage
 from argus.engine.ports import (
     ENV_WARNING,
@@ -55,10 +54,9 @@ def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 
 
 def build_question(run_id: str, old: str, new: str) -> str:
-    return decisions.run_question(
-        run_id,
+    return (
         f"The Build changed from {old} to {new} since the Run was planned. Answer `yes` to re-check every page on"
-        f" {new} and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`.",
+        f" {new} and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
     )
 
 
@@ -70,19 +68,29 @@ def _holds(conn: sqlite3.Connection, run_id: str) -> list[dict[str, JsonValue]]:
     ]
 
 
+def _build_decision(conn: sqlite3.Connection, run_id: str, new: str) -> Decision | None:
+    """The latest Build-change Decision for `new` since the Run last switched Builds, if any."""
+    after = max(
+        (e.seq for e in events.of_type(conn, BUILD_CHANGED, run_id=run_id) if e.payload.get("continued")), default=0
+    )
+    t7s = [
+        e.payload.get("decision")
+        for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id, after_seq=after)
+        if e.payload.get("transition") == "T7" and e.payload.get("build") == new and e.payload.get("env") is None
+    ]
+    return decisions.get(conn, t7s[-1]) if t7s and isinstance(t7s[-1], int) else None
+
+
 def _hold(
     conn: sqlite3.Connection,
     run: RunRecord,
-    question: Callable[[int], str],
+    question: str,
     build: str | None,
     now: int,
     failure: str | None = None,
 ) -> None:
-    """T7 with a new blocking question, numbered by the Run's T7s so that an earlier hold's answered question cannot
-    stand in for this one. Its event names the Build, the question and the env failure, if any (_waved_on)."""
-    question_id = decisions.ask(
-        conn, decisions.run_question(run.run_id, question(1 + len(_holds(conn, run.run_id)))), blocking=True, ts_ms=now
-    )
+    """T7 with a new plan-Gate blocking question. Its event names the Build, the decision and any env failure."""
+    question_id = decisions.ask(conn, question, run_id=run.run_id, gate="plan", blocking=True, ts_ms=now)
     body: dict[str, JsonValue] = {"build": build, "decision": question_id, "env": failure}
     fsm.transition(conn, run.run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload=body, ts_ms=now)
 
@@ -91,9 +99,7 @@ def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: i
     why = f"{env.detail or 'unhealthy'}. Answer `yes` to go on anyway (argus will not hold again on this failure for"
     why += " this build), or fix it and answer anything else to check again."
     build = env.build or "unknown"
-    _hold(
-        conn, run, lambda n: f"env check {n} failed on build {build}: {why}", env.build, now, env.detail or "unhealthy"
-    )
+    _hold(conn, run, f"env check failed on build {build}: {why}", env.build, now, env.detail or "unhealthy")
 
 
 def _waved_on(conn: sqlite3.Connection, run: RunRecord, env: EnvReport) -> bool:
@@ -115,7 +121,7 @@ def _warn(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) ->
 def _signed_out(conn: sqlite3.Connection, run: RunRecord, now: int) -> None:
     p = run.persona
     say = f"persona '{p}' was signed out during the pre-pass. Run `argus auth login {p}`, then answer yes to re-check"
-    _hold(conn, run, lambda n: f"sign-in {n} expired: {say} the pages it left in error.", run.build, now)
+    _hold(conn, run, f"sign-in expired: {say} the pages it left in error.", run.build, now)
 
 
 def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:
@@ -146,9 +152,9 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
                 _changed(conn, run, new, False, now)
             return False
         if new:
-            asked = decisions.get(conn, decisions.ask(conn, build_question(run_id, str(run.build), new), blocking=True))
+            asked = _build_decision(conn, run_id, new)
             if not (asked and asked.answer):
-                fsm.transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload={"build": new}, ts_ms=now)
+                _hold(conn, run, build_question(run_id, str(run.build), new), new, now)
                 return False
             if not fsm.affirmative(asked.answer):
                 raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")

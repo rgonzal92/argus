@@ -29,6 +29,32 @@ CREATE INDEX IF NOT EXISTS unresolved_edges_src ON unresolved_edges(src);
 CREATE INDEX IF NOT EXISTS page_nodes_node ON page_nodes(node_id);
 CREATE INDEX IF NOT EXISTS nav_macros_page ON nav_macros(target_page_id);
 """,
+    """
+ALTER TABLE decisions ADD COLUMN run_id TEXT;
+ALTER TABLE decisions ADD COLUMN gate TEXT CHECK(gate IN ('plan', 'close'));
+ALTER TABLE decisions ADD COLUMN bug_id TEXT;
+DROP INDEX decisions_key;
+CREATE UNIQUE INDEX decisions_key
+  ON decisions(coalesce(page_id, 0), question, coalesce(tenant, '')) WHERE run_id IS NULL;
+CREATE INDEX decisions_run ON decisions(run_id, gate) WHERE run_id IS NOT NULL;
+UPDATE decisions
+  SET run_id = substr(question, 2, instr(question, '] ') - 2),
+      gate = CASE WHEN question LIKE '%cannot place bug %' THEN 'close' ELSE 'plan' END,
+      bug_id = CASE
+        WHEN question LIKE '%cannot place bug %:%'
+          AND instr(substr(question, instr(question, 'cannot place bug ') + 17), ':') > 1
+        THEN substr(
+          question,
+          instr(question, 'cannot place bug ') + 17,
+          instr(substr(question, instr(question, 'cannot place bug ') + 17), ':') - 1
+        )
+        ELSE NULL
+      END,
+      question = substr(question, instr(question, '] ') + 2)
+  WHERE question LIKE '[run_%] %'
+    AND instr(question, '] ') > 6
+    AND substr(question, 2, instr(question, '] ') - 2) NOT GLOB '*[^0-9a-z_]*';
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

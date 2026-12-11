@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from argus.core.models import Bug, TicketSummary
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
-from argus.store import decisions, drafts, runs
+from argus.store import drafts, runs
 
 
 def _plural(n: int, word: str) -> str:
@@ -42,9 +42,7 @@ def inbox(
     either is instead why Jira could not be read for it. `unchecked` says why some FILED bugs were not checked,
     `missing` lists FILED keys Jira does not have. The local work is listed either way."""
     open_runs, waiting = runs.open_runs(conn), drafts.staged(conn)
-    asked = {
-        d.decision_id: (d, r.run_id) for r in open_runs for d in decisions.open_blocking(conn, r.ticket_key, r.run_id)
-    }
+    asked = {d.decision_id: (d, r.run_id) for r in open_runs for d in fsm.open_ambiguities(conn, r)}
     lines = ["# Inbox", ""]
     if banner := warning(assigned, fixed, unchecked, missing):
         lines += [*banner.strip().splitlines(), ""]

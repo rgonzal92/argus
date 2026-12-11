@@ -250,9 +250,9 @@ def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
 def test_an_unplaceable_bug_asks_a_blocking_run_question(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     bug_id = _observe(conn, run.run_id, facts=Facts(placed=None, touched={"web:x.tsx"}))
-    [d] = decisions.open_blocking(conn, None, run.run_id)
-    assert d.blocking and d.question == triage.unplaced_question(run.run_id, bug_id)
-    assert d.question.startswith(f"[{run.run_id}] ") and d.ticket_key is None
+    [d] = decisions.open_blocking(conn, None, run.run_id, gate="close")
+    assert d.blocking and (d.run_id, d.gate, d.bug_id, d.ticket_key) == (run.run_id, "close", bug_id, None)
+    assert bug_id in d.question and not d.question.startswith("[")
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
     assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["own_change"] is None
 
@@ -331,38 +331,48 @@ def test_reverify_needs_a_known_bug(conn: sqlite3.Connection) -> None:
         triage.record_reverify(conn, run.run_id, "bug_missing", True)
 
 
-# ---------------------------------------------------------------- steps_for
+# ---------------------------------------------------------------- latest_sighting & repro_plan
 
 
-def _step(conn: sqlite3.Connection, run_id: str, lease: str, op: MacroOp, target: str) -> None:
+def _step(conn: sqlite3.Connection, run_id: str, lease: str, op: str, target: str = "", value: str = "") -> None:
     with db.write(conn):
-        payload: dict[str, JsonValue] = {"lease_id": lease, "op": op.value, "target": target, "value": ""}
+        payload: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": target, "value": value}
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, payload)
 
 
-def test_steps_for_replays_the_sightings_lease_since_its_last_goto(conn: sqlite3.Connection) -> None:
+def test_repro_plan_replays_explorer_steps_since_last_goto_with_expect_and_match_keys(
+    conn: sqlite3.Connection,
+) -> None:
     run = _run(conn)
-    _step(conn, run.run_id, "lease_a", MacroOp.GOTO, "/items")
-    _step(conn, run.run_id, "lease_a", MacroOp.CLICK, "first item")
-    _step(conn, run.run_id, "lease_b", MacroOp.GOTO, "/members")
-    _step(conn, run.run_id, "lease_a", MacroOp.GOTO, "/dashboard")
-    _step(conn, run.run_id, "lease_b", MacroOp.CLICK, "next page")
-    _step(conn, run.run_id, "lease_a", MacroOp.CLICK, "loans badge")
+    _step(conn, run.run_id, "lease_a", MacroOp.GOTO.value, "/items")
+    _step(conn, run.run_id, "lease_a", MacroOp.CLICK.value, "first item")
+    _step(conn, run.run_id, "lease_b", MacroOp.GOTO.value, "/members")
+    _step(conn, run.run_id, "lease_a", MacroOp.GOTO.value, "/dashboard")
+    _step(conn, run.run_id, "lease_b", MacroOp.CLICK.value, "next page")
+    _step(conn, run.run_id, "lease_a", MacroOp.CLICK.value, "loans badge")
+    _step(conn, run.run_id, "lease_a", "expect", value="NaN")
     bug_id = _observe(conn, run.run_id, actor="explorer:lease_a")
-    _step(conn, run.run_id, "lease_a", MacroOp.CLICK, "after the bug")
-    steps = triage.steps_for(conn, run.run_id, bug_id)
-    assert [(s["lease_id"], s["op"], s["target"]) for s in steps] == [
-        ("lease_a", "goto", "/dashboard"),
-        ("lease_a", "click", "loans badge"),
-    ]
+    _step(conn, run.run_id, "lease_a", MacroOp.CLICK.value, "after the bug")
+    plan = triage.repro_plan(conn, bug_id, run_id=run.run_id)
+    assert plan is not None
+    assert (plan.run_id, plan.bug_id, plan.persona) == (run.run_id, bug_id, run.persona)
+    assert [(s.op, s.target) for s in plan.steps] == [(MacroOp.GOTO, "/dashboard"), (MacroOp.CLICK, "loans badge")]
+    assert plan.expect_texts == ("NaN",) and "500" in plan.match_keys
+    seen = triage.latest_sighting(conn, bug_id)
+    assert seen is not None and seen.run_id == run.run_id
 
 
-def test_steps_for_is_empty_without_a_lease_or_a_goto(conn: sqlite3.Connection) -> None:
+def test_repro_plan_falls_back_to_sample_route_for_prepass_and_is_empty_without_goto(conn: sqlite3.Connection) -> None:
     run = _run(conn)
-    assert triage.steps_for(conn, run.run_id, _observe(conn, run.run_id, actor="prepass")) == []
-    _step(conn, run.run_id, "lease_c", MacroOp.CLICK, "loans badge")
-    bug_id = _observe(conn, run.run_id, replace(OBS, http_status=502), actor="explorer:lease_c")
-    assert triage.steps_for(conn, run.run_id, bug_id) == []
+    prepass_bug = _observe(conn, run.run_id, replace(OBS, route_pattern="/members/:memberId"), actor="prepass")
+    prepass_plan = triage.repro_plan(conn, prepass_bug)
+    assert prepass_plan is not None and [(s.op, s.target) for s in prepass_plan.steps] == [(MacroOp.GOTO, "/members/1")]
+
+    _step(conn, run.run_id, "lease_c", MacroOp.CLICK.value, "loans badge")
+    no_goto = _observe(conn, run.run_id, replace(OBS, http_status=502), actor="explorer:lease_c")
+    no_goto_plan = triage.repro_plan(conn, no_goto, run_id=run.run_id)
+    assert no_goto_plan is not None and no_goto_plan.steps == ()
+    assert triage.repro_plan(conn, "bug_never_seen") is None and triage.latest_sighting(conn, "bug_never_seen") is None
 
 
 # ---------------------------------------------------------------- the backend sweep

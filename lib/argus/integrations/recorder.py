@@ -6,11 +6,11 @@ session or token call, whose headers and query string are dropped as well (D2)."
 import contextlib
 from collections import deque
 
-from playwright.async_api import BrowserContext, ConsoleMessage, Error, Page, Request
+from playwright.async_api import ConsoleMessage, Error, Page, Request
 
 from argus.core.models import JsonValue, encode_json
 from argus.core.sanitize import MASK, mask, mask_json
-from argus.integrations.netlayer import API_RESOURCE_TYPES, NetConfig, classify
+from argus.integrations.netlayer import API_RESOURCE_TYPES, Net
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 
@@ -43,11 +43,12 @@ def _json_body(data: bytes | None, content_type: str) -> str | None:
 class Recorder:
     """Attach to a context before its pages open; `flush` when a monitor fires."""
 
-    def __init__(self, cfg: NetConfig, window_ms: int = WINDOW_MS) -> None:
-        self.cfg, self.window_ms = cfg, window_ms
+    def __init__(self, network: Net, window_ms: int = WINDOW_MS) -> None:
+        self.network, self.window_ms = network, window_ms
         self._ring: deque[tuple[int, Entry]] = deque(maxlen=MAX_ENTRIES)
 
-    def attach(self, ctx: BrowserContext) -> "Recorder":
+    def attach(self) -> "Recorder":
+        ctx = self.network.ctx
         ctx.on("request", self._on_request)
         ctx.on("requestfinished", self._on_finished)
         ctx.on("requestfailed", self._on_failed)
@@ -65,7 +66,7 @@ class Recorder:
         return [{"t": t, **e} for t, e in self._ring]
 
     def _on_request(self, request: Request) -> None:
-        shape = classify(self.cfg, request.method, request.url, request.post_data_buffer)
+        shape = self.network.shape(request)
         entry: Entry = {"kind": "request", "method": shape.method, "type": request.resource_type}
         entry["url"] = _url(request.url, shape.auth)
         if not shape.auth and request.resource_type in API_RESOURCE_TYPES:
@@ -75,7 +76,7 @@ class Recorder:
         self._add(entry)
 
     async def _on_finished(self, request: Request) -> None:
-        shape = classify(self.cfg, request.method, request.url, request.post_data_buffer)
+        shape = self.network.shape(request)
         try:
             response = await request.response()
         except Error:  # the context closed meanwhile
@@ -93,7 +94,7 @@ class Recorder:
         self._add(entry)
 
     def _on_failed(self, request: Request) -> None:
-        shape = classify(self.cfg, request.method, request.url, request.post_data_buffer)
+        shape = self.network.shape(request)
         self._add({"kind": "failed", "url": _url(request.url, shape.auth), "error": request.failure or ""})
 
     def _on_console(self, message: ConsoleMessage) -> None:

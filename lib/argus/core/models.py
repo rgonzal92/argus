@@ -1,5 +1,6 @@
 """Structs that cross layer boundaries."""
 
+import re
 from typing import Any, Literal
 
 import msgspec
@@ -232,7 +233,7 @@ class Obligation(Struct, frozen=True):
 
 
 class Decision(Struct, frozen=True):
-    """A row of `decisions`. No answer yet: an open ambiguity. A run-scoped one's question starts '[<run_id>] '."""
+    """A row of `decisions`. No answer yet: an open ambiguity. Run-scoped rows carry `run_id` and `gate`."""
 
     decision_id: int
     question: str
@@ -244,6 +245,9 @@ class Decision(Struct, frozen=True):
     assumption: str | None = None
     answer: str | None = None
     answered_ms: int | None = None
+    run_id: str | None = None
+    gate: Literal["plan", "close"] | None = None
+    bug_id: str | None = None
 
 
 class Bug(Struct, frozen=True):
@@ -333,6 +337,29 @@ def ac_macro_prefix(ticket_key: str) -> str:
 def ac_macro_name(ticket_key: str, ac_id: str, text: str) -> str:
     """Macro name for an acceptance criterion, 'ac:<ticket>:<AC id>:<hash of its text>'."""
     return f"{ac_macro_prefix(ticket_key)}{ac_id}:{content_hash(text.encode())[:8]}"
+
+
+def ac_macro_id(name: str) -> str:
+    """Acceptance criterion id extracted from an `ac_macro_name`."""
+    return name.rsplit(":", 2)[1]
+
+
+def sample_path(route: str) -> str:
+    """A path the browser can load for a route pattern: '/items/:id' -> '/items/1'."""
+    return re.sub(r":\w+", "1", route)
+
+
+class ReproPlan(Struct, frozen=True):
+    """Typed reproduction plan for `bug reverify`, built by `engine/triage` and executed by `BrowserRuntime`."""
+
+    run_id: str
+    bug_id: str
+    persona: str
+    build: str | None
+    page_id: int
+    steps: tuple[MacroStep, ...] = ()
+    expect_texts: tuple[str, ...] = ()
+    match_keys: tuple[str, ...] = ()
 
 
 class PageTask(Struct, frozen=True):

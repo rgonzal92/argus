@@ -10,18 +10,19 @@ import sqlite3
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
-from playwright.async_api import Page, Route
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page, Request, Route
 
 from argus.core.enums import SignalKind
 from argus.core.models import MonitorHit
-from argus.integrations import monitors
+from argus.integrations import audits, monitors, netlayer
 from argus.integrations.audits import Finding
 from argus.integrations.browser_pool import Lease
 from argus.integrations.monitors import Monitor, attach, normalize_message
-from argus.integrations.netlayer import Net
+from argus.integrations.netlayer import Block, Net
 from argus.store import db, signals
 from argus.store.cas import CAS
 from argus.store.pages import page_for_path
@@ -265,20 +266,88 @@ async def test_a_write_lock_held_elsewhere_never_stalls_the_page(
 
 
 @BROWSER
-async def test_the_monitor_looks_a_page_up_once_per_route_misses_included(
+async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    mon = _monitor(admin, twin_store)
     lookups: list[str] = []
 
     def counted(conn: sqlite3.Connection, path: str) -> int | None:
         lookups.append(path)
         return page_for_path(conn, path)
 
-    monkeypatch.setattr(monitors, "page_for_path", counted)
-    for path in ("/catalog/items/1", "/catalog/items/2", "/nowhere/1", "/nowhere/2"):
+    monkeypatch.setattr(netlayer, "page_for_path", counted)
+    mon = _monitor(admin, twin_store)
+    assert admin.network.sink is not None and mon.writes is admin.network.sink.writes
+    # Pre-populate route via sink, then verify Monitor reuses the cache with zero extra DB lookups
+    assert admin.network.sink.page_id(app_url(twin, "/catalog/items/1")) is not None
+    assert lookups == ["/catalog/items/1"]
+    for path in ("/catalog/items/2", "/nowhere/1", "/nowhere/2"):
         mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
     assert lookups == ["/catalog/items/1", "/nowhere/1"]
+
+    # When sink is None, Monitor creates its own StoreSink and still caches once per route
+    monkeypatch.setattr(admin.network, "sink", None)
+    solo = _monitor(admin, twin_store)
+    lookups.clear()
+    for path in ("/catalog/items/1", "/catalog/items/2", "/missing/1", "/missing/2"):
+        solo._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
+    assert lookups == ["/catalog/items/1", "/missing/1"]
+
+
+@BROWSER
+async def test_monitor_collect_scans_settles_drains_and_suppresses_closed_page_scan(
+    admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/dashboard"))
+    await members_frame(page).locator("#overdue").filter(has_text="NaN").wait_for()
+    await _settle(admin.network)
+    hits = await mon.collect(page)
+    assert _of(hits, SignalKind.BAD_TEXT) and await mon.collect() == []
+
+    # Closed-page error during scan still settles and drains passive hits
+    async def closed_scan(_page: Page) -> list[MonitorHit]:
+        raise PlaywrightError("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(mon, "scan", closed_scan)
+    await page.evaluate("console.error('passive after close')")
+    await asyncio.sleep(0.05)
+    recovered = await mon.collect(page)
+    assert _of(recovered, SignalKind.CONSOLE_ERROR, lambda h: "passive after close" in h.message)
+
+
+@BROWSER
+async def test_blocked_suppression_uses_request_identity_not_masked_url(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    """Two distinct requests sharing a masked URL: blocking the first (even after drain_blocks) never suppresses a
+    real failure on the second."""
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog"))
+    mon = _monitor(admin, twin_store)
+
+    class _Req:
+        method, resource_type, post_data_buffer = "GET", "fetch", None
+        frame = page.main_frame
+
+        def __init__(self, url: str, failure: str) -> None:
+            self.url, self.failure = url, failure
+
+        def is_navigation_request(self) -> bool:
+            return False
+
+    url = app_url(twin, "/api/items?token=secret1")
+    req_a = cast(Request, _Req(url, "net::ERR_FAILED"))
+    req_b = cast(Request, _Req(url, "net::ERR_CONNECTION_REFUSED"))
+    admin.network._record_block(Block(rule="deny.http", entry="GET /api/items", method="GET", url=url), req_a)
+    admin.network.drain_blocks()  # blocks deque is now empty, yet req_a stays blocked by identity
+    mon._on_failed(req_a)
+    await mon.settle()
+    assert mon.drain() == []
+    mon._on_failed(req_b)
+    await mon.settle()
+    assert _of(mon.drain(), SignalKind.HTTP_ERROR, lambda h: "ERR_CONNECTION_REFUSED" in h.message)
 
 
 def _plant_ignored(store: TwinStore, route: str, keys: list[tuple[SignalKind, str]]) -> int:
@@ -337,11 +406,18 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
     def found(kind: SignalKind, rule: str, selector: str) -> Finding:
         return Finding(kind=kind, rule=rule, selector=selector, frame_url=page.url, message="planted")
 
-    loud = found(SignalKind.BAD_TEXT, "undefined", "#loud")
-    quiet = [found(SignalKind.WCAG, "control-name", "body > nav > button:nth-of-type(1)")]
-    quiet.append(found(SignalKind.BAD_TEXT, "NaN", "#quiet"))
-    hits = await mon.report(page, [*quiet, loud])
-    assert [h.sig_key for h in hits] == [loud.sig_key] and mon.drain() == hits
+    async def fake_wcag(_page: Page) -> list[Finding]:
+        return [found(SignalKind.WCAG, "control-name", "body > nav > button:nth-of-type(1)")]
+
+    async def fake_layout(_page: Page) -> list[Finding]:
+        return [found(SignalKind.BAD_TEXT, "NaN", "#quiet"), found(SignalKind.BAD_TEXT, "undefined", "#loud")]
+
+    monkeypatch.setattr(audits, "wcag", fake_wcag)
+    monkeypatch.setattr(audits, "layout", fake_layout)
+    shot = await audits.screenshot(page)
+    await mon.audit_page(page, page_id, shot)
+    hits = mon.drain()
+    assert [h.sig_key for h in hits] == [found(SignalKind.BAD_TEXT, "undefined", "#loud").sig_key]
     await page.evaluate("console.error('quiet 7'); console.error('loud 8')")
     seen: list[MonitorHit] = []
     async with asyncio.timeout(5):  # the console events arrive in order: once 'loud' is in, 'quiet' was handled
@@ -356,79 +432,87 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
     await mon.settle()
     wcag_rows = _rows(twin_store, page_id, SignalKind.WCAG)
     assert wcag_rows[old_wcag][0] == "IGNORED" and wcag_rows[old_wcag][1] > 1  # refreshed under its stored key
-    assert quiet[0].sig_key not in wcag_rows  # no ACTIVE twin of the ignored row under the collapsed key
+    assert found(SignalKind.WCAG, "control-name", "body > nav > button:nth-of-type(1)").sig_key not in wcag_rows
     for kind, key in ((SignalKind.BAD_TEXT, "NaN /catalog #quiet"), (SignalKind.CONSOLE_ERROR, "quiet #")):
         status, last_seen = _rows(twin_store, page_id, kind)[key]
         assert status == "IGNORED" and last_seen > 1
-    assert _rows(twin_store, page_id, SignalKind.BAD_TEXT)[loud.sig_key][0] == "ACTIVE"
+    assert (
+        _rows(twin_store, page_id, SignalKind.BAD_TEXT)[found(SignalKind.BAD_TEXT, "undefined", "#loud").sig_key][0]
+        == "ACTIVE"
+    )
 
 
 @BROWSER
-async def test_baseline_findings_are_stored_without_a_hit_or_evidence(
+async def test_audit_page_baselines_wcag_quietly_and_refreshes_legacy_rows(
     admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    url = app_url(twin, "/catalog/items/5")
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog/items/1"))
+    await _settle(admin.network)
+    url = page.url
+    page_id = page_for_path(twin_store.conn, "/catalog/items/1")
+    assert page_id is not None
 
     def found(rule: str, selector: str) -> Finding:
         return Finding(kind=SignalKind.WCAG, rule=rule, selector=selector, frame_url=url, message="planted")
 
+    # 1. First look on a clean page baselines WCAG without flushing Evidence; old IGNORED row wins over ACTIVE
     baseline = [found("control-name", "body > i:nth-of-type(1)"), found("control-name", "body > i:nth-of-type(2)")]
     baseline.append(found("label", "#baseline"))
-    old = baseline[0].sig_key.replace("(*)", "(4)")  # stored, and ignored, before positions collapsed
-    page_id = _plant_ignored(twin_store, "/catalog/items/1", [(SignalKind.WCAG, old)])
-    mon = _monitor(admin, twin_store)
+    old_ign = baseline[0].sig_key.replace("(*)", "(4)")
+    old_act = baseline[0].sig_key.replace("(*)", "(5)")
+    old_legacy = found("control-name", "body > s:nth-of-type(2)").sig_key.replace("(*)", "(2)")
+    _plant_ignored(twin_store, "/catalog/items/1", [(SignalKind.WCAG, old_ign)])
+    with db.write(twin_store.conn):
+        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_act, ts_ms=1)
+        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_legacy, ts_ms=1)
+        twin_store.conn.execute("DELETE FROM visual_baselines WHERE page_id = ?", (page_id,))
 
-    async def no_flush(cas: CAS, page: Page | None, reason: str) -> tuple[str, ...]:
+    async def no_flush(cas: CAS, p: Page | None, reason: str) -> tuple[str, ...]:
         raise AssertionError(f"a baseline finding flushed the recorder: {reason}")
 
+    async def no_layout(_page: Page) -> list[Finding]:
+        return []
+
+    async def planted_wcag(_page: Page) -> list[Finding]:
+        return [*baseline, found("control-name", "body > s:nth-of-type(2)")]
+
     monkeypatch.setattr(admin.recorder, "flush", no_flush)
-    mon.record_baseline(url, baseline)
-    await mon.settle()
-    assert mon.drain() == []
-    rows = _rows(twin_store, page_id, SignalKind.WCAG)
-    assert rows[old][0] == "IGNORED" and rows[old][1] > 1  # the ignored one refreshed under its stored key
-    assert baseline[0].sig_key not in rows  # ... and not stored again under the collapsed key
-    assert rows[baseline[2].sig_key][0] == "ACTIVE"
-    assert all(not mon._claim(url, f.kind, f.sig_key)[0] for f in baseline)  # claimed: a report of them is not news
-
-
-@BROWSER
-async def test_of_two_old_rows_one_key_now_names_the_ignored_one_wins(
-    admin: Lease, twin: Twin, twin_store: TwinStore
-) -> None:
-    url = app_url(twin, "/catalog/items/5")
-    f = Finding(
-        kind=SignalKind.WCAG, rule="control-name", selector="body > u:nth-of-type(1)", frame_url=url, message="m"
-    )
-    ignored, active = (f.sig_key.replace("(*)", f"({n})") for n in (3, 5))
-    page_id = _plant_ignored(twin_store, "/catalog/items/1", [(SignalKind.WCAG, ignored)])
+    monkeypatch.setattr(audits, "layout", no_layout)
+    monkeypatch.setattr(audits, "wcag", planted_wcag)
+    shot = await audits.screenshot(page)
+    # 1. First look on a clean page baselines WCAG without flushing Evidence
     with db.write(twin_store.conn):
-        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, active, ts_ms=1)
-    mon = _monitor(admin, twin_store)
-    mon.record_baseline(url, [f])
-    await mon.settle()
+        twin_store.conn.execute("DELETE FROM signals WHERE page_id = ? AND kind = 'wcag'", (page_id,))
+    mon_first = _monitor(admin, twin_store)
+    await mon_first.audit_page(page, page_id, shot)
+    await mon_first.settle()
+    assert mon_first.drain() == []
+    assert _rows(twin_store, page_id, SignalKind.WCAG)[baseline[2].sig_key][0] == "ACTIVE"
+
+    # 2. Legacy IGNORED & ACTIVE rows stored before positions collapsed refresh under their stored keys, IGNORED wins
+    with db.write(twin_store.conn):
+        twin_store.conn.execute("DELETE FROM signals WHERE page_id = ? AND kind = 'wcag'", (page_id,))
+        signals.set_status(
+            twin_store.conn,
+            signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_ign, ts_ms=1),
+            "IGNORED",
+        )
+        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_act, ts_ms=1)
+        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_legacy, ts_ms=1)
+
+    async def legacy_wcag(_page: Page) -> list[Finding]:
+        return [baseline[0], found("control-name", "body > s:nth-of-type(2)")]
+
+    monkeypatch.setattr(audits, "wcag", legacy_wcag)
+    mon_legacy = _monitor(admin, twin_store)
+    await mon_legacy.audit_page(page, page_id, shot)
+    await mon_legacy.settle()
+    assert mon_legacy.drain() == []
     rows = _rows(twin_store, page_id, SignalKind.WCAG)
-    assert rows[ignored][0] == "IGNORED" and rows[ignored][1] > 1 and rows[active] == ("ACTIVE", 1)
-
-
-@BROWSER
-async def test_a_baseline_finding_refreshes_an_active_row_stored_before_positions_collapsed(
-    admin: Lease, twin: Twin, twin_store: TwinStore
-) -> None:
-    url = app_url(twin, "/catalog/items/5")
-    f = Finding(
-        kind=SignalKind.WCAG, rule="control-name", selector="body > s:nth-of-type(2)", frame_url=url, message="m"
-    )
-    old = f.sig_key.replace("(*)", "(2)")
-    page_id = page_for_path(twin_store.conn, "/catalog/items/1")
-    assert page_id is not None
-    with db.write(twin_store.conn):  # ACTIVE (or PROMOTED: filed as a bug), keyed the old way
-        signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old, ts_ms=1)
-    mon = _monitor(admin, twin_store)
-    mon.record_baseline(url, [f])
-    await mon.settle()
-    rows = {k: v for k, v in _rows(twin_store, page_id, SignalKind.WCAG).items() if "body > s:" in k}  # shared twin
-    assert set(rows) == {old} and rows[old] == ("ACTIVE", rows[old][1]) and rows[old][1] > 1  # no second, (*) row
+    assert rows[old_ign][0] == "IGNORED" and rows[old_ign][1] > 1 and rows[old_act] == ("ACTIVE", 1)
+    assert baseline[0].sig_key not in rows  # no duplicate (*) row
+    assert rows[old_legacy][0] == "ACTIVE" and rows[old_legacy][1] > 1
 
 
 # ---------------------------------------------------------------- GraphQL contract drift in a 2xx answer

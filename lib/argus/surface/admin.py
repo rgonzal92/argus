@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -27,7 +26,7 @@ from argus.core.auth import PersonaAuthStatus
 from argus.core.config import WorkspaceConfig, channel_installed, parse_policy
 from argus.core.models import DoctorCheck, GrafanaSource
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, grafana, navigation, pages
+from argus.store import bugs, db, fs, grafana, navigation, pages
 from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Failure, Refused, Reply, Usage, write_file
 from argus.views import setup
@@ -201,30 +200,6 @@ def _sqlite_ok() -> bool:
     return sqlite3.sqlite_version_info >= db.MIN_SQLITE
 
 
-def _private(path: Path, mode: int) -> bool:
-    """Absent (not even a dangling link), or owned by this user with exactly this type and mode (stat.S_IF*)."""
-    return not os.path.lexists(path) or ((st := path.lstat()).st_uid == os.getuid() and st.st_mode & 0o170777 == mode)
-
-
-def _folder(path: Path, loose: int) -> bool:
-    """Absent, or a real folder (no symlink) of this user's with none of the `loose` mode bits."""
-    return not os.path.lexists(path) or (
-        stat.S_ISDIR((st := path.lstat()).st_mode) and st.st_uid == os.getuid() and not st.st_mode & loose
-    )
-
-
-def _facts(path: Path) -> str:
-    """What doctor saw at the path, so nobody needs to look (the guard refuses a shell that does)."""
-    if not os.path.lexists(path):
-        return f"{path}: absent"
-    if path.is_symlink():
-        return f"{path}: a symlink"
-    st = path.lstat()
-    kind = "folder" if stat.S_ISDIR(st.st_mode) else "regular file" if stat.S_ISREG(st.st_mode) else "special file"
-    owner = "yours" if st.st_uid == os.getuid() else f"owned by uid {st.st_uid}"
-    return f"{path}: {kind}, mode {stat.S_IMODE(st.st_mode):04o}, {owner}"
-
-
 def _settings_mode(path: Path) -> object:
     try:
         return json.loads(path.read_text(encoding="utf-8")).get("permissions", {}).get("defaultMode")
@@ -258,8 +233,8 @@ def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
         profile = ctx.data_dir / "profiles" / p
         if p not in saved:
             ok, detail = False, "not signed in"
-        elif not _private(profile, stat.S_IFDIR | 0o700):
-            ok, detail = False, f"{_facts(profile)}; it must be a folder of yours with mode 0700"
+        elif not fs.inspect_private(profile, is_dir=True, exact_mode=0o700):
+            ok, detail = False, f"{fs.describe_path(profile)}; it must be a folder of yours with mode 0700"
         elif not daemon:
             ok, detail = True, "stored, not checked (no argus daemon to check it)"
         else:
@@ -342,7 +317,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
     sock = Path(cli.socket_path(str(ctx.workspace))).parent
     mounts = [m.split()[1:3] for m in Path("/proc/mounts").read_text(encoding="utf-8").splitlines()]
     under = [m for m in mounts if f"{ctx.workspace.resolve()}/".startswith(m[0].rstrip("/") + "/")]
-    fs = max(under, key=lambda m: len(m[0]))[1]
+    fstype = max(under, key=lambda m: len(m[0]))[1]
     browsers, cache = ctx.data_dir / "browsers", Path.home() / ".cache" / "ms-playwright"
     sjson = Path(".claude") / "settings.json"
     paths = (ctx.workspace / sjson, ctx.workspace / LOCAL_SETTINGS, Path.home() / sjson)
@@ -374,7 +349,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         chk(K.PYTHON, sys.version_info >= (3, 12), sys.version.split()[0]),
         chk(K.SQLITE, _sqlite_ok(), sqlite3.sqlite_version),
         chk(K.WHEELS, not missing, ", ".join(missing) or "all installed"),
-        chk(K.WORKSPACE, fs not in ("9p", "drvfs", "v9fs"), f"{fs} filesystem"),
+        chk(K.WORKSPACE, fstype not in ("9p", "drvfs", "v9fs"), f"{fstype} filesystem"),
         *cfg_rows,
         chk(K.BROWSER_DIR, not any(browsers.glob("*")), str(browsers)),
         chk(K.MS_PLAYWRIGHT, not cache.exists(), str(cache)),
@@ -382,17 +357,29 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         chk(K.ACLI, bool(shutil.which("acli")), "on PATH"),
         *([_jira_fields(ctx, cfg.jira.fields.mapped())] if cfg else []),
         chk(
-            K.VAULT_KEY, _private(ctx.data_dir / "vault.key", stat.S_IFREG | 0o600), _facts(ctx.data_dir / "vault.key")
+            K.VAULT_KEY,
+            fs.inspect_private(ctx.data_dir / "vault.key", is_dir=False, exact_mode=0o600),
+            fs.describe_path(ctx.data_dir / "vault.key"),
         ),
-        chk(K.VAULT_DIR, _folder(ctx.argus_dir / "vault", 0o077), _facts(ctx.argus_dir / "vault")),
-        chk(K.DATA_DIR, _folder(ctx.data_dir, 0o022), _facts(ctx.data_dir)),
+        chk(
+            K.VAULT_DIR,
+            fs.inspect_private(ctx.argus_dir / "vault", is_dir=True, loose_mask=0o077),
+            fs.describe_path(ctx.argus_dir / "vault"),
+        ),
+        chk(
+            K.DATA_DIR,
+            fs.inspect_private(ctx.data_dir, is_dir=True, loose_mask=0o022),
+            fs.describe_path(ctx.data_dir),
+        ),
         chk(
             K.APPROVALS,
-            _folder(approved := ctx.argus_dir / "approvals", 0o077),
-            _facts(approved) if approved.exists() else f"{approved}: absent (made at the first Jira write token)",
+            fs.inspect_private(approved := ctx.argus_dir / "approvals", is_dir=True, loose_mask=0o077),
+            fs.describe_path(approved)
+            if os.path.lexists(approved)
+            else f"{approved}: absent (made at the first Jira write token)",
         ),
         *(_sign_ins(ctx, [p.name for p in cfg.auth.personas], daemon_ok) if cfg else []),
-        chk(K.SOCKET_DIR, not os.path.lexists(sock) or cli.private(str(sock)), _facts(sock)),
+        chk(K.SOCKET_DIR, not os.path.lexists(sock) or cli.private(str(sock)), fs.describe_path(sock)),
         chk(K.DAEMON, daemon_ok, daemon_msg),
         chk(K.PYTHON3_FOR_HOOKS, bool(shutil.which("python3")), "on PATH"),
         chk(K.PERMISSION_MODE, perms_ok, "checked"),

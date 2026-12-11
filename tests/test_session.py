@@ -4,11 +4,9 @@ worked is offered back as an intent; every output is fenced, capped and booked, 
 network refusals since the previous command. goto replays a page's verified macro."""
 
 import re
-from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
 from argus.core.enums import MacroOp, SignalKind, TokenKind
@@ -17,7 +15,7 @@ from argus.core.sanitize import est_tokens
 from argus.integrations import session as session_module
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import replay
-from argus.integrations.session import MAX_BATCH, ProbeRunner, Session, SessionError, batch_steps
+from argus.integrations.session import MAX_BATCH, PageMonitor, ProbeRunner, Session, SessionError, batch_steps
 from argus.integrations.snapshot import MAX_TOKENS
 from argus.store import db
 from argus.store.events import token_totals
@@ -27,15 +25,35 @@ from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, DENY_HTTP, DENY_ROUTE, TwinStore, members_frame
 
 
+class _FakeMonitor:
+    def __init__(self, *hits: MonitorHit) -> None:
+        self._hits = list(hits)
+        self.collected: list[str] = []
+
+    async def collect(self, page: Page | None = None) -> list[MonitorHit]:
+        self.collected.append(urlsplit(page.url).path if page is not None else "none")
+        out, self._hits = list(self._hits), []
+        return out
+
+    async def settle(self) -> None:
+        pass
+
+
 def _session(
     lease: Lease,
     twin: Twin,
     store: TwinStore,
-    drain: Callable[[], list[MonitorHit]] | None = None,
+    monitor: PageMonitor | None = None,
     run_probe: ProbeRunner | None = None,
 ) -> Session:
     return Session(
-        lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=store.run_id, drain=drain, run_probe=run_probe
+        lease,
+        store.conn,
+        store.cas,
+        base_url=twin.origin("app"),
+        run_id=store.run_id,
+        monitor=monitor,
+        run_probe=run_probe,
     )
 
 
@@ -166,20 +184,14 @@ async def test_a_password_fill_is_never_echoed_or_harvested(admin: Lease, twin: 
 async def test_outputs_list_monitor_hits_and_refusals_since_the_last_command(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
-    hits = [
+    mon = _FakeMonitor(
         MonitorHit(
             kind=SignalKind.HYDRATION, sig_key="h1", message="Text content did not match", url="/dashboard", ts_ms=1
         )
-    ]
-
-    def drain() -> list[MonitorHit]:
-        out = list(hits)
-        hits.clear()
-        return out
-
-    s = _session(admin, twin, twin_store, drain)
+    )
+    s = _session(admin, twin, twin_store, mon)
     out = await s.goto("/dashboard")
-    assert "monitor hydration: Text content did not match" in out
+    assert "monitor hydration: Text content did not match" in out and mon.collected == ["/dashboard"]
     out = await s.eval(f"fetch('{DENY_ROUTE.replace('*', 'reset')}').then(() => 'sent', () => 'refused')")
     assert "monitor" not in out  # drained already
     assert "blocked by deny.routes" in out and '"refused"' in out
@@ -234,7 +246,7 @@ async def test_probes_use_the_injected_probe_runner(admin: Lease, twin: Twin, tw
     async def fake(session: Session, name: str, form: str | None) -> str:
         return f"ran {name} on {form}"
 
-    probe: Callable[[Session, str, str | None], Awaitable[str]] = fake
+    probe: ProbeRunner = fake
     s2 = _session(admin, twin, twin_store, run_probe=probe)
     assert "ran fake on save form" in await s2.probe("fake", "save form")
 
@@ -325,52 +337,14 @@ async def test_a_scoped_snapshot_by_ref_does_not_build_an_intent(
 
 
 @BROWSER
-async def test_session_settles_monitors_before_draining(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
-    order: list[str] = []
-
-    async def settle() -> None:
-        order.append("settle")
-
-    def drain() -> list[MonitorHit]:
-        order.append("drain")
-        return []
-
-    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), drain=drain, settle=settle)
-    await s.goto("/catalog")
-    assert order == ["settle", "drain"]
-
-
-@BROWSER
-async def test_session_scans_the_page_before_settling_and_draining(
+async def test_session_collects_from_monitor_once_per_output_and_batch(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
-    order: list[str] = []
-
-    async def scan(page: Page) -> None:
-        order.append(f"scan {urlsplit(page.url).path}")
-
-    async def settle() -> None:
-        order.append("settle")
-
-    def drain() -> list[MonitorHit]:
-        order.append("drain")
-        return []
-
-    base = twin.origin("app")
-    s = Session(admin, twin_store.conn, twin_store.cas, base_url=base, drain=drain, settle=settle, scan=scan)
+    mon = _FakeMonitor()
+    s = _session(admin, twin, twin_store, mon)
     await s.goto("/catalog")
-    assert order == ["scan /catalog", "settle", "drain"]
-
-
-@BROWSER
-async def test_a_failing_scan_does_not_cost_the_command_its_output(
-    admin: Lease, twin: Twin, twin_store: TwinStore
-) -> None:
-    async def scan(page: Page) -> None:
-        raise PlaywrightError("Target page, context or browser has been closed")
-
-    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), scan=scan)
-    assert "Catalog" in await s.goto("/catalog")
+    await s.batch([("goto", "/catalog", ""), ("wait", "", "Catalog")])
+    assert mon.collected == ["/catalog", "/catalog"]
 
 
 @BROWSER
@@ -394,14 +368,17 @@ async def test_a_ref_from_a_scoped_snapshot_is_described_by_that_snapshot_first(
 async def test_a_blocked_write_is_not_counted_as_a_write(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     s = _session(admin, twin, twin_store)
     await s.goto("/catalog")
+    mark = admin.network.allowed_writes
     post = "fetch('{}', {{method: 'POST', body: '{{}}'}}).then(() => 'sent', () => 'refused')"
     out = await s.eval(post.format(DENY_HTTP.path.replace("*", "purge")))
     assert '"refused"' in out and "blocked by deny.http" in out
-    assert not s._wrote, "the request never left the browser"
+    assert admin.network.allowed_writes == mark, "the request never left the browser"
     await s.eval(post.format("/v1/traces"))  # a trace export from the page's own telemetry
-    assert not s._wrote, "noise is no write"
+    assert admin.network.allowed_writes == mark, "noise is no write"
+    assert (m := s.harvest("read only catalog")) is not None and not m.writes
     await s.eval(post.format("/api/not-denied"))
-    assert s._wrote
+    assert admin.network.allowed_writes == mark + 1
+    assert (w := s.harvest("writing catalog")) is not None and w.writes
 
 
 @BROWSER

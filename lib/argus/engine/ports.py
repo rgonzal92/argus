@@ -19,15 +19,9 @@ from argus.core.models import (
     ac_macro_name,
     ac_macro_prefix,
 )
-from argus.store import decisions
 
 BUG_REVERIFIED = "bug.reverified"
 SWEEP_RECORDED = "sweep.recorded"
-
-
-def unplaced_question(run_id: str, bug_id: str) -> str:
-    """The close-Gate question for a bug the code map cannot place."""
-    return decisions.run_question(run_id, f"The code map cannot place bug {bug_id}: is it the ticket's own change?")
 
 
 __all__ = [
@@ -45,7 +39,6 @@ __all__ = [
     "PageTask",
     "ac_macro_name",
     "ac_macro_prefix",
-    "unplaced_question",
 ]
 
 

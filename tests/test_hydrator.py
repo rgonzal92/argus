@@ -402,10 +402,17 @@ def test_the_code_search_supplements_the_commits_impact_below_it(conn: sqlite3.C
 def test_hydrate_recalls_no_other_runs_own_questions(conn: sqlite3.Connection, cas: CAS) -> None:
     dash, _ = _seed(conn)
     with db.write(conn):
-        q = decisions.run_question("run_old", "The code map cannot place the badge count bug: the ticket's own?")
         for asked in (
-            decisions.ask(conn, q, page_id=dash, ts_ms=7),
-            decisions.ask(conn, decisions.run_question("run_old", "badge count check"), ticket_key=KEY, ts_ms=7),
+            decisions.ask(
+                conn,
+                "The code map cannot place the badge count bug: the ticket's own?",
+                page_id=dash,
+                run_id="run_old",
+                gate="close",
+                bug_id="bug_1",
+                ts_ms=7,
+            ),
+            decisions.ask(conn, "badge count check", ticket_key=KEY, run_id="run_old", gate="plan", ts_ms=7),
         ):
             decisions.answer(conn, asked, "yes", ts_ms=8)
         run = _verify_run(conn)
