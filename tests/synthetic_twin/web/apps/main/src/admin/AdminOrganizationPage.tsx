@@ -44,14 +44,14 @@ const LABELS: Record<FieldName, string> = {
   timezone: 'Time zone',
 };
 
-const valueOf = (org: Organization, field: FieldName) => String(org[field]);
+const fieldValue = (org: Organization, field: FieldName) => String(org[field]);
 
 /** One field that saves itself on blur (`UpdateOrganizationField`) when its value changed and is valid. */
 const BlurField = observer(function BlurField({ org, field }: { org: Organization; field: FieldName }) {
   const { sessionStore } = useStores();
   const run = useRunAction();
   const [updateOrganizationField, update] = useUpdateOrganizationFieldMutation();
-  const saved = valueOf(org, field);
+  const saved = fieldValue(org, field);
   const [draft, setDraft] = useState(saved);
   const [error, setError] = useState<string | undefined>();
   useEffect(() => {

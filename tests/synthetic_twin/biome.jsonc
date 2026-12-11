@@ -1,0 +1,15 @@
+{
+  // src/ holds the code-map fixture repos (config.toml source_repos): tests parse them as they are, so they are not formatted
+  "files": { "includes": ["**/*.ts", "**/*.tsx", "**/*.mjs", "!src", "!**/dist", "!**/node_modules"] },
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 140 },
+  "javascript": { "formatter": { "quoteStyle": "single", "jsxQuoteStyle": "double", "semicolons": "always" } },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      // `return send(res, ...)` as an early return from a void handler is the house style
+      "correctness": { "noVoidTypeReturn": "off" }
+    }
+  },
+  "assist": { "enabled": false }
+}
