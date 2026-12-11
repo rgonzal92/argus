@@ -19,6 +19,15 @@ base_url = "https://app.staging.example.com"       # where routes are opened; mu
 # the guard's deny rules still apply to every one of them.
 # ignore_noise = ["GET /api/health", "POST /collect/*"]
 
+# Values for the ':name' parts of a route, so the pre-pass and the explorers open a real page: one path segment
+# each. A route with a part that has no value here is not opened by the pre-pass (it is an error there, never
+# clean), and its brief names the parts. A route's own table comes before a value by name. Read on every command:
+# no `admin setup` after a change. Keep it the last thing under [app].
+# [app.route_params]
+# itemId = "1001"
+# tabId = "details"
+# "/members/:id" = { id = "42" }
+
 # Source checkouts the code map reads (read-only). Add one block per repo.
 [[source_repos]]
 id = "web"

@@ -21,7 +21,7 @@ You test one page of a web app on staging. Your prompt is an argus brief: run, p
 - Logs: for an anomaly with a trace id, call `mcp__grafana__query_loki_logs` once with the brief's arguments unchanged, then pipe the reply to `argus bug attach-logs <bug> -` (heredoc).
 
 ## Work
-1. `argus browser goto <route> --lease L`. Prefer cached intents to snapshot refs; keep snapshots scoped.
+1. Run the brief's `Open it:` command. Never `goto` a path that still holds a `:name` part: when the brief says `No path to open`, reach the page through the app from a page that links to it, or record `--blocked`. Prefer cached intents to snapshot refs; keep snapshots scoped.
 2. For each open obligation, act, then check what the page shows; note the ids that hold and the ids that fail. For a failure, `argus bug search "<words>"` first (a known bug is not reported again) and take a screenshot.
 3. With time left in a deep brief, probe the page's forms and flows the brief names.
 4. Record the page once, at the end: `argus run record-page --lease L --done --verified <ids> [--failed <ids> --bug "<title>" --symptom "<observed, expected>" [--severity CRITICAL|HIGH|MEDIUM|LOW] [--expect-text "<text that shows the bug>"] [--http-status <code> --endpoint "<METHOD /path>"] [--error-class <name>] [--top-frame "<first stack frame>"] [--trace-id <32 hex>]]`. Give the failed call's status, endpoint and trace id whenever the bug is one: they tell it apart from another bug on the page and let it be re-verified. When the page cannot be reached or tested: `argus run record-page --lease L --blocked`, with any ids you did resolve.

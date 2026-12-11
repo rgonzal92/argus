@@ -13,7 +13,7 @@ from argus.core.observability import LogQuery, bind_loki
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
 from argus.engine.leases import Claim
-from argus.engine.ports import ENV_WARNING, EnvReport
+from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, EnvReport
 from argus.store import bugs, coverage, events, run_pages, runs, signals
 
 ROWS = 40  # lines per listing before the rest is counted instead
@@ -55,6 +55,9 @@ def status(
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := gate(conn, run)) else []
     lines.append(f"pages ({len(pages)}):")
     lines += _rows([f"- {p.route} {p.status} prepass {p.prepass or '-'} tries {p.attempts}" for p in pages])
+    why = {e.page_id: str(e.payload.get("error") or "") for e in events.of_type(conn, PREPASS_PAGE, run_id=run_id)}
+    failed = [f"- {p.route}: {why[p.page_id]}" for p in pages if p.prepass == "error" and why.get(p.page_id)]
+    lines += ["pre-pass errors:", fence("\n".join(failed))] if failed else []
     lines.append(f"obligations ({sum(o.status == 'OPEN' for o in owed)} open of {len(owed)}):")
     lines += _rows(
         [f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}" + f" bug {o.bug_id}" * bool(o.bug_id) for o in owed]

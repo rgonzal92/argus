@@ -214,6 +214,16 @@ def _rich_page(conn: sqlite3.Connection, budget: BudgetMode, *, huge: int = 1) -
     return run, _claimed(conn, run.run_id, page_id)
 
 
+def test_the_brief_gives_the_path_to_open_or_names_the_parts_without_a_value(conn: sqlite3.Connection) -> None:
+    """A brief once named the route pattern only: an explorer that opened '/items/:itemId' as written got a 404."""
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        ready = dispatcher.brief(conn, run, page, cap=1200, route_params={"itemId": "42"})
+        bare = dispatcher.brief(conn, run, page, cap=1200)
+    assert "\nOpen it: argus browser goto /items/42 --lease lease_x\n" in ready and "No path" not in ready
+    assert "\nNo path to open: no value for :itemId under [app.route_params]" in bare and "browser goto" not in bare
+
+
 def test_the_brief_holds_what_the_explorer_needs(conn: sqlite3.Connection) -> None:
     run, page = _rich_page(conn, B.STANDARD)
     with db.write(conn):

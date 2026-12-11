@@ -189,7 +189,8 @@ class BrowserRuntime:
 
     async def page_check(self, task: PageTask) -> PageOutcome:
         """Pre-pass check of one page: reach it, compare visual baseline, scan, audit layout/WCAG, replay AC macros,
-        and run PREPASS_PROBES with monitors attached. A Section skips nav_resilience."""
+        and run PREPASS_PROBES with monitors attached. A Section skips nav_resilience. A route whose ':name' parts
+        have no value in [app] route_params is opened only by its macro: without one it is an error, never clean."""
         base = self._settings.config.app.base_url
         mon: monitors.Monitor | None = None
         async with self.fresh(task.persona) as lease:
@@ -198,18 +199,21 @@ class BrowserRuntime:
                 page = await lease.page()
                 await page.set_viewport_size(ViewportSize(width=1440, height=900))
                 macro = navigation.macro_by_name(self.conn, task.macro) if task.macro else None
-                if macro is None:
-                    await page.goto(urljoin(base, sample_path(task.route)))
-                else:
+                path, unset = sample_path(task.route, self._settings.config.app.route_params)
+                reached = False
+                if macro is not None:
                     replayed = await macros.replay(
                         self.conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id
                     )
-                    if not replayed.ok:
-                        if pages.is_section(self.conn, task.page_id):
-                            return PageOutcome(
-                                PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}"
-                            )
-                        await page.goto(urljoin(base, sample_path(task.route)))
+                    reached = replayed.ok
+                    if not reached and pages.is_section(self.conn, task.page_id):
+                        return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}")
+                if not reached:
+                    if unset:  # never a made-up id: a page that loads for it would pass as this one
+                        names = ", ".join(f":{n}" for n in unset)
+                        why = f"no value for {names}, so the page was not opened: set them under [app.route_params]"
+                        return PageOutcome(PrepassResult.ERROR, error=f"{why} in .argus/config.toml")
+                    await page.goto(urljoin(base, path))
                 await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
                 shot = await audits.screenshot(page)
                 if task.persona != ANON and is_auth_call(lease.network.cfg.policy, page.url):
@@ -229,8 +233,8 @@ class BrowserRuntime:
                     ).ok
                 ]
                 bad: list[BugObservation] = []
-                if not pages.is_section(self.conn, task.page_id):
-                    bad += (await probes.nav_resilience(lease, base_url=base, route=sample_path(task.route))).findings
+                if not unset and not pages.is_section(self.conn, task.page_id):
+                    bad += (await probes.nav_resilience(lease, base_url=base, route=path)).findings
                 writes = self._writes(lease.network.cfg.policy, task.run_id, tenant=task.tenant)
                 bad += (
                     await probes.auth_matrix(writes, lease, oracles=self._oracles(task.page_id), page_id=task.page_id)

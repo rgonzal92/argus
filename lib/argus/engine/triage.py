@@ -27,6 +27,7 @@ from argus.core.models import (
     JsonValue,
     MacroStep,
     ReproPlan,
+    RouteParams,
     RunRecord,
     sample_path,
 )
@@ -165,9 +166,12 @@ def latest_sighting(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None
     return seen[-1] if seen else None
 
 
-def repro_plan(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = None) -> ReproPlan | None:
+def repro_plan(
+    conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = None, route_params: RouteParams | None = None
+) -> ReproPlan | None:
     """Typed reproduction plan for `bug_id`'s latest Sighting (Explorer steps since its last goto, or Pre-pass/sweep
-    fallback loading the page's sample route). None when no Sighting, Run, or Bug exists."""
+    fallback loading the page's route with `route_params` filled in; no step when one of its ':name' parts has no
+    value). None when no Sighting, Run, or Bug exists."""
     ev = latest_sighting(conn, bug_id, run_id=run_id)
     if ev is None or (run := runs.get(conn, ev.run_id)) is None or (bug := bugs.get(conn, bug_id)) is None:
         return None
@@ -189,7 +193,8 @@ def repro_plan(conn: sqlite3.Connection, bug_id: str, *, run_id: str | None = No
                     MacroStep(op=MacroOp(op), target=str(s.get("target") or ""), value=str(s.get("value") or ""))
                 )
     elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
-        steps.append(MacroStep(op=MacroOp.GOTO, target=sample_path(route)))
+        path, unset = sample_path(route, route_params or {})
+        steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
     return ReproPlan(ev.run_id, bug_id, run.persona, run.build, bug.page_id, tuple(steps), tuple(texts), keys)
 

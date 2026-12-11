@@ -12,7 +12,7 @@ from argus.core.config import RestoreRecipe, SeedCall, host_allowed, parse_confi
 from argus.core.enums import BudgetMode, SignalKind
 from argus.core.fingerprint import bug_fingerprint, normalize_error_class, normalize_frame, normalize_route
 from argus.core.ids import new_id
-from argus.core.models import JsonValue, MonitorHit, ProbeResult
+from argus.core.models import JsonValue, MonitorHit, ProbeResult, RouteParams, sample_path
 
 # ---------------------------------------------------------------- fingerprint
 
@@ -389,6 +389,46 @@ def test_config_parses() -> None:
     cfg = parse_config(CONFIG)
     assert cfg.budget is BudgetMode.LEAN and [r.id for r in cfg.source_repos] == ["web", "api"]
     assert cfg.browser.channel == "chrome" and cfg.browser.max_explorers == 3
+
+
+def test_a_route_takes_its_own_values_first_then_values_by_name_and_names_the_rest() -> None:
+    known: RouteParams = {"itemId": "42", "id": "7", "/members/:id": {"id": "9"}}
+    assert sample_path("/items/:itemId/:tabId", known) == ("/items/42/:tabId", ("tabId",))
+    assert sample_path("/members/:id", known) == ("/members/9", ())
+    assert sample_path("/files/:id", known) == ("/files/7", ())
+    assert sample_path("/a/:x/b/:x", {}) == ("/a/:x/b/:x", ("x",)), "a made-up 1 once stood in for each"
+    assert sample_path("/dashboard", {}) == ("/dashboard", ())
+
+
+def _with_route_params(table: str) -> str:
+    return CONFIG.replace("[[source_repos]]", f"[app.route_params]\n{table}\n[[source_repos]]", 1)
+
+
+def test_route_params_parse_by_name_and_by_route() -> None:
+    cfg = parse_config(_with_route_params('itemId = "urn:123"\n"/members/:id" = { id = "42" }'))
+    assert cfg.app.route_params == {"itemId": "urn:123", "/members/:id": {"id": "42"}}
+    assert parse_config(CONFIG).app.route_params == {}
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        'itemId = ""',
+        'itemId = "a/b"',
+        'itemId = ".."',
+        'itemId = "%2e%2e"',
+        'itemId = "a?b"',
+        'itemId = "a#b"',
+        'itemId = "a\\\\b"',
+        '"/items/:itemId" = "1"',
+        'itemId = { itemId = "1" }',
+        '"/items/:itemId" = { itemId = "a/b" }',
+    ],
+)
+def test_a_route_param_value_is_one_plain_path_segment_and_the_error_names_only_its_key(table: str) -> None:
+    with pytest.raises(ValueError, match=r"app\.route_params: '(itemId|/items/:itemId)' needs") as e:
+        parse_config(_with_route_params(table))
+    assert not {"a/b", "%2e", "a?b"} & {w.strip("'") for w in str(e.value).split()}
 
 
 @pytest.mark.parametrize(

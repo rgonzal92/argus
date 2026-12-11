@@ -217,7 +217,12 @@ def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Lo
 
 
 def _runtime(pool: Pool, conn: sqlite3.Connection, cas: CAS, twin: Twin, tmp_path: Path) -> runtime.BrowserRuntime:
-    cfg = WorkspaceConfig(app=AppConfig(base_url=app_url(twin, ""), staging_hosts=pool.net_cfg.policy.staging_hosts))
+    app = AppConfig(
+        base_url=app_url(twin, ""),
+        staging_hosts=pool.net_cfg.policy.staging_hosts,
+        route_params={"itemId": "1", "memberId": "1"},
+    )
+    cfg = WorkspaceConfig(app=app)
 
     class _Settings:
         config = cfg

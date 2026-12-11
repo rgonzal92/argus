@@ -225,6 +225,7 @@ def build_twin_ws(twin: Twin) -> WorkspaceConfig:
             auth_hosts=(f"127.0.0.1:{twin.ports['login']}",),
             api_origins=(app, members),
             base_url=app,
+            route_params={"itemId": "1", "memberId": "1", "id": "1"},  # the twin's first item and member
         ),
         auth=AuthConfig(origins=(app, members), check_path="/me", personas=tuple(Persona(name=p) for p in PERSONAS)),
     )

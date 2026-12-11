@@ -34,6 +34,12 @@ def test_the_commented_jira_fields_example_parses_when_uncommented() -> None:
     assert set(fields) == {"acceptance_criteria", "steps_to_reproduce", "environment", "severity", "build"}
 
 
+def test_the_commented_route_params_example_parses_when_uncommented() -> None:
+    cfg = parse_config(_uncommented("# [app.route_params]"))
+    assert cfg.app.route_params == {"itemId": "1001", "tabId": "details", "/members/:id": {"id": "42"}}
+    assert cfg.source_repos, "the block ends [app] only: what follows it still parses"
+
+
 def test_the_commented_seed_restore_example_parses_when_uncommented() -> None:
     seed = parse_config(_uncommented("# [seed]")).seed
     assert seed.allowed_tenants == ("north",) and [r.kind for r in seed.restores] == ["item-limits"] and seed.recipes
