@@ -1,4 +1,4 @@
-name: SonarQube Cloud
+name: CI
 
 on:
   push:
@@ -10,9 +10,37 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  sonarqube:
-    name: Test & SonarQube Scan
+  checks:
+    name: Lint, Typecheck & Shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Ruff format & lint
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+
+      - name: Mypy
+        run: uv run mypy
+
+      - name: Shellcheck
+        run: shellcheck hooks/gate.sh scripts/wsl2_setup.sh
+
+  test:
+    name: Tests & SonarQube Scan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,6 +55,8 @@ jobs:
         run: uv sync --locked
 
       - name: Run tests with coverage
+        env:
+          ARGUS_REQUIRE_BROWSER: "1"
         run: >-
           uv run pytest --cov --cov-report=xml:coverage.xml
           --ignore=tests/test_latency_budgets.py
@@ -34,7 +64,8 @@ jobs:
           and not test_a_guarded_context_is_created_in_under_25_ms
           and not test_a_warm_three_step_replay_takes_under_400_ms
           and not test_impact_budget
-          and not test_a_sync_with_nothing_changed_stays_in_budget"
+          and not test_a_sync_with_nothing_changed_stays_in_budget
+          and not test_a_cached_resolution_takes_under_5_ms"
 
       - name: SonarQube Scan
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

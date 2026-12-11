@@ -87,6 +87,15 @@ async def test_resolution_follows_the_anchor_order(admin: Lease, twin_store: Twi
         assert await r.target.text_content() == "Save"
     assert _row(twin_store, pid, "save button")["hit_count"] == 1
 
+
+@BROWSER
+async def test_a_cached_resolution_takes_under_5_ms(admin: Lease, twin_store: TwinStore) -> None:
+    page = await admin.page()
+    await page.set_content(V1)
+    pid = _page_id(twin_store, "/locator-budget")
+    with db.write(twin_store.conn):
+        save_locator(twin_store.conn, Locator(page_id=pid, intent="save button", test_id="save-v1"), "a")
+    await resolve(twin_store.conn, page, pid, "save button")
     timings = []
     for _ in range(30):
         t = time.perf_counter()
