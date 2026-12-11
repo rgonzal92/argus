@@ -25,7 +25,7 @@ export const DEFAULT_AIRFLOW_LIMIT = 120;
 export const unitSettingsSchema = z.object({
   alias: z.string().max(12, 'At most 12 characters'),
   airflowLimit: z
-    .number({ invalid_type_error: 'Enter a number from 20 to 200' })
+    .number({ error: 'Enter a number from 20 to 200' })
     .int('Whole numbers only')
     .min(20, 'At least 20')
     .max(200, 'At most 200'),

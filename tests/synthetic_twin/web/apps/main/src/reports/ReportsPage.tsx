@@ -21,7 +21,7 @@ const TEMPLATES = [
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const schema = z
   .object({
-    template: z.enum(['uptime', 'energy', 'alerts'], { errorMap: () => ({ message: 'Pick a report' }) }),
+    template: z.enum(['uptime', 'energy', 'alerts'], { error: 'Pick a report' }),
     from: z.string().regex(DATE, 'Pick a start date'),
     to: z.string().regex(DATE, 'Pick an end date'),
   })

@@ -17,7 +17,7 @@ const schema = z.object({
   rules: z.array(z.object({
     id: z.string(),
     name: z.string().trim().min(1, 'Enter a name').max(60, 'At most 60 characters'),
-    threshold: z.number({ invalid_type_error: 'Enter a number' }).min(-50, 'At least -50').max(500, 'At most 500'),
+    threshold: z.number({ error: 'Enter a number' }).min(-50, 'At least -50').max(500, 'At most 500'),
     enabled: z.boolean(),
     notify: z.string().trim().email('Enter an email address'),
   })),
