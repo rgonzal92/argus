@@ -1,6 +1,7 @@
 """Structs that cross layer boundaries."""
 
 import re
+from collections.abc import Mapping
 from typing import Any, Literal
 
 import msgspec
@@ -344,9 +345,17 @@ def ac_macro_id(name: str) -> str:
     return name.rsplit(":", 2)[1]
 
 
-def sample_path(route: str) -> str:
-    """A path the browser can load for a route pattern: '/items/:id' -> '/items/1'."""
-    return re.sub(r":\w+", "1", route)
+RouteParams = Mapping[str, str | Mapping[str, str]]  # [app] route_params: by name, and by route pattern then name
+
+
+def sample_path(route: str, params: RouteParams) -> tuple[str, tuple[str, ...]]:
+    """A path the browser can load for a route pattern, and the names of its ':name' parts that `params` gives no
+    value (those stay as written, so the path is not one to open): '/items/:id' with {'id': '7'} is
+    ('/items/7', ()). The route's own table in `params` comes before a value by name alone."""
+    known = {k: v for k, v in params.items() if isinstance(v, str)}
+    known |= dict(own) if isinstance(own := params.get(route), Mapping) else {}
+    path = re.sub(r":(\w+)", lambda m: known.get(m[1], m[0]), route)
+    return path, tuple(dict.fromkeys(n for n in re.findall(r":(\w+)", route) if n not in known))
 
 
 class ReproPlan(Struct, frozen=True):

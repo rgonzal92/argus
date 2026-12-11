@@ -22,6 +22,7 @@ from argus.core.models import (
 
 BUG_REVERIFIED = "bug.reverified"
 SWEEP_RECORDED = "sweep.recorded"
+PREPASS_PAGE = "prepass.page"  # one page's pre-pass outcome: result, evidence, hit count, bugs, error
 
 
 __all__ = [
@@ -30,6 +31,7 @@ __all__ = [
     "ENV_WARNING",
     "EXPECT_OP",
     "NET_TRACE",
+    "PREPASS_PAGE",
     "SWEEP_RECORDED",
     "CodeFacts",
     "EnvReport",

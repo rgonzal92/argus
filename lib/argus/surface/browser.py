@@ -236,7 +236,7 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     """`bug reverify <bug>`: replay its latest Sighting's reproduction plan in a fresh context."""
     (bug_id,) = args.finish(1, 1)
     conn = ctx.db()
-    if (plan := triage.repro_plan(conn, bug_id)) is None:
+    if (plan := triage.repro_plan(conn, bug_id, route_params=ctx.config.app.route_params)) is None:
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
     with _errors():
         again = await runtime_for(ctx).reproduce(plan) if plan.steps else None

@@ -176,8 +176,10 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
             note = drift_note(ctx, view.run_of(conn, run_id))
             with db.write(conn):
                 events.append(conn, run_id, "coordinator", DRIFT_CHECKED, {})
-        most, g = _most(ctx), ctx.config.grafana
-        got = leases.claim(conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g)
+        most, g, known = _most(ctx), ctx.config.grafana, ctx.config.app.route_params
+        got = leases.claim(
+            conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g, route_params=known
+        )
         return view.claimed(conn, run_id, got, note, most)
 
 

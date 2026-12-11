@@ -365,8 +365,10 @@ def test_repro_plan_replays_explorer_steps_since_last_goto_with_expect_and_match
 def test_repro_plan_falls_back_to_sample_route_for_prepass_and_is_empty_without_goto(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     prepass_bug = _observe(conn, run.run_id, replace(OBS, route_pattern="/members/:memberId"), actor="prepass")
-    prepass_plan = triage.repro_plan(conn, prepass_bug)
-    assert prepass_plan is not None and [(s.op, s.target) for s in prepass_plan.steps] == [(MacroOp.GOTO, "/members/1")]
+    prepass_plan = triage.repro_plan(conn, prepass_bug, route_params={"memberId": "7"})
+    assert prepass_plan is not None and [(s.op, s.target) for s in prepass_plan.steps] == [(MacroOp.GOTO, "/members/7")]
+    unset = triage.repro_plan(conn, prepass_bug)
+    assert unset is not None and unset.steps == (), "no made-up id: a path with ':memberId' in it is not replayed"
 
     _step(conn, run.run_id, "lease_c", MacroOp.CLICK.value, "loans badge")
     no_goto = _observe(conn, run.run_id, replace(OBS, http_status=502), actor="explorer:lease_c")

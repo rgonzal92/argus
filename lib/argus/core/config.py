@@ -99,6 +99,8 @@ class AppConfig(Struct, frozen=True):
     api_origins: tuple[str, ...] = ()  # first-party API origins: trace capture and fault injection apply here only
     base_url: str = ""  # where routes are opened, e.g. 'https://app.staging.example.com'
     ignore_noise: tuple[str, ...] = ()  # '/path-glob' or 'METHOD /path-glob': background calls no page waits on
+    # values for a route's ':name' parts (see sample_path): name = "value", or '/a/route/:pattern' = its own table
+    route_params: dict[str, str | dict[str, str]] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _check_hosts("app.staging_hosts", self.staging_hosts)
@@ -110,6 +112,13 @@ class AppConfig(Struct, frozen=True):
                 raise ValueError(f"app.ignore_noise: {e!r} is not '/path-glob' or 'METHOD /path-glob'")
         if self.base_url:
             _check_url("app.base_url", self.base_url, self.staging_hosts)
+        if bad := [  # the error names the key, never the value (it may be a record id)
+            k
+            for k, v in self.route_params.items()
+            for s in (v.values() if isinstance(v, dict) else (v,))
+            if isinstance(v, dict) != k.startswith("/") or not s or {*"/?#"} & {*s} or ambiguous_url(f"/{s}")
+        ]:
+            raise ValueError(f"app.route_params: {bad[0]!r} needs one path segment for each name, a route its table")
 
 
 class Persona(Struct, frozen=True):

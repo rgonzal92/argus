@@ -33,11 +33,12 @@ from argus.engine.ports import (
     PageTask,
     ac_macro_name,
 )
+from argus.engine.ports import PREPASS_PAGE as PREPASS_PAGE  # its home; the name tests and callers know it by
 from argus.store import coverage, db, decisions, events, navigation, run_pages, runs
 from argus.store.db import now_ms
 
 ACTOR = "prepass"
-PREPASS_PAGE, BUILD_CHANGED = "prepass.page", "env.build_changed"
+BUILD_CHANGED = "env.build_changed"
 PAGE_CHECK_S = 60.0  # one page's check; past it the page is an error, so a hung page cannot hold every rerun
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 

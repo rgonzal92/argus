@@ -8,7 +8,7 @@ Verify: $ARGUMENTS
 
 1. **Start or resume.** A run id: resume it. A ticket: `argus run start PROJ-123 [--review] [--budget <mode>]`; if it refuses because a Run is open for the ticket, resume that Run. Note the run id.
 2. **Loop.** `argus run status <run>`. Its last line, `next: <command>`, is the one move; make it. When that command's own output ends with `next:`, that is the next move; otherwise read status again. Never invent or skip a step.
-   - `argus run claim-page <run>` prints an explorer brief with a lease. Spawn an `argus-explorer` subagent (`argus:argus-explorer`) in the background with the brief **verbatim** as its whole prompt. Claim again until `max_explorers` (default 3) are live or nothing is queued.
+   - `argus run claim-page <run>` prints an explorer brief with a lease. Spawn an `argus-explorer` subagent (`argus:argus-explorer`) in the background with the brief **verbatim** as its whole prompt. Claim again until `max_explorers` (default 3) are live or nothing is queued. A brief that says `No path to open` names route parts with no value: ask the human for them, have them set under `[app.route_params]` in `.argus/config.toml`, then `argus run record-page --lease <lease> --release` and claim again.
    - `next: argus run record-page <lease>`: an explorer holds it; wait for one to return. If its explorer has already stopped without recording, `argus run record-page --lease <lease> --release`.
    - `argus run prepass <run>` is time-boxed; run it again while `next:` names it.
    - `argus bug reverify <bug>`: run it (the second strike).

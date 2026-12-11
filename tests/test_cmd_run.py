@@ -121,6 +121,25 @@ def planned(ctx: Ctx) -> str:
     return run_id
 
 
+def test_run_status_says_why_the_prepass_did_not_check_a_page(ctx: Ctx) -> None:
+    run_id, conn = planned(ctx), ctx.db()
+    why = "no value for :itemId, so the page was not opened: set them under [app.route_params] in .argus/config.toml"
+
+    async def check(task: PageTask) -> PageOutcome:
+        return PageOutcome(PrepassResult.ERROR, error=why) if ":" in task.route else PageOutcome(PrepassResult.CLEAN)
+
+    asyncio.run(prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=MapFacts(conn)))
+    out = ok(ctx, cmd_run.run_status, run_id)
+    routes = [p.route for p in run_pages.for_run(conn, run_id) if ":" in p.route]
+    assert routes and "pre-pass errors:" in out and all(f"- {r}: {why}" in out for r in routes)
+    open_pages = {o.page_id for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)}
+    assert {p.page_id for p in run_pages.for_run(conn, run_id) if ":" in p.route} <= open_pages, "never verified unseen"
+
+
+def test_run_status_names_no_prepass_errors_when_every_page_was_checked(ctx: Ctx) -> None:
+    assert "pre-pass errors:" not in ok(ctx, cmd_run.run_status, dispatched(ctx))
+
+
 def dispatched(ctx: Ctx) -> str:
     """planned, then the daemon's pre-pass stood in for: every page CLEAN with one trace id."""
     run_id, conn = planned(ctx), ctx.db()

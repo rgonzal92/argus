@@ -326,7 +326,7 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
     )
     with db.write(conn):
         bug_id = triage.observe(conn, run_id, obs, own_change=False, page_id=page_id, actor="prepass")
-    plan = triage.repro_plan(conn, bug_id, run_id=run_id)
+    plan = triage.repro_plan(conn, bug_id, run_id=run_id, route_params=ctx.config.app.route_params)
     assert plan is not None and [(s.op, s.target) for s in plan.steps] == [(MacroOp.GOTO, "/members/1")]
 
     await _ok(browser.bug_reverify, ctx, bug_id)  # member 1 is there: the page loads clean
@@ -831,6 +831,32 @@ async def test_a_session_the_server_ended_cools_the_profile_and_keeps_the_vault(
     assert ctx.vault.get("readonly") == before, "no signed-out state over the saved one"
     assert pool.warm() == [] and pool.used == used, "the check is no use of the persona"
     assert "the server ended its session; run `argus auth login readonly`" in lines[-1]
+
+
+@BROWSER
+async def test_the_prepass_opens_no_route_whose_parts_have_no_value_unless_a_macro_reaches_it(ctx: Ctx) -> None:
+    """Every ':name' part was once filled in with 1: a page that loaded for it passed as the real one, and its
+    impacted-page obligation was verified."""
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/members/1")
+    assert page_id is not None
+    rt = browser.runtime_for(ctx)
+    known = PageTask(run_id=run_id, page_id=page_id, route="/members/:memberId", build="a", persona="admin")
+    assert (await rt.page_check(known)).result is not PrepassResult.ERROR, "[app] route_params gives memberId"
+
+    unset = msgspec.structs.replace(known, route="/members/:memberId/:tabId")
+    outcome = await rt.page_check(unset)
+    assert outcome.result is PrepassResult.ERROR and not outcome.hits and not outcome.trace_ids, "nothing was loaded"
+    assert outcome.error == (
+        "no value for :tabId, so the page was not opened: set them under [app.route_params] in .argus/config.toml"
+    )
+
+    step = MacroStep(op=MacroOp.GOTO, target="/members/1")
+    with db.write(conn):
+        navigation.save_macro(conn, NavMacro(name="open-member", target_page_id=page_id, steps=(step,)))
+    reached = await rt.page_check(msgspec.structs.replace(unset, macro="open-member"))
+    assert reached.result is not PrepassResult.ERROR, "the macro opens a real page: the check goes on"
 
 
 @BROWSER

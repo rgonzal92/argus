@@ -16,7 +16,7 @@ from argus.core.enums import (
     PrepassResult,
     TokenKind,
 )
-from argus.core.models import RunPage, RunRecord, Struct, encode_json
+from argus.core.models import RouteParams, RunPage, RunRecord, Struct, encode_json, sample_path
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine.ports import NET_TRACE
@@ -136,8 +136,10 @@ def brief(
     cap: int,
     service_label: str | None = None,
     grafana: GrafanaConfig | None = None,
+    route_params: RouteParams | None = None,
 ) -> str:
-    """The explorer's brief for a claimed page: open obligations (lean: open acceptance criteria when any exist on
+    """The explorer's brief for a claimed page: the path to open (the route with `route_params` filled in, or the
+    ':name' parts that have no value), open obligations (lean: open acceptance criteria when any exist on
     the page, else all open obligations), known bugs on the page, answered Decisions, cached intents and macro, the
     page's trace ids with log-query arguments (standard and deep), and how to record the result. Masked, capped at
     `cap` tokens and fenced; records a 'brief' token row inside the caller's write."""
@@ -148,9 +150,15 @@ def brief(
     ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in obligations)
     if ac_only:
         obligations = [o for o in obligations if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
+    path, unset = sample_path(page.route, route_params or {})
+    names = ", ".join(f":{n}" for n in unset)
     lines = [
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
         f" (page {page.page_id}), lease {page.lease_id}, pre-pass {page.prepass.value if page.prepass else 'none'}",
+        f"No path to open: no value for {names} under [app.route_params] in .argus/config.toml. Reach the page"
+        " through the app, from a page that links to it; if you cannot, record --blocked."
+        if unset
+        else f"Open it: argus browser goto {path} --lease {page.lease_id}",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id",
         f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         "Open acceptance criteria:" if ac_only else "Open obligations:",
