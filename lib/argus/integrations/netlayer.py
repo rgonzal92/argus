@@ -360,6 +360,9 @@ class Net:
     def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = None) -> None:
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
+        # Hosts a write was refused to for not being a staging host (a page's telemetry, its feature flags), lower
+        # case and without a default port. Kept for the lease's life: a console error about one may come late.
+        self.refused_hosts: set[str] = set()
         self.calls: deque[CallRecord] = deque(maxlen=500)
         self.bearer: dict[str, str] = {}  # origin -> last Authorization header; kept only in the vault
         self._faults: list[Fault] = []
@@ -498,6 +501,8 @@ class Net:
         if request is not None:
             self._blocked.add(request)
             block = msgspec.structs.replace(block, resource=_resource(request))
+        if block.rule == "staging_hosts":
+            self.refused_hosts.add(block.entry.lower().removesuffix(":443").removesuffix(":80"))
         self.blocks.append(block)
         if self.sink is not None:
             sink = self.sink

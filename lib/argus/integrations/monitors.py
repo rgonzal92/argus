@@ -371,6 +371,8 @@ class Monitor:
     def _on_console(self, msg: ConsoleMessage) -> None:
         if msg.type != "error" or _NETWORK_CONSOLE.match(msg.text):
             return
+        if any(host in msg.text.lower() for host in self.lease.network.refused_hosts):
+            return  # the page's complaint about a write argus refused: the refusal is already reported
         page = msg.page
         where = msg.location.get("url", "") if msg.location else ""
         frame_url = where if page is not None and where != page.url else ""
