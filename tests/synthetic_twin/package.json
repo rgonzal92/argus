@@ -30,7 +30,7 @@
     "react-dom": "18.3.1",
     "react-hook-form": "^7.60.0",
     "react-map-gl": "^8.0.0",
-    "react-router-dom": "^6.30.0",
+    "react-router-dom": "^7.18.7",
     "ws": "^8.18.0",
     "zod": "^3.25.0"
   },
