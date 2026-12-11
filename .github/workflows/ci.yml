@@ -36,6 +36,11 @@ jobs:
       - name: Mypy
         run: uv run mypy
 
+      - name: Dead code & dependency hygiene
+        run: |
+          uv run vulture
+          uv run deptry .
+
       - name: Audit dependencies for known vulnerabilities
         run: |
           uv export --frozen --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.txt"
