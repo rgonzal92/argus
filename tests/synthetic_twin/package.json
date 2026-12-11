@@ -7,6 +7,8 @@
     "dev": "tsx server/src/index.ts --dev",
     "build": "npm run build --workspaces --if-present",
     "typecheck": "tsc -p web --noEmit && tsc -p server --noEmit",
+    "lint": "biome ci .",
+    "format": "biome format --write .",
     "smoke": "node e2e/smoke.mjs",
     "start": "node server/dist/index.js"
   },
@@ -35,6 +37,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^22.0.0",
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",

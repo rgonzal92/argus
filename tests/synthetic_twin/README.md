@@ -14,6 +14,8 @@ npm run build     # production bundles in web/dist/<app> and server/dist/index.j
 npm start         # the built bundles on the same ports
 npm run smoke     # opens every route in Chrome and checks its title test id (needs `npm run build` first)
 npm run typecheck
+npm run lint      # Biome: format check and lint (src/ holds code-map fixtures and is skipped)
+npm run format    # Biome: apply formatting
 ```
 
 | Origin role   | Port (dev) | What it serves                                                           |
