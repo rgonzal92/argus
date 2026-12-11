@@ -303,9 +303,10 @@ def test_a_clean_page_verifies_its_page_and_passed_criteria(conn: sqlite3.Connec
     assert obligations["backend"].status is OB.OPEN
     (trace,) = events.of_type(conn, NET_TRACE, run_id=run_id)
     assert (trace.trace_id, trace.page_id, trace.actor) == (TRACE, ids["/dashboard"], "prepass")
-    assert trace.payload == {"trace_id": TRACE, "page_id": ids["/dashboard"], "service": "stats"}
+    assert trace.payload == {"trace_id": TRACE, "page_id": ids["/dashboard"], "service": "stats", "failed": None}
     (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
     assert (page.page_id, page.payload["result"], page.payload["cas"]) == (ids["/dashboard"], "clean", ["c1"])
+    assert page.payload["found"] == []
 
 
 def test_findings_become_suspected_bugs_and_hits_make_an_anomaly(conn: sqlite3.Connection) -> None:
@@ -320,6 +321,24 @@ def test_findings_become_suspected_bugs_and_hits_make_an_anomaly(conn: sqlite3.C
     assert _log(conn, run_id) == ["bug.observed", NET_TRACE, prepass.PREPASS_PAGE]
     (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
     assert page.payload["bugs"] == [sighting.bug_id]
+
+
+def test_a_failed_call_marks_its_trace_and_the_page_event_names_the_first_hits(conn: sqlite3.Connection) -> None:
+    """A brief listed every trace id the pre-pass saw, and said nowhere what made the page an anomaly."""
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    other = f"{0xB2:032x}"
+    hits = tuple(
+        MonitorHit(kind=SignalKind.HTTP_ERROR, sig_key=f"k{n}", message=f"GET /api/stats -> 50{n}", url="", ts_ms=n)
+        for n in range(7)
+    )
+    failed = ((TRACE, "GET /api/stats -> 500"),)
+    outcome = PageOutcome(PrepassResult.ANOMALY, hits, trace_ids=(TRACE, other), failed_calls=failed)
+    _record(conn, run_id, ids["/dashboard"], outcome)
+    traces = {e.trace_id: e.payload["failed"] for e in events.of_type(conn, NET_TRACE, run_id=run_id)}
+    assert traces == {TRACE: "GET /api/stats -> 500", other: None}, "every id is kept: the backend sweep reads them"
+    (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
+    assert page.payload["hits"] == 7
+    assert page.payload["found"] == [f"http_error: GET /api/stats -> 50{n}" for n in range(5)]
 
 
 class OwnFacts(Facts):

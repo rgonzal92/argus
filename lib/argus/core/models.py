@@ -395,6 +395,7 @@ class PageOutcome(Struct, frozen=True):
     evidence_cas: tuple[str, ...] = ()
     error: str = ""
     auth_expired: bool = False
+    failed_calls: tuple[tuple[str, str], ...] = ()  # (trace id, 'METHOD /path -> status') of each call that failed
 
 
 class EnvReport(Struct, frozen=True):

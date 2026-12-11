@@ -19,11 +19,11 @@ from argus.core.enums import (
     Severity,
     TokenKind,
 )
-from argus.core.models import BugObservation, Locator, RunPage, RunRecord
+from argus.core.models import BugObservation, JsonValue, Locator, RunPage, RunRecord
 from argus.core.sanitize import est_tokens
 from argus.engine import dispatcher
 from argus.engine.dispatcher import BRIEF_CAP, PageRow
-from argus.engine.ports import NET_TRACE
+from argus.engine.ports import NET_TRACE, PREPASS_PAGE
 from argus.store import bugs, coverage, db, decisions, events, grafana, navigation, run_pages, runs
 from argus.store.pages import ensure_page
 
@@ -31,6 +31,7 @@ B = BudgetMode
 Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
 AC1, AC2 = (f"AC-{n}" for n in (1, 2))
 TRACE = "0123456789abcdef0123456789abcdef"
+OK_TRACE = "f" * 32  # of a call that went through
 ARCHETYPES = ("clean_nav", "clean_no_nav", "anomaly", "error", "open_ac")
 
 
@@ -210,7 +211,14 @@ def _rich_page(conn: sqlite3.Connection, budget: BudgetMode, *, huge: int = 1) -
     decision = decisions.ask(conn, "Which tenant owns the badge?", page_id=page_id)
     decisions.answer(conn, decision, "The default tenant")
     with db.write(conn):
-        events.append(conn, run.run_id, "prepass", NET_TRACE, {"service": "lending"}, page_id=page_id, trace_id=TRACE)
+        failed: dict[str, JsonValue] = {"service": "lending", "failed": "GET /api/items/:id -> 500"}
+        events.append(conn, run.run_id, "prepass", NET_TRACE, failed, page_id=page_id, trace_id=TRACE)
+        events.append(
+            conn, run.run_id, "prepass", NET_TRACE, {"service": "lending"}, page_id=page_id, trace_id=OK_TRACE
+        )
+        seen: dict[str, JsonValue] = {"result": "anomaly", "hits": 7, "error": ""}
+        seen["found"] = ["http_error: GET /api/items/:id -> 500", "console_error: badge is undefined"]
+        events.append(conn, run.run_id, "prepass", PREPASS_PAGE, seen, page_id=page_id)
     return run, _claimed(conn, run.run_id, page_id)
 
 
@@ -222,6 +230,44 @@ def test_the_brief_gives_the_path_to_open_or_names_the_parts_without_a_value(con
         bare = dispatcher.brief(conn, run, page, cap=1200)
     assert "\nOpen it: argus browser goto /items/42 --lease lease_x\n" in ready and "No path" not in ready
     assert "\nNo path to open: no value for :itemId under [app.route_params]" in bare and "browser goto" not in bare
+
+
+def test_the_brief_names_what_the_prepass_found_and_lists_only_failed_calls(conn: sqlite3.Connection) -> None:
+    """An anomaly brief listed every trace id the pre-pass saw, a Loki call each, and never said what was wrong."""
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    lines = text.splitlines()
+    at = lines.index("Pre-pass found (7):")
+    assert lines[at + 1 : at + 3] == ["- http_error: GET /api/items/:id -> 500", "- console_error: badge is undefined"]
+    assert at < lines.index("Open obligations:") < lines.index("Failed calls the pre-pass saw:")
+    (call,) = [x for x in lines if x.startswith(f"- {TRACE} ")]
+    assert call.startswith(f"- {TRACE} GET /api/items/:id -> 500: query_loki_logs ")
+    assert OK_TRACE not in text and "left out" not in text
+    with db.write(conn):
+        failed: dict[str, JsonValue] = {"result": "error", "error": "no value for :itemId, so the page was not opened"}
+        events.append(conn, run.run_id, "prepass", PREPASS_PAGE, failed, page_id=page.page_id)
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    assert "\nPre-pass error: no value for :itemId, so the page was not opened\n" in text and "found (" not in text
+
+
+@pytest.mark.parametrize(("calls", "left"), [(0, "cached intents"), (40, "failed calls, cached intents")])
+def test_a_brief_over_its_cap_says_which_sections_it_left_out(conn: sqlite3.Connection, calls: int, left: str) -> None:
+    """A brief over its cap was cut wherever the cap fell, with a count of lines and no word on what they were."""
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        for n in range(60):  # more cached intents than fit
+            navigation.save_locator(conn, Locator(page_id=page.page_id, intent=f"open the row {n} menu" * 4), "b1")
+        for n in range(calls):  # and more failed calls
+            failed: dict[str, JsonValue] = {"service": "lending", "failed": "GET /api/items/:id -> 500"}
+            events.append(conn, run.run_id, "prepass", NET_TRACE, failed, page_id=page.page_id, trace_id=f"{n:032x}")
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    lines = text.splitlines()
+    assert lines[2] == f"[left out to fit the brief: {left}]", "right under the header"
+    assert est_tokens(text) <= BRIEF_CAP[B.STANDARD] and "Cached intents" not in text and "more lines" not in text
+    for kept in ("Pre-pass found (7):", "Open obligations:", "Known broken badge", "The default tenant"):
+        assert kept in text
+    assert ("Failed calls the pre-pass saw:" in text) is (calls == 0)
 
 
 def test_the_brief_holds_what_the_explorer_needs(conn: sqlite3.Connection) -> None:

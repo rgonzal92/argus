@@ -195,7 +195,8 @@ def record(
     """Store one page's outcome in one write; False (nothing written) unless the Run is PREPASS_RUNNING and the page
     has no result yet. A hit or a finding makes a clean page an anomaly. Clean: its impacted_page obligation is
     VERIFIED. Passed criteria are VERIFIED. Each finding is observed (a SUSPECTED bug), each trace id logged as
-    net.trace with the page's first service, then prepass.page with the evidence. The code map is asked first.
+    net.trace with the page's first service (and, for a call that failed, what failed), then prepass.page with the
+    evidence and the first hits. The code map is asked first.
     An expired sign-in keeps only the error and its evidence (the rest is a sign-in screen's), then takes T7."""
     if outcome.auth_expired:
         outcome = PageOutcome(
@@ -224,12 +225,18 @@ def record(
             )
             for f, own in zip(outcome.findings, owns, strict=True)
         ]
+        failed = dict(outcome.failed_calls)
         for t in traces:
-            body: dict[str, JsonValue] = {"trace_id": t, "page_id": page_id, "service": service}
+            body: dict[str, JsonValue] = {
+                "trace_id": t,
+                "page_id": page_id,
+                "service": service,
+                "failed": failed.get(t),
+            }
             events.append(conn, run_id, ACTOR, NET_TRACE, body, page_id=page_id, trace_id=t, ts_ms=now)
         page: dict[str, JsonValue] = {"result": result.value, "cas": list(outcome.evidence_cas)}
         page |= {"hits": len(outcome.hits), "bugs": list(dict.fromkeys(found)), "error": outcome.error}
-        page["auth_expired"] = outcome.auth_expired
+        page |= {"auth_expired": outcome.auth_expired, "found": [f"{h.kind}: {h.message}" for h in outcome.hits[:5]]}
         events.append(conn, run_id, ACTOR, PREPASS_PAGE, page, page_id=page_id, ts_ms=now)
         if outcome.auth_expired:
             _signed_out(conn, _run(conn, run_id), now)

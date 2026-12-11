@@ -19,7 +19,7 @@ from argus.core.enums import (
 from argus.core.models import RouteParams, RunPage, RunRecord, Struct, encode_json, sample_path
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
-from argus.engine.ports import NET_TRACE
+from argus.engine.ports import NET_TRACE, PREPASS_PAGE
 from argus.store import bugs, coverage, decisions, events, navigation, run_pages, runs
 from argus.store import grafana as store_grafana
 
@@ -30,6 +30,7 @@ HISTORY_RUNS = 20
 _KNOWN = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
 # The fence wraps the capped text, so the text is capped that much lower to keep the whole brief under the cap.
 _FENCE_TOKENS = est_tokens(fence("", "0" * 12)) + 1
+_NOTE_TOKENS = 40  # room for the line that names the sections a brief over its cap left out
 
 
 class PageRow(Struct, frozen=True):
@@ -100,8 +101,9 @@ def _trace_lines(
     service_label: str | None,
     grafana: GrafanaConfig | None,
 ) -> list[str]:
-    """Each trace id the pre-pass saw on the page, with the configured Grafana Loki query arguments when a Loki
-    datasource (or explicit service_label) and service name are available."""
+    """Each call that failed in the page's pre-pass: its trace id and what failed, with the configured Grafana Loki
+    query arguments when a Loki datasource (or explicit service_label) and service name are available. A call that
+    went through is left out: the backend sweep reads its trace id, an explorer has no use for it."""
     loki = store_grafana.source(conn, "loki")
     label = (loki.service_label if loki else None) or service_label or (grafana.service_label if grafana else None)
     t = grafana.tools if grafana else GrafanaTools()
@@ -110,8 +112,8 @@ def _trace_lines(
     lines: list[str] = []
     seen: set[str] = set()
     for e in events.of_type(conn, NET_TRACE, run_id=run.run_id, page_id=page.page_id):
-        trace = e.trace_id or str(e.payload.get("trace_id") or "")
-        if not trace or trace in seen:
+        trace, failed = e.trace_id or str(e.payload.get("trace_id") or ""), e.payload.get("failed")
+        if not trace or trace in seen or not failed:
             continue
         seen.add(trace)
         service = e.payload.get("service")
@@ -122,10 +124,10 @@ def _trace_lines(
                 pass
             else:
                 args = bind_loki(q, t, loki.datasource_uid if loki else None)
-                lines.append(f"- {trace}: {tool} {encode_json(args).decode()}")
+                lines.append(f"- {trace} {failed}: {tool} {encode_json(args).decode()}")
                 continue
-        lines.append(f"- {trace} at {rfc3339(e.ts_ms)}")
-    return lines
+        lines.append(f"- {trace} {failed} at {rfc3339(e.ts_ms)}")
+    return ["Failed calls the pre-pass saw:", *lines] if lines else []
 
 
 def brief(
@@ -152,6 +154,9 @@ def brief(
         obligations = [o for o in obligations if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
     path, unset = sample_path(page.route, route_params or {})
     names = ", ".join(f":{n}" for n in unset)
+    seen = events.of_type(conn, PREPASS_PAGE, run_id=run.run_id, page_id=page.page_id)
+    last = seen[-1].payload if seen else {}
+    found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
     lines = [
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
         f" (page {page.page_id}), lease {page.lease_id}, pre-pass {page.prepass.value if page.prepass else 'none'}",
@@ -161,28 +166,35 @@ def brief(
         else f"Open it: argus browser goto {path} --lease {page.lease_id}",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id",
         f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
+        *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
+        *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),
         "Open acceptance criteria:" if ac_only else "Open obligations:",
         *(f"- #{o.obligation_id} {o.kind.value} {o.ref}: {o.text}" for o in obligations),
     ]
     known = bugs.for_pages(conn, [page.page_id], statuses=_KNOWN)
-    if known:
-        lines += [
-            "Known bugs here (do not report again):",
-            *(f"- {b.bug_id} {b.status.value}: {b.title}" for b in known),
-        ]
     answered = decisions.answered_for(conn, ticket_key=run.ticket_key, page_id=page.page_id, tenant=run.tenant)
-    if answered:
-        lines += ["Decisions:", *(f"- {d.question} -> {d.answer}" for d in answered)]
     macro = navigation.macro_for_page(conn, page.page_id)
-    if macro:
-        lines.append(f"Macro to reach the page: {macro.name}")
     intents = [loc.intent for loc in navigation.locators_for_page(conn, page.page_id)]
-    if intents:
-        lines.append("Cached intents: " + "; ".join(intents))
-    if not lean:
-        traces = _trace_lines(conn, run, page, service_label, grafana)
-        if traces:
-            lines += ["Trace ids the pre-pass saw:", *traces]
-    text = for_model("\n".join(lines), cap - _FENCE_TOKENS)
+    more = [  # what a brief over its cap leaves out, last first; nothing above is left out as a section
+        (
+            "known bugs",
+            ["Known bugs here (do not report again):", *(f"- {b.bug_id} {b.status.value}: {b.title}" for b in known)]
+            if known
+            else [],
+        ),
+        ("decisions", ["Decisions:", *(f"- {d.question} -> {d.answer}" for d in answered)] if answered else []),
+        ("the macro", [f"Macro to reach the page: {macro.name}"] if macro else []),
+        ("failed calls", [] if lean else _trace_lines(conn, run, page, service_label, grafana)),
+        ("cached intents", ["Cached intents: " + "; ".join(intents)] if intents else []),
+    ]
+    parts = [(name, body) for name, body in more if body]
+    room = cap - _FENCE_TOKENS - _NOTE_TOKENS
+    left: list[str] = []
+    while parts and est_tokens("\n".join([*lines, *(x for _, body in parts for x in body)])) > room:
+        left.insert(0, parts.pop()[0])
+    if est_tokens("\n".join(lines)) > room:
+        left.append(f"some open obligations (`argus run status {run.run_id}` lists them all)")
+    lines[1:1] = [f"[left out to fit the brief: {', '.join(left)}]"] if left else []
+    text = for_model("\n".join([*lines, *(x for _, body in parts for x in body)]), cap - _FENCE_TOKENS)
     events.record_tokens(conn, TokenKind.BRIEF, est_tokens(text), run_id=run.run_id, page_id=page.page_id)
     return text

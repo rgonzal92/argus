@@ -145,7 +145,7 @@ def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, br
     traces = events.of_type(conn, NET_TRACE, run_id=run_id)
     assert traces and all(e.payload["service"] == "toolshed-gateway" for e in traces)
     dash = next(b for b in briefs if "page /dashboard" in b)
-    assert "query_loki_logs" in dash and "Overdue badge" not in dash  # the bug was not known yet at the claim
+    assert "\nPre-pass found (" in dash and "Overdue badge" not in dash  # the bug was not known yet at the claim
 
     reported, draft = fsm.report(conn, run_id, "human")
     assert reported.status is RunStatus.REPORTED and draft is not None
@@ -170,7 +170,8 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
         if task.route != "/dashboard":
             return PageOutcome(result=PrepassResult.CLEAN, trace_ids=(f"{len(seen):032x}",))
         hit = MonitorHit(kind=SignalKind.BAD_TEXT, sig_key="NaN #overdue", message="NaN", url=task.route, ts_ms=1)
-        return PageOutcome(result=PrepassResult.ANOMALY, hits=(hit,), trace_ids=(f"{0xD0:032x}",))
+        failed = ((f"{0xD0:032x}", "GET /api/stats -> 500"),)
+        return PageOutcome(PrepassResult.ANOMALY, hits=(hit,), trace_ids=(f"{0xD0:032x}",), failed_calls=failed)
 
     async def look(route: str) -> bool:
         return route == "/dashboard"
@@ -185,6 +186,9 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
     briefs = asyncio.run(drive())
     assert sorted(seen) == ["/catalog", "/catalog/items/:itemId", "/dashboard"]  # the code search adds one
     _assert_closed_failed_and_reported(conn, run_id, briefs)
+    dash = next(b for b in briefs if "page /dashboard" in b)
+    assert f"- {0xD0:032x} GET /api/stats -> 500: query_loki_logs " in dash, "the failed call's logs"
+    assert not any("query_loki_logs" in b for b in briefs if b != dash), "a call that went through is not listed"
 
 
 # ---------------------------------------------------------------- in the browser

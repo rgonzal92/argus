@@ -241,12 +241,23 @@ class BrowserRuntime:
                 ).findings
                 hits = tuple(await mon.collect())
                 traces = tuple(dict.fromkeys(c.trace_id for c in lease.network.calls if c.trace_id))
+                failed = tuple(  # not one argus failed on purpose: a probe's fault is no finding of the page's
+                    (c.trace_id, f"{c.call_key} -> {c.status or c.error or 'failed'}")
+                    for c in lease.network.calls
+                    if c.trace_id and not c.faulted and (c.status is None or c.status >= 400)
+                )
                 evidence = tuple(dict.fromkeys(c for h in hits for c in h.evidence_cas))
                 if look.drifted:
                     evidence += (look.image_cas,)
                 result = PrepassResult.ANOMALY if hits else PrepassResult.CLEAN
                 return PageOutcome(
-                    result, hits, tuple(bad), ac_passed=tuple(passed), trace_ids=traces, evidence_cas=evidence
+                    result,
+                    hits,
+                    tuple(bad),
+                    ac_passed=tuple(passed),
+                    trace_ids=traces,
+                    evidence_cas=evidence,
+                    failed_calls=failed,
                 )
             finally:  # an early return, an error or a time limit still waits for the hits being recorded
                 if mon is not None:

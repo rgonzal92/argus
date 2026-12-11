@@ -324,6 +324,7 @@ class CallRecord(msgspec.Struct, frozen=True, kw_only=True):
     sensitive: bool = False
     error: str = ""
     faulted: bool = False  # argus failed it on purpose (arm_fault)
+    call_key: str = ""  # 'METHOD /path/:pattern [operation]': the call without its ids
 
 
 @dataclass(eq=False)
@@ -566,6 +567,7 @@ class Net:
                 sensitive=s.sensitive,
                 error=error,
                 faulted=faulted,
+                call_key=s.call_key,
             )
         )
 
