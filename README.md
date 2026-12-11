@@ -93,7 +93,7 @@ prints its usage, and `argus --version` prints the version and the checkout's co
 
 ```sh
 uv sync
-uv run pre-commit install                 # ruff and mypy on every commit
+uv run pre-commit install                 # ruff, mypy, actionlint and shfmt on every commit
 ARGUS_REQUIRE_BROWSER=1 uv run pytest     # full suite, including the real-browser tests
 ARGUS_NO_BROWSER=1 uv run pytest          # browser-free tests only (what CI runs)
 uv run ruff format --check . && uv run ruff check . && uv run mypy
