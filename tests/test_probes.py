@@ -1,8 +1,10 @@
-"""Probe plumbing: the values just outside each constraint, aiming a captured call at a seeded or designated record,
-the renderer, and the `probe` command running the registered probes in a session (borrowing a lease of a recipe's
-persona). The defects the probes find are in test_defects.py."""
+"""Probe plumbing: the values just outside each constraint, the renderer, and the `probe` command running
+the registered probes in a Session through `env_seed.WriteEnv` (borrowing a Lease of a recipe's Persona).
+Target aiming and Restore safety live on `WriteEnv`'s interface in test_env_seed.py; defects in test_defects.py."""
 
+import contextlib
 import secrets
+from collections.abc import AsyncIterator
 
 import msgspec
 import pytest
@@ -11,43 +13,14 @@ from playwright.async_api import StorageState
 from argus.codemap.impact import Constraint
 from argus.core.config import GuardPolicy
 from argus.core.enums import FixtureStatus, Severity
-from argus.core.models import ApiCall, BugObservation, JsonValue, ProbeResult
+from argus.core.models import BugObservation, ProbeResult
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.env_seed import teardown
+from argus.integrations.env_seed import WriteEnv, teardown
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.session import Session, SessionError
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, RESTORE_LIMITS, TwinStore, app_url, members_frame, new_run, seed_recipes
-
-
-def _cap(url: str, body: JsonValue, operation: str = "") -> probes._Captured:
-    call = ApiCall(page_id=1, method="DELETE" if body is None else "POST", path_pattern="/x", is_write=True)
-    return probes._Captured(msgspec.structs.replace(call, operation=operation), url, body)
-
-
-def test_aim_binds_the_route_parameter_the_id_keys_and_the_recipes_scope(twin: Twin) -> None:
-    recipes, gql, members = seed_recipes(twin), twin.origin("app") + "/graphql", twin.origin("members")
-    item = recipes["item"]
-    update = _cap(gql, {"operationName": "UpdateItem", "variables": {"branch": "south", "id": "42"}}, "UpdateItem")
-    assert probes._aim(update, item, "UpdateItem", "105") == (
-        gql,
-        {"operationName": "UpdateItem", "variables": {"branch": "north", "id": "105"}},
-    )
-    limits = _cap(gql, {"variables": {"branch": "south", "input": {"itemId": "1", "maxLoans": 5}}})
-    aimed = probes._aim(limits, item, "UpdateLoanLimits", "105")
-    assert aimed is not None and aimed[1] == {
-        "variables": {"branch": "north", "input": {"itemId": "105", "maxLoans": 5}}
-    }
-    member = _cap(f"{members}/api/members/7", None)
-    assert probes._aim(member, recipes["member"], "DELETE /api/members/:memberId", "105") == (
-        f"{members}/api/members/105",
-        None,
-    )
-    elsewhere = _cap(gql, {"variables": {"id": "42", "target": "42"}})  # the captured id stays where argus cannot bind
-    assert probes._aim(elsewhere, item, "UpdateItem", "105") is None
-    unbound = _cap(gql, {"variables": {"target": "42"}})  # no id argus knows how to bind
-    assert probes._aim(unbound, item, "UpdateItem", "105") is None
+from twin_browser import BROWSER, TwinStore, app_url, members_frame, new_run, seed_recipes
 
 
 def test_values_just_outside_each_constraint() -> None:
@@ -63,28 +36,11 @@ def test_values_just_outside_each_constraint() -> None:
     assert outside("max", "n") == [] and outside("max", "inf") == [] and outside("min_length", "1.5") == []
     assert outside("required", "") == ["", None]
     assert outside("regex", "^a$") == ["!!!argus-invalid!!!"] and outside("regex", "^!") == ["argus invalid 0"]
-    assert outside("regex", ".*") == [] and outside("regex", "(") == []  # matches anything; not a pattern
-    assert (
-        outside("regex", '@"^[^<>]*$') == [] and outside("regex", "Patterns.Name") == []
-    )  # C# text as codemap keeps it
+    assert outside("regex", ".*") == [] and outside("regex", "(") == []
+    assert outside("regex", '@"^[^<>]*$') == [] and outside("regex", "Patterns.Name") == []
     formats = ("email", "uuid", "date", "date-time", "uri", "URL", "credit_card")
     bad = ["not-an-email", "not-a-uuid", "not-a-date", "not-a-datetime", "not a uri", "not a uri", "0000000000000000"]
     assert [v for t in formats for v in outside("type", t)] == bad and outside("type", "int32") == []
-
-
-def test_aim_at_a_designated_record_needs_a_bound_position() -> None:
-    gql = "http://app.example.com/graphql"
-    same = _cap(gql, {"variables": {"branch": "south", "input": {"itemId": "1", "maxLoans": 1}}})
-    assert probes._aim(same, RESTORE_LIMITS, "UpdateLoanLimits", "1") == (
-        gql,
-        {"variables": {"branch": "north", "input": {"itemId": "1", "maxLoans": 1}}},
-    )
-    other = _cap(gql, {"variables": {"input": {"itemId": "2", "maxLoans": 1}}})
-    assert probes._aim(other, RESTORE_LIMITS, "UpdateLoanLimits", "1") is not None
-    leak = _cap(gql, {"variables": {"input": {"itemId": "2", "copyOf": "2", "maxLoans": 1}}})
-    assert probes._aim(leak, RESTORE_LIMITS, "UpdateLoanLimits", "1") is None  # item 2 is still in the call
-    unbound = _cap(gql, {"variables": {"input": {"maxLoans": 1}}})  # '1' is there, but only as a value
-    assert probes._aim(unbound, RESTORE_LIMITS, "UpdateLoanLimits", "1") is None
 
 
 def test_render_lists_findings_and_created_records() -> None:
@@ -102,7 +58,12 @@ async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin
         "boundary_inputs",
         "double_submit",
     }
-    runner = probes.dispatcher(probes.ProbeEnv(recipes=tuple(seed_recipes(twin).values())))
+    recipes = tuple(seed_recipes(twin).values())
+    runner = probes.dispatcher(
+        probes.ProbeEnv(
+            writes=lambda s: WriteEnv(s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id)
+        )
+    )
     s = Session(
         admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id, run_probe=runner
     )
@@ -117,26 +78,40 @@ async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin
 
 
 @BROWSER
-async def test_auth_matrix_skips_borrowing_when_unreviewed_and_releases_when_reviewed(
+async def test_auth_matrix_borrows_lazily_and_releases_every_borrowed_lease(
     admin: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
 ) -> None:
     borrowed: list[str] = []
 
-    async def lease_for(persona: str) -> Lease:
+    @contextlib.asynccontextmanager
+    async def borrow(persona: str) -> AsyncIterator[Lease]:
         lease = await pool.lease(f"matrix-{persona}-{secrets.token_hex(4)}", personas.get(persona), persona=persona)
         borrowed.append(lease.lease_id)
-        return lease
+        try:
+            yield lease
+        finally:
+            await pool.release(lease.lease_id)
 
-    async def release(lease: Lease) -> None:
-        await pool.release(lease.lease_id)
-
-    runner = probes.dispatcher(probes.ProbeEnv(personas=("readonly", "anon"), lease_for=lease_for, release=release))
-    s = Session(
-        admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id, run_probe=runner
+    recipes = tuple(seed_recipes(twin).values())
+    runner = probes.dispatcher(
+        probes.ProbeEnv(
+            writes=lambda s: WriteEnv(
+                s.conn,
+                s.cas,
+                s.lease.network.cfg.policy,
+                recipes,
+                s.base_url,
+                s.run_id,
+                personas=("readonly", "anon"),
+                borrow=borrow,
+            )
+        )
     )
+    run_id = new_run(twin_store)
+    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=run_id, run_probe=runner)
     await s.goto("/catalog")
     assert "the deny list has not been reviewed" in await s.probe("auth_matrix")
-    assert borrowed == []  # unreviewed deny list: no extra Persona Leases opened
+    assert borrowed == []  # unreviewed deny list: zero extra Persona Leases opened
 
     old_cfg: NetConfig = admin.network.cfg
     reviewed_policy: GuardPolicy = msgspec.structs.replace(
@@ -144,10 +119,21 @@ async def test_auth_matrix_skips_borrowing_when_unreviewed_and_releases_when_rev
     )
     admin.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed_policy)
     try:
+        # Still zero Leases borrowed on a page with no captured sensitive calls
         assert "probe auth_matrix: not run (no sensitive call" in await s.probe("auth_matrix")
+        assert borrowed == []
+
+        # Capture a covered sensitive call on /catalog/items/1/settings -> extra Leases borrowed & released
+        page = await admin.page()
+        await s.goto("/catalog/items/1/settings")
+        await members_frame(page).get_by_test_id("save-limits").click()
+        await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
+        await admin.network.idle()
+        assert "probe auth_matrix: ran" in await s.probe("auth_matrix")
     finally:
         admin.network.cfg = old_cfg
     assert len(borrowed) == 2 and not set(borrowed) & set(pool.leases())
+    await teardown(twin_store.conn, lambda _: admin.network, run_id)
 
 
 @BROWSER
@@ -161,19 +147,22 @@ async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
     await admin.network.idle()
     borrowed: list[Lease] = []
 
-    async def lease_for(persona: str) -> Lease:
-        borrowed.append(await pool.lease(f"seeder-{secrets.token_hex(4)}", personas.get(persona), persona=persona))
-        return borrowed[-1]
+    @contextlib.asynccontextmanager
+    async def borrow(persona: str) -> AsyncIterator[Lease]:
+        lease = await pool.lease(f"seeder-{secrets.token_hex(4)}", personas.get(persona), persona=persona)
+        borrowed.append(lease)
+        try:
+            yield lease
+        finally:
+            await pool.release(lease.lease_id)
 
-    async def release(lease: Lease) -> None:
-        await pool.release(lease.lease_id)
-
+    recipes = tuple(seed_recipes(twin).values())
     max_loans = Constraint(node="UpdateLoanLimitsInput", field="maxLoans", rule="max", value="10")
     env = probes.ProbeEnv(
-        recipes=lambda: tuple(seed_recipes(twin).values()),
+        writes=lambda s: WriteEnv(
+            s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id, borrow=borrow
+        ),
         constraints=lambda _pid: [max_loans],
-        lease_for=lease_for,
-        release=release,
     )
     run_id = new_run(twin_store)
     s = Session(
@@ -192,7 +181,7 @@ async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
         out = await s.probe("boundary_inputs", "UpdateLoanLimits")
     finally:
         readonly.network.cfg = old_cfg
-    assert "probe boundary_inputs: ran" in out and "maxLoans=11 refused" in out, out  # readonly may not save it
+    assert "probe boundary_inputs: ran" in out and "maxLoans=11 refused" in out, out
     assert [b.persona for b in borrowed] == ["admin"] and borrowed[0].lease_id not in pool.leases()
-    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)  # the item admin seeded
+    done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert [(f.kind, st) for f, st in done] == [("item", FixtureStatus.TORN_DOWN)]

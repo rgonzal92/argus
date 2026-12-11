@@ -340,21 +340,31 @@ def test_ask_is_idempotent_and_keeps_an_answer(conn: sqlite3.Connection) -> None
 def test_open_blocking_covers_the_ticket_and_the_run(conn: sqlite3.Connection) -> None:
     ticket = decisions.ask(conn, "TBD limit?", ticket_key="DEMO-7", blocking=True)
     decisions.ask(conn, "Vague word", ticket_key="DEMO-7", assumption="means any")  # not blocking
-    env = decisions.ask(conn, decisions.run_question("run_a", "env check failed"), blocking=True)
-    decisions.ask(conn, decisions.run_question("run_b", "env check failed"), blocking=True)
+    env = decisions.ask(conn, "env check failed", run_id="run_a", gate="plan", blocking=True)
+    unplaced = decisions.ask(conn, "cannot place bug_1", run_id="run_a", gate="close", bug_id="bug_1", blocking=True)
+    decisions.ask(conn, "env check failed", run_id="run_b", gate="plan", blocking=True)
     decisions.ask(conn, "Other ticket?", ticket_key="DEMO-8", blocking=True)
-    assert decisions.run_question("run_a", "x") == "[run_a] x"
-    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a")} == {ticket, env}
-    assert {d.decision_id for d in decisions.open_blocking(conn, None, "run_a")} == {env}
+    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a")} == {ticket, env, unplaced}
+    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a", gate="plan")} == {ticket, env}
+    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a", gate="plan", run_only=True)} == {
+        env
+    }
+    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a", gate="close")} == {unplaced}
+    assert {d.decision_id for d in decisions.open_blocking(conn, None, "run_a")} == {env, unplaced}
     decisions.answer(conn, env, "fixed")
-    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a")} == {ticket}
+    assert {d.decision_id for d in decisions.open_blocking(conn, "DEMO-7", "run_a", gate="plan")} == {ticket}
 
 
-def test_a_run_scoped_question_is_told_apart_by_its_prefix() -> None:
-    assert decisions.is_run_scoped(decisions.run_question("run_mxhj5ftdb03b2c4c", "env check 1 failed"))
-    assert decisions.is_run_scoped("[run_a] x")
-    for text in ("DEMO-7 is not settled: [run_a] x", "[DEMO-7] which count", "[run_a]x", "run_a x"):
-        assert not decisions.is_run_scoped(text)
+def test_run_scoped_questions_deduplicate_open_rows_and_reask_after_answer(conn: sqlite3.Connection) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        decisions.ask(conn, "orphan", gate="plan")
+    first = decisions.ask(conn, "env check failed", run_id="run_a", gate="plan", blocking=True)
+    assert decisions.ask(conn, "env check failed", run_id="run_a", gate="plan", blocking=True) == first
+    decisions.answer(conn, first, "redeployed")
+    second = decisions.ask(conn, "env check failed", run_id="run_a", gate="plan", blocking=True)
+    assert second != first
+    got = decisions.get(conn, second)
+    assert got is not None and (got.run_id, got.gate, got.answer) == ("run_a", "plan", None)
 
 
 def test_answered_for_filters_by_ticket_page_and_tenant(conn: sqlite3.Connection) -> None:
@@ -381,7 +391,7 @@ def test_answered_for_filters_by_ticket_page_and_tenant(conn: sqlite3.Connection
 
 def test_answered_for_leaves_out_a_runs_own_rulings(conn: sqlite3.Connection) -> None:
     (p,) = _pages(conn, "/a")
-    mine = decisions.ask(conn, decisions.run_question("run_a", "is bug_x this change's own?"), page_id=p)
+    mine = decisions.ask(conn, "is bug_x this change's own?", page_id=p, run_id="run_a", gate="close", bug_id="bug_x")
     kept = decisions.ask(conn, "q1", page_id=p)
     for d in (mine, kept):
         decisions.answer(conn, d, "yes")

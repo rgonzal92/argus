@@ -14,9 +14,10 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
-from argus.engine.ports import BUG_REVERIFIED, SWEEP_RECORDED, unplaced_question
+from argus.engine.ports import BUG_REVERIFIED, SWEEP_RECORDED
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
+from argus.store.decisions import Gate
 
 Conn = sqlite3.Connection
 Payload = Mapping[str, JsonValue]
@@ -30,6 +31,8 @@ TERMINAL = frozenset({S.REPORTED, S.ABORTED})
 BEFORE_CLOSED = tuple(s for s in S if s not in (S.CLOSED, *TERMINAL))  # in declaration order
 _YES = frozenset({"yes", "y", "own", "ok", "continue", "proceed"})
 MAX_EXPLORERS = 3  # live leases across all Runs, unless browser.max_explorers says otherwise
+PLAN_GATE: Gate = "plan"
+CLOSE_GATE: Gate = "close"
 
 
 def affirmative(text: str) -> bool:
@@ -89,6 +92,15 @@ class GuardRefused(FsmError):
         self.reasons = reasons
 
 
+class RunScopedDecision(FsmError):
+    """A Run's own question must be answered through that Run so its Gate and side effects apply."""
+
+    def __init__(self, decision_id: int, run_id: str) -> None:
+        super().__init__(f"decision {decision_id} is {run_id}'s own question: answer it through the Run")
+        self.decision_id = decision_id
+        self.run_id = run_id
+
+
 def _get(conn: Conn, run_id: str, *, live: bool = False) -> RunRecord:
     run = runs.get(conn, run_id)
     if run is None:
@@ -134,17 +146,9 @@ def _open(conn: Conn, run_id: str, kind: K | None = None) -> list[Obligation]:
     return coverage.for_run(conn, run_id, status=O.OPEN, kind=kind)
 
 
-def _questions(conn: Conn, run: RunRecord, *, run_only: bool = False) -> list[Decision]:
-    """Unanswered blocking questions of the ticket and the Run, or of the Run alone (env, Build, unplaced bug)."""
-    found = decisions.open_blocking(conn, run.ticket_key, run.run_id)
-    prefix = decisions.run_question(run.run_id, "")
-    return [d for d in found if d.question.startswith(prefix)] if run_only else found
-
-
-def _plan_questions(conn: Conn, run: RunRecord) -> list[Decision]:
-    """The questions that hold the plan Gate: all but an unplaced bug's (triage), which waits at the close Gate."""
-    unplaced = {unplaced_question(run.run_id, s.bug_id) for s in bugs.run_sightings(conn, run.run_id)}
-    return [d for d in _questions(conn, run) if d.question not in unplaced]
+def open_ambiguities(conn: Conn, run: RunRecord, *, gate: Gate | None = None, run_only: bool = False) -> list[Decision]:
+    """Unanswered blocking ambiguities for `run`, optionally narrowed to one Gate or to the Run's own questions."""
+    return decisions.open_blocking(conn, run.ticket_key, run.run_id, gate=gate, run_only=run_only)
 
 
 def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
@@ -211,11 +215,15 @@ GUARDS: dict[str, Guard] = {
         + _unless(r.mode is RunMode.EXPLORE or r.ticket_hash, "the ticket was neither read nor pasted")
     ),
     "plan_complete": lambda c, r, a, p: _planned(c, r),
-    "plan_gate": lambda c, r, a, p: _ask_reasons(_plan_questions(c, r)) if _approved(c, r) else plan_gate(c, r),
+    "plan_gate": lambda c, r, a, p: (
+        _ask_reasons(open_ambiguities(c, r, gate="plan")) if _approved(c, r) else plan_gate(c, r)
+    ),
     "prepass_complete": lambda c, r, a, p: [
         f"no pre-pass result yet for {pg.route}" for pg in run_pages.for_run(c, r.run_id) if pg.prepass is None
     ],
-    "env_failure_recorded": lambda c, r, a, p: _unless(_questions(c, r, run_only=True), "no env failure recorded"),
+    "env_failure_recorded": lambda c, r, a, p: _unless(
+        open_ambiguities(c, r, gate="plan", run_only=True), "no env failure recorded"
+    ),
     "page_queued": lambda c, r, a, p: _unless(_pages(c, r.run_id, Q.QUEUED, Q.CLAIMED), "no page is QUEUED"),
     "nothing_queued": lambda c, r, a, p: _busy(c, r),
     "exploration_done": lambda c, r, a, p: _explored(c, r),
@@ -229,13 +237,13 @@ def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
     """6.4: an unanswered blocking question of the ticket or Run (env, Build; not an unplaced bug's), drift,
     --review. Empty: pass."""
     drift = [f"drift (obligation {o.obligation_id}): re-plan or proceed" for o in _open(conn, run.run_id, K.DRIFT)]
-    return _ask_reasons(_plan_questions(conn, run)) + drift + _unless(not run.review, REVIEW)
+    return _ask_reasons(open_ambiguities(conn, run, gate="plan")) + drift + _unless(not run.review, REVIEW)
 
 
 def close_gate(conn: Conn, run: RunRecord) -> list[str]:
-    """6.4: an OPEN obligation (drift is one), the Run's own blocking question (an unplaced bug), a SUSPECTED bug
-    with no second-strike attempt (a sweep at the close Gate finds one), --review."""
-    questions = _ask_reasons(_questions(conn, run, run_only=True))
+    """6.4: an OPEN obligation (drift is one), the Run's own close-Gate blocking question (an unplaced bug), a
+    SUSPECTED bug with no second-strike attempt (a sweep at the close Gate finds one), --review."""
+    questions = _ask_reasons(open_ambiguities(conn, run, gate="close"))
     unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
     return _still_open(conn, run) + questions + unchecked + _unless(not run.review, REVIEW)
 
@@ -327,13 +335,38 @@ def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
         _get(conn, run_id, live=True)
         if (asked := decisions.get(conn, decision_id)) is None:
             raise FsmError(f"no decision {decision_id}")
-        if (owner := decisions.scoped_run(asked.question)) not in (None, run_id):
-            raise FsmError(f"decision {decision_id} is {owner}'s, not {run_id}'s")
+        if asked.run_id not in (None, run_id):
+            raise FsmError(f"decision {decision_id} is {asked.run_id}'s, not {run_id}'s")
         decisions.answer(conn, decision_id, text)
-        for bug_id in dict.fromkeys(s.bug_id for s in bugs.run_sightings(conn, run_id)):
-            if asked.question == unplaced_question(run_id, bug_id):
-                bugs.set_own_change(conn, bug_id, run_id, affirmative(text))
+        if asked.run_id == run_id and asked.bug_id is not None:
+            bugs.set_own_change(conn, asked.bug_id, run_id, affirmative(text))
         return advance(conn, run_id)
+
+
+def answer_standalone(conn: Conn, decision_id: int, text: str) -> None:
+    """Store an answer to a workspace Decision (refuses a Run's own question, which must go through `answer`)."""
+    with db.write(conn):
+        if (asked := decisions.get(conn, decision_id)) is None:
+            raise FsmError(f"no decision {decision_id}")
+        if asked.run_id is not None:
+            raise RunScopedDecision(decision_id, asked.run_id)
+        decisions.answer(conn, decision_id, text)
+
+
+def park(
+    conn: Conn,
+    question: str,
+    *,
+    page_id: int | None = None,
+    ticket_key: str | None = None,
+    tenant: str | None = None,
+    assumption: str | None = None,
+) -> int:
+    """Park a non-blocking workspace Decision."""
+    with db.write(conn):
+        return decisions.ask(
+            conn, question, page_id=page_id, ticket_key=ticket_key, tenant=tenant, assumption=assumption
+        )
 
 
 def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) -> RunRecord:
@@ -360,10 +393,10 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
 
 
 def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
-    """T11 by a human: refused while an obligation is OPEN or the Run's own blocking question is unanswered."""
+    """T11 by a human: refused while an obligation is OPEN or the Run's close-Gate blocking question is unanswered."""
     with db.write(conn):
         run = _get(conn, run_id, live=True)
-        if waiting := _ask_reasons(_questions(conn, run, run_only=True)):
+        if waiting := _ask_reasons(open_ambiguities(conn, run, gate="close")):
             raise GuardRefused("T11", waiting)
         return _close(conn, run, actor)
 
@@ -426,7 +459,7 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     if s in TERMINAL:
         return f"nothing: {r} is {s}"
     closing = s is S.AWAITING_CLOSE_DECISION
-    asks = _questions(conn, run, run_only=True) if closing else _plan_questions(conn, run)
+    asks = open_ambiguities(conn, run, gate=CLOSE_GATE if closing else PLAN_GATE)
     if (closing or s is S.AWAITING_PLAN_APPROVAL) and asks:
         return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()

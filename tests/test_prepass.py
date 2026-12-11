@@ -135,11 +135,13 @@ def test_an_unhealthy_env_takes_t7_with_a_blocking_question_each_time(conn: sqli
     assert not prepass.apply_env(conn, run_id, down)
     assert _get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    assert asked.question.startswith(f"[{run_id}] ") and "stats is down" in asked.question
+    assert (asked.run_id, asked.gate) == (run_id, "plan") and "stats is down" in asked.question
+    assert not asked.question.startswith("[") and "env check 1" not in asked.question
     assert fsm.answer(conn, run_id, asked.decision_id, "redeployed").status is S.PREPASS_RUNNING
     assert not prepass.apply_env(conn, run_id, down)  # still down: a new question, T7 again
     assert _log(conn, run_id) == ["T7", "gate.auto_pass", "T5", "T7"]
-    assert len(decisions.open_blocking(conn, KEY, run_id)) == 1
+    (again,) = decisions.open_blocking(conn, KEY, run_id)
+    assert again.decision_id != asked.decision_id and again.question == asked.question
 
 
 UNKNOWN = "build unknown (https://app.staging.example.com/version: HTTP 404): build tracking is off"
@@ -215,9 +217,9 @@ def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3
     assert (_get(conn, run_id).status, _get(conn, run_id).build) == (S.AWAITING_PLAN_APPROVAL, "a")
     assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.CLEAN, None]  # kept until a yes
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    assert "from a to b" in asked.question
+    assert (asked.run_id, asked.gate) == (run_id, "plan") and "from a to b" in asked.question
     assert asked.question == (
-        f"[{run_id}] The Build changed from a to b since the Run was planned. Answer `yes` to re-check every page on b"
+        "The Build changed from a to b since the Run was planned. Answer `yes` to re-check every page on b"
         f" and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
     )
     fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
@@ -476,7 +478,8 @@ def test_an_expired_sign_in_ends_the_page_as_error_and_waits_at_the_plan_gate(co
     assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.ERROR, None]
     assert bugs.run_sightings(conn, run_id) == []  # a sign-in screen's findings are not the page's
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    assert asked.question.startswith(f"[{run_id}] ") and "'admin'" in asked.question
+    assert (asked.run_id, asked.gate) == (run_id, "plan") and "'admin'" in asked.question
+    assert not asked.question.startswith("[") and "sign-in 1" not in asked.question
     assert "`argus auth login admin`" in asked.question and "answer yes" in asked.question
     assert _log(conn, run_id) == [prepass.PREPASS_PAGE, "T7"]
     (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)

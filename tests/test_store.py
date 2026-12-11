@@ -92,7 +92,7 @@ def test_a_new_store_has_the_v2_indexes_and_a_v1_store_gains_them(tmp_path: Path
     assert old.execute("PRAGMA user_version").fetchone()[0] == 1 and not V2_INDEXES & _indexes(old)
     old.close()
     c = db.connect(tmp_path / "v1.db")
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 2 and _indexes(c) >= V2_INDEXES
+    assert c.execute("PRAGMA user_version").fetchone()[0] == len(db.MIGRATIONS) and _indexes(c) >= V2_INDEXES
     assert db.schema_drift(c) == ([], []) and c.execute("SELECT 1 FROM pages WHERE route_pattern = '/kept'").fetchone()
     plan = " ".join(str(r[3]) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM page_nodes WHERE node_id = 1"))
     assert "page_nodes_node" in plan

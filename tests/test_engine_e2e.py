@@ -23,6 +23,7 @@ from playwright.async_api import StorageState
 
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
+from argus.core.config import AppConfig, WorkspaceConfig
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -38,8 +39,9 @@ from argus.core.enums import (
 from argus.core.models import BugObservation, MonitorHit, RunRecord
 from argus.engine import fsm, hydrator, leases, planner, prepass, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
-from argus.integrations import jira, runtime
+from argus.integrations import auth, jira, runtime
 from argus.integrations.browser_pool import Pool
+from argus.integrations.vault import Vault
 from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
 from synthetic_twin.app.server import Twin
@@ -118,8 +120,8 @@ async def _close(
     for bug_id in dict.fromkeys(
         s.bug_id for s in bugs.run_sightings(conn, run_id) if s.bug_status is BugStatus.SUSPECTED
     ):
-        steps = triage.steps_for(conn, run_id, bug_id)
-        again = await look(str(steps[0]["target"])) if steps else None
+        plan = triage.repro_plan(conn, bug_id, run_id=run_id)
+        again = await look(plan.steps[0].target) if plan and plan.steps else None
         triage.record_reverify(conn, run_id, bug_id, again)
     plans = triage.sweep_plan_for_run(conn, run_id, SERVICE_LABEL, facts=facts)
     results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in plans]
@@ -214,6 +216,17 @@ def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Lo
     return look
 
 
+def _runtime(pool: Pool, conn: sqlite3.Connection, cas: CAS, twin: Twin, tmp_path: Path) -> runtime.BrowserRuntime:
+    cfg = WorkspaceConfig(app=AppConfig(base_url=app_url(twin, ""), staging_hosts=pool.net_cfg.policy.staging_hosts))
+
+    class _Settings:
+        config = cfg
+        policy = pool.net_cfg.policy
+
+    vault = Vault(tmp_path / "vault", tmp_path / "vault.key")
+    return runtime.BrowserRuntime(pool, auth.Auth(pool, vault, _Settings()), conn, cas, _Settings())
+
+
 @BROWSER
 async def test_a_verify_run_end_to_end_in_the_browser(
     store: tuple[sqlite3.Connection, CAS],
@@ -222,13 +235,15 @@ async def test_a_verify_run_end_to_end_in_the_browser(
     pool: Pool,
     personas: dict[str, StorageState],
     twin: Twin,
+    tmp_path: Path,
 ) -> None:
     conn, cas = store
     facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
-    check, look = runtime.page_check(pool, personas, app_url(twin, ""), conn, cas), _browser_look(pool, personas, twin)
+    rt, look = _runtime(pool, conn, cas, twin, tmp_path), _browser_look(pool, personas, twin)
 
-    run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=3)
+    with rt.cached_states(personas):
+        run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "a")
     results = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
     assert results["/dashboard"] is PrepassResult.ANOMALY  # the NaN badge, the hydration warning, the overflow
@@ -245,19 +260,22 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     pool: Pool,
     personas: dict[str, StorageState],
     twin: Twin,
+    tmp_path: Path,
 ) -> None:
     conn, cas = store
     facts = MapFacts(conn)
     run_id = _plan(conn, cas, facts)
-    check = runtime.page_check(pool, personas, app_url(twin, ""), conn, cas)
+    rt = _runtime(pool, conn, cas, twin, tmp_path)
     assert prepass.apply_env(conn, run_id, _env(twin))  # the pre-pass starts on build a and is interrupted
     first, *rest = prepass.pending(conn, run_id)
-    assert prepass.record(conn, run_id, first.page_id, await check(first), facts=facts)
+    with rt.cached_states(personas):
+        assert prepass.record(conn, run_id, first.page_id, await rt.page_check(first), facts=facts)
     assert rest, "the interrupted pre-pass left pages to check"
 
     twin.build = "b"
     try:
-        run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=3)
+        with rt.cached_states(personas):
+            run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
         assert (run.status, run.build) == (RunStatus.AWAITING_PLAN_APPROVAL, "a")
         reasons = fsm.plan_gate(conn, run)
         assert len(reasons) == 1 and "from a to b" in reasons[0]
@@ -265,7 +283,8 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
         (asked,) = decisions.open_blocking(conn, KEY, run_id)
 
         assert fsm.answer(conn, run_id, asked.decision_id, "yes").status is RunStatus.PREPASS_RUNNING
-        run = await prepass.run(conn, run_id, _env(twin), check, facts=facts, concurrency=3)
+        with rt.cached_states(personas):
+            run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
     finally:
         twin.build = "a"
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "b")

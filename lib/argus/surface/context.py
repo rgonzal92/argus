@@ -19,7 +19,8 @@ from argus.core.models import JsonValue
 from argus.core.sanitize import est_tokens, mask
 from argus.integrations.vault import Vault
 from argus.store import db, events
-from argus.store.cas import CAS, atomic_write
+from argus.store.cas import CAS
+from argus.store.fs import atomic_write
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
 STORE_FILE = "argus.db"

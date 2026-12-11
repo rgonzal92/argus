@@ -42,7 +42,7 @@ from argus.core.enums import (
     TokenKind,
 )
 from argus.core.jsondoc import resolve_baseline
-from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, NavMacro, ProbeResult
+from argus.core.models import ApiCall, BugObservation, Fixture, JsonValue, MacroStep, NavMacro, ProbeResult, ReproPlan
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
@@ -326,7 +326,8 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
     )
     with db.write(conn):
         bug_id = triage.observe(conn, run_id, obs, own_change=False, page_id=page_id, actor="prepass")
-    assert triage.steps_for(conn, run_id, bug_id) == []
+    plan = triage.repro_plan(conn, bug_id, run_id=run_id)
+    assert plan is not None and [(s.op, s.target) for s in plan.steps] == [(MacroOp.GOTO, "/members/1")]
 
     await _ok(browser.bug_reverify, ctx, bug_id)  # member 1 is there: the page loads clean
     bug = bugs.get(conn, bug_id)
@@ -424,14 +425,14 @@ async def test_the_prepass_auth_matrix_carries_the_tenant_allowlist_and_the_runs
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/catalog")
     assert page_id is not None
-    seen: list[probes.Writes] = []
-    real = probes.run_auth_matrix
+    seen: list[env_seed.WriteEnv] = []
+    real = probes.auth_matrix
 
-    async def spy(w: probes.Writes, *a: object, **kw: object) -> ProbeResult:
+    async def spy(w: env_seed.WriteEnv, *a: object, **kw: object) -> ProbeResult:
         seen.append(w)
         return await real(w, *a, **kw)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(probes, "run_auth_matrix", spy)
+    monkeypatch.setattr(probes, "auth_matrix", spy)
     task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin", tenant="south")
     await browser.runtime_for(ctx).page_check(task)
     assert [(w.allowed_tenants, w.tenant) for w in seen] == [(("north",), "south")]
@@ -582,7 +583,7 @@ async def test_a_session_that_fails_to_open_leaks_no_context_and_its_lock_is_rea
 
 @BROWSER
 async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
-    ctx: Ctx, twin_policy: GuardPolicy, monkeypatch: pytest.MonkeyPatch
+    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reviewed = msgspec.structs.replace(twin_policy, deny=msgspec.structs.replace(twin_policy.deny, reviewed_ms=1))
     (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(reviewed))
@@ -590,6 +591,28 @@ async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/catalog")
     assert page_id is not None
+    # Record one covered sensitive call on /catalog so lazy borrowing opens the extra Personas
+    sample = msgspec.json.encode(
+        {
+            "url": twin.origin("app") + "/graphql",
+            "body": msgspec.json.encode(
+                {"operationName": "UpdateLoanLimits", "variables": {"input": {"itemId": "1"}}}
+            ).decode(),
+        }
+    )
+    with db.write(conn):
+        signals.upsert_api_call(
+            conn,
+            ApiCall(
+                page_id=page_id,
+                method="POST",
+                path_pattern="/graphql",
+                operation="UpdateLoanLimits",
+                is_write=True,
+                sensitive=True,
+                request_cas=ctx.cas.put(sample),
+            ),
+        )
     rt = browser.runtime_for(ctx)
     pool = await rt.pool()
     assert pool.net_cfg.policy.deny.reviewed_ms
@@ -602,12 +625,13 @@ async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
         return await real(lease_id, *a, **kw)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pool, "lease", second_extra_fails)
-    states = {"admin": rt.auth.state("admin"), "readonly": None, ANON: None}
-    check = runtime.page_check(pool, states, ctx.config.app.base_url, conn, ctx.cas)
     task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
-    with pytest.raises(RuntimeError, match="no context"):
-        await check(task)
-    assert made[0] == 3 and not [lease for lease in pool.leases() if lease.startswith("prepass-")]
+    with (
+        pytest.raises(RuntimeError, match="no context"),
+        rt.cached_states({"admin": rt.auth.state("admin"), "readonly": None, ANON: None}),
+    ):
+        await rt.page_check(task)
+    assert made[0] == 3 and not pool.leases()
 
 
 @BROWSER
@@ -952,14 +976,39 @@ async def test_a_page_check_that_lands_on_sign_in_reports_an_expired_sign_in(ctx
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/catalog")
     assert page_id is not None
-    pool, base = await browser.runtime_for(ctx).pool(), ctx.config.app.base_url
-    check = runtime.page_check(pool, {"admin": None}, base, conn, ctx.cas)  # admin, but with no sign-in state
+    rt = browser.runtime_for(ctx)
     task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
-    outcome = await check(task)
-    assert (outcome.result, outcome.auth_expired) == (PrepassResult.ERROR, True), outcome
-    assert "sign-in" in outcome.error and len(outcome.evidence_cas) == 1 and not outcome.findings
-    anon = await check(msgspec.structs.replace(task, persona=ANON))  # anon on a sign-in screen is no expiry
-    assert not anon.auth_expired and anon.result is not PrepassResult.ERROR
+    with rt.cached_states({"admin": None}):  # admin, but with no sign-in state
+        outcome = await rt.page_check(task)
+        assert (outcome.result, outcome.auth_expired) == (PrepassResult.ERROR, True), outcome
+        assert "sign-in" in outcome.error and len(outcome.evidence_cas) == 1 and not outcome.findings
+        anon = await rt.page_check(msgspec.structs.replace(task, persona=ANON))  # anon on a sign-in screen is no expiry
+        assert not anon.auth_expired and anon.result is not PrepassResult.ERROR
+
+
+@BROWSER
+async def test_cached_states_decrypts_each_persona_once_across_prepass_pages(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    rt = browser.runtime_for(ctx)
+    reads, real_state = list[str](), rt.auth.state
+
+    def spy_state(persona: str) -> object:
+        reads.append(persona)
+        return real_state(persona)
+
+    monkeypatch.setattr(rt.auth, "state", spy_state)
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin")
+    with rt.cached_states():
+        await rt.page_check(task)
+        await rt.page_check(task)
+    assert reads == ["admin"]  # decrypted once across two pages
+    await rt.page_check(task)
+    assert reads == ["admin", "admin"]  # cache cleared after exiting cached_states()
 
 
 @BROWSER
@@ -1120,18 +1169,25 @@ async def test_a_page_check_or_reproduce_that_stops_early_still_settles_its_moni
     run_id, _ = await _dispatched(ctx)
     page_id = pages.page_for_path(conn, "/dashboard")
     assert page_id is not None
-    pool, base = await browser.runtime_for(ctx).pool(), ctx.config.app.base_url
-    check = runtime.page_check(pool, {"admin": None}, base, conn, ctx.cas)  # no sign-in state: it ends on sign-in
+    rt = browser.runtime_for(ctx)
     task = PageTask(run_id=run_id, page_id=page_id, route="/dashboard", build="a", persona="admin")
-    assert (await check(task)).auth_expired and settled == [0]
+    with rt.cached_states({"admin": None}):  # no sign-in state: it ends on sign-in
+        assert (await rt.page_check(task)).auth_expired and settled == [0]
     with db.write(conn):
         bug_id = triage.observe(conn, run_id, e2e.NAN, own_change=False, page_id=page_id, actor="prepass")
-    steps: list[dict[str, JsonValue]] = [
-        {"op": "goto", "target": "/dashboard"},  # its hydration error is being recorded as the next step fails
-        {"op": "click", "target": "no such intent"},
-        {"op": "expect", "value": "NaN"},
-    ]
-    assert await browser.runtime_for(ctx).reproduce(run_id, bug_id, steps) is None and settled == [0, 0]
+    plan = ReproPlan(
+        run_id=run_id,
+        bug_id=bug_id,
+        persona="admin",
+        build="a",
+        page_id=page_id,
+        steps=(
+            MacroStep(op=MacroOp.GOTO, target="/dashboard"),  # its hydration error records as the next step fails
+            MacroStep(op=MacroOp.CLICK, target="no such intent"),
+        ),
+        expect_texts=("NaN",),
+    )
+    assert await browser.runtime_for(ctx).reproduce(plan) is None and settled == [0, 0]
 
 
 @BROWSER

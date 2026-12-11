@@ -95,3 +95,33 @@ def test_a_new_store_matches_the_schema_and_is_not_backed_up(tmp_path: Path) -> 
     assert db.schema_drift(conn) == ([], [])
     conn.close()
     assert not list(tmp_path.glob("*.bak"))
+
+
+def test_v2_to_v3_migration_backfills_run_scoped_decisions_and_preserves_workspace_rows(tmp_path: Path) -> None:
+    store = tmp_path / "argus.db"
+    raw = sqlite3.connect(store, autocommit=True)
+    raw.execute("BEGIN")
+    for migration in db.MIGRATIONS[:2]:
+        for stmt in db._statements(migration):
+            raw.execute(stmt)
+    raw.execute("PRAGMA user_version = 2")
+    raw.execute(
+        "INSERT INTO decisions(question, blocking, asked_ms) VALUES"
+        " ('[run_abc1] env check 1 failed: stats down', 1, 10),"
+        " ('[run_abc1] The code map cannot place bug bug_42: is it the ticket''s own change?', 1, 11),"
+        " ('DEMO-7 is not settled: [run_a] x', 1, 12),"
+        " ('[DEMO-7] which count', 0, 13)"
+    )
+    raw.execute("COMMIT")
+    raw.close()
+
+    conn = db.connect(store)
+    assert db.schema_drift(conn) == ([], [])
+    rows = conn.execute("SELECT question, run_id, gate, bug_id FROM decisions ORDER BY decision_id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("env check 1 failed: stats down", "run_abc1", "plan", None),
+        ("The code map cannot place bug bug_42: is it the ticket's own change?", "run_abc1", "close", "bug_42"),
+        ("DEMO-7 is not settled: [run_a] x", None, None, None),
+        ("[DEMO-7] which count", None, None, None),
+    ]
+    conn.close()

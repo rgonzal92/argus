@@ -3,7 +3,6 @@
 import os
 import re
 import sqlite3
-import tempfile
 from pathlib import Path
 
 import msgspec
@@ -11,6 +10,7 @@ import zstandard
 
 from argus.core.fingerprint import content_hash
 from argus.store.db import now_ms
+from argus.store.fs import atomic_write
 
 GRACE_MS = 3_600_000  # a blob younger than this may belong to a transaction still in flight
 _HASH = re.compile(r"[0-9a-f]{64}")
@@ -90,17 +90,3 @@ def referenced(conn: sqlite3.Connection, cutoff_ms: int) -> set[str]:
     """Blobs that must survive: any bug's sightings, current baselines and request shapes, and everything
     from a Run that is still open, closed inside the retention window, or holds a sighting of a live bug."""
     return {r[0] for r in conn.execute(_REFERENCED, {"cutoff": cutoff_ms}) if isinstance(r[0], str)}
-
-
-def atomic_write(dest: Path, data: bytes) -> Path:
-    """Write a file whole or not at all (a 0600 temp file renamed over it), creating parent folders."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dest)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    return dest

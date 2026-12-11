@@ -9,16 +9,16 @@ from collections.abc import Iterator
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import SYSTEM_CLOCK, Clock
-from argus.core.enums import FixtureStatus, MacroOp
+from argus.core.enums import FixtureStatus
 from argus.core.models import Fixture, encode_json
 from argus.core.sanitize import fence, mask
 from argus.engine import fsm, prepass, triage
 from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, PersonaNotSignedIn, SignInWaiter
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
-from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused, sample_path
+from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
 from argus.integrations.session import batch_steps
-from argus.store import events, pages, runs
+from argus.store import pages, runs
 from argus.surface.cmd_run import drift_note
 from argus.surface.context import (
     EXIT_FAILED,
@@ -181,7 +181,7 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     try:
         async with asyncio.timeout(max_s):
             n = cfg.browser.max_explorers
-            with _errors():
+            with _errors(), rt.cached_states():
                 run = await prepass.run(conn, run_id, env, rt.page_check, facts=MapFacts(conn), concurrency=n)
     except TimeoutError:
         return lead + view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
@@ -233,22 +233,15 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
-    """`bug reverify <bug>`: replay its latest explorer sighting's steps in a fresh context. A pre-pass or sweep
-    sighting has no lease and so no steps: its page is loaded instead, a route parameter filled in as the pre-pass
-    fills it, and the bug is confirmed only when its recorded status and endpoint show again."""
+    """`bug reverify <bug>`: replay its latest Sighting's reproduction plan in a fresh context."""
     (bug_id,) = args.finish(1, 1)
     conn = ctx.db()
-    if not (seen := [e for e in events.of_type(conn, triage.BUG_OBSERVED) if e.payload.get("bug_id") == bug_id]):
+    if (plan := triage.repro_plan(conn, bug_id)) is None:
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
-    run_id = seen[-1].run_id
-    steps = triage.steps_for(conn, run_id, bug_id)
-    route = pages.route(conn, seen[-1].page_id) if seen[-1].page_id is not None else None
-    if not steps and route and seen[-1].payload.get("lease_id") is None:
-        steps = [{"op": MacroOp.GOTO.value, "target": sample_path(route), "value": ""}]
     with _errors():
-        again = await runtime_for(ctx).reproduce(run_id, bug_id, steps) if steps else None
-    status = triage.record_reverify(conn, run_id, bug_id, again)
-    return view.reverified(conn, run_id, bug_id, status, again)
+        again = await runtime_for(ctx).reproduce(plan) if plan.steps else None
+    status = triage.record_reverify(conn, plan.run_id, bug_id, again)
+    return view.reverified(conn, plan.run_id, bug_id, status, again)
 
 
 async def auth_login(ctx: Ctx, args: Args) -> Reply:

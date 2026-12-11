@@ -11,13 +11,13 @@ call went out since, are kept for `harvest`; goto never replays a macro that wri
 
 Probes are run through the `run_probe` callback passed to `Session`; with none given, `probe` says so."""
 
-import contextlib
 import json
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Error, Page, Request
+from playwright.async_api import Error, Page
 from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
@@ -26,7 +26,7 @@ from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
-from argus.integrations.netlayer import check, classify, is_noise, origin_of
+from argus.integrations.netlayer import origin_of
 from argus.integrations.snapshot import MAX_TOKENS, diff, render, snapshot
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -34,9 +34,14 @@ from argus.store.navigation import macro_for_page, save_locator
 from argus.store.pages import resolve_page
 from argus.store.write_queue import awrite
 
-Drain = Callable[[], list[MonitorHit]]  # the monitor hits since the last call
-Settle = Callable[[], Awaitable[None]]  # finish pending monitor flushes before draining or closing
-Scan = Callable[[Page], Awaitable[object]]  # look the page over for defects; what it finds comes out of the drain
+
+class PageMonitor(Protocol):
+    """Seam between Session and Monitor: collect hits after each command and settle when the Lease drops."""
+
+    async def collect(self, page: Page | None = None) -> Sequence[MonitorHit]: ...
+    async def settle(self) -> None: ...
+
+
 ProbeRunner = Callable[["Session", str, str | None], Awaitable[str]]  # (session, name, form) -> rendered findings
 Found = tuple[Target, Resolved | None, Locator | None]  # an element, its resolved intent, or the anchors of its ref
 SETTLE_QUIET_MS = 100  # an action counts as settled after this long without a request in flight
@@ -94,30 +99,20 @@ class Session:
         run_id: str | None = None,
         build: str | None = None,
         actor: str = "explorer",
-        drain: Drain | None = None,
-        settle: Settle | None = None,
-        scan: Scan | None = None,
+        monitor: PageMonitor | None = None,
         run_probe: ProbeRunner | None = None,
         timeout_ms: int = ACTION_TIMEOUT_MS,
     ) -> None:
         self.lease, self.conn, self.cas, self.base_url = lease, conn, cas, base_url
         self.run_id, self.build, self.actor = run_id, build, actor
-        self.drain, self.settle, self.scan = drain, settle, scan
-        self.run_probe, self.timeout_ms = run_probe, timeout_ms
+        self.monitor, self.run_probe, self.timeout_ms = monitor, run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
         self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
-        self._wrote = False  # a write call went out since the last goto; the call log may have dropped it since
-        lease.context.on("request", self._on_request)
-
-    def _on_request(self, req: Request) -> None:
-        cfg, call = self.lease.network.cfg, (req.method, req.url, req.post_data_buffer)
-        # a request the network layer refuses never leaves the browser, so it wrote nothing; noise is no write
-        allowed = check(cfg.policy, *call, signing_in=cfg.signing_in) is None and not is_noise(cfg, *call[:2])
-        self._wrote |= classify(cfg, *call).is_write and allowed
+        self._write_mark = lease.network.allowed_writes  # allowed writes since the last goto
 
     # ---------------------------------------------------------------- commands
     async def goto(self, target: str) -> str:
@@ -125,7 +120,7 @@ class Session:
         self.last_steps = []
         page = await self.lease.page()
         url = urljoin(self.base_url, target)
-        started, notes, self._wrote = now_ms(), [], False
+        started, notes, self._write_mark = now_ms(), [], self.lease.network.allowed_writes
         macro = self._macro_for(target) if target.startswith("/") else None
         steps = [MacroStep(op=MacroOp.GOTO, target=self._relative(url))]
         try:
@@ -266,7 +261,7 @@ class Session:
         """Store the steps since the last goto as an unverified macro for the current page."""
         if self.page_id is None:
             return None
-        pid, wrote = self.page_id, self._wrote
+        pid, wrote = self.page_id, self.lease.network.allowed_writes > self._write_mark
         return harvest(self.conn, self.steps, writes=wrote, name=name, target_page_id=pid, source_run=source_run)
 
     # ---------------------------------------------------------------- plumbing
@@ -373,16 +368,9 @@ class Session:
         if self._quiet is not None:  # in a batch: the notes wait for its one output
             self._quiet += notes
             return ""
-        if self.scan is not None:
-            with contextlib.suppress(Error):  # the page closed meanwhile: the command still gets its output
-                await self.scan(page)
-        if self.settle is not None:
-            await self.settle()
+        hits = await self.monitor.collect(page) if self.monitor is not None else ()
         self.page_id = page_id_of(self.conn, page)
-        lines = [
-            f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "")
-            for h in (self.drain() if self.drain is not None else [])
-        ]
+        lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         lines += [str(b) for b in self.lease.network.drain_blocks()]
         if len(lines) > MAX_NOTE_LINES:
             lines = [*lines[:MAX_NOTE_LINES], f"... and {len(lines) - MAX_NOTE_LINES} more"]

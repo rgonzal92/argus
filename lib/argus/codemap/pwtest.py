@@ -10,28 +10,27 @@ compared with or assigned to `operationName`, or `query X`, `mutation X`, `subsc
 runs its own callback plus the hooks and other code of its suites and of the file; a suite, all of it.
 
 Each route and operation is also a soft `covers` ref, resolved by sync.resolve_all: a route to the most specific
-route pattern it fits (best_route), an operation to the operation node of that name. Any other literal of two or
-more PascalCase words is a guessed operation ref, not listed in attrs, so a helper given a known operation's name
-('DashboardStats') links as well. What resolves to
-nothing is dropped, not recorded as unresolved. A title that is not a static string is a miss: no node, and a
-nested test keeps the rest of its path.
+route pattern it fits (store.pages.best_route), an operation to the operation node of that name. Any other literal of
+two or more PascalCase words is a guessed operation ref, not listed in attrs, so a helper given a known operation's
+name ('DashboardStats') links as well. What resolves to nothing is dropped, not recorded as unresolved. A title that
+is not a static string is a miss: no node, and a nested test keeps the rest of its path.
 
-A spec's import specs are recorded too. The repo's other TypeScript files (page objects, helpers) are read as any
-TypeScript plus, by pom_refs, what their literals name; sync.resolve_all gives each test of a spec what the files the
-spec imports name: their routes and operations as `covers` refs, their test ids as `pom_test_ids`, which
-e2e_tests_for matches as it does `test_ids`.
+A spec's import specs are recorded too. The repo's other TypeScript files (page objects, helpers) are parsed once and
+handed to pom_refs; inherit_page_objects walks up to 3 import hops per spec, persists changed `$.pom_test_ids` on
+its `e2e_test` nodes, and returns their inherited `covers` refs so e2e_tests_for matches both direct and inherited ids.
 """
 
 import re
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Mapping, Sequence
+from functools import cache
+from typing import Any
 
 import msgspec
-from ast_grep_py import SgNode, SgRoot
+from ast_grep_py import SgNode
 
+from argus.codemap import typescript
 from argus.codemap.facts import FileFacts
-from argus.codemap.typescript import _args, _imports, _str
-from argus.store.pages import best_route as best_route
 
 SPEC_SUFFIXES = (".spec.ts", ".test.ts")
 TEST_MODIFIERS = {"only", "skip", "fixme", "fail", "slow"}
@@ -57,7 +56,7 @@ def _key(node: SgNode) -> Key:
 
 def _role(call: SgNode) -> str | None:
     """'suite' or 'test' for a Playwright block call; None for hooks, steps, annotations and anything else."""
-    fn, args = call.field("function"), _args(call)
+    fn, args = call.field("function"), typescript.call_args(call)
     if fn is None or not args or args[-1].kind() not in FUNCTIONS:
         return None
     head, *mods = fn.text().split(".")
@@ -70,15 +69,15 @@ def _role(call: SgNode) -> str | None:
 
 def _title(call: SgNode) -> str | None:
     """The static title, or None for one built at run time."""
-    arg = _args(call)[0]
+    arg = typescript.call_args(call)[0]
     if arg.kind() == "template_string" and arg.find(kind="template_substitution") is not None:
         return None
-    return _str(arg)
+    return typescript.string_literal(arg)
 
 
 def _refs(literal: SgNode) -> list[Ref]:
     """What one string or template literal names."""
-    value = _str(literal) or ""
+    value = typescript.string_literal(literal) or ""
     parent = literal.parent()
     out: list[Ref] = []
     if _ROUTE.fullmatch(value):
@@ -96,33 +95,32 @@ def _refs(literal: SgNode) -> list[Ref]:
     return out
 
 
-def pom_refs(text: str) -> dict[str, list[str]]:
-    """What the literals of a tests repo's other TypeScript (page objects, helpers) name: 'routes', 'test_ids' and
-    'operations' (guessed ones too, as their refs are soft), for the specs that import it (sync.resolve_all)."""
-    root = SgRoot(text, "typescript").root()
+def pom_refs(root: SgNode) -> dict[str, list[str]]:
+    """What the literals of an already-parsed tests-repo file (page object, helper) name: 'routes', 'test_ids' and
+    'operations' (guessed ones too, as their refs are soft), for the specs that import it (inherit_page_objects)."""
     refs = {r for lit in [*root.find_all(kind="string"), *root.find_all(kind="template_string")] for r in _refs(lit)}
     found = {k: sorted({v for kind, v, _ in refs if kind == k}) for k in ("route", "test_id", "operation")}
     return {f"{k}s": values for k, values in found.items() if values}
 
 
-def extract(text: str, rel_path: str) -> FileFacts:
+def extract(text: str, rel_path: str, *, root: SgNode | None = None) -> FileFacts:
     """The suites and tests of one spec file, with what each names (module docstring), and its import specs."""
     facts = FileFacts(nodes=[], unresolved=[])
-    root = SgRoot(text, "typescript").root()
-    _imports(root, facts)
+    tree = root if root is not None else typescript.parse(text, rel_path)
+    typescript.read_imports(tree, facts)
     blocks: dict[Key, tuple[SgNode, str, str | None]] = {}
-    for call in root.find_all(kind="call_expression"):
+    for call in tree.find_all(kind="call_expression"):
         if role := _role(call):
             blocks[_key(call)] = (call, role, _title(call))
             facts.tally("pw-test", blocks[_key(call)][2] is not None)
-    titles = {_key(_args(call)[0]) for call, _, _ in blocks.values()}
+    titles = {_key(typescript.call_args(call)[0]) for call, _, _ in blocks.values()}
 
     def around(node: SgNode) -> list[Key]:
         """The blocks enclosing a node, nearest first."""
         return [_key(a) for a in node.ancestors() if a.kind() == "call_expression" and _key(a) in blocks]
 
     found: list[tuple[list[Key], Ref]] = []  # what each literal names, with the blocks around it
-    for literal in [*root.find_all(kind="string"), *root.find_all(kind="template_string")]:
+    for literal in [*tree.find_all(kind="string"), *tree.find_all(kind="template_string")]:
         if _key(literal) not in titles:
             found += [(around(literal), ref) for ref in _refs(literal)]
     for k, (call, role, title) in blocks.items():
@@ -143,6 +141,47 @@ def extract(text: str, rel_path: str) -> FileFacts:
         node.refs += [("covers", f"?url:{v}", "") for v in attrs["routes"]]
         node.refs += [("covers", f"?op:{v}", "") for v in operations]
     return facts
+
+
+def inherit_page_objects(
+    conn: sqlite3.Connection,
+    e2e_nodes: Sequence[tuple[int, str, str, dict[str, Any]]],
+    modules: Mapping[tuple[str, str], Mapping[str, Any]],
+    resolve: Callable[[str, str, str], str | None],
+) -> dict[int, list[tuple[str, str, str]]]:
+    """Walk up to 3 import hops from each spec file, update changed `$.pom_test_ids` on its `e2e_test` nodes,
+    and return each node's inherited `covers` refs (routes and operations) for edge resolution."""
+
+    # shortcut: page objects count per spec file, not per test block, so a shared one makes every test of the
+    # spec cover its routes (more tests, never fewer); read the imports per test block if that selects too many.
+    @cache
+    def walk(repo_id: str, rel: str) -> dict[str, list[str]]:
+        out: dict[str, set[str]] = {}
+        seen, frontier = {rel}, {rel}
+        for _ in range(3):
+            specs = [(f, s) for f in frontier for s in modules.get((repo_id, f), {}).get("imports", ())]
+            frontier = {p for f, s in specs if (p := resolve(repo_id, f, s))} - seen
+            seen |= frontier
+            for key, values in (
+                kv for f in frontier for kv in modules.get((repo_id, f), {}).get("pw_refs", {}).items()
+            ):
+                out.setdefault(key, set()).update(values)
+        return {k: sorted(v) for k, v in out.items()}
+
+    poms = [(nid, walk(repo_id, rel), attrs) for nid, repo_id, rel, attrs in e2e_nodes]
+    conn.executemany(
+        "UPDATE code_nodes SET attrs = json_set(attrs, '$.pom_test_ids', json(?)) WHERE node_id = ?",
+        [
+            (msgspec.json.encode(p.get("test_ids", [])).decode(), nid)
+            for nid, p, a in poms
+            if p.get("test_ids", []) != a.get("pom_test_ids", [])
+        ],
+    )
+    return {
+        nid: [("covers", f"?url:{v}", "") for v in p.get("routes", ())]
+        + [("covers", f"?op:{v}", "") for v in p.get("operations", ())]
+        for nid, p, _ in poms
+    }
 
 
 _TESTS_FOR = """

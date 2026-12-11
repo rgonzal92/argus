@@ -1,32 +1,16 @@
 """Approval tokens on a hostile filesystem: symlinks and FIFOs where the folder or a token should be."""
 
 import os
-import signal
 import stat
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from argus.core.enums import DraftAction
 from argus.store import approvals
+from test_fs import at_once
 
 SHA = "a" * 64
-
-
-def _at_once(call: Callable[[], object]) -> object:
-    """Run `call`, failing instead of hanging when it blocks (opening a FIFO for reading waits for a writer)."""
-
-    def hung(*_: object) -> None:
-        pytest.fail("the call blocked")  # not an OSError, which the code under test may catch
-
-    old = signal.signal(signal.SIGALRM, hung)
-    signal.alarm(5)
-    try:
-        return call()
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
 
 
 def test_mint_refuses_a_symlinked_folder_and_leaves_its_target_alone(tmp_path: Path) -> None:
@@ -57,5 +41,5 @@ def test_a_fifo_for_a_token_fails_at_once_and_is_swept(tmp_path: Path) -> None:
     fifo_id = "c" * 32
     os.mkfifo(d / f"{fifo_id}.json", 0o600)
     with pytest.raises(approvals.ApprovalError, match="private regular file"):
-        _at_once(lambda: approvals.check(d, fifo_id, "draft_1", DraftAction.COMMENT, "DEMO-7"))
-    assert _at_once(lambda: approvals.sweep(d)) == 1 and not (d / f"{fifo_id}.json").exists()
+        at_once(lambda: approvals.check(d, fifo_id, "draft_1", DraftAction.COMMENT, "DEMO-7"))
+    assert at_once(lambda: approvals.sweep(d)) == 1 and not (d / f"{fifo_id}.json").exists()

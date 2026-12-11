@@ -6,9 +6,6 @@ runs; it never removes the file. consume() verifies the payload hash and then un
 one atomic step, so of two racing publishers exactly one proceeds.
 """
 
-import os
-import stat
-import tempfile
 from pathlib import Path
 
 import msgspec
@@ -17,6 +14,7 @@ from argus.core.enums import DraftAction
 from argus.core.ids import TOKEN_ID_RE, new_token_id
 from argus.core.models import ApprovalToken
 from argus.core.policy import APPROVAL_TTL_MS
+from argus.store import fs
 from argus.store.db import now_ms
 
 TTL_MS = APPROVAL_TTL_MS
@@ -33,40 +31,20 @@ def _path(directory: Path, token_id: str) -> Path:
     return directory / f"{token_id}.json"
 
 
-def _private_dir(directory: Path) -> None:
-    """Make `directory` 0700 (mkdir leaves an existing one's mode as it was) through a handle that never follows a
-    symlink; ApprovalError when it is a symlink, not a folder, or another user's."""
-    try:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        raise ApprovalError(f"{directory} must be a folder, not a symlink") from None
-    try:
-        if os.fstat(fd).st_uid != os.getuid():
-            raise ApprovalError(f"{directory} belongs to another user")
-        os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-
-
 def _read(p: Path) -> bytes:
-    """A token file's bytes, opened without following a symlink or waiting on a FIFO's writer. ApprovalError
-    unless it is a regular file of this user's with mode 0600."""
     try:
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        return fs.read_regular(p, 65536, exact_mode=0o600)
     except FileNotFoundError:
         raise ApprovalError("no such token: it was never minted, already used, or swept") from None
-    except OSError:
+    except fs.PathError:
         raise ApprovalError("token file is not a private regular file owned by this user") from None
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
-            raise ApprovalError("token file is not a private regular file owned by this user")
-        return f.read(65536)
 
 
 def mint(directory: Path, draft_id: str, action: DraftAction, target_key: str, payload_sha256: str) -> ApprovalToken:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _private_dir(directory)
+    try:
+        fs.ensure_private_dir(directory, tighten=True)
+    except fs.PathError as e:
+        raise ApprovalError(str(e)) from None
     token = ApprovalToken(
         token_id=new_token_id(),
         draft_id=draft_id,
@@ -76,13 +54,8 @@ def mint(directory: Path, draft_id: str, action: DraftAction, target_key: str, p
         expires_ms=now_ms() + TTL_MS,
     )
     # Write a private temp file, then link it into place: a sweep never sees a half-written token.
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(msgspec.json.encode(token))
-        os.link(tmp, _path(directory, token.token_id))
-    finally:
-        os.unlink(tmp)
+    if not fs.exclusive_create(_path(directory, token.token_id), msgspec.json.encode(token)):
+        raise ApprovalError("approval token id collision")
     return token
 
 

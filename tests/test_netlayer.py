@@ -554,7 +554,7 @@ async def test_faults_hit_first_party_api_calls_only(admin: Lease, twin: Twin) -
 async def test_the_recorder_keeps_no_credential(pool: Pool, twin: Twin, twin_store: TwinStore) -> None:
     ctx, net = await pool.context(signing_in=True)
     try:
-        rec = Recorder(net.cfg).attach(ctx)
+        rec = Recorder(net).attach()
         page = await ctx.new_page()
         await page.goto(app_url(twin, "/members"))
         await page.get_by_test_id("login-admin").click()
@@ -630,7 +630,7 @@ class _Request:
 
 @pytest.mark.asyncio
 async def test_the_recorder_does_not_read_a_body_its_length_says_is_too_big() -> None:
-    rec = Recorder(CFG)
+    rec = Recorder(Net(cast(BrowserContext, None), CFG))
     big, small = _Response(b"[" + b"1," * 2000 + b"1]", 4003), _Response(b'{"a": 1}', 8)
     for resp in (big, small):
         await rec._on_finished(cast(Request, _Request(f"{API}/api/members", resp)))
@@ -956,3 +956,48 @@ async def test_an_event_stream_flows_under_a_deny_list(pool: Pool, origins: tupl
         listen = """u => new Promise(done => { const s = new EventSource(u);
                        s.onmessage = e => { s.close(); done(e.data); }; })"""
         assert await asyncio.wait_for(page.evaluate(listen, staging.url("/sse")), 15) == "hello"
+
+
+def test_net_caches_request_shape_tracks_exact_blocks_and_counts_allowed_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Req:
+        method, resource_type = "POST", "fetch"
+
+        def __init__(self, url: str, body: bytes | None = b"{}") -> None:
+            self.url, self.post_data_buffer = url, body
+
+        def is_navigation_request(self) -> bool:
+            return False
+
+    calls = 0
+    real = netlayer.classify
+
+    def counted(*a: object, **kw: object) -> netlayer.Shape:
+        nonlocal calls
+        calls += 1
+        return real(*a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(netlayer, "classify", counted)
+    net = Net(cast(BrowserContext, None), CFG)
+    req_a = cast(Request, _Req(f"{API}/api/items"))
+    req_b = cast(Request, _Req(f"{API}/api/items"))
+    noise = cast(Request, _Req(f"{API}/v1/traces"))
+    denied = cast(Request, _Req(f"{API}/api/commands/purge"))
+
+    # shape() computes once per Request identity
+    s1 = net.shape(req_a)
+    assert net.shape(req_a) is s1 and calls == 1 and s1.staging and s1.call_key == "POST /api/items"
+    assert net.is_staging(f"{API}/api/items") and not net.is_staging("https://other.example.com/x")
+
+    # blocked() tracks exact Request identity and survives drain_blocks()
+    net._record_block(Block(rule="deny.http", entry="POST /api/items", method="POST", url=f"{API}/api/items"), req_a)
+    net.drain_blocks()
+    assert net.blocked(req_a) and not net.blocked(req_b)
+
+    # allowed_writes counts only allowed, non-noise writes
+    net._on_request(noise)
+    net._on_request(denied)
+    assert net.allowed_writes == 0
+    net._on_request(req_b)
+    assert net.allowed_writes == 1

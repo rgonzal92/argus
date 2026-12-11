@@ -270,8 +270,9 @@ def test_parked_questions_round_trip_into_settled_and_open(ctx: Ctx) -> None:
     assert ok(ctx, "--answer", str(q1), "No, the validator caps it at 10").startswith(f"decision {q1} answered")
     conn = ctx.db()
     with db.write(conn):
-        scoped = decisions.run_question("run_old1", "Is the settings page stale?")
-        own = decisions.ask(conn, scoped, page_id=pages.page_id(conn, SETTINGS))
+        own = decisions.ask(
+            conn, "Is the settings page stale?", page_id=pages.page_id(conn, SETTINGS), run_id="run_old1", gate="plan"
+        )
         decisions.answer(conn, own, "a Run's own answer")
     out = run(ctx, SETTINGS, "--tenant", "acme")
     assert section(out, "Settled decisions") == [

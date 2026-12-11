@@ -15,8 +15,6 @@ import asyncio
 import contextlib
 import json
 import os
-import re
-import stat
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,10 +38,10 @@ from playwright.async_api import (
 from argus.core.config import ANON, CHANNELS, SYSTEM_CLOCK, Channel, Clock, find_channel
 from argus.integrations.netlayer import Net, NetConfig, StoreSink, install
 from argus.integrations.recorder import Recorder
+from argus.store import fs
 
 RouteHandler = Callable[[Route, Request], Awaitable[None]]
 NetConfigSource = NetConfig | Callable[[], NetConfig]
-PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # one folder name, as a vault entry's
 
 
 class ProfileError(Exception):
@@ -69,18 +67,16 @@ def launch_args(isolate_origins: Sequence[str] = ()) -> list[str]:
 
 
 def profile_dir(root: Path, persona: str) -> Path:
-    """`<root>/<persona>`, each folder made 0700 when absent. ProfileError for a name that is not one folder, or a
-    folder that is a symlink, not ours, or wider than 0700: a profile holds the persona's cookies, as the vault
-    keyfile holds its key."""
-    if not PROFILE_NAME.fullmatch(persona):
+    """`<root>/<persona>`, each folder verified descriptor-safe at 0700 (never following a symlink)."""
+    if not fs.is_safe_name(persona):
         raise ProfileError(f"{persona!r} cannot name a profile folder: use letters, digits, '.', '_' or '-'")
-    root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     for folder in (root, root / persona):
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(folder, 0o700)  # never through a symlink planted meanwhile: lstat below refuses one
-        st = os.lstat(folder)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
-            raise ProfileError(f"{folder} must be a folder of yours with mode 0700 (it holds sign-in cookies)")
+        try:
+            fs.ensure_private_dir(folder, loose_mask=0o077)
+        except fs.PathError:
+            raise ProfileError(
+                f"{folder} must be a folder of yours with mode 0700 (it holds sign-in cookies)"
+            ) from None
     return root / persona
 
 
@@ -318,7 +314,6 @@ class Pool:
         self.net_cfg = net_cfg
         for lease in self._leases.values():
             lease.network.cfg = self._cfg(lease.network.cfg.signing_in)
-            lease.recorder.cfg = lease.network.cfg
         for warm in self._warm.values():
             if warm.rest_net is not None:
                 warm.rest_net.cfg = self.net_cfg
@@ -363,7 +358,7 @@ class Pool:
             self.profiles is not None
             and not self._stopping
             and persona not in self._signing
-            and bool(PROFILE_NAME.fullmatch(persona))
+            and fs.is_safe_name(persona)
             and (persona in self._warm or (persona != ANON and (self.profiles / persona).is_dir()))
         )
 
@@ -431,7 +426,7 @@ class Pool:
         else:
             ctx, net = await self.context(state, signing_in=signing_in, sink=sink)
         net.bearer.update(split_state(state)[2])  # an API that takes a bearer header gets the one saved at sign-in
-        lease = Lease(lease_id, persona, ctx, net, Recorder(net.cfg).attach(ctx))
+        lease = Lease(lease_id, persona, ctx, net, Recorder(net).attach())
         self._leases[lease_id] = lease
         self.used[persona] = self._clock.monotonic()
         return lease

@@ -59,7 +59,7 @@ from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
 from argus.store.db import now_ms, write
-from argus.store.pages import ensure_page
+from argus.store.pages import best_route, ensure_page
 
 LANGS = {
     ".ts": "ts",
@@ -117,8 +117,9 @@ def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts]:
     elif task.tests and pwtest.is_spec(task.rel):
         facts = pwtest.extract(text, task.rel)
     else:
-        facts = typescript.extract(text, task.rel, task.ts)
-        facts.pw_refs = pwtest.pom_refs(text) if task.tests else {}  # a page object, for the specs importing it
+        root = typescript.parse(text, task.rel) if task.tests else None
+        facts = typescript.extract(text, task.rel, task.ts, root=root)
+        facts.pw_refs = pwtest.pom_refs(root) if root is not None else {}  # a page object, for the specs importing it
     return task.repo_id, task.rel, content_hash(data), lang, facts
 
 
@@ -379,22 +380,6 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
         doc = sym.removesuffix("Document")  # graphql-codegen names the document of operation X `XDocument`
         return by.get(("operation", doc), []) if tag == "opconst" and doc != sym else []
 
-    @cache
-    def page_objects(repo_id: str, rel: str) -> dict[str, list[str]]:
-        """What the files a spec imports name (their pw_refs), up to 3 imports deep, each file once. A barrel or a
-        helper without pw_refs is walked through like any other import."""
-        out: dict[str, set[str]] = {}
-        seen = frontier = {rel}
-        for _ in range(3):
-            specs = [(f, s) for f in frontier for s in modules.get((repo_id, f), {}).get("imports", [])]
-            frontier = {p for f, s in specs if (p := resolve(repo_id, f, s)[0])} - seen
-            seen = seen | frontier
-            for key, values in (
-                kv for f in frontier for kv in modules.get((repo_id, f), {}).get("pw_refs", {}).items()
-            ):
-                out.setdefault(key, set()).update(values)
-        return {k: sorted(v) for k, v in out.items()}
-
     nodes = []
     first: dict[tuple[str, str], int] = {}  # a file's import problems are recorded on its first node
     for node_id, repo_id, rel, kind, name, raw in rows:
@@ -427,17 +412,14 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
     splats = [(n[0], n[4]) for n in nodes if n[3] == "route" and n[4].endswith("/*")]
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
-    pom_ids: list[tuple[str, int]] = []  # (test ids, node) of each e2e test whose page objects' test ids changed
+    pom_refs = pwtest.inherit_page_objects(
+        conn,
+        [(n[0], n[1], n[2], n[5]) for n in nodes if n[3] == "e2e_test"],
+        modules,
+        lambda r, p, s: resolve(r, p, s)[0],
+    )
     for node_id, repo_id, rel, kind, name, a in nodes:
-        # shortcut: page objects count per spec file, not per test block, so a shared one makes every test of the
-        # spec cover its routes (more tests, never fewer); read the imports per test block if that selects too many.
-        pom = page_objects(repo_id, rel) if kind == "e2e_test" else {}
-        if kind == "e2e_test" and pom.get("test_ids", []) != a.get("pom_test_ids", []):
-            pom_ids.append((_encode(pom.get("test_ids", [])).decode(), node_id))  # stale ids are cleared too
-        refs = [("covers", f"?url:{v}", "") for v in pom.get("routes", [])] + [
-            ("covers", f"?op:{v}", "") for v in pom.get("operations", [])
-        ]
-        for edge_kind, target, variant in a.get("refs", []) + refs:
+        for edge_kind, target, variant in a.get("refs", []) + pom_refs.get(node_id, []):
             soft = target.startswith("?")
             tag, _, rest = target.lstrip("?").partition(":")
             if tag == "node":  # node:<file>#<kind>#<name>
@@ -457,7 +439,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 op = typescript.GENERATED_HOOK.match(sym)
                 dsts = dsts or (by.get(("operation", op.group(1)), []) if op else [])
             elif tag == "url":  # a path an e2e test visits: the route pattern it is on
-                dsts = by.get(("route", pwtest.best_route(rest, routes) or ""), [])
+                dsts = by.get(("route", best_route(rest, routes) or ""), [])
             elif tag in ("op", "store", "input"):
                 dsts = by.get(({"op": "operation", "store": "store", "input": "validator"}[tag], rest), [])
             elif tag == "csclient" and (tag, rest) not in by and re.match(r"I[A-Z]", rest):
@@ -483,9 +465,6 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
     conn.execute("DELETE FROM unresolved_edges")
     conn.executemany("INSERT OR IGNORE INTO code_edges(src, dst, kind, variant) VALUES (?,?,?,?)", sorted(edges))
     conn.executemany("INSERT INTO unresolved_edges(src, kind, target_text, reason) VALUES (?,?,?,?)", unresolved)
-    conn.executemany(  # attrs only, which the FTS tables do not index
-        "UPDATE code_nodes SET attrs = json_set(attrs, '$.pom_test_ids', json(?)) WHERE node_id = ?", pom_ids
-    )
     return len(edges), len(unresolved)
 
 

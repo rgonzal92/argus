@@ -264,7 +264,7 @@ def _bug(
 def _ask(conn: sqlite3.Connection, run_id: str | None = None) -> int:
     """A blocking question: the Run's own (an env check failure) with a run id, else the ticket's."""
     if run_id:
-        return decisions.ask(conn, decisions.run_question(run_id, "env check failed: b2 unhealthy"), blocking=True)
+        return decisions.ask(conn, "env check failed: b2 unhealthy", run_id=run_id, gate="plan", blocking=True)
     return decisions.ask(conn, "Which roles may edit?", ticket_key=KEY, blocking=True)
 
 
@@ -361,7 +361,7 @@ def test_prepass_complete_needs_a_result_on_every_page(conn: sqlite3.Connection)
 def test_env_failure_recorded_needs_a_blocking_question_of_the_run(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.PREPASS_RUNNING)
     _ask(conn)  # the ticket's question, not the Run's
-    decisions.ask(conn, decisions.run_question(run_id, "slow login"), blocking=False)
+    decisions.ask(conn, "slow login", run_id=run_id, gate="plan", blocking=False)
     assert _reasons(conn, "env_failure_recorded", run_id) == ["no env failure recorded"]
     _ask(conn, run_id)
     assert _reasons(conn, "env_failure_recorded", run_id) == []
@@ -445,7 +445,7 @@ def test_the_plan_gate_waits_for_questions_drift_and_review(conn: sqlite3.Connec
     drift = _ob(conn, run_id, K.DRIFT, "drift")
     assert fsm.plan_gate(conn, _run(conn, run_id)) == [
         f"blocking question {q} is unanswered: Which roles may edit?",
-        f"blocking question {env} is unanswered: [{run_id}] env check failed: b2 unhealthy",
+        f"blocking question {env} is unanswered: env check failed: b2 unhealthy",
         f"drift (obligation {drift}): re-plan or proceed",
     ]
     decisions.answer(conn, q, "admins only")
@@ -458,7 +458,8 @@ def test_the_plan_gate_waits_for_questions_drift_and_review(conn: sqlite3.Connec
 
 def test_an_unplaced_bug_question_holds_the_close_gate_only(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_PLAN_APPROVAL)  # back at the plan Gate after a Build change
-    cause = decisions.ask(conn, triage.unplaced_question(run_id, _bug(conn, run_id)), blocking=True)
+    bug_id = _bug(conn, run_id)
+    cause = decisions.ask(conn, f"cannot place {bug_id}", run_id=run_id, gate="close", bug_id=bug_id, blocking=True)
     assert fsm.plan_gate(conn, _run(conn, run_id)) == []
     assert fsm.next_step(conn, run_id) == f"argus run plan --approve {run_id}"
     assert fsm.approve(conn, run_id, "human").status is S.PREPASS_RUNNING
@@ -473,11 +474,11 @@ def test_the_close_gate_waits_for_obligations_drift_causes_and_review(conn: sqli
     assert fsm.close_gate(conn, _run(conn, run_id)) == []
     oid = _ob(conn, run_id)
     drift = _ob(conn, run_id, K.DRIFT, "drift")
-    cause = decisions.ask(conn, decisions.run_question(run_id, "cannot place bug_1"), blocking=True)
+    cause = decisions.ask(conn, "cannot place bug_1", run_id=run_id, gate="close", bug_id="bug_1", blocking=True)
     assert fsm.close_gate(conn, _run(conn, run_id)) == [
         f"obligation {oid} (acceptance_criterion {AC1}) is OPEN",
         f"obligation {drift} (drift drift) is OPEN",
-        f"blocking question {cause} is unanswered: [{run_id}] cannot place bug_1",
+        f"blocking question {cause} is unanswered: cannot place bug_1",
     ]
     review = _run_at(conn, S.AWAITING_CLOSE_DECISION, review=True)
     assert fsm.close_gate(conn, _run(conn, review)) == ["the Run was started with --review"]
@@ -673,7 +674,7 @@ def test_answering_an_unplaced_bug_sets_its_own_change(conn: sqlite3.Connection,
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
     bug_id, other = _bug(conn, run_id, own=not own), _bug(conn, run_id, own=False, title="Other")
     bugs.add_sighting(conn, bug_id, run_id, strike=2, own_change=not own, ts_ms=11)
-    asked = decisions.ask(conn, triage.unplaced_question(run_id, bug_id), blocking=True)
+    asked = decisions.ask(conn, f"cannot place {bug_id}", run_id=run_id, gate="close", bug_id=bug_id, blocking=True)
     fsm.answer(conn, run_id, asked, text)
     sightings = bugs.run_sightings(conn, run_id)
     assert [s.own_change for s in sightings if s.bug_id == bug_id] == [own, own]
@@ -762,7 +763,7 @@ def test_close_by_a_human_fixes_the_qa_status(conn: sqlite3.Connection) -> None:
 
 def test_close_waits_for_an_unplaceable_cause_to_be_answered(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION, review=True)
-    cause = decisions.ask(conn, decisions.run_question(run_id, "cannot place bug_1"), blocking=True)
+    cause = decisions.ask(conn, "cannot place bug_1", run_id=run_id, gate="close", bug_id="bug_1", blocking=True)
     with pytest.raises(GuardRefused, match="T11"):
         fsm.close(conn, run_id, "human")
     decisions.answer(conn, cause, "not this ticket's change")
@@ -916,7 +917,10 @@ def test_next_step_on_a_closed_run_tears_its_live_fixtures_down_first(conn: sqli
 
 def test_next_step_answers_an_open_question_first(conn: sqlite3.Connection) -> None:
     plan, close = _run_at(conn, S.AWAITING_PLAN_APPROVAL), _run_at(conn, S.AWAITING_CLOSE_DECISION)
-    q, cause = _ask(conn), decisions.ask(conn, decisions.run_question(close, "cannot place bug_1"), blocking=True)
+    q, cause = (
+        _ask(conn),
+        decisions.ask(conn, "cannot place bug_1", run_id=close, gate="close", bug_id="bug_1", blocking=True),
+    )
     assert fsm.next_step(conn, plan) == f"argus run plan {plan} --answer {q} <answer>"
     assert fsm.next_step(conn, close) == f"argus run plan {close} --answer {cause} <answer>"
 
@@ -1059,7 +1063,7 @@ def test_a_sweep_links_its_own_change_bug_and_fails_on_any_of_its_bugs(conn: sql
 def test_answer_refuses_another_runs_own_question(conn: sqlite3.Connection) -> None:
     run_a, run_b = _run_at(conn, S.AWAITING_CLOSE_DECISION), _run_at(conn, S.AWAITING_CLOSE_DECISION)
     bug = _bug(conn, run_b)
-    asked = decisions.ask(conn, triage.unplaced_question(run_b, bug), blocking=True)
+    asked = decisions.ask(conn, f"cannot place {bug}", run_id=run_b, gate="close", bug_id=bug, blocking=True)
     with pytest.raises(FsmError, match=f"decision {asked} is {run_b}'s"):
         fsm.answer(conn, run_a, asked, "yes")
     got = decisions.get(conn, asked)
