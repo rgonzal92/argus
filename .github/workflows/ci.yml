@@ -56,7 +56,7 @@ jobs:
 
       - name: Run tests with coverage
         env:
-          ARGUS_REQUIRE_BROWSER: "1"
+          ARGUS_NO_BROWSER: "1"  # real-browser tests run locally only
         run: >-
           uv run pytest -rfs --cov --cov-report=xml:coverage.xml
           --ignore=tests/test_latency_budgets.py

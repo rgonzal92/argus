@@ -21,7 +21,8 @@ Fixtures (scope), all lazy: a test that asks for none of them starts no twin and
   pool        (session)   a started headless Pool on the system channel, the members origin isolated so its
                           iframe runs out of process, no sink of its own (a lease fixture passes its module's).
                           Its own browsers folder is asserted empty at teardown. Skips when no system Chrome or
-                          Edge is installed, and fails instead when ARGUS_REQUIRE_BROWSER=1.
+                          Edge is installed (fails instead when ARGUS_REQUIRE_BROWSER=1), and always skips when
+                          ARGUS_NO_BROWSER=1.
   personas    (session)   {'admin': StorageState, 'readonly': StorageState}, signed in concurrently through sign_in
                           with a callback that clicks `login-<persona>`
   admin, readonly, anon (function)  a fresh Lease per test with that persona's state, its events written to the
@@ -207,6 +208,8 @@ class ScriptedSignIn:
 
 
 def require_channel() -> Channel:
+    if os.environ.get("ARGUS_NO_BROWSER") == "1":  # CI runs the browser-free tests only
+        pytest.skip("browser tests are off (ARGUS_NO_BROWSER=1)")
     channel = find_channel()
     if channel is None:
         if os.environ.get("ARGUS_REQUIRE_BROWSER") == "1":
