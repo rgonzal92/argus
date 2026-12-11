@@ -9,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 from collections.abc import Collection, Iterable, Sequence
+from functools import lru_cache
 from pathlib import Path
 
 import msgspec
@@ -248,12 +249,17 @@ def _reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[Hit]]:
     return {s: [(p, pages[p][0], d, v, pages[p][1]) for p, v, d in sorted(found[s])] for s in sorted(found)}
 
 
+@lru_cache(4096)  # the same few variants recur across every page's hits
+def _site_free(variant: str) -> str:
+    return _ID_PROPS.sub("", variant).lstrip(",")
+
+
 def _covering_set(hits: list[tuple[int, str, int, str, float]]) -> list[tuple[int, str, int, str, float]]:
     """The riskiest hit per call-site variant, the variant read without the props that only name the call site (a
     test id, a key, an aria-label): two Buttons that differ by testId are one variant."""
     groups: dict[str, tuple[int, str, int, str, float]] = {}
     for h in sorted(hits, key=lambda h: (-h[4], h[2], h[1])):
-        groups.setdefault(_ID_PROPS.sub("", h[3]).lstrip(","), h)
+        groups.setdefault(_site_free(h[3]), h)
     return sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1]))[:COVER_GROUPS]
 
 
