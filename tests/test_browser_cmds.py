@@ -12,6 +12,7 @@ under ARGUS_REQUIRE_BROWSER=1."""
 import asyncio
 import functools
 import json
+import math
 import shutil
 import time
 from collections.abc import AsyncIterator
@@ -1063,6 +1064,7 @@ async def test_a_keep_warm_tick_never_cools_a_persona_leased_during_it(
     await pool.lease("before", rt.auth.state("admin"), persona="admin")
     await pool.release("before")
     pool.used["admin"] = now - ctx.config.auth.keep_warm_hours * 3600 - 10  # cooled down: the tick may close it
+    assert rt.auth.warm_until("nobody") == -math.inf  # never signed in or used: not warm, whatever the uptime
     assert pool.warm() == ["readonly", "admin"] and rt.warm(now + KEEP_ALIVE_S + 2) == ["readonly"]
 
     async def leases_admin(persona: str) -> None:  # during readonly's keep-alive, an explorer leases admin

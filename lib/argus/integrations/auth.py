@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import math
 import secrets
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol, cast
@@ -327,8 +328,9 @@ class Auth:
         return (ANON, *(p.name for p in self._settings.config.auth.personas if p.name in saved))
 
     def warm_until(self, persona: str) -> float:
-        used = self._pool.used.get(persona, 0.0)
-        return max(self._signed.get(persona, 0.0), used) + self._settings.config.auth.keep_warm_hours * 3600
+        never = -math.inf  # not monotonic 0: on a machine up for less than keep_warm_hours that reads as recent
+        used = self._pool.used.get(persona, never)
+        return max(self._signed.get(persona, never), used) + self._settings.config.auth.keep_warm_hours * 3600
 
     def _wall_of(self, monotonic_ts: float) -> float:
         return self._clock.wall() + monotonic_ts - self._clock.monotonic()
