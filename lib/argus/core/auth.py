@@ -129,9 +129,8 @@ def expiry_text(cookies: Mapping[str, tuple[int, float | None]], now: float) -> 
 
 
 def session_text(summary: SessionSummary, now: float) -> str:
-    jar = "; ".join(
-        f"{d} {n} ({'session' if e is None else expiry_text({d: (n, e)}, now)})"
-        for d, (n, e) in sorted(summary.cookies.items())
-    ) or "none"
+    cookies = sorted(summary.cookies.items())
+    jar = "; ".join(f"{d} {n} ({'session' if e is None else expiry_text({d: (n, e)}, now)})" for d, (n, e) in cookies)
+    jar = jar or "none"
     kept = "; ".join(f"{o} {n} keys" for o, n in sorted(summary.local_storage.items())) or "none"
     return f"cookies: {jar}; localStorage: {kept}; earliest cookie expiry: {expiry_text(summary.cookies, now)}"

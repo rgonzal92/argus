@@ -84,7 +84,5 @@ def sweep(service_label: str, services: list[str], ids: list[str], start_ms: int
 def bind_loki(q: LogQuery, t: GrafanaTools, datasource_uid: str | None = None) -> dict[str, JsonValue]:
     """Bind a LogQuery to the workspace's Grafana MCP Loki tool parameter names."""
     base: dict[str, JsonValue] = {t.datasource: datasource_uid} if datasource_uid else {}
-    return base | {
-        t.logql: q.logql, t.start: q.start_rfc3339, t.end: q.end_rfc3339,
-        t.limit: q.limit, t.direction: q.direction,
-    }
+    window: dict[str, JsonValue] = {t.logql: q.logql, t.start: q.start_rfc3339, t.end: q.end_rfc3339}
+    return base | window | {t.limit: q.limit, t.direction: q.direction}

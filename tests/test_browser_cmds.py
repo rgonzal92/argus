@@ -366,10 +366,11 @@ NEVER = "new Promise(() => {})"  # a script that never settles
 
 @BROWSER
 async def test_a_command_that_never_settles_times_out_and_frees_the_lease(ctx: Ctx) -> None:
-    rt = browser.runtime_for(ctx, command_s=1.0)
+    rt = browser.runtime_for(ctx, command_s=30.0)  # setup gets room on a slow CI runner
     _, claims = await _dispatched(ctx)
     lease = claims["/catalog"].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    rt.command_s = 1.0
     async with asyncio.timeout(10):
         r = await _call(browser.browser_eval, ctx, lease, NEVER)
         assert r.exit == EXIT_FAILED and "did not finish within 1 s" in r.err, r.err
@@ -533,9 +534,7 @@ async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx) -> None:
 
 
 @BROWSER
-async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
-    ctx: Ctx, twin_ws: WorkspaceConfig
-) -> None:
+async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(ctx: Ctx, twin_ws: WorkspaceConfig) -> None:
     """A work PC's SSO app: `auth login` said "signed in" without checking. Its check now runs; when it does not
     say signed in, a GET the app made during sign-in that answers 2xx with the session and a redirect to sign-in
     without one is suggested. config.toml is left alone."""
@@ -553,9 +552,7 @@ async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
 
 
 @BROWSER
-async def test_auth_login_names_the_hosts_it_refused_writes_to(
-    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
-) -> None:
+async def test_auth_login_names_the_hosts_it_refused_writes_to(ctx: Ctx, twin: Twin, twin_policy: GuardPolicy) -> None:
     """The sign-in host missing from auth_hosts: the person's sign-in POST is refused, they give up and close the
     window on the sign-in page, and auth login says which host to add."""
     policy = msgspec.structs.replace(twin_policy, auth_hosts=())

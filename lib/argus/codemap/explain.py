@@ -35,6 +35,7 @@ GROUP_OF = {"component": 0, "store": 1, "operation": 2, "api_client": 2, "handle
 COUNTED = ("CONFIRMED", "FILED", "REGRESSED")  # bug statuses that are findings; the others are labeled by status
 RULE_RANK = {"guard_branch": 0, "required": 2, "nullable": 2, "type": 2}  # what a tester needs first; others 1
 
+
 class PageInfo(msgspec.Struct, frozen=True):
     page_id: int
     route: str

@@ -15,8 +15,8 @@ FIELD_EXPORT = "jira_fields.json"  # Jira's field list saved in .argus/: doctor 
 MASK_PATTERNS = ("(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+")
 # The only `acli jira` commands the guard lets run raw: leaf reads, so no word after one is a subcommand.
 _ACLI_READS = [
-    "workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list",
-    "workitem attachment list", "project list", "project view", "auth status",
+    *(f"workitem {v}" for v in ("view", "search", "list-watchers", "comment list", "link list", "attachment list")),
+    *("project list", "project view", "auth status"),
     "workitem create --generate-json",  # prints a template; ends in an option: those words only
 ]
 JIRA: dict[str, list[str]] = {
@@ -38,7 +38,8 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
         "staging_hosts": list(cfg.app.staging_hosts),
         "auth_hosts": list(cfg.app.auth_hosts),
         "deny": {
-            "reviewed_ms": reviewed_ms, "routes": list(deny.routes),
+            "reviewed_ms": reviewed_ms,
+            "routes": list(deny.routes),
             "graphql_operations": list(deny.graphql_operations),
             "http": [{"method": h.method, "path": h.path} for h in deny.http],
         },
@@ -47,8 +48,10 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
             "mcp_tool_patterns": [f"mcp__*{cfg.grafana.server}*"],
             "read_tools": [tools.list_datasources, tools.query_loki],
             "bounded_tools": [tools.query_loki],
-            "limit_key": tools.limit, "max_limit": MAX_GRAFANA_LIMIT,
-            "range_keys": [tools.start, tools.end], "max_range_s": MAX_GRAFANA_RANGE_S,
+            "limit_key": tools.limit,
+            "max_limit": MAX_GRAFANA_LIMIT,
+            "range_keys": [tools.start, tools.end],
+            "max_range_s": MAX_GRAFANA_RANGE_S,
         },
         "secrets": {
             "deny_paths": [".argus/vault/", ".argus/approvals/", f"{data_dir}/"],
