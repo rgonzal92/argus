@@ -1,0 +1,11 @@
+# Alerts.
+
+query Alerts($organizationId: ID!) {
+  alerts(organizationId: $organizationId) {
+    id organizationId unitId severity message raisedAt clearedAt kind state acknowledged
+  }
+}
+
+mutation AcknowledgeAlert($id: ID!) {
+  acknowledgeAlert(id: $id) { id acknowledged state clearedAt }
+}

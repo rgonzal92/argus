@@ -1,0 +1,9 @@
+query AnalyticsSummary($organizationId: ID!) {
+  analyticsSummary(organizationId: $organizationId) {
+    organizationId
+    onlinePct
+    faultCount
+    energyKwh
+    byZone { zone kwh sharePct }
+  }
+}

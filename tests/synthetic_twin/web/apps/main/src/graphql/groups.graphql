@@ -1,0 +1,17 @@
+# Groups of units and their operating mode.
+
+query Groups($organizationId: ID!) {
+  groups(organizationId: $organizationId) { id organizationId name mode unitIds unitCount }
+}
+
+query GroupDetail($id: ID!) {
+  group(id: $id) { id organizationId name mode unitIds unitCount }
+}
+
+mutation CreateGroup($input: CreateGroupInput!) {
+  createGroup(input: $input) { id organizationId name mode unitIds unitCount }
+}
+
+mutation UpdateGroupMode($id: ID!, $mode: String!) {
+  updateGroupMode(id: $id, mode: $mode) { id mode }
+}

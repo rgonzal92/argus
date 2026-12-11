@@ -1,0 +1,6 @@
+{
+  "name": "@atlas/module-messaging",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

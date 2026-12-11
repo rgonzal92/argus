@@ -1,0 +1,18 @@
+# Operations owned by the shell only.
+
+query Me {
+  me {
+    user { id username displayName organizationId }
+    persona
+    roles
+    preferences { colorScheme }
+  }
+}
+
+query Organizations {
+  organizations { id name timezone shortZone }
+}
+
+query ActiveBanners {
+  activeBanners { id message severity updatedAt }
+}

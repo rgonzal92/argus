@@ -1,0 +1,6 @@
+{
+  "name": "@atlas/components",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts"
+}

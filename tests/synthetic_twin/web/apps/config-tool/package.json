@@ -1,0 +1,6 @@
+{
+  "name": "@atlas/config-tool",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vite build" }
+}

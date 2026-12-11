@@ -1,0 +1,58 @@
+# Units: list, detail, settings, bulk actions, checks, diagnostics and the live status stream.
+
+query Units($organizationId: ID!, $search: String) {
+  units(organizationId: $organizationId, search: $search) {
+    id organizationId name status model firmware zone groupId lat lng lastSeenAt uptimeSeconds supplyTempC setpointC
+    hasHeating hasCooling hasHumidity isLiveCommandTarget mode decommissioned override
+    settings { airflowLimit alias commissionedAt purgeDuration fanSpeed enabledStages tags notes ecoMode }
+  }
+}
+
+query UnitDetail($id: ID!) {
+  unit(id: $id) {
+    id organizationId name status model firmware zone groupId lat lng lastSeenAt uptimeSeconds supplyTempC setpointC
+    hasHeating hasCooling hasHumidity isLiveCommandTarget mode decommissioned override
+    settings { airflowLimit alias commissionedAt purgeDuration fanSpeed enabledStages tags notes ecoMode }
+  }
+}
+
+mutation UpdateUnitSettings($input: UnitSettingsInput!) {
+  updateUnitSettings(input: $input) {
+    id
+    settings { airflowLimit alias commissionedAt purgeDuration fanSpeed enabledStages tags notes ecoMode }
+  }
+}
+
+mutation CreateUnit($input: CreateUnitInput!) {
+  createUnit(input: $input) { id organizationId name status }
+}
+
+mutation DeleteUnit($id: ID!) {
+  deleteUnit(id: $id)
+}
+
+mutation BulkUpdateUnits($ids: [ID!]!, $mode: String!) {
+  bulkUpdateUnits(ids: $ids, mode: $mode) { id mode }
+}
+
+mutation BulkDecommissionUnits($ids: [ID!]!) {
+  bulkDecommissionUnits(ids: $ids) { id status mode decommissioned }
+}
+
+mutation CreateUnitCheck($input: CreateUnitCheckInput!) {
+  createUnitCheck(input: $input) { id unitId note requestedBy createdAt }
+}
+
+mutation DeleteUnitCheck($id: ID!) {
+  deleteUnitCheck(id: $id)
+}
+
+mutation RunUnitDiagnostics($input: RunUnitDiagnosticsInput!) {
+  runUnitDiagnostics(input: $input) { jobId accepted }
+}
+
+subscription UnitStatusUpdated($organizationId: ID!) {
+  unitStatusUpdated(organizationId: $organizationId) {
+    id status lastSeenAt uptimeSeconds supplyTempC setpointC mode override decommissioned
+  }
+}

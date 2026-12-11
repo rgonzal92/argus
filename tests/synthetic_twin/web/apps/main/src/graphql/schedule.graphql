@@ -1,0 +1,29 @@
+# Scheduled tasks and day plans.
+
+query ScheduledTasks($organizationId: ID!) {
+  scheduledTasks(organizationId: $organizationId) {
+    id organizationId name target targetLabel command nextRunAt durationMinutes
+    recurrence { weekdays specialDates }
+    dayPlanId status lastRunAt
+  }
+}
+
+query DayPlans($organizationId: ID!) {
+  dayPlans(organizationId: $organizationId) { id organizationId name entries { time command } }
+}
+
+query DayPlanDetail($id: ID!) {
+  dayPlan(id: $id) { id organizationId name entries { time command } }
+}
+
+mutation CreateScheduledTask($input: CreateScheduledTaskInput!) {
+  createScheduledTask(input: $input) {
+    id organizationId name target targetLabel command nextRunAt durationMinutes
+    recurrence { weekdays specialDates }
+    dayPlanId status lastRunAt
+  }
+}
+
+mutation CreateDayPlan($input: CreateDayPlanInput!) {
+  createDayPlan(input: $input) { id organizationId name entries { time command } }
+}
