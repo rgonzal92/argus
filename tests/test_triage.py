@@ -298,8 +298,7 @@ def test_an_explore_run_never_owns_a_bug_and_asks_nothing(conn: sqlite3.Connecti
 
 
 def _reverify(conn: sqlite3.Connection, run_id: str, bug_id: str, reproduced: bool | None) -> BugStatus:
-    with db.write(conn):
-        return triage.record_reverify(conn, run_id, bug_id, reproduced, evidence_cas="cas_1")
+    return triage.record_reverify(conn, run_id, bug_id, reproduced, evidence_cas="cas_1")
 
 
 def test_a_reproduced_bug_is_confirmed_with_a_strike_two_sighting(conn: sqlite3.Connection) -> None:
@@ -326,12 +325,9 @@ def test_a_bug_not_reproduced_stays_suspected(conn: sqlite3.Connection, reproduc
     assert e.payload == {"bug_id": bug_id, "reproduced": reproduced}
 
 
-def test_reverify_runs_inside_a_write_and_needs_a_known_bug(conn: sqlite3.Connection) -> None:
+def test_reverify_needs_a_known_bug(conn: sqlite3.Connection) -> None:
     run = _run(conn)
-    bug_id = _observe(conn, run.run_id)
-    with pytest.raises(RuntimeError, match="write"):
-        triage.record_reverify(conn, run.run_id, bug_id, True)
-    with db.write(conn), pytest.raises(ValueError, match="no bug"):
+    with pytest.raises(ValueError, match="no bug"):
         triage.record_reverify(conn, run.run_id, "bug_missing", True)
 
 
@@ -386,9 +382,7 @@ def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str)
 def _record(
     conn: sqlite3.Connection, run_id: str, results: list[list[str]] | None, facts: Facts = NOT_OWN
 ) -> ObligationStatus:
-    found = triage.sweep_findings(conn, run_id, results, facts=facts)
-    with db.write(conn):
-        return triage.record_sweep(conn, run_id, results, findings=found)
+    return triage.record_sweep(conn, run_id, results, facts=facts)
 
 
 def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
@@ -466,7 +460,7 @@ def test_the_sweep_asks_the_code_map_before_the_write(conn: sqlite3.Connection) 
 def test_error_lines_without_their_findings_are_refused(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     ob = _sweep_obligation(conn, run.run_id)
-    with db.write(conn), pytest.raises(ValueError, match="sweep_findings"):
+    with pytest.raises(ValueError, match="sweep_findings"):
         triage.record_sweep(conn, run.run_id, [["level=error boom"]], findings=[])
     assert coverage.for_run(conn, run.run_id)[0].obligation_id == ob
     assert coverage.for_run(conn, run.run_id)[0].status is ObligationStatus.OPEN

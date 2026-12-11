@@ -10,6 +10,7 @@ Ledger contracts defined here:
 - "net.trace" (the pre-pass) carries the trace id in its trace_id column or payload.trace_id, on its page.
 """
 
+import json
 import sqlite3
 from collections.abc import Sequence
 from typing import NamedTuple
@@ -19,13 +20,15 @@ from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationKind, Ob
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord
 from argus.core.observability import LogQuery
+from argus.engine import fsm
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
-from argus.store import bugs, coverage, decisions, drafts, events, fixtures, pages, run_pages, runs
+from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
+from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
+from argus.engine.ports import unplaced_question as unplaced_question
+from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, pages, run_pages, runs
 from argus.store.db import now_ms
 
 BUG_OBSERVED = "bug.observed"
-BUG_REVERIFIED = "bug.reverified"
-SWEEP_RECORDED = "sweep.recorded"
 EXPLORER_ACTOR = "explorer:"
 NEAR_MATCH = 0.8  # tier-3 score (half fused rank, half MinHash) a v1 bug needs to be taken as the same bug
 NEAR_CANDIDATES = 5
@@ -53,12 +56,6 @@ def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
     if bug is None:
         raise ValueError(f"no bug {bug_id}")
     return bug
-
-
-def unplaced_question(run_id: str, bug_id: str) -> str:
-    """The close-Gate question for a bug the code map cannot place. Answering it is a human's call; whoever applies
-    the answer sets the sightings' own_change with bugs.set_own_change."""
-    return decisions.run_question(run_id, f"The code map cannot place bug {bug_id}: is it the ticket's own change?")
 
 
 def _sight(
@@ -167,18 +164,19 @@ def record_reverify(
     evidence_cas: str | None = None,
     actor: str = "coordinator",
 ) -> BugStatus:
-    """The second-strike attempt, inside the caller's write. True: a SUSPECTED bug becomes CONFIRMED and the Run
-    gets a strike-2 sighting with the same own_change. False (it did not fail the same way) or None (the steps
-    could not be replayed): it stays as it is, SUSPECTED and reported "to check". Returns the bug's status."""
-    _in_write(conn, "record_reverify")
-    run, bug = _run(conn, run_id), _bug(conn, bug_id)
-    payload: dict[str, JsonValue] = {"bug_id": bug_id, "reproduced": reproduced}
-    events.append(conn, run_id, actor, BUG_REVERIFIED, payload, page_id=bug.page_id)
-    if reproduced is True:
-        bugs.set_status(conn, bug_id, BugStatus.CONFIRMED, frm=(BugStatus.SUSPECTED,))
-        own = any(s.own_change for s in bugs.run_sightings(conn, run_id) if s.bug_id == bug_id)
-        _sight(conn, run, bug_id, 2, own, None, evidence_cas)
-    return _bug(conn, bug_id).status
+    """Record the second-strike attempt in its own write transaction and advance the Run's FSM. True confirms a
+    SUSPECTED bug with a strike-2 sighting; False or None keeps it SUSPECTED ("to check"). Returns the bug's status."""
+    with db.write(conn):
+        run, bug = _run(conn, run_id), _bug(conn, bug_id)
+        payload: dict[str, JsonValue] = {"bug_id": bug_id, "reproduced": reproduced}
+        events.append(conn, run_id, actor, BUG_REVERIFIED, payload, page_id=bug.page_id)
+        if reproduced is True:
+            bugs.set_status(conn, bug_id, BugStatus.CONFIRMED, frm=(BugStatus.SUSPECTED,))
+            own = any(s.own_change for s in bugs.run_sightings(conn, run_id) if s.bug_id == bug_id)
+            _sight(conn, run, bug_id, 2, own, None, evidence_cas)
+        status = _bug(conn, bug_id).status
+        fsm.advance(conn, run_id)
+        return status
 
 
 def sweep_plan(
@@ -192,6 +190,14 @@ def sweep_plan(
     return observability.sweep(service_label, services, ids, start, now or now_ms())
 
 
+def sweep_plan_for_run(
+    conn: sqlite3.Connection, run_id: str, service_label: str, *, facts: CodeFacts, now: int | None = None
+) -> list[LogQuery]:
+    """The pre-close sweep's Loki queries over all backend services the Run's pages reach."""
+    services = sorted({s for p in run_pages.for_run(conn, run_id) for s in facts.services(p.page_id)})
+    return sweep_plan(conn, run_id, services, service_label, now=now) if services else []
+
+
 class Finding(NamedTuple):
     """A bug the sweep found, with its own_change asked before the write that records it."""
 
@@ -199,6 +205,36 @@ class Finding(NamedTuple):
     obs: BugObservation
     own_change: bool | None
     trace_id: str | None
+
+
+def _log_lines(reply: JsonValue) -> list[str]:
+    """Extract log lines from one Grafana MCP Loki reply (text, JSON text, list, MCP content, line dict, or pairs)."""
+    if isinstance(reply, str):
+        try:
+            return _log_lines(json.loads(reply))
+        except ValueError:
+            return [line for line in reply.splitlines() if line.strip()]
+    if isinstance(reply, list):
+        return [line for r in reply for line in _log_lines(r)]
+    if not isinstance(reply, dict):
+        return [] if reply is None else [str(reply)]
+    if "line" in reply:
+        return [str(reply["line"])]
+    if isinstance(pairs := reply.get("values"), list):
+        return [str(v[1]) for v in pairs if isinstance(v, list) and len(v) == 2]
+    if key := next((k for k in ("content", "text", "result") if k in reply), None):
+        return _log_lines(reply[key])
+    if isinstance(data := reply.get("data"), dict) and "result" in data:
+        return _log_lines(data["result"])
+    raise ValueError(f"--results: no log lines in a reply with keys {sorted(reply)[:8]}")
+
+
+def parse_loki_results(data: bytes) -> list[list[str]] | None:
+    """Decode `run close --sweep --results -`: null (no log source), or a JSON list of raw MCP replies."""
+    raw = json.loads(data)
+    if raw is not None and not isinstance(raw, list):
+        raise ValueError("--results takes null or a JSON list, one reply per call")
+    return None if raw is None else [_log_lines(r) for r in raw]
 
 
 def _lines(results: Sequence[Sequence[str]] | None) -> list[str] | None:
@@ -237,33 +273,47 @@ def sweep_findings(
 
 
 def record_sweep(
-    conn: sqlite3.Connection, run_id: str, results: Sequence[Sequence[str]] | None, *, findings: Sequence[Finding]
+    conn: sqlite3.Connection,
+    run_id: str,
+    results: Sequence[Sequence[str]] | None,
+    *,
+    facts: CodeFacts | None = None,
+    findings: Sequence[Finding] | None = None,
 ) -> ObligationStatus:
-    """Store the sweep's answer inside the caller's write. `results` holds the lines each sweep_plan query
-    returned (an empty list when there were no queries), or None when no Grafana source is configured;
-    `findings` is sweep_findings of the same results. No lines: backend_sweep VERIFIED. Any line: FAILED, with
-    each finding observed. None: it stays OPEN for the close Gate. Returns the outcome."""
-    _in_write(conn, "record_sweep")
+    """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
+    answer in its own write transaction, and advance the Run's FSM. Returns the outcome."""
     lines = _lines(results)
+    if findings is None:
+        if lines and facts is None:
+            raise ValueError(f"{run_id}: error lines without their findings; pass facts= or findings=")
+        findings = sweep_findings(conn, run_id, results, facts=facts) if facts is not None else ()
     if lines and not findings:
         raise ValueError(f"{run_id}: error lines without their findings; ask sweep_findings before the write")
-    found: list[str] = []
-    if lines is None:
-        outcome = ObligationStatus.OPEN
-    elif not lines:
-        outcome = ObligationStatus.VERIFIED
-    else:
-        outcome = ObligationStatus.FAILED
-        for page_id, obs, own, tid in findings:
-            found.append(observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor="coordinator"))
-        found = list(dict.fromkeys(found))
-    if outcome is not ObligationStatus.OPEN:
-        bug_id = found[0] if found else None
-        for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):
-            coverage.resolve(conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id)
-    payload: dict[str, JsonValue] = {"outcome": outcome.value, "queries": len(results or ()), "lines": len(lines or ())}
-    events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
-    return outcome
+    with db.write(conn):
+        found: list[str] = []
+        if lines is None:
+            outcome = ObligationStatus.OPEN
+        elif not lines:
+            outcome = ObligationStatus.VERIFIED
+        else:
+            outcome = ObligationStatus.FAILED
+            for page_id, obs, own, tid in findings:
+                found.append(
+                    observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor="coordinator")
+                )
+            found = list(dict.fromkeys(found))
+        if outcome is not ObligationStatus.OPEN:
+            bug_id = found[0] if found else None
+            for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):
+                coverage.resolve(conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id)
+        payload: dict[str, JsonValue] = {
+            "outcome": outcome.value,
+            "queries": len(results or ()),
+            "lines": len(lines or ()),
+        }
+        events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
+        fsm.advance(conn, run_id)
+        return outcome
 
 
 def filed(conn: sqlite3.Connection) -> dict[str, Bug]:

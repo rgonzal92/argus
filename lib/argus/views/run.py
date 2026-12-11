@@ -2,22 +2,19 @@
 and write nothing. Every run op's text ends with `next: <fsm.next_step>`; text that came from outside argus (the
 ticket, page text an explorer quoted) is masked, and fenced as evidence where a model reads it."""
 
-import json
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 
-from argus.codemap.impact import MapFacts
 from argus.core.config import GrafanaConfig
 from argus.core.enums import RunStatus
-from argus.core.models import Bug, Draft, JsonValue, RunPage, RunRecord, encode_json
-from argus.core.observability import LogQuery
+from argus.core.models import Bug, Draft, GrafanaSource, RunPage, RunRecord, encode_json
+from argus.core.observability import LogQuery, bind_loki
 from argus.core.sanitize import clean, fence, mask
-from argus.engine import fsm, triage
+from argus.engine import fsm
 from argus.engine.leases import Claim
 from argus.engine.ports import ENV_WARNING, EnvReport
-from argus.store import bugs, coverage, events, grafana, run_pages, runs, signals
-from argus.store.grafana import GrafanaSource
+from argus.store import bugs, coverage, events, run_pages, runs, signals
 
 ROWS = 40  # lines per listing before the rest is counted instead
 EVENTS = 30  # the last events `run status --events` shows
@@ -108,14 +105,6 @@ def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: st
     return ended("\n".join([*head, claim.brief]), fsm.next_step(conn, run_id, max_explorers=most))
 
 
-def sweep(conn: sqlite3.Connection, run_id: str, binding: GrafanaConfig) -> str:
-    """`run close --sweep`: the Run's sweep plan (spec 10.2), over the services its pages reach, as MCP calls."""
-    facts = MapFacts(conn)
-    services = sorted({s for p in run_pages.for_run(conn, run_id) for s in facts.services(p.page_id)})
-    plan = triage.sweep_plan(conn, run_id, services, binding.service_label) if services else []
-    return sweep_calls(run_id, plan, grafana.source(conn, "loki"), binding)
-
-
 def sweep_calls(run_id: str, queries: Sequence[LogQuery], source: GrafanaSource | None, binding: GrafanaConfig) -> str:
     """The pre-close sweep as Grafana MCP calls, one per query, with the arguments bound to the configured tool
     names (spec 10.3), and how to hand their results back."""
@@ -132,45 +121,12 @@ def sweep_calls(run_id: str, queries: Sequence[LogQuery], source: GrafanaSource 
             f"the backend sweep of {run_id} has nothing to query (no trace or fixture ids)", f"echo '[]' | {back}"
         )
     t, name = binding.tools, binding.mcp_name(binding.tools.query_loki)
-    lines = [f"backend sweep of {run_id}: make these {len(queries)} call(s), in order:"]
-    for q in queries:
-        args: dict[str, JsonValue] = {t.datasource: source.datasource_uid, t.logql: q.logql}
-        args |= {t.start: q.start_rfc3339, t.end: q.end_rfc3339, t.limit: q.limit, t.direction: q.direction}
-        lines.append(f"{name} {encode_json(args).decode()}")
-    lines.append("Then pipe a JSON list of the calls' raw replies, in this order, to:")
+    lines = [
+        f"backend sweep of {run_id}: make these {len(queries)} call(s), in order:",
+        *(f"{name} {encode_json(bind_loki(q, t, source.datasource_uid)).decode()}" for q in queries),
+        "Then pipe a JSON list of the calls' raw replies, in this order, to:",
+    ]
     return ended("\n".join(lines), back)
-
-
-def _log_lines(reply: JsonValue) -> list[str]:
-    """The log lines in one call's reply: text (JSON text is read as JSON), a list, an MCP result's content, a text
-    block, a {"line": ...} entry, or Loki's [time, line] pairs. ValueError for any other object."""
-    if isinstance(reply, str):
-        try:
-            return _log_lines(json.loads(reply))
-        except ValueError:
-            return [line for line in reply.splitlines() if line.strip()]
-    if isinstance(reply, list):
-        return [line for r in reply for line in _log_lines(r)]
-    if not isinstance(reply, dict):
-        return [] if reply is None else [str(reply)]
-    if "line" in reply:
-        return [str(reply["line"])]
-    if isinstance(pairs := reply.get("values"), list):
-        return [str(v[1]) for v in pairs if isinstance(v, list) and len(v) == 2]
-    if key := next((k for k in ("content", "text", "result") if k in reply), None):
-        return _log_lines(reply[key])
-    if isinstance(data := reply.get("data"), dict) and "result" in data:  # Loki's own query reply
-        return _log_lines(data["result"])
-    raise ValueError(f"--results: no log lines in a reply with keys {sorted(reply)[:8]}")
-
-
-def sweep_results(data: bytes) -> list[list[str]] | None:
-    """`run close --sweep --results -`: null (no log source), or a JSON list with each call's raw reply, in the
-    printed order. ValueError otherwise."""
-    raw = json.loads(data)
-    if raw is not None and not isinstance(raw, list):
-        raise ValueError("--results takes null or a JSON list, one reply per call")
-    return None if raw is None else [_log_lines(r) for r in raw]
 
 
 def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> str:

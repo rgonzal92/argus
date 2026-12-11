@@ -16,8 +16,8 @@ from argus.core.enums import (
     PrepassResult,
     TokenKind,
 )
-from argus.core.models import JsonValue, RunPage, RunRecord, Struct, encode_json
-from argus.core.observability import logs_for_trace, rfc3339
+from argus.core.models import RunPage, RunRecord, Struct, encode_json
+from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine.ports import NET_TRACE
 from argus.store import bugs, coverage, decisions, events, navigation, run_pages, runs
@@ -121,14 +121,7 @@ def _trace_lines(
             except ValueError:
                 pass
             else:
-                args: dict[str, JsonValue] = {t.datasource: loki.datasource_uid} if loki else {}
-                args |= {
-                    t.logql: q.logql,
-                    t.start: q.start_rfc3339,
-                    t.end: q.end_rfc3339,
-                    t.limit: q.limit,
-                    t.direction: q.direction,
-                }
+                args = bind_loki(q, t, loki.datasource_uid if loki else None)
                 lines.append(f"- {trace}: {tool} {encode_json(args).decode()}")
                 continue
         lines.append(f"- {trace} at {rfc3339(e.ts_ms)}")

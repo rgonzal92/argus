@@ -12,7 +12,7 @@ from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQ
 from argus.core.models import BugObservation, JsonValue, RunPage, Struct
 from argus.core.sanitize import mask
 from argus.engine import dispatcher, fsm, triage
-from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, CodeFacts, ac_macro_name
 from argus.store import coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 
@@ -36,11 +36,11 @@ class Claim(Struct, frozen=True):
 
 
 class Finding(Struct, frozen=True):
-    """A failed check an explorer records with its page. own_change is asked before the write (triage.own_change);
-    expect_text, the text that showed the bug, is what bug reverify waits for."""
+    """A failed check an explorer records with its page. Pass `facts=` to record_page to compute own_change from the
+    Code map before the write, or set own_change directly in tests; expect_text is what bug reverify waits for."""
 
     obs: BugObservation
-    own_change: bool | None
+    own_change: bool | None = None
     expect_text: str = ""
 
 
@@ -48,6 +48,7 @@ class Recorded(Struct, frozen=True):
     page: RunPage
     bug_id: str | None  # the finding's bug, which each FAILED resolution without a bug of its own takes
     ac_macros: tuple[str, ...]  # ac_macro_name of each criterion verified now: the lease's steps are stored as these
+    own_change: bool | None = None  # whether the finding's bug was placed on the ticket's own change
 
 
 class StaleLease(Exception):
@@ -159,15 +160,20 @@ def record_page(
     outcome: Literal["done", "blocked"],
     resolutions: Resolutions,
     finding: Finding | None = None,
+    facts: CodeFacts | None = None,
     result_cas: str | None = None,
     now: int | None = None,
 ) -> Recorded:
-    """An explorer's result, in one write: file the finding (its expect step, then triage.observe), resolve the
-    given obligations of the leased page (by the explorer; one no longer OPEN is left as it is), finish the page
-    DONE or BLOCKED, log page.recorded, then let the FSM advance (which may take T10). Raises StaleLease unless the
-    lease is live, ValueError for an obligation that is not the page's (another Run's, another page's, or a
-    Run-wide one such as drift or the backend sweep); either way nothing is written."""
+    """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
+    before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
+    or BLOCKED, logs page.recorded, and advances the FSM."""
     now = now or now_ms()
+    own = finding.own_change if finding is not None else None
+    if finding is not None and facts is not None:
+        live = run_pages.live_lease(conn, lease_id, now)
+        if live is None:
+            raise StaleLease(f"lease {lease_id} is not live")
+        own = triage.own_change(conn, live.run_id, live.page_id, finding.obs, facts)
     with db.write(conn):
         page = run_pages.live_lease(conn, lease_id, now)
         if page is None:
@@ -181,8 +187,7 @@ def record_page(
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
                 step["value"] = mask(finding.expect_text)
                 events.append(conn, page.run_id, actor, BROWSER_STEP, step, page_id=page.page_id, ts_ms=now)
-            obs, own = finding.obs, finding.own_change
-            found = triage.observe(conn, page.run_id, obs, own_change=own, page_id=page.page_id, actor=actor)
+            found = triage.observe(conn, page.run_id, finding.obs, own_change=own, page_id=page.page_id, actor=actor)
         resolved = []
         for oid, (status, bug_id, evidence_cas) in resolutions.items():
             bug_id = bug_id or (found if status is ObligationStatus.FAILED else None)
@@ -206,4 +211,4 @@ def record_page(
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         key = run.ticket_key if run else None
         verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
-        return Recorded(done, found, tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key))
+        return Recorded(done, found, tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key), own_change=own)

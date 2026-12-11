@@ -1,12 +1,12 @@
-"""Loki LogQL query plans. argus only builds them; the host agent sends them to the Grafana MCP server.
-
-Every plan stays inside the guard's Grafana fence: limit <= 50 and a range of at most one hour.
-"""
+"""Loki LogQL query plans and MCP tool argument binding; stays inside the guard's Grafana fence (limit <= 50, <= 1h)."""
 
 import re
 from datetime import UTC, datetime
 
 import msgspec
+
+from argus.core.config import GrafanaTools
+from argus.core.models import JsonValue
 
 MAX_LIMIT = 50
 MAX_RANGE_MS = 3_600_000
@@ -79,3 +79,12 @@ def sweep(service_label: str, services: list[str], ids: list[str], start_ms: int
             q = f"{selector} |~ {_quote(ERROR_PATTERN)} |~ {_quote(_re2_alt(batch))}"
             plans.append(LogQuery(q, t, min(t + MAX_RANGE_MS, end_ms), 40))
     return plans
+
+
+def bind_loki(q: LogQuery, t: GrafanaTools, datasource_uid: str | None = None) -> dict[str, JsonValue]:
+    """Bind a LogQuery to the workspace's Grafana MCP Loki tool parameter names."""
+    base: dict[str, JsonValue] = {t.datasource: datasource_uid} if datasource_uid else {}
+    return base | {
+        t.logql: q.logql, t.start: q.start_rfc3339, t.end: q.end_rfc3339,
+        t.limit: q.limit, t.direction: q.direction,
+    }

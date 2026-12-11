@@ -14,7 +14,7 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
-from argus.engine import triage
+from argus.engine.ports import BUG_REVERIFIED, SWEEP_RECORDED, unplaced_question
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 
@@ -143,7 +143,7 @@ def _questions(conn: Conn, run: RunRecord, *, run_only: bool = False) -> list[De
 
 def _plan_questions(conn: Conn, run: RunRecord) -> list[Decision]:
     """The questions that hold the plan Gate: all but an unplaced bug's (triage), which waits at the close Gate."""
-    unplaced = {triage.unplaced_question(run.run_id, s.bug_id) for s in bugs.run_sightings(conn, run.run_id)}
+    unplaced = {unplaced_question(run.run_id, s.bug_id) for s in bugs.run_sightings(conn, run.run_id)}
     return [d for d in _questions(conn, run) if d.question not in unplaced]
 
 
@@ -151,7 +151,7 @@ def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
     """SUSPECTED bugs sighted in this Run with no bug.reverified event here at or after their last sighting."""
     sightings = bugs.run_sightings(conn, run.run_id)  # oldest first, so each bug keeps its last sighting
     last = {s.bug_id: s.ts_ms for s in sightings if s.bug_status is BugStatus.SUSPECTED}
-    tries = events.of_type(conn, triage.BUG_REVERIFIED, run_id=run.run_id)
+    tries = events.of_type(conn, BUG_REVERIFIED, run_id=run.run_id)
     return [b for b, ts in last.items() if not any(e.payload.get("bug_id") == b and e.ts_ms >= ts for e in tries)]
 
 
@@ -173,7 +173,7 @@ def _busy(conn: Conn, run: RunRecord) -> list[str]:
 
 def _sweep_not_run(conn: Conn, run_id: str) -> bool:
     """The Run's last recorded sweep found no log source: its OPEN obligation waits at the close Gate."""
-    swept = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)
+    swept = events.of_type(conn, SWEEP_RECORDED, run_id=run_id)
     return bool(swept) and swept[-1].payload.get("outcome") == O.OPEN.value
 
 
@@ -323,7 +323,7 @@ def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
         if not decisions.answer(conn, decision_id, text) or (asked := decisions.get(conn, decision_id)) is None:
             raise FsmError(f"no decision {decision_id}")
         for bug_id in dict.fromkeys(s.bug_id for s in bugs.run_sightings(conn, run_id)):
-            if asked.question == triage.unplaced_question(run_id, bug_id):
+            if asked.question == unplaced_question(run_id, bug_id):
                 bugs.set_own_change(conn, bug_id, run_id, affirmative(text))
         return advance(conn, run_id)
 

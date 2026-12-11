@@ -18,7 +18,7 @@ from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, PersonaNo
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
-from argus.store import db, events, pages, runs
+from argus.store import events, pages, runs
 from argus.surface.context import EXIT_FAILED, Args, AsyncHandler, Ctx, Failure, Refused, Reply, Unavailable
 from argus.surface.envcheck import checked_base
 from argus.views import run as view
@@ -214,9 +214,7 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     steps = triage.steps_for(conn, run_id, bug_id)
     with _errors():
         again = await runtime_for(ctx).reproduce(run_id, bug_id, steps) if steps else None
-    with db.write(conn):
-        status = triage.record_reverify(conn, run_id, bug_id, again)
-        fsm.advance(conn, run_id)
+    status = triage.record_reverify(conn, run_id, bug_id, again)
     return view.reverified(conn, run_id, bug_id, status, again)
 
 

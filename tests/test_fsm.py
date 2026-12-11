@@ -945,8 +945,7 @@ def test_next_step_at_the_close_gate_sweeps_before_a_waiver(conn: sqlite3.Connec
 def test_next_step_offers_a_waiver_once_a_sweep_found_no_log_source(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
     oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    with db.write(conn):
-        triage.record_sweep(conn, run_id, None, findings=[])
+    triage.record_sweep(conn, run_id, None)
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
 
 
@@ -958,10 +957,10 @@ def test_a_sweep_with_no_log_source_ends_exploring_and_the_close_gate_offers_the
     _page(conn, run_id, "/dashboard", Q.DONE)
     oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
-    with db.write(conn):
-        triage.record_sweep(conn, run_id, None, findings=[])
-        assert _reasons(conn, "exploration_done", run_id) == []
-        assert fsm.advance(conn, run_id).status is S.AWAITING_CLOSE_DECISION
+    triage.record_sweep(conn, run_id, None)
+    assert _reasons(conn, "exploration_done", run_id) == []
+    run = runs.get(conn, run_id)
+    assert run is not None and run.status is S.AWAITING_CLOSE_DECISION
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
 
 
@@ -969,10 +968,12 @@ def test_a_sweep_reopened_after_it_was_verified_is_run_again(conn: sqlite3.Conne
     """A Build change reopens a VERIFIED sweep: the earlier answer no longer counts."""
     run_id = _run_at(conn, S.EXPLORING)
     _page(conn, run_id, "/dashboard", Q.DONE)
+    other = _page(conn, run_id, "/other", Q.QUEUED)
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    triage.record_sweep(conn, run_id, [])
     with db.write(conn):
-        triage.record_sweep(conn, run_id, [], findings=[])
         coverage.reopen_verified(conn, run_id, ts_ms=5)
+        run_pages.set_status_many(conn, run_id, {other: Q.DONE})
     assert _reasons(conn, "exploration_done", run_id) == ["the backend sweep obligation is OPEN"]
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
 

@@ -119,16 +119,10 @@ async def _close(
     ):
         steps = triage.steps_for(conn, run_id, bug_id)
         again = await look(str(steps[0]["target"])) if steps else None
-        with db.write(conn):
-            triage.record_reverify(conn, run_id, bug_id, again)
-            fsm.advance(conn, run_id)
-    services = sorted({s for p in run_pages.for_run(conn, run_id) for s in facts.services(p.page_id)})
-    plans = triage.sweep_plan(conn, run_id, services, SERVICE_LABEL)
+        triage.record_reverify(conn, run_id, bug_id, again)
+    plans = triage.sweep_plan_for_run(conn, run_id, SERVICE_LABEL, facts=facts)
     results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in plans]
-    found = triage.sweep_findings(conn, run_id, results, facts=facts)
-    with db.write(conn):
-        triage.record_sweep(conn, run_id, results, findings=found)
-        fsm.advance(conn, run_id)
+    triage.record_sweep(conn, run_id, results, facts=facts)
 
 
 def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, briefs: list[str]) -> None:

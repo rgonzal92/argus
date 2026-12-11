@@ -32,7 +32,7 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Draft, JsonValue
-from argus.core.observability import LogQuery
+from argus.core.observability import LogQuery, bind_loki
 from argus.engine import prepass, triage
 from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
@@ -783,7 +783,7 @@ def test_sweep_results_read_raw_mcp_replies() -> None:
     entries = json.dumps([{"line": "a", "timestamp": "t", "labels": {"x": "y"}}, {"line": "b"}])
     loki = {"status": "success", "data": {"result": [{"stream": {"s": "1"}, "values": [["17", "c"], ["18", "d"]]}]}}
     replies = [mcp("[]"), mcp(entries), mcp("error one\n\nerror two"), loki, [], None, "e"]
-    assert view.sweep_results(json.dumps(replies).encode()) == [
+    assert triage.parse_loki_results(json.dumps(replies).encode()) == [
         [],
         ["a", "b"],
         ["error one", "error two"],
@@ -792,10 +792,20 @@ def test_sweep_results_read_raw_mcp_replies() -> None:
         [],
         ["e"],
     ]
-    assert view.sweep_results(b"null") is None
+    assert triage.parse_loki_results(b"null") is None
     for bad in (b'{"lines": 1}', b'[{"status": "success"}]', b"not json"):
         with pytest.raises(ValueError):
-            view.sweep_results(bad)
+            triage.parse_loki_results(bad)
+    q = LogQuery('{svc="api"}', 1_000, 61_000, 20)
+    custom = GrafanaTools(datasource="uid", logql="q", start="from", end="to", limit="max", direction="dir")
+    assert bind_loki(q, custom, "loki-1") == {
+        "uid": "loki-1",
+        "q": '{svc="api"}',
+        "from": q.start_rfc3339,
+        "to": q.end_rfc3339,
+        "max": 20,
+        "dir": "backward",
+    }
 
 
 def test_preview_shows_the_exact_payload_and_its_hash() -> None:

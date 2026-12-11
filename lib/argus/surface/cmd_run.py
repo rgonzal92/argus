@@ -15,7 +15,7 @@ from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketS
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, decisions, events, pages, run_pages, runs
+from argus.store import bugs, db, decisions, events, grafana, pages, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import checked_base, env_report
@@ -195,15 +195,18 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         if title and symptom:
             sev = Severity((severity or "MEDIUM").upper())
             obs = BugObservation(route_pattern=page.route, title=title, symptom=symptom, severity=sev)
-            own = triage.own_change(conn, page.run_id, page.page_id, obs, MapFacts(conn))  # read before the write
-            finding = leases.Finding(obs, own, expect or "")
+            finding = leases.Finding(obs, expect_text=expect or "")
         res = {i: (s, None, None) for i, s in ids.items()}
         rec = leases.record_page(
-            conn, lease, outcome="blocked" if outcome == ["blocked"] else "done", resolutions=res, finding=finding
+            conn,
+            lease,
+            outcome="blocked" if outcome == ["blocked"] else "done",
+            resolutions=res,
+            finding=finding,
+            facts=MapFacts(conn),
         )
         meta["ac_macros"] = list(rec.ac_macros)
-        own = finding.own_change if finding else None
-        head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), own)
+        head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change)
         return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
 
 
@@ -215,18 +218,17 @@ def run_close(ctx: Ctx, args: Args) -> str:
     if bool(reason) != bool(waive):
         raise Usage("--waive <id> needs a reason, and nothing else takes one")
     try:
-        lines = view.sweep_results(args.stdin()) if results else None
+        lines = triage.parse_loki_results(args.stdin()) if results else None
     except ValueError as e:
         raise Usage(str(e)) from None
     with _engine(ctx, run_id) as conn:
         if sweep and results is None:
-            return view.sweep(conn, run_id, ctx.config.grafana)
+            g = ctx.config.grafana
+            plan = triage.sweep_plan_for_run(conn, run_id, g.service_label, facts=MapFacts(conn))
+            return view.sweep_calls(run_id, plan, grafana.source(conn, "loki"), g)
         note = _drift(ctx, view.run_of(conn, run_id))
         if sweep:
-            findings = triage.sweep_findings(conn, run_id, lines, facts=MapFacts(conn))
-            with db.write(conn):
-                note += f"\nsweep {triage.record_sweep(conn, run_id, lines, findings=findings)}"
-                fsm.advance(conn, run_id)
+            note += f"\nsweep {triage.record_sweep(conn, run_id, lines, facts=MapFacts(conn))}"
         elif waive:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:

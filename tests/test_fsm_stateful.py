@@ -156,13 +156,6 @@ class RunMachine(RuleBasedStateMachine):
         found = [r for r in map(self._run, self.runs) if not statuses or r.status in statuses]
         return data.draw(st.sampled_from(found)) if found else None
 
-    def _write(self, run_id: str, op: object) -> None:
-        """A surface command: an engine step in one write, then advance."""
-        with db.write(self.conn):
-            assert callable(op)
-            op()
-            fsm.advance(self.conn, run_id)
-
     def _ledger(self, run_id: str) -> tuple[object, ...]:
         return (
             self._run(run_id),
@@ -273,7 +266,9 @@ class RunMachine(RuleBasedStateMachine):
             actor = f"explorer:{page.lease_id}"
             obs = _bug_obs(page.route)
             own = triage.own_change(self.conn, r, page.page_id, obs, self.facts)
-            self._write(r, lambda: triage.observe(self.conn, r, obs, own_change=own, page_id=page.page_id, actor=actor))
+            with db.write(self.conn):
+                triage.observe(self.conn, r, obs, own_change=own, page_id=page.page_id, actor=actor)
+                fsm.advance(self.conn, r)
         elif choice == "record" and held:
             page = data.draw(st.sampled_from(held))
             assert page.lease_id
@@ -290,11 +285,10 @@ class RunMachine(RuleBasedStateMachine):
             leases.record_page(self.conn, page.lease_id, outcome=outcome, resolutions=resolutions, now=self.clock)  # type: ignore[arg-type]
         elif choice == "reverify" and unchecked:
             again = data.draw(st.sampled_from([True, False, None]))
-            self._write(r, lambda: triage.record_reverify(self.conn, r, unchecked[0], again))
+            triage.record_reverify(self.conn, r, unchecked[0], again)
         elif choice == "sweep":
             lines = data.draw(st.sampled_from([None, [], [["ERROR t1 failed"]]]))
-            found = triage.sweep_findings(self.conn, r, lines, facts=self.facts)
-            self._write(r, lambda: triage.record_sweep(self.conn, r, lines, findings=found))
+            triage.record_sweep(self.conn, r, lines, facts=self.facts)
 
     def _close_gate(self, run: RunRecord, data: st.DataObject) -> None:
         r = run.run_id
