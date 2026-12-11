@@ -1,0 +1,27 @@
+{
+  // One compiler config for the web repo: every app and lib, with the @atlas/* aliases an Nx-style workspace uses.
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "@atlas/components": ["libs/components/src/index.ts"],
+      "@atlas/module-messaging": ["libs/module-messaging/src/index.ts"],
+      "@atlas/module-manager": ["libs/module-manager/src/index.ts"],
+      "@atlas/main/*": ["apps/main/src/*"],
+      "@atlas/shell/*": ["apps/shell/src/*"],
+      "@atlas/config-tool/*": ["apps/config-tool/src/*"],
+      "@atlas/analytics/*": ["apps/analytics/src/*"],
+      "@atlas/legacy/*": ["libs/legacy/src/*"]
+    }
+  },
+  "include": ["libs/*/src", "apps/*/src", "apps/*/vite.config.ts", "vite.shared.ts", "env.d.ts"]
+}

@@ -1,0 +1,25 @@
+# Org administration (admin only).
+
+query AdminOrganization($id: ID!) {
+  adminOrganization(id: $id) { id name timezone shortZone address contactEmail alarmDelayMinutes }
+}
+
+query AdminAlertRules($organizationId: ID!) {
+  adminAlertRules(organizationId: $organizationId) { id name threshold enabled notify }
+}
+
+query AdminUsers($organizationId: ID!) {
+  adminUsers(organizationId: $organizationId) {
+    id username displayName email role organizationId active lastLoginAt
+  }
+}
+
+mutation UpdateOrganizationField($id: ID!, $field: String!, $value: String!) {
+  updateOrganizationField(id: $id, field: $field, value: $value) {
+    id name timezone shortZone address contactEmail alarmDelayMinutes
+  }
+}
+
+mutation SaveAdminAlertRules($organizationId: ID!, $rules: [AlertRuleInput!]!) {
+  saveAdminAlertRules(organizationId: $organizationId, rules: $rules) { ok }
+}

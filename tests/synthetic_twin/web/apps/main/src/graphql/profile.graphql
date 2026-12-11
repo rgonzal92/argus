@@ -1,0 +1,9 @@
+# The signed-in user's own profile: appearance and password (allowed for readonly too).
+
+mutation UpdateProfilePreferences($colorScheme: String!) {
+  updateProfilePreferences(colorScheme: $colorScheme) { colorScheme }
+}
+
+mutation ChangePassword($current: String!, $next: String!) {
+  changePassword(current: $current, next: $next) { ok }
+}

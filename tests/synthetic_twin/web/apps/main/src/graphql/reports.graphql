@@ -1,0 +1,11 @@
+# Reports and the zone climate summary.
+
+query ReportPreview($template: String!, $organizationId: ID!, $from: String!, $to: String!) {
+  reportPreview(template: $template, organizationId: $organizationId, from: $from, to: $to) {
+    template title rows { label value }
+  }
+}
+
+query ZoneReportStats($organizationId: ID!) {
+  zoneReportStats(organizationId: $organizationId) { zones compliant faultSensorCount driftMinutes }
+}

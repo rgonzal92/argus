@@ -1,0 +1,7 @@
+# Activity history by entity type.
+
+query ActivityHistory($organizationId: ID!, $entityType: String) {
+  activityHistory(organizationId: $organizationId, entityType: $entityType) {
+    id organizationId entityType entityId action outcome actor source at
+  }
+}

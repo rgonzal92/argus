@@ -1,0 +1,19 @@
+# Live commands: the command queue's history, sending, and the status stream.
+
+query CommandHistory($organizationId: ID!) {
+  commandHistory(organizationId: $organizationId) {
+    id organizationId entityType targetId command value status sentAt updatedAt sentBy
+  }
+}
+
+mutation SendCommand($input: SendCommandInput!) {
+  sendCommand(input: $input) {
+    id organizationId entityType targetId command value status sentAt updatedAt sentBy
+  }
+}
+
+subscription CommandUpdated($organizationId: ID!) {
+  commandUpdated(organizationId: $organizationId) {
+    id organizationId entityType targetId command value status sentAt updatedAt sentBy
+  }
+}

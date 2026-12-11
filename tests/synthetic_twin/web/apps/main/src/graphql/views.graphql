@@ -1,0 +1,17 @@
+# Shared views: saved column and filter presets of a list page.
+
+query SharedViews($page: String!) {
+  sharedViews(page: $page) { id page name columns filterModel owner }
+}
+
+mutation SaveSharedView($input: SharedViewInput!) {
+  saveSharedView(input: $input) { id page name columns filterModel owner }
+}
+
+mutation RenameSharedView($id: ID!, $name: String!) {
+  renameSharedView(id: $id, name: $name) { id name }
+}
+
+mutation DeleteSharedView($id: ID!) {
+  deleteSharedView(id: $id)
+}

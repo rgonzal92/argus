@@ -1,0 +1,17 @@
+# System administration across every org (admin only).
+
+query SystemOrganizations {
+  systemOrganizations { id name timezone shortZone address contactEmail alarmDelayMinutes }
+}
+
+query SystemUsers {
+  systemUsers { id username displayName email role organizationId active lastLoginAt }
+}
+
+query SystemBanners {
+  systemBanners { id message severity active updatedAt }
+}
+
+mutation SaveSystemBanner($input: BannerInput!) {
+  saveSystemBanner(input: $input) { id message severity active updatedAt }
+}
