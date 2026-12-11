@@ -38,7 +38,11 @@ OPS: dict[str, tuple[str, int]] = {
 # op -> the handler the daemon runs instead of OPS's: it has a browser, so the check goes through a persona's session.
 DAEMON_FORMS = {"env check": "argus.surface.browser:env_check"}
 # `auth login` answers once its window is closed, so what to do in the window is printed before the request.
-LOGIN_HINT = "a browser window opens: sign in, wait for the app to load, then close the window\n"
+LOGIN_HINT = (
+    "a browser window opens: sign in, wait for the app to load, then close the window\n"
+    "this command waits up to 10 minutes for that: from Claude Code, run it in the background (a Bash call ends"
+    " sooner), then check with `argus auth status`\n"
+)
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; the checkout is two folders up
 USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op> --help`; a test parses each synopsis
     "env check": ("", "GET the app's Build and health paths on staging"),
@@ -206,10 +210,12 @@ def about() -> str:
 
 
 def usage(op: str | None) -> str:
-    """`argus <op> --help`: its usage line and summary; `argus help`: every op, one line each."""
+    """`argus <op> --help`: its usage line and summary; `argus <group> --help`: the same for each op of the group
+    (`run`, `bug`, `browser`, ...); `argus help`: every op, one line each."""
     if op is not None:
-        synopsis, summary = USAGE.get(op, ("", ""))
-        return f"usage: argus {op} {synopsis}".rstrip() + f"\n{summary}\n"
+        mine = [op] if op in OPS else [o for o in OPS if o.startswith(f"{op} ")]
+        said = [(o, *USAGE.get(o, ("", ""))) for o in mine]  # an op with no entry: its name alone
+        return "".join(f"usage: argus {o} {synopsis}".rstrip() + f"\n{summary}\n" for o, synopsis, summary in said)
     lines = [about(), "usage: argus <command> [options]; argus <command> --help shows its options", "commands:"]
     return "\n".join([*lines, *(f"  {op:<19} {USAGE.get(op, ('', ''))[1]}" for op in OPS)]) + "\n"
 
@@ -283,7 +289,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         op, rest = split(words)
     except ValueError as e:
-        sys.stderr.write(f"argus: {e}\nnext: argus help\n")
+        group = words[0] if words and usage(words[0]) else ""  # `argus run`: a family of commands, none named
+        if group and words[1:2] in (["--help"], ["-h"]):
+            sys.stdout.write(usage(group))
+            return 0
+        sys.stderr.write(f"argus: {e}\nnext: argus {group} --help\n" if group else f"argus: {e}\nnext: argus help\n")
         return 2
     if {"--help", "-h"} & set(rest[: rest.index("--")] if "--" in rest else rest):
         sys.stdout.write(usage(op))

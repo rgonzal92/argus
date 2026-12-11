@@ -94,7 +94,10 @@ def test_auth_login_says_what_to_do_before_its_window_opens(
         d.version = cli.version()
         assert cli.main(["auth", "login", "admin"]) == 0
     out = capsys.readouterr().out
-    assert out == "a browser window opens: sign in, wait for the app to load, then close the window\nadmin from ws\n"
+    assert out == cli.LOGIN_HINT + "admin from ws\n"
+    first, wait = cli.LOGIN_HINT.splitlines()
+    assert first == "a browser window opens: sign in, wait for the app to load, then close the window"
+    assert "waits up to 10 minutes" in wait and "in the background" in wait, "a Bash call ends before the sign-in"
 
 
 @pytest.mark.parametrize("via_daemon", [False, True])
@@ -271,6 +274,28 @@ def test_an_op_help_prints_its_usage_without_running_it(
     assert "from ws" not in capsys.readouterr().out  # the handler never ran
     assert cli.main(["test", "echo", "--no-daemon", "--", flag]) == 0  # after --, it is an argument
     assert capsys.readouterr().out == f"{flag} from ws\n"
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_a_group_help_lists_the_usage_of_each_of_its_ops(
+    ws: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    """`argus run --help` was an unknown command, and its next step was the list of every op."""
+    for argv in (["run", flag], ["--no-daemon", "run", flag]):
+        assert cli.main(argv) == 0
+        out = capsys.readouterr().out
+        mine = [op for op in cli.OPS if op.startswith("run ")]
+        assert [ln.split()[2:4] for ln in out.splitlines() if ln.startswith("usage: ")] == [op.split() for op in mine]
+        assert f"usage: argus run brief <lease>\n{cli.USAGE['run brief'][1]}\n" in out and "argus bug" not in out
+    assert not (ws / ".argus" / "daemon.log").exists()
+
+
+def test_an_incomplete_command_points_at_its_groups_help(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for argv, said in ((["bug"], "unknown command: bug"), (["bug", "frob", "--help"], "unknown command: bug frob")):
+        assert cli.main(argv) == 2
+        assert capsys.readouterr().err == f"argus: {said}\nnext: argus bug --help\n"
+    assert cli.main(["nope", "--help"]) == 2
+    assert capsys.readouterr().err == "argus: unknown command: nope --help\nnext: argus help\n"
 
 
 def test_op_help_works_outside_a_workspace(
