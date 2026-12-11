@@ -173,12 +173,21 @@ def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) ->
     if not seeds:
         return []
     total = conn.execute("SELECT count(*) FROM page_nodes").fetchone()[0] or 1
+    found, order, pages = _masks(conn, seeds)
+
+    def row(page_id: int, depth: int, variant: str) -> Hit:
+        return (page_id, pages[page_id][0], depth, variant, pages[page_id][1])
+
     best: dict[int, ImpactHit] = {}
-    for hits in _reach(conn, seeds).values():
-        pages = {h[0] for h in hits}
-        irf = math.log(1 + total / len(pages))
-        if cover and len(pages) > COVER_ABOVE:
-            hits = _covering_set(hits)
+    for masks in found.values():
+        reached = 0
+        for _, _, bits in masks:
+            reached |= bits
+        irf = math.log(1 + total / reached.bit_count())
+        if cover and reached.bit_count() > COVER_ABOVE:  # only a mask's riskiest page, its lowest bit, can be kept
+            hits = _covering_set([row(order[(b & -b).bit_length() - 1], d, v) for v, d, b in masks])
+        else:
+            hits = [row(order[i], d, v) for v, d, b in masks for i in range(b.bit_length()) if b >> i & 1]
         for page_id, route, depth, _, risk in hits:
             hit = ImpactHit(page_id=page_id, route=route, score=round(irf * DECAY**depth * (1 + risk), 4), depth=depth)
             if page_id not in best or hit.score > best[page_id].score:
@@ -186,9 +195,13 @@ def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) ->
     return sorted(best.values(), key=lambda h: (-h.score, h.route))
 
 
-def _reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[Hit]]:
-    """Per seed, ascending: the fewest edges (walks, up to MAX_DEPTH) back to each page per variant, by (page_id,
-    variant). The variant is the first edge's; the seed's own page has '', at depth 0.
+Masks = dict[int, list[tuple[str, int, int]]]  # seed -> (variant, depth, pages as bits)
+
+
+def _masks(conn: sqlite3.Connection, seeds: list[int]) -> tuple[Masks, list[int], dict[int, tuple[str, float]]]:
+    """Per seed, ascending: the pages each variant reaches the seed from in the fewest edges (walks, up to
+    MAX_DEPTH), as (variant, depth, bits); bit i is `order[i]`, riskiest page first, then by route. The variant is
+    the first edge's; the seed's own page has '', at depth 0. Also page -> (route, risk).
 
     Two stages instead of a walk per seed. `near` is every node within MAX_DEPTH edges back of any seed. Then all
     pages walk forwards inside `near` at once, a node holding a bitmask of the pages that reach it (bit i: the i-th
@@ -213,30 +226,22 @@ def _reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[Hit]]:
         pages[page_id] = (route, risk)
         if node in near:
             routes.append((node, page_id))
-    order = sorted({p for _, p in routes})
+    order = sorted({p for _, p in routes}, key=lambda p: (-pages[p][1], pages[p][0], p))
     bit = {p: 1 << i for i, p in enumerate(order)}
     level: dict[int, int] = {}  # node -> the pages first reaching it at this depth
     for node, page_id in routes:
         level[node] = level.get(node, 0) | bit[page_id]
     seen = dict(level)
-    found: dict[int, list[tuple[int, str, int]]] = {}  # seed -> (page_id, variant, depth)
-
-    def emit(seed: int, variant: str, depth: int, bits: int) -> None:
-        rows = found.setdefault(seed, [])
-        while bits:
-            low = bits & -bits
-            rows.append((order[low.bit_length() - 1], variant, depth))
-            bits ^= low
-
     done = {(s, ""): level[s] for s in level.keys() & set(seeds)}  # (seed, variant) -> pages already reached
+    found: Masks = {}
     for (s, _), bits in done.items():
-        emit(s, "", 0, bits)
+        found.setdefault(s, []).append(("", 0, bits))
     for d in range(1, MAX_DEPTH + 1):
         for src, bits in level.items():
             for key in into.get(src, ()):
                 if new := bits & ~done.get(key, 0):
                     done[key] = done.get(key, 0) | new
-                    emit(*key, d, new)
+                    found.setdefault(key[0], []).append((key[1], d, new))
         reached: dict[int, int] = {}
         for n, bits in level.items() if d < MAX_DEPTH else ():
             for m in ahead[n]:
@@ -246,7 +251,7 @@ def _reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[Hit]]:
             seen[m] = seen.get(m, 0) | new
         if not level:
             break
-    return {s: [(p, pages[p][0], d, v, pages[p][1]) for p, v, d in sorted(found[s])] for s in sorted(found)}
+    return dict(sorted(found.items())), order, pages
 
 
 @lru_cache(4096)  # the same few variants recur across every page's hits
@@ -258,9 +263,11 @@ def _covering_set(hits: list[tuple[int, str, int, str, float]]) -> list[tuple[in
     """The riskiest hit per call-site variant, the variant read without the props that only name the call site (a
     test id, a key, an aria-label): two Buttons that differ by testId are one variant."""
     groups: dict[str, tuple[int, str, int, str, float]] = {}
-    for h in sorted(hits, key=lambda h: (-h[4], h[2], h[1])):
-        groups.setdefault(_site_free(h[3]), h)
-    return sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1]))[:COVER_GROUPS]
+    for h in hits:  # one pass, not a sort: the first of the riskiest, then shallowest, then route, per group
+        g = groups.get(k := _site_free(h[3]))
+        if g is None or h[4] > g[4] or (h[4] == g[4] and (h[2], h[1], h[3]) < (g[2], g[1], g[3])):
+            groups[k] = h
+    return sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1], h[3]))[:COVER_GROUPS]
 
 
 Deps = list[tuple[int, str, str, str, str]]

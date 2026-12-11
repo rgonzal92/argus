@@ -2,6 +2,7 @@
 resolution, impact ranking and its in-process budget, dark features and constraints."""
 
 import json
+import math
 import random
 import shutil
 import sqlite3
@@ -320,23 +321,62 @@ def _graph(path: Path, rng: random.Random, nodes: int, edges: int, pages: int, l
     return conn
 
 
-@pytest.mark.parametrize("seed", range(6))
-def test_impact_and_walks_match_the_recursive_sql(seed: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _expanded(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[tuple[int, str, int, str, float]]]:
+    """impact._masks as the rows _old_reach gives: per seed, (page_id, route, depth, variant, risk) by page, variant."""
+    found, order, pages = impact._masks(conn, seeds)
+    rows = {
+        s: [(order[i], d, v) for v, d, b in masks for i in range(b.bit_length()) if b >> i & 1]
+        for s, masks in found.items()
+    }
+    return {
+        s: [(p, pages[p][0], d, v, pages[p][1]) for p, d, v in sorted(r, key=lambda h: (h[0], h[2]))]
+        for s, r in rows.items()
+    }
+
+
+def _old_impact(conn: sqlite3.Connection, seeds: list[int], cover: bool) -> list[impact.ImpactHit]:
+    """impact() as it was before masks: every hit of _old_reach, the covering set by a sort."""
+    if not seeds:
+        return []
+    total = conn.execute("SELECT count(*) FROM page_nodes").fetchone()[0] or 1
+    best: dict[int, impact.ImpactHit] = {}
+    for hits in _old_reach(conn, seeds).values():
+        pages = {h[0] for h in hits}
+        irf = math.log(1 + total / len(pages))
+        if cover and len(pages) > impact.COVER_ABOVE:
+            groups: dict[str, tuple[int, str, int, str, float]] = {}
+            for h in sorted(hits, key=lambda h: (-h[4], h[2], h[1])):
+                groups.setdefault(impact._site_free(h[3]), h)
+            hits = sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1]))[: impact.COVER_GROUPS]
+        for page_id, route, depth, _, risk in hits:
+            score = round(irf * impact.DECAY**depth * (1 + risk), 4)
+            hit = impact.ImpactHit(page_id=page_id, route=route, score=score, depth=depth)
+            if page_id not in best or hit.score > best[page_id].score:
+                best[page_id] = hit
+    return sorted(best.values(), key=lambda h: (-h.score, h.route))
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_impact_and_walks_match_the_recursive_sql(seed: int, tmp_path: Path) -> None:
     rng = random.Random(seed)  # noqa: S311 - a reproducible test graph, not a secret
-    conn = _graph(tmp_path / "s.db", rng, nodes=rng.randint(30, 120), edges=rng.randint(40, 200), pages=8)
+    n_pages = 8 if seed < 4 else 24  # 24: a seed reaches more than COVER_ABOVE pages, so the covering set runs
+    edges = rng.randint(40, 200) if n_pages == 8 else rng.randint(200, 300)
+    conn = _graph(tmp_path / "s.db", rng, nodes=rng.randint(30, 120), edges=edges, pages=n_pages)
     nodes = [r[0] for r in conn.execute("SELECT node_id FROM code_nodes")]
+    covered = 0
     for _ in range(8):
         seeds = [*rng.sample(nodes, rng.randint(1, 12)), 0, 10**6]  # a page node and a node the map lacks
         seeds += seeds[:2]  # duplicates
         pages = rng.sample(range(1, 9), rng.randint(0, 3))
-        assert list(impact._reach(conn, seeds).items()) == list(_old_reach(conn, seeds).items())
+        assert list(_expanded(conn, seeds).items()) == list(_old_reach(conn, seeds).items())
         for up in (False, True):
             assert impact.walk_nodes(conn, seeds, pages, up=up) == _old_walk(conn, seeds, pages, up)
             assert impact.walk_nodes(conn, (), pages, up=up) == _old_walk(conn, [], pages, up)
-        new = [impact.impact(conn, seeds), impact.impact(conn, seeds, cover=False)]
-        with monkeypatch.context() as m:
-            m.setattr(impact, "_reach", _old_reach)
-            assert new == [impact.impact(conn, seeds), impact.impact(conn, seeds, cover=False)]
+        for cover in (True, False):
+            assert impact.impact(conn, seeds, cover=cover) == _old_impact(conn, seeds, cover)
+            reach = _old_reach(conn, seeds).values()
+            covered += cover and any(len({h[0] for h in hits}) > impact.COVER_ABOVE for hits in reach)
+    assert covered or n_pages == 8
     conn.close()
 
 
@@ -348,7 +388,7 @@ def test_impact_of_a_page_on_a_large_shared_graph_stays_fast(tmp_path: Path) -> 
     page = max(range(1, 101), key=lambda p: len(impact.dependencies(conn, p)))
     assert len(impact.dependencies(conn, page)) >= 200
     facts = impact.MapFacts(conn)
-    runs = []
+    runs: list[float] = []
     tracer = sys.gettrace()  # CI runs under --cov: its tracer triples the time of this pure-Python walk
     sys.settrace(None)
     try:
