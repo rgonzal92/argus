@@ -18,7 +18,10 @@ export class FleetStore {
 
   constructor() {
     makeAutoObservable(this, {}, { autoBind: true });
-    reaction(() => sessionStore.organizationId, () => this.resetForOrg());
+    reaction(
+      () => sessionStore.organizationId,
+      () => this.resetForOrg(),
+    );
   }
 
   setSearch(text: string): void {
@@ -26,9 +29,7 @@ export class FleetStore {
   }
 
   toggleStatus(status: string): void {
-    this.statusFilter = this.statusFilter.includes(status)
-      ? this.statusFilter.filter((s) => s !== status)
-      : [...this.statusFilter, status];
+    this.statusFilter = this.statusFilter.includes(status) ? this.statusFilter.filter((s) => s !== status) : [...this.statusFilter, status];
   }
 
   setStatusFilter(statuses: string[]): void {
@@ -65,9 +66,7 @@ export class FleetStore {
   }
 
   toggleColumn(id: string): void {
-    this.hiddenColumns = this.hiddenColumns.includes(id)
-      ? this.hiddenColumns.filter((c) => c !== id)
-      : [...this.hiddenColumns, id];
+    this.hiddenColumns = this.hiddenColumns.includes(id) ? this.hiddenColumns.filter((c) => c !== id) : [...this.hiddenColumns, id];
   }
 
   setActiveViewId(id: string | null): void {

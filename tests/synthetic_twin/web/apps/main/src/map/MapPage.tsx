@@ -35,20 +35,33 @@ function MarkerPanel({ unit, onClose }: { unit: Unit; onClose: () => void }) {
   return (
     <SidePanel title={unit.name} icon={<DeviceThermostatIcon fontSize="small" />} onClose={onClose}>
       <Box data-testid="MapUnitPanel-container" data-itemid={unit.id}>
-        <UnitFacts testIdPrefix="MapUnitPanel" items={[
-          { key: 'status', label: 'Status', value: <StatusChip status={unit.status} itemId={unit.id} testId="MapUnitPanel-status-chip" /> },
-          { key: 'zone', label: 'Zone', value: unit.zone },
-          { key: 'model', label: 'Model', value: unit.model },
-          { key: 'firmware', label: 'Firmware', value: unit.firmware },
-          { key: 'mode', label: 'Mode', value: unit.mode },
-          { key: 'supply', label: 'Supply', value: `${unit.supplyTempC.toFixed(1)} °C` },
-          { key: 'lastSeen', label: 'Last seen', value: formatInOrg(unit.lastSeenAt) },
-          { key: 'uptime', label: 'Uptime', value: formatDuration(unit.uptimeSeconds) },
-          { key: 'position', label: 'Position', value: `${unit.lat.toFixed(4)}, ${unit.lng.toFixed(4)}` },
-        ]} />
+        <UnitFacts
+          testIdPrefix="MapUnitPanel"
+          items={[
+            {
+              key: 'status',
+              label: 'Status',
+              value: <StatusChip status={unit.status} itemId={unit.id} testId="MapUnitPanel-status-chip" />,
+            },
+            { key: 'zone', label: 'Zone', value: unit.zone },
+            { key: 'model', label: 'Model', value: unit.model },
+            { key: 'firmware', label: 'Firmware', value: unit.firmware },
+            { key: 'mode', label: 'Mode', value: unit.mode },
+            { key: 'supply', label: 'Supply', value: `${unit.supplyTempC.toFixed(1)} °C` },
+            { key: 'lastSeen', label: 'Last seen', value: formatInOrg(unit.lastSeenAt) },
+            { key: 'uptime', label: 'Uptime', value: formatDuration(unit.uptimeSeconds) },
+            { key: 'position', label: 'Position', value: `${unit.lat.toFixed(4)}, ${unit.lng.toFixed(4)}` },
+          ]}
+        />
       </Box>
-      <Button component={RouterLink} to={`/devices/units/${unit.id}/overview`} size="small" variant="outlined"
-        data-testid="MapUnitPanel-openUnit-link" sx={{ alignSelf: 'flex-start' }}>
+      <Button
+        component={RouterLink}
+        to={`/devices/units/${unit.id}/overview`}
+        size="small"
+        variant="outlined"
+        data-testid="MapUnitPanel-openUnit-link"
+        sx={{ alignSelf: 'flex-start' }}
+      >
         Open unit page
       </Button>
     </SidePanel>
@@ -75,15 +88,29 @@ export const MapPage = observer(function MapPage() {
   return (
     <>
       <PageTitle title="Map" totalCount={units.length} filteredCount={shownUnits.length} />
-      <Paper variant="outlined" data-testid="MapLayerPanel-container" component="section" aria-labelledby="map-layers-heading"
-        sx={{ p: 1.5, mb: 2, minWidth: 0 }}>
-        <Typography id="map-layers-heading" variant="subtitle2" component="h2">Layers</Typography>
+      <Paper
+        variant="outlined"
+        data-testid="MapLayerPanel-container"
+        component="section"
+        aria-labelledby="map-layers-heading"
+        sx={{ p: 1.5, mb: 2, minWidth: 0 }}
+      >
+        <Typography id="map-layers-heading" variant="subtitle2" component="h2">
+          Layers
+        </Typography>
         <FormGroup row sx={{ columnGap: 2 }}>
           {MAP_LAYERS.map((l) => (
-            <FormControlLabel key={l.id} label={l.label} control={
-              <Checkbox checked={layers.includes(l.id)} onChange={() => toggle(l.id)}
-                slotProps={{ input: { 'data-testid': 'MapLayerPanel-layer-checkbox', 'data-itemid': l.id } as object }} />
-            } />
+            <FormControlLabel
+              key={l.id}
+              label={l.label}
+              control={
+                <Checkbox
+                  checked={layers.includes(l.id)}
+                  onChange={() => toggle(l.id)}
+                  slotProps={{ input: { 'data-testid': 'MapLayerPanel-layer-checkbox', 'data-itemid': l.id } as object }}
+                />
+              }
+            />
           ))}
         </FormGroup>
       </Paper>
@@ -91,11 +118,32 @@ export const MapPage = observer(function MapPage() {
       {!loading && units.length === 0 && <EmptyState testId="Map-empty-container" title="This organization has no units to show." />}
       {units.length > 0 && (
         <SplitView panel={selected ? <MarkerPanel unit={selected} onClose={() => setSelectedId(null)} /> : null}>
-          <Box data-testid="MapPage-container" data-renderer={webGl ? 'maplibre' : 'fallback'}
-            sx={{ position: 'relative', height: MAP_HEIGHT, width: '100%', minWidth: 0, overflow: 'hidden', borderRadius: 1, border: 1, borderColor: 'divider' }}>
-            {webGl
-              ? <GlMap key={organizationId} units={units} shownUnits={shownUnits} showPoints={showPoints} selectedId={selectedId} onSelect={setSelectedId} />
-              : <FallbackMap units={units} shownUnits={shownUnits} showPoints={showPoints} selectedId={selectedId} onSelect={setSelectedId} />}
+          <Box
+            data-testid="MapPage-container"
+            data-renderer={webGl ? 'maplibre' : 'fallback'}
+            sx={{
+              position: 'relative',
+              height: MAP_HEIGHT,
+              width: '100%',
+              minWidth: 0,
+              overflow: 'hidden',
+              borderRadius: 1,
+              border: 1,
+              borderColor: 'divider',
+            }}
+          >
+            {webGl ? (
+              <GlMap
+                key={organizationId}
+                units={units}
+                shownUnits={shownUnits}
+                showPoints={showPoints}
+                selectedId={selectedId}
+                onSelect={setSelectedId}
+              />
+            ) : (
+              <FallbackMap units={units} shownUnits={shownUnits} showPoints={showPoints} selectedId={selectedId} onSelect={setSelectedId} />
+            )}
           </Box>
         </SplitView>
       )}

@@ -10,9 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { ViteDevServer } from 'vite';
-import {
-  apiAuth, handleAppLogout, handleCallback, handleLogin, handleRest, meOf, sessionAuth, signInRedirect,
-} from './authRest';
+import { apiAuth, handleAppLogout, handleCallback, handleLogin, handleRest, meOf, sessionAuth, signInRedirect } from './authRest';
 import { runHttp } from './graphql';
 import { html, isLoopback, json, readJson, send, text, traceIdOf } from './http';
 import { startStatusTicker } from './live';
@@ -97,7 +95,10 @@ async function handle(role: Role, req: IncomingMessage, res: ServerResponse): Pr
     }
     const traceId = traceIdOf(req);
     const { status, payload } = await runHttp(body, {
-      persona: auth.persona, username: auth.username, source: auth.source, traceId,
+      persona: auth.persona,
+      username: auth.username,
+      source: auth.source,
+      traceId,
     });
     return json(res, payload, status, traceId ? { 'x-trace-id': traceId } : {});
   }

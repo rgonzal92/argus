@@ -1,17 +1,31 @@
 /** GraphQL: the schema in src/schema.graphql, executed with root-value resolvers over the in-memory state. Used by
  * HTTP POST /graphql and by graphql-ws on WS /graphql. Planted behaviour is marked "planted". */
 import { readFileSync } from 'node:fs';
-import {
-  buildSchema, execute, getOperationAST, GraphQLError, parse, validate, type DocumentNode, type ExecutionResult,
-} from 'graphql';
+import { buildSchema, execute, getOperationAST, GraphQLError, parse, validate, type DocumentNode, type ExecutionResult } from 'graphql';
 import { sendCommand, type SendCommandInput } from './commandQueue';
 import { badInput, forbidden, notFound } from './errors';
 import { SCHEMA_PATH } from './paths';
 import { COMMAND_UPDATED, subscribe, UNIT_STATUS } from './pubsub';
 import {
-  addActivity, DEVICE_SERVICE, GATEWAY, log, nextId, nowIso, PERSONAS, state, userOf,
-  type AlertRule, type Banner, type Command, type DayPlanEntry, type Group, type Persona, type ScheduledTask,
-  type SharedView, type Unit, type UnitSettings,
+  addActivity,
+  DEVICE_SERVICE,
+  GATEWAY,
+  log,
+  nextId,
+  nowIso,
+  PERSONAS,
+  state,
+  userOf,
+  type AlertRule,
+  type Banner,
+  type Command,
+  type DayPlanEntry,
+  type Group,
+  type Persona,
+  type ScheduledTask,
+  type SharedView,
+  type Unit,
+  type UnitSettings,
 } from './state';
 
 export interface Ctx {
@@ -28,9 +42,11 @@ type Args = Record<string, any>; // eslint-disable-line @typescript-eslint/no-ex
 type Resolver = (args: Args, ctx: Ctx) => unknown;
 
 const round1 = (n: number): number => Math.round(n * 10) / 10;
-const byNewest = <T>(key: keyof T) => (a: T, b: T): number => String(b[key]).localeCompare(String(a[key]));
-const orgUnits = (organizationId: string): Unit[] =>
-  Object.values(state.units).filter((u) => u.organizationId === organizationId);
+const byNewest =
+  <T>(key: keyof T) =>
+  (a: T, b: T): number =>
+    String(b[key]).localeCompare(String(a[key]));
+const orgUnits = (organizationId: string): Unit[] => Object.values(state.units).filter((u) => u.organizationId === organizationId);
 const groupView = (g: Group) => ({ ...g, unitCount: g.unitIds.length });
 const stableHash = (s: string): number => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 9973, 7);
 const kwhOf = (u: Unit): number => 120 + (stableHash(u.id) % 90);
@@ -96,7 +112,8 @@ function reportRows(template: string, organizationId: string, from: number, to: 
       title: 'Alerts raised',
       rows: [
         ...['Critical', 'Major', 'Minor'].map((s) => ({
-          label: s, value: String(alerts.filter((a) => a.severity === s).length),
+          label: s,
+          value: String(alerts.filter((a) => a.severity === s).length),
         })),
         { label: 'Total', value: String(alerts.length) },
       ],
@@ -114,10 +131,12 @@ function zoneEnergy(units: Unit[]) {
     .map(([zone, kwh]) => ({ zone, kwh: round1(kwh), sharePct: all ? round1((kwh / all) * 100) : 0 }));
 }
 
-const adminOnly = (fn: Resolver): Resolver => (args, ctx) => {
-  if (ctx.persona !== 'admin') throw forbidden();
-  return fn(args, ctx);
-};
+const adminOnly =
+  (fn: Resolver): Resolver =>
+  (args, ctx) => {
+    if (ctx.persona !== 'admin') throw forbidden();
+    return fn(args, ctx);
+  };
 
 const query: Record<string, Resolver> = {
   me: (_, ctx) => ({
@@ -130,14 +149,14 @@ const query: Record<string, Resolver> = {
   activeBanners: () => Object.values(state.banners).filter((b) => b.active),
   units: ({ organizationId, search }) => {
     const q = typeof search === 'string' ? search.trim().toLowerCase() : '';
-    return orgUnits(organizationId).filter(
-      (u) => !q || [u.id, u.name, u.zone, u.model].some((f) => f.toLowerCase().includes(q)),
-    );
+    return orgUnits(organizationId).filter((u) => !q || [u.id, u.name, u.zone, u.model].some((f) => f.toLowerCase().includes(q)));
   },
   unit: ({ id }) => state.units[id] ?? null,
   sharedViews: ({ page }) => Object.values(state.sharedViews).filter((v) => v.page === page),
   groups: ({ organizationId }) =>
-    Object.values(state.groups).filter((g) => g.organizationId === organizationId).map(groupView),
+    Object.values(state.groups)
+      .filter((g) => g.organizationId === organizationId)
+      .map(groupView),
   group: ({ id }) => (state.groups[id] ? groupView(state.groups[id]) : null),
   scheduledTasks: ({ organizationId }) =>
     Object.values(state.tasks)
@@ -146,7 +165,9 @@ const query: Record<string, Resolver> = {
   dayPlans: ({ organizationId }) => Object.values(state.dayPlans).filter((p) => p.organizationId === organizationId),
   dayPlan: ({ id }) => state.dayPlans[id] ?? null,
   alerts: ({ organizationId }) =>
-    Object.values(state.alerts).filter((a) => a.organizationId === organizationId).sort(byNewest('raisedAt')),
+    Object.values(state.alerts)
+      .filter((a) => a.organizationId === organizationId)
+      .sort(byNewest('raisedAt')),
   reportPreview: ({ template, organizationId, from, to }) => {
     requireOrg(organizationId);
     if (!validDate(from) || !validDate(to)) throw badInput('from and to must be dates');
@@ -164,12 +185,12 @@ const query: Record<string, Resolver> = {
       .filter((a) => a.organizationId === organizationId && (!entityType || a.entityType === entityType))
       .sort(byNewest('at')),
   commandHistory: ({ organizationId }) =>
-    Object.values(state.commands).filter((c) => c.organizationId === organizationId).sort(byNewest('sentAt')),
+    Object.values(state.commands)
+      .filter((c) => c.organizationId === organizationId)
+      .sort(byNewest('sentAt')),
   adminOrganization: adminOnly(({ id }) => state.organizations[id] ?? null),
-  adminAlertRules: adminOnly(({ organizationId }) =>
-    Object.values(state.alertRules).filter((r) => r.organizationId === organizationId)),
-  adminUsers: adminOnly(({ organizationId }) =>
-    Object.values(state.users).filter((u) => u.organizationId === organizationId)),
+  adminAlertRules: adminOnly(({ organizationId }) => Object.values(state.alertRules).filter((r) => r.organizationId === organizationId)),
+  adminUsers: adminOnly(({ organizationId }) => Object.values(state.users).filter((u) => u.organizationId === organizationId)),
   systemOrganizations: adminOnly(() => Object.values(state.organizations)),
   systemUsers: adminOnly(() => Object.values(state.users)),
   systemBanners: adminOnly(() => Object.values(state.banners).sort(byNewest('updatedAt'))),
@@ -271,7 +292,10 @@ const mutation: Record<string, Resolver> = {
   createUnitCheck: adminOnly(({ input }, ctx) => {
     const unit = requireUnit(input.unitId);
     const check = {
-      id: nextId('check'), unitId: unit.id, note: String(input.note ?? ''), requestedBy: ctx.username,
+      id: nextId('check'),
+      unitId: unit.id,
+      note: String(input.note ?? ''),
+      requestedBy: ctx.username,
       createdAt: nowIso(),
     };
     state.unitChecks[check.id] = check;
@@ -327,8 +351,11 @@ const mutation: Record<string, Resolver> = {
       if (state.units[id]?.organizationId !== input.organizationId) throw badInput(`Unknown unit ${id}`);
     }
     const group: Group = {
-      id: nextId('grp'), organizationId: input.organizationId, name: requireText(input.name, 'name', 60),
-      mode: input.mode, unitIds: [...unitIds],
+      id: nextId('grp'),
+      organizationId: input.organizationId,
+      name: requireText(input.name, 'name', 60),
+      mode: input.mode,
+      unitIds: [...unitIds],
     };
     state.groups[group.id] = group;
     for (const id of unitIds) state.units[id].groupId ??= group.id;
@@ -372,7 +399,9 @@ const mutation: Record<string, Resolver> = {
     const entries = input.entries as DayPlanEntry[];
     if (entries.some((e) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(e.time))) throw badInput('Times are HH:mm');
     const plan = {
-      id: nextId('plan'), organizationId: input.organizationId, name: requireText(input.name, 'name', 60),
+      id: nextId('plan'),
+      organizationId: input.organizationId,
+      name: requireText(input.name, 'name', 60),
       entries: entries.map((e) => ({ time: e.time, command: requireText(e.command, 'command', 60) })),
     };
     state.dayPlans[plan.id] = plan;

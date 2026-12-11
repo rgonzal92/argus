@@ -20,7 +20,8 @@ export const SystemOrganizationsPage = observer(function SystemOrganizationsPage
   const [now] = useState(() => new Date().toISOString());
 
   const switchTo = (org: Organization) => {
-    if (window.parent === window) sessionStore.setOrganization(org.id, org.timezone); // opened alone: no shell to ask
+    if (window.parent === window)
+      sessionStore.setOrganization(org.id, org.timezone); // opened alone: no shell to ask
     else postToShell('main', { type: 'organizationSwitch', organizationId: org.id });
   };
 
@@ -37,12 +38,20 @@ export const SystemOrganizationsPage = observer(function SystemOrganizationsPage
           rowKey={(o) => o.id}
           columns={[
             {
-              key: 'name', header: 'Name',
+              key: 'name',
+              header: 'Name',
               render: (o) => (
                 <>
                   {o.name}
                   {o.id === sessionStore.organizationId && (
-                    <Chip size="small" color="primary" label="Active" sx={{ ml: 1 }} data-testid="SystemOrganizations-active-chip" data-itemid={o.id} />
+                    <Chip
+                      size="small"
+                      color="primary"
+                      label="Active"
+                      sx={{ ml: 1 }}
+                      data-testid="SystemOrganizations-active-chip"
+                      data-itemid={o.id}
+                    />
                   )}
                 </>
               ),
@@ -53,13 +62,20 @@ export const SystemOrganizationsPage = observer(function SystemOrganizationsPage
             { key: 'contact', header: 'Contact', render: (o) => o.contactEmail },
             { key: 'alarmDelay', header: 'Alarm delay', render: (o) => `${o.alarmDelayMinutes} min` },
             {
-              key: 'switch', header: 'Switch',
+              key: 'switch',
+              header: 'Switch',
               render: (o) => (
-                <PermissionButton size="small" variant="outlined"
+                <PermissionButton
+                  size="small"
+                  variant="outlined"
                   permission={{ allowed: capabilities.canAdminister, reason: capabilities.readOnlyReason }}
-                  disabled={o.id === sessionStore.organizationId} disabledReason="This is the active organization"
-                  onClick={() => switchTo(o)} aria-label={`Switch to ${o.name}`}
-                  data-testid="SystemOrganizations-switch-button" data-itemid={o.id}>
+                  disabled={o.id === sessionStore.organizationId}
+                  disabledReason="This is the active organization"
+                  onClick={() => switchTo(o)}
+                  aria-label={`Switch to ${o.name}`}
+                  data-testid="SystemOrganizations-switch-button"
+                  data-itemid={o.id}
+                >
                   Switch to
                 </PermissionButton>
               ),

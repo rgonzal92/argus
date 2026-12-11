@@ -29,14 +29,21 @@ export function InlineEditText({ label, value, onChange, testIdPrefix: p, disabl
     return (
       <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, minWidth: 0 }}>
         <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Typography variant="body2" color="text.secondary">{label}</Typography>
+          <Typography variant="body2" color="text.secondary">
+            {label}
+          </Typography>
           <Typography data-testid={`${p}-text-display`} sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
             {value || emptyText}
           </Typography>
         </Box>
         <Tooltip title={`Edit ${label.toLowerCase()}`}>
           <span>
-            <IconButton aria-label={`Edit ${label.toLowerCase()}`} disabled={disabled} onClick={() => setDraft(value)} data-testid={`${p}-edit-button`}>
+            <IconButton
+              aria-label={`Edit ${label.toLowerCase()}`}
+              disabled={disabled}
+              onClick={() => setDraft(value)}
+              data-testid={`${p}-edit-button`}
+            >
               <EditIcon fontSize="small" />
             </IconButton>
           </span>

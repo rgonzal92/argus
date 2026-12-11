@@ -11,7 +11,17 @@ export interface ChipMultiSelectProps extends FieldBase {
 }
 
 /** A multi-select Autocomplete showing picks as chips; options are `role="option"` with `data-itemid`. */
-export function ChipMultiSelect({ options, value, onChange, label, testId, error, helperText, placeholder, ...rest }: ChipMultiSelectProps) {
+export function ChipMultiSelect({
+  options,
+  value,
+  onChange,
+  label,
+  testId,
+  error,
+  helperText,
+  placeholder,
+  ...rest
+}: ChipMultiSelectProps) {
   const selected = value.map((id) => options.find((o) => o.id === id) ?? { id, label: id });
   return (
     <Autocomplete
@@ -27,7 +37,11 @@ export function ChipMultiSelect({ options, value, onChange, label, testId, error
       onBlur={rest.onBlur}
       renderOption={(props, o) => {
         const { key, ...li } = props as typeof props & { key: string };
-        return <li key={key} {...li} data-itemid={o.id}>{o.label}</li>;
+        return (
+          <li key={key} {...li} data-itemid={o.id}>
+            {o.label}
+          </li>
+        );
       }}
       renderInput={(params) => (
         <TextField

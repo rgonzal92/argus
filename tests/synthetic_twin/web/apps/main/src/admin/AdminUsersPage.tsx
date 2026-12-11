@@ -29,7 +29,14 @@ function ActiveCell({ data }: ICellRendererParams<User>) {
 /** Users' grid columns (names link to the user's admin page when `link`); also used by the system users page. */
 export function userColumns(extra: ColDef<User>[] = [], link = true): ColDef<User>[] {
   return [
-    { field: 'displayName', headerName: 'Name', cellRenderer: link ? NameCell : undefined, minWidth: 170, flex: 1, filter: 'agTextColumnFilter' },
+    {
+      field: 'displayName',
+      headerName: 'Name',
+      cellRenderer: link ? NameCell : undefined,
+      minWidth: 170,
+      flex: 1,
+      filter: 'agTextColumnFilter',
+    },
     { field: 'username', headerName: 'Username', minWidth: 130, filter: 'agTextColumnFilter' },
     { field: 'email', headerName: 'Email', minWidth: 200, flex: 1, filter: 'agTextColumnFilter' },
     { field: 'role', headerName: 'Role', width: 120, filter: 'agTextColumnFilter' },
@@ -46,9 +53,10 @@ const UserDetail = observer(function UserDetail({ user, userId, onClose }: { use
   return (
     <SidePanel title={user?.displayName ?? 'Unknown user'} icon={<PersonIcon fontSize="small" />} onClose={onClose}>
       <div data-testid="AdminUserDetail-container" data-itemid={userId}>
-        {user
-          ? (
-            <UnitFacts testIdPrefix="AdminUserDetail" items={[
+        {user ? (
+          <UnitFacts
+            testIdPrefix="AdminUserDetail"
+            items={[
               { key: 'id', label: 'User id', value: user.id },
               { key: 'username', label: 'Username', value: user.username },
               { key: 'email', label: 'Email', value: user.email },
@@ -56,9 +64,11 @@ const UserDetail = observer(function UserDetail({ user, userId, onClose }: { use
               { key: 'organization', label: 'Organization', value: org?.name ?? user.organizationId },
               { key: 'active', label: 'Status', value: user.active ? 'Active' : 'Inactive' },
               { key: 'lastLogin', label: 'Last sign-in', value: formatInOrg(user.lastLoginAt) },
-            ]} />
-          )
-          : <EmptyState testId="AdminUserDetail-notFound-container" title={`There is no user ${userId} in this organization.`} />}
+            ]}
+          />
+        ) : (
+          <EmptyState testId="AdminUserDetail-notFound-container" title={`There is no user ${userId} in this organization.`} />
+        )}
       </div>
     </SidePanel>
   );
@@ -71,7 +81,7 @@ export const AdminUsersPage = observer(function AdminUsersPage() {
   const { sessionStore } = useStores();
   const { data, loading } = useAdminUsersQuery({ variables: { organizationId: sessionStore.organizationId } });
   const users = data?.adminUsers ?? [];
-  const user = userId ? users.find((u) => u.id === userId) ?? null : null;
+  const user = userId ? (users.find((u) => u.id === userId) ?? null) : null;
   useWindowTitle(user ? `${user.displayName}: Users` : 'Users');
   const columnDefs = useMemo(() => userColumns(), []);
   const panel = userId && !loading ? <UserDetail user={user} userId={userId} onClose={() => navigate('/admin/users')} /> : null;

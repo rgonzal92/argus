@@ -20,11 +20,17 @@ export class TransferStore {
     this.error = null;
     try {
       const transfers = await listTransfers();
-      runInAction(() => { this.transfers = transfers; });
+      runInAction(() => {
+        this.transfers = transfers;
+      });
     } catch (e) {
-      runInAction(() => { this.error = (e as Error).message; });
+      runInAction(() => {
+        this.error = (e as Error).message;
+      });
     } finally {
-      runInAction(() => { this.loading = false; });
+      runInAction(() => {
+        this.loading = false;
+      });
     }
   }
 
@@ -35,7 +41,9 @@ export class TransferStore {
 
   async remove(id: string): Promise<void> {
     await deleteTransfer(id);
-    runInAction(() => { this.transfers = this.transfers.filter((t) => t.id !== id); });
+    runInAction(() => {
+      this.transfers = this.transfers.filter((t) => t.id !== id);
+    });
   }
 }
 

@@ -1,8 +1,6 @@
 /** The scheduler: every second, due tasks go Running, then a second later Done, or Failed when they touch the fault
  * unit. A failure is silent in the UI (nothing is pushed): it shows only in activity and the device-service log. */
-import {
-  addActivity, DEVICE_SERVICE, FAULT_UNIT_ID, iso, log, state, unitsOfTarget, type ScheduledTask,
-} from './state';
+import { addActivity, DEVICE_SERVICE, FAULT_UNIT_ID, iso, log, state, unitsOfTarget, type ScheduledTask } from './state';
 
 const DAY = 86_400_000;
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];

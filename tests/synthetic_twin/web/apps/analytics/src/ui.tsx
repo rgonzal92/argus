@@ -5,14 +5,22 @@ import { bridge } from './bridge';
 
 export function PageTitle({ children }: { children: ReactNode }) {
   return (
-    <Typography variant="h5" component="h1" data-testid="PageTitle-title-display" sx={{ mb: 1 }}>{children}</Typography>
+    <Typography variant="h5" component="h1" data-testid="PageTitle-title-display" sx={{ mb: 1 }}>
+      {children}
+    </Typography>
   );
 }
 
 /** Loading, error and "Updated at" line shared by both pages. */
-export const SummaryStatus = observer(function SummaryStatus(
-  { loading, error, updatedAt }: { loading: boolean; error?: Error; updatedAt: string | null },
-) {
+export const SummaryStatus = observer(function SummaryStatus({
+  loading,
+  error,
+  updatedAt,
+}: {
+  loading: boolean;
+  error?: Error;
+  updatedAt: string | null;
+}) {
   return (
     <Box sx={{ mb: 2, minHeight: 24, display: 'flex', alignItems: 'center', gap: 1 }}>
       {loading && <CircularProgress size={16} data-testid="AnalyticsSummary-loading-spinner" aria-label="Loading" />}

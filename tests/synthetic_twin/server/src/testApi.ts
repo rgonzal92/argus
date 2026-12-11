@@ -15,9 +15,7 @@ const settings = () => ({ build: state.build, cookieMaxAge: state.cookieMaxAge, 
 function collection(name: unknown): Record<string, Record<string, unknown>> | null {
   if (typeof name !== 'string' || SETTINGS.has(name) || name === 'logs' || !Object.hasOwn(state, name)) return null;
   const value = (state as unknown as Record<string, unknown>)[name];
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, Record<string, unknown>>)
-    : null;
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, Record<string, unknown>>) : null;
 }
 
 export async function handleTestApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {

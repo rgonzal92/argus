@@ -90,8 +90,8 @@ export function occurrencesOn(tasks: ScheduledTask[], dates: string[], tz: strin
     const time = base.format('HH:mm');
     for (const date of dates) {
       const first = date === baseDate;
-      const repeats = date > baseDate
-        && (task.recurrence.weekdays.includes(weekdayOf(date)) || task.recurrence.specialDates.includes(date));
+      const repeats =
+        date > baseDate && (task.recurrence.weekdays.includes(weekdayOf(date)) || task.recurrence.specialDates.includes(date));
       if (!first && !repeats) continue;
       out.push({ key: `${task.id}@${date}`, task, date, first, startIso: first ? base.toISOString() : zonedIso(date, time, tz) });
     }
@@ -103,5 +103,8 @@ export function occurrencesOn(tasks: ScheduledTask[], dates: string[], tz: strin
 export function describeWeekdays(weekdays: number[]): string {
   if (weekdays.length === 0) return 'Does not repeat';
   if (weekdays.length === 7) return 'Every day';
-  return [...weekdays].sort((a, b) => a - b).map((d) => WEEKDAYS[d]).join(', ');
+  return [...weekdays]
+    .sort((a, b) => a - b)
+    .map((d) => WEEKDAYS[d])
+    .join(', ');
 }

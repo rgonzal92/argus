@@ -34,15 +34,26 @@ const SOURCES = [
 function OutcomeCell({ data }: ICellRendererParams<ActivityEntry>) {
   if (!data) return null;
   return (
-    <Chip size="small" label={data.outcome} color={data.outcome === 'Failed' ? 'error' : 'success'} variant="outlined"
-      data-testid="ActivityGrid-outcome-chip" data-itemid={data.id} data-outcome={data.outcome} />
+    <Chip
+      size="small"
+      label={data.outcome}
+      color={data.outcome === 'Failed' ? 'error' : 'success'}
+      variant="outlined"
+      data-testid="ActivityGrid-outcome-chip"
+      data-itemid={data.id}
+      data-outcome={data.outcome}
+    />
   );
 }
 
 function columns(timezone: string): ColDef<ActivityEntry>[] {
   return [
     {
-      field: 'at', headerName: 'When', minWidth: 170, sort: 'desc', filter: 'agDateColumnFilter',
+      field: 'at',
+      headerName: 'When',
+      minWidth: 170,
+      sort: 'desc',
+      filter: 'agDateColumnFilter',
       valueFormatter: (p) => formatInOrg(p.value),
       filterParams: {
         comparator: (filterDate: Date, cell: string) => {
@@ -90,14 +101,43 @@ export const ActivityPage = observer(function ActivityPage() {
           </Button>
         }
       />
-      <TabBar name="Activity" label="Activity by type" tabs={TABS} value={tab.id} onChange={(t) => setParams({ tab: t }, { replace: true })} />
+      <TabBar
+        name="Activity"
+        label="Activity by type"
+        tabs={TABS}
+        value={tab.id}
+        onChange={(t) => setParams({ tab: t }, { replace: true })}
+      />
       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 2, alignItems: 'center', mb: 2 }}>
-        <Typography variant="body2" color="text.secondary" component="span">Outcome</Typography>
-        <FilterChips name="outcome" label="Outcome filter" options={OUTCOMES} selected={outcomes} onToggle={(id) => setOutcomes((l) => toggle(l, id))} />
-        <Typography variant="body2" color="text.secondary" component="span">Source</Typography>
-        <FilterChips name="source" label="Source filter" options={SOURCES} selected={sources} onToggle={(id) => setSources((l) => toggle(l, id))} />
+        <Typography variant="body2" color="text.secondary" component="span">
+          Outcome
+        </Typography>
+        <FilterChips
+          name="outcome"
+          label="Outcome filter"
+          options={OUTCOMES}
+          selected={outcomes}
+          onToggle={(id) => setOutcomes((l) => toggle(l, id))}
+        />
+        <Typography variant="body2" color="text.secondary" component="span">
+          Source
+        </Typography>
+        <FilterChips
+          name="source"
+          label="Source filter"
+          options={SOURCES}
+          selected={sources}
+          onToggle={(id) => setSources((l) => toggle(l, id))}
+        />
         {(outcomes.length > 0 || sources.length > 0) && (
-          <Button size="small" onClick={() => { setOutcomes([]); setSources([]); }} data-testid="Activity-clearFilters-button">
+          <Button
+            size="small"
+            onClick={() => {
+              setOutcomes([]);
+              setSources([]);
+            }}
+            data-testid="Activity-clearFilters-button"
+          >
             Clear filters
           </Button>
         )}
@@ -109,7 +149,10 @@ export const ActivityPage = observer(function ActivityPage() {
       </Box>
       {loading && all.length === 0 && <LoadingSpinner name="Activity" label="Loading activity" />}
       {!loading && rows.length === 0 && (
-        <EmptyState testId="Activity-empty-container" title={all.length ? 'No activity matches the filters.' : `No ${tab.label.toLowerCase()} activity yet.`} />
+        <EmptyState
+          testId="Activity-empty-container"
+          title={all.length ? 'No activity matches the filters.' : `No ${tab.label.toLowerCase()} activity yet.`}
+        />
       )}
       {rows.length > 0 && (
         <AtlasGrid<ActivityEntry>

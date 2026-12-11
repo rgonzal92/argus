@@ -1,4 +1,13 @@
-import { DataTable, EmptyState, LoadingSpinner, PageTitle, PermissionButton, StatusChip, TabBar, ToggleItemsField } from '@atlas/components';
+import {
+  DataTable,
+  EmptyState,
+  LoadingSpinner,
+  PageTitle,
+  PermissionButton,
+  StatusChip,
+  TabBar,
+  ToggleItemsField,
+} from '@atlas/components';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import { Box, Button, Link, Paper } from '@mui/material';
 import { observer } from 'mobx-react-lite';
@@ -41,26 +50,49 @@ export const GroupDetailPage = observer(function GroupDetailPage() {
     return (
       <Box>
         <PageTitle title="Group not found" />
-        <EmptyState testId="GroupDetail-notFound-container" title={`There is no group ${groupId}.`}
-          action={<Button component={RouterLink} to="/devices/groups" variant="outlined">All groups</Button>} />
+        <EmptyState
+          testId="GroupDetail-notFound-container"
+          title={`There is no group ${groupId}.`}
+          action={
+            <Button component={RouterLink} to="/devices/groups" variant="outlined">
+              All groups
+            </Button>
+          }
+        />
       </Box>
     );
   }
   const members: Unit[] = (units.data?.units ?? []).filter((u) => group.unitIds.includes(u.id));
   return (
     <Box data-testid="GroupDetail-container" data-itemid={group.id}>
-      <Button component={RouterLink} to="/devices/groups" size="small" startIcon={<ArrowBackIcon />} sx={{ mb: 1 }} data-testid="GroupDetail-back-link">
+      <Button
+        component={RouterLink}
+        to="/devices/groups"
+        size="small"
+        startIcon={<ArrowBackIcon />}
+        sx={{ mb: 1 }}
+        data-testid="GroupDetail-back-link"
+      >
         All groups
       </Button>
       <PageTitle title={group.name} />
-      <TabBar name="GroupDetail" label="Group sections" tabs={TABS} value={tabId} onChange={(t) => navigate(`/devices/groups/${group.id}/${t}`)} />
+      <TabBar
+        name="GroupDetail"
+        label="Group sections"
+        tabs={TABS}
+        value={tabId}
+        onChange={(t) => navigate(`/devices/groups/${group.id}/${t}`)}
+      />
       {tabId === 'overview' && (
         <Paper variant="outlined" sx={{ p: 2, maxWidth: 560 }}>
-          <UnitFacts testIdPrefix="GroupOverview" items={[
-            { key: 'id', label: 'Group id', value: group.id },
-            { key: 'mode', label: 'Mode', value: group.mode },
-            { key: 'unitCount', label: 'Units', value: group.unitCount },
-          ]} />
+          <UnitFacts
+            testIdPrefix="GroupOverview"
+            items={[
+              { key: 'id', label: 'Group id', value: group.id },
+              { key: 'mode', label: 'Mode', value: group.mode },
+              { key: 'unitCount', label: 'Units', value: group.unitCount },
+            ]}
+          />
         </Paper>
       )}
       {tabId === 'units' && (
@@ -72,8 +104,13 @@ export const GroupDetailPage = observer(function GroupDetailPage() {
           emptyText={units.loading ? 'Loading' : 'No units in this group'}
           columns={[
             {
-              key: 'name', header: 'Unit',
-              render: (u) => <Link component={RouterLink} to={`/devices/units/${u.id}/overview`} data-testid="GroupUnits-unit-link" data-itemid={u.id}>{u.name}</Link>,
+              key: 'name',
+              header: 'Unit',
+              render: (u) => (
+                <Link component={RouterLink} to={`/devices/units/${u.id}/overview`} data-testid="GroupUnits-unit-link" data-itemid={u.id}>
+                  {u.name}
+                </Link>
+              ),
             },
             { key: 'status', header: 'Status', render: (u) => <StatusChip status={u.status} itemId={u.id} /> },
             { key: 'zone', header: 'Zone', render: (u) => u.zone },
@@ -83,13 +120,24 @@ export const GroupDetailPage = observer(function GroupDetailPage() {
       )}
       {tabId === 'settings' && (
         <Paper variant="outlined" sx={{ p: 2, display: 'grid', gap: 2, maxWidth: 560, gridTemplateColumns: 'minmax(0, 1fr)' }}>
-          <ToggleItemsField label="Mode" testId="GroupSettings-mode-toggle" items={GROUP_MODES} exclusive value={[mode]}
-            onChange={(v) => setMode(v[0] ?? mode)} disabled={!capabilities.canManageGroups} />
+          <ToggleItemsField
+            label="Mode"
+            testId="GroupSettings-mode-toggle"
+            items={GROUP_MODES}
+            exclusive
+            value={[mode]}
+            onChange={(v) => setMode(v[0] ?? mode)}
+            disabled={!capabilities.canManageGroups}
+          />
           <Box>
-            <PermissionButton variant="contained" permission={{ allowed: capabilities.canManageGroups, reason: capabilities.readOnlyReason }}
-              disabled={mode === group.mode || update.loading} disabledReason="Pick a different mode first"
+            <PermissionButton
+              variant="contained"
+              permission={{ allowed: capabilities.canManageGroups, reason: capabilities.readOnlyReason }}
+              disabled={mode === group.mode || update.loading}
+              disabledReason="Pick a different mode first"
               onClick={() => run(() => updateGroupMode({ variables: { id: group.id, mode } }), `Mode set to ${mode}`)}
-              data-testid="GroupSettings-save-button">
+              data-testid="GroupSettings-save-button"
+            >
               Save mode
             </PermissionButton>
           </Box>

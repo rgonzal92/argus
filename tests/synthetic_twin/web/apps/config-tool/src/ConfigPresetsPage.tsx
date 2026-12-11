@@ -6,7 +6,9 @@ import { presetStore as store } from './stores/PresetStore';
 import { PageTitle, ReadonlyTooltip } from './ui';
 
 export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
-  useEffect(() => { void store.load(); }, []);
+  useEffect(() => {
+    void store.load();
+  }, []);
   const readonly = !bridge.isAdmin;
   const { selected, draft } = store;
   const submit = (e: FormEvent) => {
@@ -16,7 +18,11 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
   return (
     <Box sx={{ p: 2 }}>
       <PageTitle>Presets</PageTitle>
-      {store.error && <Alert severity="error" sx={{ mb: 2 }}>{store.error}</Alert>}
+      {store.error && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {store.error}
+        </Alert>
+      )}
       <Box
         data-testid="ConfigPresets-grid-container"
         sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 220px), 1fr))', gap: 1.5, mb: 3 }}
@@ -32,8 +38,12 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
             >
               <CardContent>
                 <Typography sx={{ fontWeight: 600 }}>{p.name}</Typography>
-                <Typography variant="body2">{p.model}, airflow limit {p.airflowLimit}</Typography>
-                <Typography variant="body2" color="text.secondary">{p.description}</Typography>
+                <Typography variant="body2">
+                  {p.model}, airflow limit {p.airflowLimit}
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  {p.description}
+                </Typography>
               </CardContent>
             </CardActionArea>
           </Card>
@@ -41,7 +51,9 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
       </Box>
       {selected && draft && (
         <Box component="form" data-testid="PresetForm-container" onSubmit={submit} sx={{ maxWidth: 520 }}>
-          <Typography variant="h6" component="h2" sx={{ mb: 1.5 }}>Edit preset</Typography>
+          <Typography variant="h6" component="h2" sx={{ mb: 1.5 }}>
+            Edit preset
+          </Typography>
           <Stack spacing={2}>
             <ReadonlyTooltip readonly={readonly} block>
               <TextField
@@ -71,7 +83,9 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
                   Save
                 </Button>
               </ReadonlyTooltip>
-              <Button data-testid="PresetForm-cancel-button" onClick={() => store.cancel()}>Cancel</Button>
+              <Button data-testid="PresetForm-cancel-button" onClick={() => store.cancel()}>
+                Cancel
+              </Button>
             </Stack>
           </Stack>
         </Box>

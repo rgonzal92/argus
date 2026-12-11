@@ -94,7 +94,9 @@ try {
     const bad = route === PLANTED ? [] : [...errors];
     const ok = title !== null && bad.length === 0;
     if (!ok) failures++;
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${route} -> ${title ?? 'no PageTitle-title-display'}${bad.length ? `\n      ${bad.join('\n      ')}` : ''}`);
+    console.log(
+      `${ok ? 'ok  ' : 'FAIL'} ${route} -> ${title ?? 'no PageTitle-title-display'}${bad.length ? `\n      ${bad.join('\n      ')}` : ''}`,
+    );
   }
 } finally {
   await browser.close();

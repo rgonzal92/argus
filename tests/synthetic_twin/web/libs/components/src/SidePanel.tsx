@@ -76,9 +76,11 @@ export function SidePanel(props: SidePanelProps) {
       aria-label={title}
       data-testid="SidePanel-container"
       data-expanded={overlay}
-      sx={overlay
-        ? { position: 'absolute', inset: 0, zIndex: 2, display: 'flex', minWidth: 0 }
-        : { position: 'relative', width, flexShrink: 0, display: 'flex', ml: 1, minWidth: 0 }}
+      sx={
+        overlay
+          ? { position: 'absolute', inset: 0, zIndex: 2, display: 'flex', minWidth: 0 }
+          : { position: 'relative', width, flexShrink: 0, display: 'flex', ml: 1, minWidth: 0 }
+      }
     >
       {!overlay && (
         <Box
@@ -97,7 +99,9 @@ export function SidePanel(props: SidePanelProps) {
       )}
       <Box sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'auto', maxHeight: '100%' }}>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, p: 1.5, borderBottom: 1, borderColor: 'divider' }}>
-          <Avatar sx={{ width: 32, height: 32, bgcolor: 'primary.main' }} data-testid="SidePanel-icon-display">{icon}</Avatar>
+          <Avatar sx={{ width: 32, height: 32, bgcolor: 'primary.main' }} data-testid="SidePanel-icon-display">
+            {icon}
+          </Avatar>
           <Typography variant="subtitle1" component="h2" data-testid="SidePanel-title-display" noWrap sx={{ flex: 1, minWidth: 0 }}>
             {title}
           </Typography>
@@ -172,7 +176,9 @@ export function Widget({ id, title, streamStatus, onRemove, children }: WidgetPr
           </Tooltip>
         )}
       </Box>
-      <Box data-testid="Widget-content-container" sx={{ p: 1.5 }}>{children}</Box>
+      <Box data-testid="Widget-content-container" sx={{ p: 1.5 }}>
+        {children}
+      </Box>
     </Paper>
   );
 }

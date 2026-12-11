@@ -1,8 +1,23 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { observer } from 'mobx-react-lite';
 import {
-  Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, IconButton, Stack, Table,
-  TableBody, TableCell, TableContainer, TableHead, TableRow, TextField,
+  Alert,
+  Box,
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
+  IconButton,
+  Stack,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  TextField,
 } from '@mui/material';
 import DeleteOutline from '@mui/icons-material/DeleteOutline';
 import type { ConfigTransfer } from './api';
@@ -37,10 +52,16 @@ function DeleteTransferDialog({ transfer, onClose }: { transfer: ConfigTransfer 
       <DialogTitle id="DeleteTransferDialog-title">Delete transfer?</DialogTitle>
       <DialogContent>
         <DialogContentText>Delete &ldquo;{transfer?.name}&rdquo;? This cannot be undone.</DialogContentText>
-        {error && <Alert severity="error" sx={{ mt: 2 }}>{error}</Alert>}
+        {error && (
+          <Alert severity="error" sx={{ mt: 2 }}>
+            {error}
+          </Alert>
+        )}
       </DialogContent>
       <DialogActions>
-        <Button data-testid="DeleteTransferDialog-cancel-button" onClick={onClose}>Cancel</Button>
+        <Button data-testid="DeleteTransferDialog-cancel-button" onClick={onClose}>
+          Cancel
+        </Button>
         <Button data-testid="DeleteTransferDialog-confirm-button" color="error" disabled={busy} onClick={() => void confirm()}>
           Delete
         </Button>
@@ -94,13 +115,19 @@ const CreateTransferDialog = observer(function CreateTransferDialog({ open, onCl
             onChange={(e) => setPresetId(e.target.value)}
             slotProps={{ select: { native: true }, htmlInput: { 'data-testid': 'CreateTransferDialog-preset-select' } }}
           >
-            {presetStore.presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {presetStore.presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
           </TextField>
           {error && <Alert severity="error">{error}</Alert>}
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button data-testid="CreateTransferDialog-cancel-button" onClick={onClose}>Cancel</Button>
+        <Button data-testid="CreateTransferDialog-cancel-button" onClick={onClose}>
+          Cancel
+        </Button>
         <Button type="submit" variant="contained" data-testid="CreateTransferDialog-submit-button" disabled={!name.trim()}>
           Create
         </Button>
@@ -112,7 +139,9 @@ const CreateTransferDialog = observer(function CreateTransferDialog({ open, onCl
 export const ConfigTransferPage = observer(function ConfigTransferPage() {
   const [deleting, setDeleting] = useState<ConfigTransfer | null>(null);
   const [creating, setCreating] = useState(false);
-  useEffect(() => { void store.load(); }, []);
+  useEffect(() => {
+    void store.load();
+  }, []);
   const readonly = !bridge.isAdmin;
   const rows = store.forOrganization(bridge.organizationId);
   return (
@@ -125,7 +154,11 @@ export const ConfigTransferPage = observer(function ConfigTransferPage() {
           </Button>
         </ReadonlyTooltip>
       </Stack>
-      {store.error && <Alert severity="error" sx={{ mb: 2 }}>{store.error}</Alert>}
+      {store.error && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          {store.error}
+        </Alert>
+      )}
       <TableContainer sx={{ overflowX: 'auto' }}>
         <Table size="small" data-testid="ConfigTransfer-list-table">
           <TableHead>

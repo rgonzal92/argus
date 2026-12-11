@@ -1,7 +1,5 @@
 import { Box, useTheme } from '@mui/material';
-import {
-  AllCommunityModule, ModuleRegistry, colorSchemeDark, colorSchemeLight, themeQuartz, type GridOptions,
-} from 'ag-grid-community';
+import { AllCommunityModule, ModuleRegistry, colorSchemeDark, colorSchemeLight, themeQuartz, type GridOptions } from 'ag-grid-community';
 import { AgGridReact, type AgGridReactProps } from 'ag-grid-react';
 import { forwardRef, useMemo, type ForwardedRef, type ReactElement } from 'react';
 

@@ -34,9 +34,14 @@ export class PresetStore {
   async load(): Promise<void> {
     try {
       const presets = await listPresets();
-      runInAction(() => { this.presets = presets; this.error = null; });
+      runInAction(() => {
+        this.presets = presets;
+        this.error = null;
+      });
     } catch (e) {
-      runInAction(() => { this.error = (e as Error).message; });
+      runInAction(() => {
+        this.error = (e as Error).message;
+      });
     }
   }
 

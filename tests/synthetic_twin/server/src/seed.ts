@@ -1,8 +1,23 @@
 /** The fixed seed (README "Seed data"). Deterministic: ids, names and numbers derive from indexes, and every time is
  * a fixed offset from `day0` (midnight UTC of the start day). No randomness. */
 import type {
-  ActivityEntry, Alert, AlertRule, Banner, Collections, Command, ConfigPreset, ConfigTransfer, DayPlan, Group,
-  Organization, ScheduledTask, SharedView, Unit, UnitCheck, UnitStatus, User,
+  ActivityEntry,
+  Alert,
+  AlertRule,
+  Banner,
+  Collections,
+  Command,
+  ConfigPreset,
+  ConfigTransfer,
+  DayPlan,
+  Group,
+  Organization,
+  ScheduledTask,
+  SharedView,
+  Unit,
+  UnitCheck,
+  UnitStatus,
+  User,
 } from './state';
 import { FAULT_UNIT_ID, LIVE_UNIT_ID } from './ids';
 
@@ -10,24 +25,35 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const pad2 = (n: number): string => String(n).padStart(2, '0');
-const byId = <T extends { id: string }>(rows: T[]): Record<string, T> =>
-  Object.fromEntries(rows.map((r) => [r.id, r]));
+const byId = <T extends { id: string }>(rows: T[]): Record<string, T> => Object.fromEntries(rows.map((r) => [r.id, r]));
 const round1 = (n: number): number => Math.round(n * 10) / 10;
 
 export const ORGS: Organization[] = [
   {
-    id: 'org-central', name: 'Midwest Towers', timezone: 'America/Chicago', shortZone: 'CT',
-    address: '200 Prairie Avenue, Lakeview', contactEmail: 'facilities@midwest-towers.example.test',
+    id: 'org-central',
+    name: 'Midwest Towers',
+    timezone: 'America/Chicago',
+    shortZone: 'CT',
+    address: '200 Prairie Avenue, Lakeview',
+    contactEmail: 'facilities@midwest-towers.example.test',
     alarmDelayMinutes: 5,
   },
   {
-    id: 'org-utc', name: 'Meridian Campus', timezone: 'UTC', shortZone: 'UTC',
-    address: '1 Meridian Way, Greenfield', contactEmail: 'operations@meridian-campus.example.test',
+    id: 'org-utc',
+    name: 'Meridian Campus',
+    timezone: 'UTC',
+    shortZone: 'UTC',
+    address: '1 Meridian Way, Greenfield',
+    contactEmail: 'operations@meridian-campus.example.test',
     alarmDelayMinutes: 10,
   },
   {
-    id: 'org-coastal', name: 'Harbor Plaza', timezone: 'America/New_York', shortZone: 'ET',
-    address: '45 Wharf Street, Bayside', contactEmail: 'building@harbor-plaza.example.test',
+    id: 'org-coastal',
+    name: 'Harbor Plaza',
+    timezone: 'America/New_York',
+    shortZone: 'ET',
+    address: '45 Wharf Street, Bayside',
+    contactEmail: 'building@harbor-plaza.example.test',
     alarmDelayMinutes: 15,
   },
 ];
@@ -158,9 +184,24 @@ export function seed(day0: number): Collections {
 
   // Every seeded run is at least two days ahead, so none fires during a test unless the test makes one.
   const targetsOf: Record<string, Array<[string, string]>> = {
-    'org-central': [['all', 'All units'], ['group:grp-02', 'Tower floors'], ['unit:unit-03', ''], ['group:grp-01', 'Test bench']],
-    'org-utc': [['all', 'All units'], ['group:grp-03', 'Lab wing'], ['unit:unit-20', ''], ['group:grp-04', 'Lecture halls']],
-    'org-coastal': [['all', 'All units'], ['group:grp-05', 'Retail level'], ['unit:unit-31', ''], ['group:grp-06', 'Office floors']],
+    'org-central': [
+      ['all', 'All units'],
+      ['group:grp-02', 'Tower floors'],
+      ['unit:unit-03', ''],
+      ['group:grp-01', 'Test bench'],
+    ],
+    'org-utc': [
+      ['all', 'All units'],
+      ['group:grp-03', 'Lab wing'],
+      ['unit:unit-20', ''],
+      ['group:grp-04', 'Lecture halls'],
+    ],
+    'org-coastal': [
+      ['all', 'All units'],
+      ['group:grp-05', 'Retail level'],
+      ['unit:unit-31', ''],
+      ['group:grp-06', 'Office floors'],
+    ],
   };
   const tasks: ScheduledTask[] = Array.from({ length: 12 }, (_, k) => {
     const org = ORGS[k % 3].id;
@@ -177,7 +218,7 @@ export function seed(day0: number): Collections {
       nextRunAt: new Date(day0 + (2 + (k % 5)) * DAY + (6 + (k % 12)) * HOUR).toISOString(),
       durationMinutes: [30, 60, 90][k % 3],
       recurrence: { weekdays: k % 2 === 0 ? [1, 2, 3, 4, 5] : [], specialDates: [] },
-      dayPlanId: k % 4 === 0 ? plans[0]?.id ?? null : null,
+      dayPlanId: k % 4 === 0 ? (plans[0]?.id ?? null) : null,
       status: 'Scheduled',
       lastRunAt: k % 2 === 0 ? new Date(day0 - DAY + (6 + (k % 12)) * HOUR).toISOString() : null,
     };
@@ -212,14 +253,77 @@ export function seed(day0: number): Collections {
     const pool = unitsOf(org.id);
     const actor = users.find((u) => u.organizationId === org.id)?.username ?? 'admin';
     const base = day0 - (n + 1) * 3 * HOUR;
-    seedRow({ organizationId: org.id, entityType: 'Units', entityId: pool[2].id, action: 'Settings updated', outcome: 'Done', actor, source: 'UI', at: new Date(base).toISOString() });
-    seedRow({ organizationId: org.id, entityType: 'Groups', entityId: groups.find((g) => g.organizationId === org.id)!.id, action: 'Mode set to Auto', outcome: 'Done', actor, source: 'UI', at: new Date(base - 2 * HOUR).toISOString() });
-    seedRow({ organizationId: org.id, entityType: 'Tasks', entityId: tasks.find((t) => t.organizationId === org.id)!.id, action: 'Task ran', outcome: 'Done', actor: 'scheduler', source: 'Scheduler', at: new Date(base - 5 * HOUR).toISOString() });
-    seedRow({ organizationId: org.id, entityType: 'Admin', entityId: org.id, action: 'Contact email changed', outcome: 'Done', actor: 'admin', source: 'UI', at: new Date(base - DAY).toISOString() });
+    seedRow({
+      organizationId: org.id,
+      entityType: 'Units',
+      entityId: pool[2].id,
+      action: 'Settings updated',
+      outcome: 'Done',
+      actor,
+      source: 'UI',
+      at: new Date(base).toISOString(),
+    });
+    seedRow({
+      organizationId: org.id,
+      entityType: 'Groups',
+      entityId: groups.find((g) => g.organizationId === org.id)!.id,
+      action: 'Mode set to Auto',
+      outcome: 'Done',
+      actor,
+      source: 'UI',
+      at: new Date(base - 2 * HOUR).toISOString(),
+    });
+    seedRow({
+      organizationId: org.id,
+      entityType: 'Tasks',
+      entityId: tasks.find((t) => t.organizationId === org.id)!.id,
+      action: 'Task ran',
+      outcome: 'Done',
+      actor: 'scheduler',
+      source: 'Scheduler',
+      at: new Date(base - 5 * HOUR).toISOString(),
+    });
+    seedRow({
+      organizationId: org.id,
+      entityType: 'Admin',
+      entityId: org.id,
+      action: 'Contact email changed',
+      outcome: 'Done',
+      actor: 'admin',
+      source: 'UI',
+      at: new Date(base - DAY).toISOString(),
+    });
   }
-  seedRow({ organizationId: 'org-central', entityType: 'Commands', entityId: 'cmd-01', action: `Restart on ${LIVE_UNIT_ID}`, outcome: 'Done', actor: 'admin', source: 'UI', at: new Date(day0 - 26 * HOUR).toISOString() });
-  seedRow({ organizationId: 'org-central', entityType: 'Commands', entityId: 'cmd-02', action: `Firmware update on ${LIVE_UNIT_ID}`, outcome: 'Failed', actor: 'admin', source: 'UI', at: new Date(day0 - 25 * HOUR).toISOString() });
-  seedRow({ organizationId: 'org-central', entityType: 'Commands', entityId: 'cmd-03', action: `Set mode Eco on ${LIVE_UNIT_ID}`, outcome: 'Done', actor: 'mhale', source: 'UI', at: new Date(day0 - 7 * HOUR).toISOString() });
+  seedRow({
+    organizationId: 'org-central',
+    entityType: 'Commands',
+    entityId: 'cmd-01',
+    action: `Restart on ${LIVE_UNIT_ID}`,
+    outcome: 'Done',
+    actor: 'admin',
+    source: 'UI',
+    at: new Date(day0 - 26 * HOUR).toISOString(),
+  });
+  seedRow({
+    organizationId: 'org-central',
+    entityType: 'Commands',
+    entityId: 'cmd-02',
+    action: `Firmware update on ${LIVE_UNIT_ID}`,
+    outcome: 'Failed',
+    actor: 'admin',
+    source: 'UI',
+    at: new Date(day0 - 25 * HOUR).toISOString(),
+  });
+  seedRow({
+    organizationId: 'org-central',
+    entityType: 'Commands',
+    entityId: 'cmd-03',
+    action: `Set mode Eco on ${LIVE_UNIT_ID}`,
+    outcome: 'Done',
+    actor: 'mhale',
+    source: 'UI',
+    at: new Date(day0 - 7 * HOUR).toISOString(),
+  });
 
   const commands: Command[] = [
     ['cmd-01', 'Restart', null, 'Done', 26],
@@ -239,22 +343,36 @@ export function seed(day0: number): Collections {
   }));
 
   const banners: Banner[] = [
-    { id: 'ban-01', message: 'Planned maintenance on Saturday from 02:00 to 04:00 UTC. Live commands pause during the window.', severity: 'info', active: true, updatedAt: new Date(day0 - 2 * DAY).toISOString() },
-    { id: 'ban-02', message: 'Firmware 5.0.2 is rolling out to rooftop units.', severity: 'warning', active: false, updatedAt: new Date(day0 - 9 * DAY).toISOString() },
+    {
+      id: 'ban-01',
+      message: 'Planned maintenance on Saturday from 02:00 to 04:00 UTC. Live commands pause during the window.',
+      severity: 'info',
+      active: true,
+      updatedAt: new Date(day0 - 2 * DAY).toISOString(),
+    },
+    {
+      id: 'ban-02',
+      message: 'Firmware 5.0.2 is rolling out to rooftop units.',
+      severity: 'warning',
+      active: false,
+      updatedAt: new Date(day0 - 9 * DAY).toISOString(),
+    },
   ];
 
-  const alertRules: AlertRule[] = ORGS.flatMap((org, n) => [
-    { name: 'High supply temperature', threshold: 28 },
-    { name: 'Low supply temperature', threshold: 10 },
-    { name: 'Unit offline', threshold: 15 },
-  ].map((r, k) => ({
-    id: `rule-${pad2(n * 3 + k + 1)}`,
-    organizationId: org.id,
-    name: r.name,
-    threshold: r.threshold,
-    enabled: k !== 1,
-    notify: org.contactEmail,
-  })));
+  const alertRules: AlertRule[] = ORGS.flatMap((org, n) =>
+    [
+      { name: 'High supply temperature', threshold: 28 },
+      { name: 'Low supply temperature', threshold: 10 },
+      { name: 'Unit offline', threshold: 15 },
+    ].map((r, k) => ({
+      id: `rule-${pad2(n * 3 + k + 1)}`,
+      organizationId: org.id,
+      name: r.name,
+      threshold: r.threshold,
+      enabled: k !== 1,
+      notify: org.contactEmail,
+    })),
+  );
 
   const DEFAULT_COLUMNS: Record<string, string[]> = {
     units: ['name', 'status', 'model', 'zone', 'firmware', 'lastSeenAt'],
@@ -276,7 +394,14 @@ export function seed(day0: number): Collections {
     id: `preset-${pad2(k + 1)}`,
     name: ['Office comfort', 'Retail daytime', 'Lab strict', 'Night setback', 'Server room cooling', 'Lobby mild'][k],
     model: MODELS[k % MODELS.length],
-    description: ['Balanced airflow for open offices', 'Higher airflow during trading hours', 'Tight limits for lab spaces', 'Low fan speed overnight', 'Maximum cooling, eco off', 'Gentle airflow for entrances'][k],
+    description: [
+      'Balanced airflow for open offices',
+      'Higher airflow during trading hours',
+      'Tight limits for lab spaces',
+      'Low fan speed overnight',
+      'Maximum cooling, eco off',
+      'Gentle airflow for entrances',
+    ][k],
     airflowLimit: [140, 160, 120, 80, 200, 110][k],
     fanSpeed: [50, 70, 60, 30, 90, 40][k],
     ecoMode: [true, false, false, true, false, true][k],

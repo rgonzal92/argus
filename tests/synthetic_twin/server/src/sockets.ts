@@ -24,9 +24,11 @@ useServer<Record<string, unknown> | undefined, { auth: Auth }>(
     onConnect: (ctx) => {
       const params = ctx.connectionParams ?? {};
       const bearer =
-        typeof params.token === 'string' ? params.token
-        : typeof params.authorization === 'string' ? params.authorization.replace(/^Bearer\s+/i, '')
-        : null;
+        typeof params.token === 'string'
+          ? params.token
+          : typeof params.authorization === 'string'
+            ? params.authorization.replace(/^Bearer\s+/i, '')
+            : null;
       const auth = authOfRequest.get(ctx.extra.request) ?? tokenAuth(bearer);
       if (!auth) {
         ctx.extra.socket.close(UNAUTHORIZED, 'Unauthorized');

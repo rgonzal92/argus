@@ -6,8 +6,12 @@ import { PageTitle, SummaryStatus } from './ui';
 function Kpi({ id, label, value }: { id: string; label: string; value: string }) {
   return (
     <Paper variant="outlined" sx={{ p: 2 }}>
-      <Typography variant="body2" color="text.secondary">{label}</Typography>
-      <Typography variant="h4" component="p" data-testid={`AnalyticsOverview-${id}-display`}>{value}</Typography>
+      <Typography variant="body2" color="text.secondary">
+        {label}
+      </Typography>
+      <Typography variant="h4" component="p" data-testid={`AnalyticsOverview-${id}-display`}>
+        {value}
+      </Typography>
     </Paper>
   );
 }

@@ -26,15 +26,24 @@ export type AtlasMessage =
 
 export type AtlasMessageType = AtlasMessage['type'];
 export const MESSAGE_TYPES: readonly AtlasMessageType[] = [
-  'accessToken', 'frameVisibility', 'organizationSwitch', 'organizationChange', 'link', 'detach',
-  'setWindowTitle', 'blockClose', 'blockReleased', 'colorScheme', 'sharedSessionStorage', 'cacheRevalidation',
+  'accessToken',
+  'frameVisibility',
+  'organizationSwitch',
+  'organizationChange',
+  'link',
+  'detach',
+  'setWindowTitle',
+  'blockClose',
+  'blockReleased',
+  'colorScheme',
+  'sharedSessionStorage',
+  'cacheRevalidation',
 ];
 
 export function isAtlasMessage(data: unknown): data is AtlasMessage {
   if (typeof data !== 'object' || data === null) return false;
   const d = data as { source?: unknown; type?: unknown };
-  return (d.source === 'atlas-shell' || d.source === 'atlas-module')
-    && MESSAGE_TYPES.includes(d.type as AtlasMessageType);
+  return (d.source === 'atlas-shell' || d.source === 'atlas-module') && MESSAGE_TYPES.includes(d.type as AtlasMessageType);
 }
 
 type Payload<T extends AtlasMessageType> = Omit<Extract<AtlasMessage, { type: T }>, 'source' | 'moduleId'>;
@@ -47,7 +56,9 @@ export function postToShell<T extends AtlasMessageType>(moduleId: ModuleId, msg:
 
 /** From the shell to one module iframe, on that module's origin. */
 export function postToModule<T extends AtlasMessageType>(
-  frame: HTMLIFrameElement | null, origin: string, msg: Payload<T> & { type: T } & { moduleId?: ModuleId },
+  frame: HTMLIFrameElement | null,
+  origin: string,
+  msg: Payload<T> & { type: T } & { moduleId?: ModuleId },
 ): void {
   frame?.contentWindow?.postMessage({ ...msg, source: 'atlas-shell' }, origin);
 }

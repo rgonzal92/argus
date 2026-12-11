@@ -41,8 +41,15 @@ export const UnitDetailPage = observer(function UnitDetailPage({ detached = fals
     return (
       <Box>
         <PageTitle title="Unit not found" />
-        <EmptyState testId="UnitDetail-notFound-container" title={`There is no unit ${unitId}.`}
-          action={<Button component={RouterLink} to="/devices/units" variant="outlined">All units</Button>} />
+        <EmptyState
+          testId="UnitDetail-notFound-container"
+          title={`There is no unit ${unitId}.`}
+          action={
+            <Button component={RouterLink} to="/devices/units" variant="outlined">
+              All units
+            </Button>
+          }
+        />
       </Box>
     );
   }
@@ -50,8 +57,14 @@ export const UnitDetailPage = observer(function UnitDetailPage({ detached = fals
   return (
     <Box data-testid="UnitDetail-container" data-itemid={unit.id}>
       {!detached && (
-        <Button component={RouterLink} to="/devices/units" size="small" startIcon={<ArrowBackIcon />} sx={{ mb: 1 }}
-          data-testid="UnitDetail-back-link">
+        <Button
+          component={RouterLink}
+          to="/devices/units"
+          size="small"
+          startIcon={<ArrowBackIcon />}
+          sx={{ mb: 1 }}
+          data-testid="UnitDetail-back-link"
+        >
           All units
         </Button>
       )}
@@ -61,8 +74,13 @@ export const UnitDetailPage = observer(function UnitDetailPage({ detached = fals
           <>
             <StatusChip status={unit.status} itemId={unit.id} />
             {!detached && (
-              <Button size="small" variant="outlined" startIcon={<OpenInNewIcon />} onClick={() => detachUnit(unit.id, tabId)}
-                data-testid="UnitDetail-detach-button">
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<OpenInNewIcon />}
+                onClick={() => detachUnit(unit.id, tabId)}
+                data-testid="UnitDetail-detach-button"
+              >
                 Detach
               </Button>
             )}

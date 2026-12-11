@@ -1,7 +1,10 @@
 /** REST calls with the bearer token the shell handed over (`accessToken`), or one fetched from `/api/token`. */
 
 export class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
     super(message);
   }
 }

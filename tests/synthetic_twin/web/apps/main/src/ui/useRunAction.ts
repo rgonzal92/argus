@@ -5,7 +5,7 @@ import { useCallback } from 'react';
 export function useRunAction() {
   const toast = useToast();
   return useCallback(
-    async <T,>(run: () => Promise<T>, success: string | ((result: T) => string)): Promise<T | null> => {
+    async <T>(run: () => Promise<T>, success: string | ((result: T) => string)): Promise<T | null> => {
       try {
         const result = await run();
         toast.show(typeof success === 'function' ? success(result) : success, 'success');

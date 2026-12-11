@@ -1,9 +1,7 @@
 /** Small HTTP helpers shared by every handler. */
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 
-export function send(
-  res: ServerResponse, status: number, body: string | Buffer, headers: OutgoingHttpHeaders = {},
-): void {
+export function send(res: ServerResponse, status: number, body: string | Buffer, headers: OutgoingHttpHeaders = {}): void {
   res.writeHead(status, { 'cache-control': 'no-store', ...headers });
   res.end(body);
 }

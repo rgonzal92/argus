@@ -18,7 +18,18 @@ export interface ToggleItemsFieldProps extends Omit<FieldBase, 'inputRef'> {
 }
 
 /** A row of toggle buttons (`testId` on each button, `data-itemid` = item id, `aria-pressed`). */
-export function ToggleItemsField({ items, value, onChange, exclusive, label, testId, error, helperText, disabled, onBlur }: ToggleItemsFieldProps) {
+export function ToggleItemsField({
+  items,
+  value,
+  onChange,
+  exclusive,
+  label,
+  testId,
+  error,
+  helperText,
+  disabled,
+  onBlur,
+}: ToggleItemsFieldProps) {
   const labelId = useId();
   return (
     <Box>
@@ -30,7 +41,7 @@ export function ToggleItemsField({ items, value, onChange, exclusive, label, tes
         size="small"
         disabled={disabled}
         exclusive={exclusive}
-        value={exclusive ? value[0] ?? null : value}
+        value={exclusive ? (value[0] ?? null) : value}
         onChange={(_, v: string | string[] | null) => {
           if (exclusive) {
             if (typeof v === 'string') onChange([v]);

@@ -1,6 +1,4 @@
-import {
-  AtlasGrid, FilterChips, PageTitle, SearchField, SharedViewsButtonGroup, SplitView, useToast,
-} from '@atlas/components';
+import { AtlasGrid, FilterChips, PageTitle, SearchField, SharedViewsButtonGroup, SplitView, useToast } from '@atlas/components';
 import ViewColumnIcon from '@mui/icons-material/ViewColumn';
 import { Box, Button, Checkbox, FormControlLabel, Menu, MenuItem } from '@mui/material';
 import type { GridApi, RowClickedEvent } from 'ag-grid-community';
@@ -11,8 +9,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useCapabilities } from '../auth/useCapabilities';
 import { useWindowTitle } from '../bridge/shell';
 import {
-  useDeleteSharedViewMutation, useRenameSharedViewMutation, useSaveSharedViewMutation, useSharedViewsQuery,
-  useUnitStatusUpdatedSubscription, useUnitsQuery,
+  useDeleteSharedViewMutation,
+  useRenameSharedViewMutation,
+  useSaveSharedViewMutation,
+  useSharedViewsQuery,
+  useUnitStatusUpdatedSubscription,
+  useUnitsQuery,
 } from '../graphql/hooks';
 import type { Unit } from '../graphql/types';
 import { useStores } from '../stores/useStores';
@@ -72,16 +74,17 @@ export const UnitsListPage = observer(function UnitsListPage() {
 
   const columnDefs = useMemo(() => unitColumns(sessionStore.timezone), [sessionStore.timezone]);
   const isExternalFilterPresent = useCallback(() => statusRef.current.length > 0, []);
-  const doesExternalFilterPass = useCallback(
-    (node: { data?: Unit }) => !node.data || statusRef.current.includes(node.data.status), [],
-  );
+  const doesExternalFilterPass = useCallback((node: { data?: Unit }) => !node.data || statusRef.current.includes(node.data.status), []);
 
   // Hidden columns follow the store (column menu and saved views).
   const hidden = fleetStore.hiddenColumns;
   useEffect(() => {
     const a = api();
     if (!a) return;
-    a.setColumnsVisible(TOGGLEABLE_COLUMNS.map((c) => c.id).filter((id) => !hidden.includes(id)), true);
+    a.setColumnsVisible(
+      TOGGLEABLE_COLUMNS.map((c) => c.id).filter((id) => !hidden.includes(id)),
+      true,
+    );
     a.setColumnsVisible([...hidden], false);
   }, [hidden]);
 
@@ -152,8 +155,13 @@ export const UnitsListPage = observer(function UnitsListPage() {
       <PageTitle title="Units" totalCount={units.length} filteredCount={filteredCount ?? units.length} />
       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, alignItems: 'center', mb: 1.5 }}>
         <SearchField value={fleetStore.search} onChange={onSearch} label="Search units" />
-        <FilterChips options={STATUS_OPTIONS} selected={fleetStore.statusFilter} onToggle={onToggleStatus} onReset={onReset}
-          label="Filter by status" />
+        <FilterChips
+          options={STATUS_OPTIONS}
+          selected={fleetStore.statusFilter}
+          onToggle={onToggleStatus}
+          onReset={onReset}
+          label="Filter by status"
+        />
       </Box>
       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, alignItems: 'center', mb: 1.5 }}>
         <SharedViewsButtonGroup
@@ -172,18 +180,34 @@ export const UnitsListPage = observer(function UnitsListPage() {
           }}
         />
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, ml: { md: 'auto' } }}>
-          <Button size="small" startIcon={<ViewColumnIcon />} onClick={(e) => setColumnMenu(e.currentTarget)}
-            aria-haspopup="menu" data-testid="ColumnMenu-toggle-button">
+          <Button
+            size="small"
+            startIcon={<ViewColumnIcon />}
+            onClick={(e) => setColumnMenu(e.currentTarget)}
+            aria-haspopup="menu"
+            data-testid="ColumnMenu-toggle-button"
+          >
             Columns
           </Button>
-          <Button size="small" data-testid="ListToolbar-csvExport-button"
+          <Button
+            size="small"
+            data-testid="ListToolbar-csvExport-button"
             onClick={() => {
-              api()?.exportDataAsCsv({ fileName: 'units.csv', columnKeys: TOGGLEABLE_COLUMNS.map((c) => c.id).filter((c) => !hidden.includes(c)) });
+              api()?.exportDataAsCsv({
+                fileName: 'units.csv',
+                columnKeys: TOGGLEABLE_COLUMNS.map((c) => c.id).filter((c) => !hidden.includes(c)),
+              });
               toast.show('Exported units.csv');
-            }}>
+            }}
+          >
             Export CSV
           </Button>
-          <Button size="small" variant="outlined" onClick={() => fleetStore.setCommandQueueOpen(true)} data-testid="ListToolbar-commands-button">
+          <Button
+            size="small"
+            variant="outlined"
+            onClick={() => fleetStore.setCommandQueueOpen(true)}
+            data-testid="ListToolbar-commands-button"
+          >
             Commands…
           </Button>
           <BulkActions selectedIds={fleetStore.selectedUnitIds} permission={bulkPermission} onDone={() => api()?.deselectAll()} />
@@ -191,7 +215,13 @@ export const UnitsListPage = observer(function UnitsListPage() {
       </Box>
       <Menu anchorEl={columnMenu} open={columnMenu !== null} onClose={() => setColumnMenu(null)} data-testid="ColumnMenu-list-menu">
         {TOGGLEABLE_COLUMNS.map((c) => (
-          <MenuItem key={c.id} dense onClick={() => fleetStore.toggleColumn(c.id)} data-testid="ColumnMenu-column-menuItem" data-itemid={c.id}>
+          <MenuItem
+            key={c.id}
+            dense
+            onClick={() => fleetStore.toggleColumn(c.id)}
+            data-testid="ColumnMenu-column-menuItem"
+            data-itemid={c.id}
+          >
             <FormControlLabel
               label={c.label}
               onClick={(e) => e.preventDefault()}

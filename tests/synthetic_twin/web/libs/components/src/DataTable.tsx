@@ -24,13 +24,13 @@ export function DataTable<T>({ testId, columns, rows, rowKey, caption, emptyText
   return (
     <TableContainer sx={{ overflowX: 'auto', maxWidth: '100%' }}>
       <Table size="small" data-testid={testId}>
-        <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>
-          {caption}
-        </caption>
+        <caption style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>{caption}</caption>
         <TableHead>
           <TableRow>
             {columns.map((c) => (
-              <TableCell key={c.key} component="th" scope="col">{c.header}</TableCell>
+              <TableCell key={c.key} component="th" scope="col">
+                {c.header}
+              </TableCell>
             ))}
           </TableRow>
         </TableHead>
@@ -45,7 +45,9 @@ export function DataTable<T>({ testId, columns, rows, rowKey, caption, emptyText
           {rows.length === 0 && (
             <TableRow>
               <TableCell colSpan={columns.length}>
-                <Typography variant="body2" color="text.secondary">{emptyText}</Typography>
+                <Typography variant="body2" color="text.secondary">
+                  {emptyText}
+                </Typography>
               </TableCell>
             </TableRow>
           )}

@@ -15,17 +15,19 @@ export const UnsavedChangesDialog = observer(function UnsavedChangesDialog() {
     >
       <DialogTitle id="UnsavedChangesDialog-title">Discard unsaved changes?</DialogTitle>
       <DialogContent>
-        <DialogContentText>
-          Switching to {target?.name ?? 'another organization'} discards your unsaved edits:
-        </DialogContentText>
+        <DialogContentText>Switching to {target?.name ?? 'another organization'} discards your unsaved edits:</DialogContentText>
         <ul>
           {shell.tracker.reasons.map((r) => (
-            <li key={r.moduleId}>{r.reason ?? 'Unsaved changes'} ({moduleDefinition(r.moduleId).label})</li>
+            <li key={r.moduleId}>
+              {r.reason ?? 'Unsaved changes'} ({moduleDefinition(r.moduleId).label})
+            </li>
           ))}
         </ul>
       </DialogContent>
       <DialogActions>
-        <Button data-testid="UnsavedChangesDialog-stay-button" onClick={() => shell.stay()} autoFocus>Stay</Button>
+        <Button data-testid="UnsavedChangesDialog-stay-button" onClick={() => shell.stay()} autoFocus>
+          Stay
+        </Button>
         <Button data-testid="UnsavedChangesDialog-discard-button" color="error" onClick={() => shell.discard()}>
           Discard
         </Button>

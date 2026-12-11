@@ -24,11 +24,28 @@ const sortedTimes = (p: DayPlan) => p.entries.map((e) => e.time).sort();
 
 const COLUMNS: ColDef<DayPlan>[] = [
   { field: 'name', headerName: 'Name', cellRenderer: NameCell, flex: 2, minWidth: 180, filter: 'agTextColumnFilter' },
-  { colId: 'entries', headerName: 'Entries', valueGetter: (p) => p.data?.entries.length ?? 0, flex: 1, minWidth: 100, filter: 'agNumberColumnFilter' },
-  { colId: 'first', headerName: 'First entry', valueGetter: (p) => (p.data ? sortedTimes(p.data)[0] ?? '' : ''), flex: 1, minWidth: 120 },
-  { colId: 'last', headerName: 'Last entry', valueGetter: (p) => (p.data ? sortedTimes(p.data).pop() ?? '' : ''), flex: 1, minWidth: 120 },
   {
-    colId: 'commands', headerName: 'Commands', flex: 2, minWidth: 200, filter: 'agTextColumnFilter',
+    colId: 'entries',
+    headerName: 'Entries',
+    valueGetter: (p) => p.data?.entries.length ?? 0,
+    flex: 1,
+    minWidth: 100,
+    filter: 'agNumberColumnFilter',
+  },
+  { colId: 'first', headerName: 'First entry', valueGetter: (p) => (p.data ? (sortedTimes(p.data)[0] ?? '') : ''), flex: 1, minWidth: 120 },
+  {
+    colId: 'last',
+    headerName: 'Last entry',
+    valueGetter: (p) => (p.data ? (sortedTimes(p.data).pop() ?? '') : ''),
+    flex: 1,
+    minWidth: 120,
+  },
+  {
+    colId: 'commands',
+    headerName: 'Commands',
+    flex: 2,
+    minWidth: 200,
+    filter: 'agTextColumnFilter',
     valueGetter: (p) => [...new Set(p.data?.entries.map((e) => e.command) ?? [])].join(', '),
   },
 ];
@@ -48,14 +65,20 @@ export const DayPlansPage = observer(function DayPlansPage() {
         title="Day plans"
         totalCount={rows.length}
         actions={
-          <PermissionButton variant="contained" permission={{ allowed: capabilities.canSendCommands, reason: capabilities.readOnlyReason }}
-            onClick={() => setCreating(true)} data-testid="DayPlans-create-button">
+          <PermissionButton
+            variant="contained"
+            permission={{ allowed: capabilities.canSendCommands, reason: capabilities.readOnlyReason }}
+            onClick={() => setCreating(true)}
+            data-testid="DayPlans-create-button"
+          >
             Create day plan
           </PermissionButton>
         }
       />
       {loading && rows.length === 0 && <LoadingSpinner name="DayPlans" label="Loading day plans" />}
-      {!loading && rows.length === 0 && <EmptyState testId="DayPlans-empty-container" title="No day plans yet." description="Create one to reuse it in scheduled tasks." />}
+      {!loading && rows.length === 0 && (
+        <EmptyState testId="DayPlans-empty-container" title="No day plans yet." description="Create one to reuse it in scheduled tasks." />
+      )}
       {rows.length > 0 && (
         <AtlasGrid<DayPlan>
           testId="DayPlansGrid-container"

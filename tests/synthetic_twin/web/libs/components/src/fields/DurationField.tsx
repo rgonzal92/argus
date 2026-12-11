@@ -14,7 +14,7 @@ export interface DurationFieldProps extends FieldBase {
 export function DurationField({ value, onChange, label, testId, error, helperText, ...rest }: DurationFieldProps) {
   const [touched, setTouched] = useState(false);
   const bad = touched && !DURATION_PATTERN.test(value);
-  const message = error ?? (bad ? 'Use hh:mm:ss, for example 00:05:00' : helperText ?? 'hh:mm:ss');
+  const message = error ?? (bad ? 'Use hh:mm:ss, for example 00:05:00' : (helperText ?? 'hh:mm:ss'));
   return (
     <TextField
       label={label}

@@ -1,7 +1,11 @@
 // Wrapper hooks, one per operation: use<Op>Query / use<Op>Mutation / use<Op>Subscription.
 import {
-  useMutation, useQuery, useSubscription,
-  type MutationHookOptions, type QueryHookOptions, type SubscriptionHookOptions,
+  useMutation,
+  useQuery,
+  useSubscription,
+  type MutationHookOptions,
+  type QueryHookOptions,
+  type SubscriptionHookOptions,
 } from '@apollo/client';
 import {
   ActivityHistoryDocument,
@@ -71,12 +75,16 @@ export function useAdminUsersQuery(options?: QueryHookOptions<T.AdminUsersQuery,
 }
 
 /** Prepares the UpdateOrganizationField mutation. */
-export function useUpdateOrganizationFieldMutation(options?: MutationHookOptions<T.UpdateOrganizationFieldMutation, T.UpdateOrganizationFieldMutationVariables>) {
+export function useUpdateOrganizationFieldMutation(
+  options?: MutationHookOptions<T.UpdateOrganizationFieldMutation, T.UpdateOrganizationFieldMutationVariables>,
+) {
   return useMutation(UpdateOrganizationFieldDocument, options);
 }
 
 /** Prepares the SaveAdminAlertRules mutation. */
-export function useSaveAdminAlertRulesMutation(options?: MutationHookOptions<T.SaveAdminAlertRulesMutation, T.SaveAdminAlertRulesMutationVariables>) {
+export function useSaveAdminAlertRulesMutation(
+  options?: MutationHookOptions<T.SaveAdminAlertRulesMutation, T.SaveAdminAlertRulesMutationVariables>,
+) {
   return useMutation(SaveAdminAlertRulesDocument, options);
 }
 
@@ -86,7 +94,9 @@ export function useAlertsQuery(options?: QueryHookOptions<T.AlertsQuery, T.Alert
 }
 
 /** Prepares the AcknowledgeAlert mutation. */
-export function useAcknowledgeAlertMutation(options?: MutationHookOptions<T.AcknowledgeAlertMutation, T.AcknowledgeAlertMutationVariables>) {
+export function useAcknowledgeAlertMutation(
+  options?: MutationHookOptions<T.AcknowledgeAlertMutation, T.AcknowledgeAlertMutationVariables>,
+) {
   return useMutation(AcknowledgeAlertDocument, options);
 }
 
@@ -101,7 +111,9 @@ export function useSendCommandMutation(options?: MutationHookOptions<T.SendComma
 }
 
 /** Subscribes to the CommandUpdated subscription. */
-export function useCommandUpdatedSubscription(options?: SubscriptionHookOptions<T.CommandUpdatedSubscription, T.CommandUpdatedSubscriptionVariables>) {
+export function useCommandUpdatedSubscription(
+  options?: SubscriptionHookOptions<T.CommandUpdatedSubscription, T.CommandUpdatedSubscriptionVariables>,
+) {
   return useSubscription(CommandUpdatedDocument, options);
 }
 
@@ -126,7 +138,9 @@ export function useUpdateGroupModeMutation(options?: MutationHookOptions<T.Updat
 }
 
 /** Prepares the UpdateProfilePreferences mutation. */
-export function useUpdateProfilePreferencesMutation(options?: MutationHookOptions<T.UpdateProfilePreferencesMutation, T.UpdateProfilePreferencesMutationVariables>) {
+export function useUpdateProfilePreferencesMutation(
+  options?: MutationHookOptions<T.UpdateProfilePreferencesMutation, T.UpdateProfilePreferencesMutationVariables>,
+) {
   return useMutation(UpdateProfilePreferencesDocument, options);
 }
 
@@ -161,7 +175,9 @@ export function useDayPlanDetailQuery(options?: QueryHookOptions<T.DayPlanDetail
 }
 
 /** Prepares the CreateScheduledTask mutation. */
-export function useCreateScheduledTaskMutation(options?: MutationHookOptions<T.CreateScheduledTaskMutation, T.CreateScheduledTaskMutationVariables>) {
+export function useCreateScheduledTaskMutation(
+  options?: MutationHookOptions<T.CreateScheduledTaskMutation, T.CreateScheduledTaskMutationVariables>,
+) {
   return useMutation(CreateScheduledTaskDocument, options);
 }
 
@@ -186,7 +202,9 @@ export function useSystemBannersQuery(options?: QueryHookOptions<T.SystemBanners
 }
 
 /** Prepares the SaveSystemBanner mutation. */
-export function useSaveSystemBannerMutation(options?: MutationHookOptions<T.SaveSystemBannerMutation, T.SaveSystemBannerMutationVariables>) {
+export function useSaveSystemBannerMutation(
+  options?: MutationHookOptions<T.SaveSystemBannerMutation, T.SaveSystemBannerMutationVariables>,
+) {
   return useMutation(SaveSystemBannerDocument, options);
 }
 
@@ -201,7 +219,9 @@ export function useUnitDetailQuery(options?: QueryHookOptions<T.UnitDetailQuery,
 }
 
 /** Prepares the UpdateUnitSettings mutation. */
-export function useUpdateUnitSettingsMutation(options?: MutationHookOptions<T.UpdateUnitSettingsMutation, T.UpdateUnitSettingsMutationVariables>) {
+export function useUpdateUnitSettingsMutation(
+  options?: MutationHookOptions<T.UpdateUnitSettingsMutation, T.UpdateUnitSettingsMutationVariables>,
+) {
   return useMutation(UpdateUnitSettingsDocument, options);
 }
 
@@ -221,7 +241,9 @@ export function useBulkUpdateUnitsMutation(options?: MutationHookOptions<T.BulkU
 }
 
 /** Prepares the BulkDecommissionUnits mutation. */
-export function useBulkDecommissionUnitsMutation(options?: MutationHookOptions<T.BulkDecommissionUnitsMutation, T.BulkDecommissionUnitsMutationVariables>) {
+export function useBulkDecommissionUnitsMutation(
+  options?: MutationHookOptions<T.BulkDecommissionUnitsMutation, T.BulkDecommissionUnitsMutationVariables>,
+) {
   return useMutation(BulkDecommissionUnitsDocument, options);
 }
 
@@ -236,12 +258,16 @@ export function useDeleteUnitCheckMutation(options?: MutationHookOptions<T.Delet
 }
 
 /** Prepares the RunUnitDiagnostics mutation. */
-export function useRunUnitDiagnosticsMutation(options?: MutationHookOptions<T.RunUnitDiagnosticsMutation, T.RunUnitDiagnosticsMutationVariables>) {
+export function useRunUnitDiagnosticsMutation(
+  options?: MutationHookOptions<T.RunUnitDiagnosticsMutation, T.RunUnitDiagnosticsMutationVariables>,
+) {
   return useMutation(RunUnitDiagnosticsDocument, options);
 }
 
 /** Subscribes to the UnitStatusUpdated subscription. */
-export function useUnitStatusUpdatedSubscription(options?: SubscriptionHookOptions<T.UnitStatusUpdatedSubscription, T.UnitStatusUpdatedSubscriptionVariables>) {
+export function useUnitStatusUpdatedSubscription(
+  options?: SubscriptionHookOptions<T.UnitStatusUpdatedSubscription, T.UnitStatusUpdatedSubscriptionVariables>,
+) {
   return useSubscription(UnitStatusUpdatedDocument, options);
 }
 
@@ -256,11 +282,15 @@ export function useSaveSharedViewMutation(options?: MutationHookOptions<T.SaveSh
 }
 
 /** Prepares the RenameSharedView mutation. */
-export function useRenameSharedViewMutation(options?: MutationHookOptions<T.RenameSharedViewMutation, T.RenameSharedViewMutationVariables>) {
+export function useRenameSharedViewMutation(
+  options?: MutationHookOptions<T.RenameSharedViewMutation, T.RenameSharedViewMutationVariables>,
+) {
   return useMutation(RenameSharedViewDocument, options);
 }
 
 /** Prepares the DeleteSharedView mutation. */
-export function useDeleteSharedViewMutation(options?: MutationHookOptions<T.DeleteSharedViewMutation, T.DeleteSharedViewMutationVariables>) {
+export function useDeleteSharedViewMutation(
+  options?: MutationHookOptions<T.DeleteSharedViewMutation, T.DeleteSharedViewMutationVariables>,
+) {
   return useMutation(DeleteSharedViewDocument, options);
 }

@@ -38,7 +38,9 @@ const OrgSwitcher = observer(function OrgSwitcher() {
       sx={{ color: 'inherit', flexShrink: 1, minWidth: 0, maxWidth: { xs: 150, sm: 260 }, '& svg': { color: 'inherit' } }}
     >
       {orgs.map((o) => (
-        <option key={o.id} value={o.id}>{o.shortZone ? `${o.name} (${o.shortZone})` : o.name}</option>
+        <option key={o.id} value={o.id}>
+          {o.shortZone ? `${o.name} (${o.shortZone})` : o.name}
+        </option>
       ))}
     </NativeSelect>
   );
@@ -64,8 +66,12 @@ function ProfileMenu() {
         <AccountCircle />
       </IconButton>
       <Menu anchorEl={anchor} open={!!anchor} onClose={() => setAnchor(null)}>
-        <MenuItem data-testid="TopNav-profile-menuItem" onClick={() => go('/profile')}>Profile</MenuItem>
-        <MenuItem data-testid="TopNav-logout-menuItem" onClick={() => go('/logout')}>Sign out</MenuItem>
+        <MenuItem data-testid="TopNav-profile-menuItem" onClick={() => go('/profile')}>
+          Profile
+        </MenuItem>
+        <MenuItem data-testid="TopNav-logout-menuItem" onClick={() => go('/logout')}>
+          Sign out
+        </MenuItem>
       </Menu>
     </>
   );
@@ -99,16 +105,31 @@ export const TopNav = observer(function TopNav({ active }: { active: ModuleId | 
       component="header"
       data-testid="TopNav-container"
       sx={{
-        display: 'flex', alignItems: 'center', gap: 1, px: 1.5, minHeight: 52, flexShrink: 0,
-        bgcolor: 'primary.main', color: 'primary.contrastText',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 1,
+        px: 1.5,
+        minHeight: 52,
+        flexShrink: 0,
+        bgcolor: 'primary.main',
+        color: 'primary.contrastText',
       }}
     >
-      <Box component="span" sx={{ fontWeight: 700, whiteSpace: 'nowrap', mr: 1 }}>Atlas Ops</Box>
-      <Box component="nav" aria-label="Modules" ref={navRef} sx={{ flex: '1 1 0px', minWidth: 0, display: 'flex', gap: 0.5, overflow: 'hidden' }}>
+      <Box component="span" sx={{ fontWeight: 700, whiteSpace: 'nowrap', mr: 1 }}>
+        Atlas Ops
+      </Box>
+      <Box
+        component="nav"
+        aria-label="Modules"
+        ref={navRef}
+        sx={{ flex: '1 1 0px', minWidth: 0, display: 'flex', gap: 0.5, overflow: 'hidden' }}
+      >
         {MODULES.slice(0, visibleCount).map((m, i) => (
           <Button
             key={m.id}
-            ref={(el: HTMLElement | null) => { itemRefs.current[i] = el; }}
+            ref={(el: HTMLElement | null) => {
+              itemRefs.current[i] = el;
+            }}
             component={RouterLink}
             to={moduleTarget(m)}
             color="inherit"

@@ -3,10 +3,7 @@
 import { badInput } from './errors';
 import { publishUnit } from './live';
 import { COMMAND_UPDATED, publish } from './pubsub';
-import {
-  addActivity, DEVICE_SERVICE, LIVE_GROUP_ID, LIVE_UNIT_ID, log, nextId, nowIso, state, unitsOfTarget,
-  type Command,
-} from './state';
+import { addActivity, DEVICE_SERVICE, LIVE_GROUP_ID, LIVE_UNIT_ID, log, nextId, nowIso, state, unitsOfTarget, type Command } from './state';
 
 export interface SendCommandInput {
   organizationId: string;
@@ -15,7 +12,10 @@ export interface SendCommandInput {
   command: string;
   value?: string | null;
 }
-export interface Actor { username: string; source: string }
+export interface Actor {
+  username: string;
+  source: string;
+}
 
 /** The command that always fails, so the Failed path can be seen. */
 const FAILING_COMMAND = 'Firmware update';
@@ -25,12 +25,9 @@ const publishCommand = (cmd: Command): void => publish(COMMAND_UPDATED, { comman
 
 export function sendCommand(input: SendCommandInput, actor: Actor): Command {
   const target =
-    input.entityType === 'Unit' ? state.units[input.targetId]
-    : input.entityType === 'Group' ? state.groups[input.targetId]
-    : undefined;
+    input.entityType === 'Unit' ? state.units[input.targetId] : input.entityType === 'Group' ? state.groups[input.targetId] : undefined;
   const allowed =
-    (input.entityType === 'Unit' && input.targetId === LIVE_UNIT_ID) ||
-    (input.entityType === 'Group' && input.targetId === LIVE_GROUP_ID);
+    (input.entityType === 'Unit' && input.targetId === LIVE_UNIT_ID) || (input.entityType === 'Group' && input.targetId === LIVE_GROUP_ID);
   if (!allowed || !target || target.organizationId !== input.organizationId) {
     throw badInput(`Live commands may only target ${LIVE_UNIT_ID}`);
   }
@@ -75,10 +72,7 @@ function finish(id: string, actor: Actor): void {
   cmd.updatedAt = nowIso();
   const units = unitsOfTarget(`${cmd.entityType === 'Group' ? 'group' : 'unit'}:${cmd.targetId}`, cmd.organizationId);
   if (!failed && cmd.command === 'Set mode' && cmd.value) for (const u of units) u.mode = cmd.value;
-  log(
-    DEVICE_SERVICE,
-    failed ? `WARN command ${cmd.id} failed: ${cmd.targetId} rejected ${cmd.command}` : `INFO command ${cmd.id} done`,
-  );
+  log(DEVICE_SERVICE, failed ? `WARN command ${cmd.id} failed: ${cmd.targetId} rejected ${cmd.command}` : `INFO command ${cmd.id} done`);
   addActivity({
     organizationId: cmd.organizationId,
     entityType: 'Commands',

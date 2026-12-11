@@ -35,7 +35,11 @@ const Root = observer(function Root() {
                     testId="SessionEnded-container"
                     title="Your session has ended"
                     description="Sign in again to continue."
-                    action={<Button variant="contained" onClick={() => window.location.reload()}>Sign in again</Button>}
+                    action={
+                      <Button variant="contained" onClick={() => window.location.reload()}>
+                        Sign in again
+                      </Button>
+                    }
                   />
                 )}
               </Box>

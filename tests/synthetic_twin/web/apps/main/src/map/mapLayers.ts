@@ -28,5 +28,8 @@ export function boundsOf(units: Unit[]): [[number, number], [number, number]] {
   const lngs = units.map((u) => u.lng);
   const lats = units.map((u) => u.lat);
   const pad = 0.0015;
-  return [[Math.min(...lngs) - pad, Math.min(...lats) - pad], [Math.max(...lngs) + pad, Math.max(...lats) + pad]];
+  return [
+    [Math.min(...lngs) - pad, Math.min(...lats) - pad],
+    [Math.max(...lngs) + pad, Math.max(...lats) + pad],
+  ];
 }

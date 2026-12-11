@@ -11,8 +11,16 @@ import { useRunAction } from '../ui/useRunAction';
 
 /** Time zones an org can pick (the seeded ones first). */
 const TIME_ZONES = [
-  'America/Chicago', 'UTC', 'America/New_York', 'America/Denver', 'America/Los_Angeles', 'America/Phoenix',
-  'Europe/London', 'Europe/Berlin', 'Asia/Tokyo', 'Australia/Sydney',
+  'America/Chicago',
+  'UTC',
+  'America/New_York',
+  'America/Denver',
+  'America/Los_Angeles',
+  'America/Phoenix',
+  'Europe/London',
+  'Europe/Berlin',
+  'Asia/Tokyo',
+  'Australia/Sydney',
 ];
 
 type FieldName = 'name' | 'address' | 'contactEmail' | 'alarmDelayMinutes' | 'timezone';
@@ -21,7 +29,10 @@ const RULES: Record<FieldName, z.ZodType<string>> = {
   name: z.string().trim().min(1, 'Enter a name').max(120, 'At most 120 characters'),
   address: z.string().trim().min(1, 'Enter an address').max(120, 'At most 120 characters'),
   contactEmail: z.string().trim().email('Enter an email address, for example ops@example.test'),
-  alarmDelayMinutes: z.string().regex(/^\d+$/, 'Enter whole minutes from 0 to 120').refine((v) => Number(v) <= 120, 'At most 120 minutes'),
+  alarmDelayMinutes: z
+    .string()
+    .regex(/^\d+$/, 'Enter whole minutes from 0 to 120')
+    .refine((v) => Number(v) <= 120, 'At most 120 minutes'),
   timezone: z.string().min(1, 'Pick a time zone'),
 };
 
@@ -72,8 +83,16 @@ const BlurField = observer(function BlurField({ org, field }: { org: Organizatio
   if (field === 'timezone') {
     const options = (TIME_ZONES.includes(saved) ? TIME_ZONES : [saved, ...TIME_ZONES]).map((z) => ({ value: z, label: z }));
     return (
-      <SelectField label={label} testId={testId} value={draft} onChange={setDraft} onBlur={() => void save()} options={options}
-        error={error} helperText={helper} />
+      <SelectField
+        label={label}
+        testId={testId}
+        value={draft}
+        onChange={setDraft}
+        onBlur={() => void save()}
+        options={options}
+        error={error}
+        helperText={helper}
+      />
     );
   }
   return (
@@ -114,9 +133,16 @@ export const AdminOrganizationPage = observer(function AdminOrganizationPage() {
       {loading && !org && <LoadingSpinner name="AdminOrganization" label="Loading the organization" />}
       {!loading && !org && <EmptyState testId="AdminOrganization-empty-container" title="This organization could not be found." />}
       {org && (
-        <Paper variant="outlined" component="form" aria-label="Organization details" noValidate data-testid="AdminOrganization-form-container"
-          data-itemid={org.id} onSubmit={(e) => e.preventDefault()}
-          sx={{ p: 2, display: 'grid', gap: 2, maxWidth: 640, gridTemplateColumns: 'minmax(0, 1fr)' }}>
+        <Paper
+          variant="outlined"
+          component="form"
+          aria-label="Organization details"
+          noValidate
+          data-testid="AdminOrganization-form-container"
+          data-itemid={org.id}
+          onSubmit={(e) => e.preventDefault()}
+          sx={{ p: 2, display: 'grid', gap: 2, maxWidth: 640, gridTemplateColumns: 'minmax(0, 1fr)' }}
+        >
           <Typography variant="body2" color="text.secondary">
             Changes save on their own when you leave a field. Organization id: {org.id}.
           </Typography>
