@@ -8,7 +8,8 @@ from pathlib import Path
 
 import msgspec
 
-from argus.codemap.impact import ImpactHit, MapperBatch, MapperRow
+from argus.codemap.impact import ImpactHit
+from argus.codemap.status import MapperRow, MapStatus
 from argus.codemap.sync import SyncReport
 from argus.core.models import Bug, BugHit, Draft, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
@@ -77,22 +78,21 @@ def _mapper_rows(rows: Sequence[MapperRow]) -> list[str]:
     return kept
 
 
-def map_status(totals: dict[str, int], by: Sequence[tuple[str, str, int]], batch: MapperBatch) -> str:
+def map_status(s: MapStatus) -> str:
     """Totals, the unresolved share and table, imports of git-ignored files, then the mapper's batch: id, source,
     kind, text, reason. The header counts the rows printed. The mapper may run on a batch whatever the share
     (spec 9.4)."""
-    head = f"map: {', '.join(f'{v} {k}' for k, v in totals.items())}"
-    lines = [head, *unresolved(totals["edges"], totals["unresolved_edges"], by), *_reason_lines(batch.reasons)]
+    head = f"map: {', '.join(f'{v} {k}' for k, v in s.totals.items())}"
+    by = unresolved(s.totals["edges"], s.totals["unresolved_edges"], s.by_repo_kind)
+    lines = [head, *by, *_reason_lines(s.reasons)]
     why = "generated code not generated yet: run the app's code generation, then argus map sync"
-    lines += [f"{repo} imports: {_n(n, 'import')} of git-ignored files, {why}" for repo, n in batch.generated]
-    if not batch.rows:
-        return "\n".join([*lines, f"no unresolved rows match {batch.scope}"] if batch.scope else lines)
-    found = _mapper_rows(batch.rows)
-    order = (
-        f"in id order, {batch.scope}" if batch.scope else "highest-value kinds first (page to backend, then renders)"
-    )
-    cut = len(batch.rows) - len(found)
-    head = f"mapper batch: {len(found)} of {batch.total} rows, {order}"
+    lines += [f"{repo} imports: {_n(n, 'import')} of git-ignored files, {why}" for repo, n in s.generated]
+    if not s.rows:
+        return "\n".join([*lines, f"no unresolved rows match {s.scope}"] if s.scope else lines)
+    found = _mapper_rows(s.rows)
+    order = f"in id order, {s.scope}" if s.scope else "highest-value kinds first (page to backend, then renders)"
+    cut = len(s.rows) - len(found)
+    head = f"mapper batch: {len(found)} of {s.total} rows, {order}"
     head += f" (the token cap left out {cut} more of the batch)" if cut else ""
     tail = 'next: pipe [{"id": ROW, "file": "REPO:PATH", "name": ""}] to argus map sync --resolve -'
     return "\n".join([*lines, head, fence("\n".join(found)), tail])

@@ -12,7 +12,7 @@ import msgspec
 import pytest
 
 import twin_workspace as tw
-from argus.codemap import csharp, graphql, impact, sync, typescript
+from argus.codemap import csharp, graphql, impact, status, sync, typescript
 from argus.core.config import RepoConfig, parse_config
 from argus.core.enums import Severity
 from argus.core.models import BugObservation
@@ -133,12 +133,12 @@ def test_only_the_planted_import_is_unresolved(twin: sqlite3.Connection) -> None
 
 
 def test_unresolved_rows_name_their_source_for_the_mapper(twin: sqlite3.Connection) -> None:
-    (row,) = impact.unresolved_rows(twin)
+    (row,) = status.unresolved_rows(twin)
     src = twin.execute(
         "SELECT n.repo_id, n.rel_path, n.line FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
     ).fetchone()
     assert row[1:] == (f"{src[0]}:{src[1]}:{src[2] or 0}", "imports", "@toolshed/legacy/RetiredWidget", "unknown_alias")
-    assert impact.unresolved_rows(twin, limit=0) == []
+    assert status.unresolved_rows(twin, limit=0) == []
 
 
 def test_a_backend_validator_change_reaches_the_settings_page(twin: sqlite3.Connection) -> None:
@@ -287,7 +287,7 @@ def test_specs_with_a_query_doubled_slashes_or_a_javascript_folder_index_resolve
 def test_tsconfig_with_comments_and_trailing_commas(tmp_path: Path) -> None:
     jsonc = '{ // c\n "compilerOptions": { "baseUrl": "src", /* x */ "paths": {"@a/*": ["lib/*"],}, }, }'
     (tmp_path / "tsconfig.json").write_text(jsonc)
-    ctx = sync.ts_context(tmp_path, "r", NAMES)
+    ctx = typescript.ts_context(tmp_path, "r", NAMES)
     assert ctx.base_url == "src" and ctx.aliases == (("@a/*", ("lib/*",)),)
 
 
@@ -297,12 +297,12 @@ def test_tsconfig_extends_merges_options_with_the_child_winning(tmp_path: Path) 
     (tmp_path / "configs" / "tsconfig.base.json").write_text(json.dumps(base))
     (tmp_path / "tsconfig.mid.json").write_text('{"extends": "./configs/tsconfig.base", "compilerOptions": {}}')
     (tmp_path / "tsconfig.json").write_text('{"extends": "./tsconfig.mid.json"}')
-    ctx = sync.ts_context(tmp_path, "r", NAMES)
+    ctx = typescript.ts_context(tmp_path, "r", NAMES)
     assert ctx.base_url == "src" and ctx.aliases == (("@a/*", ("lib/*",)),)  # baseUrl is relative to its file
     (tmp_path / "tsconfig.json").write_text(
         '{"extends": "./tsconfig.mid.json", "compilerOptions": {"paths": {"@b/*": ["b/*"]}}}'
     )
-    assert sync.ts_context(tmp_path, "r", NAMES).aliases == (("@b/*", ("b/*",)),)
+    assert typescript.ts_context(tmp_path, "r", NAMES).aliases == (("@b/*", ("b/*",)),)
 
 
 # ---------------------------------------------------------------- full and incremental agree
@@ -460,7 +460,7 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, cfg, tmp_path, NAMES)
     assert _unresolved(conn) == {("@gen/graphql", "unknown_alias"), ("./gone", "missing_file")}
-    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == (("web", 1),)  # the ignored one, not ./gone
+    assert status.generated_imports(conn, cfg, tmp_path, NAMES) == (("web", 1),)  # the ignored one, not ./gone
     calls: list[int] = []
     real = sync.resolve_all
 
@@ -476,7 +476,7 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     (repo / "src/__generated__/graphql.ts").write_text("export const Thing = 1;\n")  # codegen ran
     assert sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
     assert calls == [1] and _unresolved(conn) == {("./gone", "missing_file")}
-    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == ()
+    assert status.generated_imports(conn, cfg, tmp_path, NAMES) == ()
     sync.sync(conn, cfg, tmp_path, NAMES)
     assert calls == [1]  # ./gone still finds nothing: no rebuild
 
@@ -1192,12 +1192,12 @@ def test_resolve_pairs_turn_unresolved_rows_into_edges(twin: sqlite3.Connection,
     (row,) = conn.execute("SELECT id, src, kind FROM unresolved_edges").fetchall()
     target = _file_of(conn, "CatalogStore")
     pairs = [
-        impact.ResolvePair(id=row["id"], file=target, name="CatalogStore"),
-        impact.ResolvePair(id=row["id"], file=target, name="CatalogStore"),  # already resolved
-        impact.ResolvePair(id=999, file=target),  # no such row
+        status.ResolvePair(id=row["id"], file=target, name="CatalogStore"),
+        status.ResolvePair(id=row["id"], file=target, name="CatalogStore"),  # already resolved
+        status.ResolvePair(id=999, file=target),  # no such row
     ]
     with db.write(conn):
-        assert impact.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
+        assert status.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
     dst = conn.execute("SELECT node_id FROM code_nodes WHERE name = 'CatalogStore'").fetchone()[0]
     edge = conn.execute(
@@ -1212,17 +1212,17 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
     (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
     target = _file_of(conn, "CatalogStore")
     bad = [
-        impact.ResolvePair(id=uid, file=target, name="NoSuchNode"),
-        impact.ResolvePair(id=uid, file="web:src/nowhere.ts"),
-        impact.ResolvePair(id=uid, file="no-colon"),
+        status.ResolvePair(id=uid, file=target, name="NoSuchNode"),
+        status.ResolvePair(id=uid, file="web:src/nowhere.ts"),
+        status.ResolvePair(id=uid, file="no-colon"),
     ]
     with db.write(conn):
-        assert impact.resolve_pairs(conn, bad) == (0, [uid, uid, uid])
+        assert status.resolve_pairs(conn, bad) == (0, [uid, uid, uid])
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1
     repo, _, rel = target.partition(":")
     n = conn.execute("SELECT count(*) FROM code_nodes WHERE repo_id = ? AND rel_path = ?", (repo, rel)).fetchone()[0]
     with db.write(conn):  # no name: every node the file declares
-        assert impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=target)]) == (n, [])
+        assert status.resolve_pairs(conn, [status.ResolvePair(id=uid, file=target)]) == (n, [])
     conn.close()
 
 
@@ -1237,7 +1237,7 @@ def _resolve_the_retired_widget(conn: sqlite3.Connection) -> int:
     """The twin's one unresolved row (ItemPage.tsx imports a retired alias), paired with CatalogStore."""
     (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
     with db.write(conn):
-        added, refused = impact.resolve_pairs(conn, [impact.ResolvePair(id=uid, file=_file_of(conn, "CatalogStore"))])
+        added, refused = status.resolve_pairs(conn, [status.ResolvePair(id=uid, file=_file_of(conn, "CatalogStore"))])
     assert (added, refused) == (1, [])
     return int(added)
 
@@ -1267,7 +1267,7 @@ def test_a_mapper_pair_is_dropped_when_its_source_file_changes(tmp_path: Path) -
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1  # back for the mapper
-    assert conn.execute("SELECT value FROM meta WHERE key = ?", (impact.PAIRS_KEY,)).fetchone()[0] == "[]"
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (status.PAIRS_KEY,)).fetchone()[0] == "[]"
     conn.close()
 
 
@@ -1277,7 +1277,7 @@ def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
     (web / "src/stores/CatalogStore.ts").unlink()
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
-    assert conn.execute("SELECT value FROM meta WHERE key = ?", (impact.PAIRS_KEY,)).fetchone()[0] == "[]"
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (status.PAIRS_KEY,)).fetchone()[0] == "[]"
     (web / "src/stores/CatalogStore.ts").write_text("export class CatalogStore {}\n")  # back: the pair stays gone
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)

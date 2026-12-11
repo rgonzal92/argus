@@ -8,7 +8,9 @@ from contextlib import contextmanager, suppress
 import msgspec
 
 from argus.codemap import explain, sync
-from argus.codemap.impact import MapFacts, ResolvePair, mapper_batch, resolve_pairs, unresolved_by_repo_kind
+from argus.codemap import status as codemap_status
+from argus.codemap.impact import MapFacts
+from argus.codemap.status import ResolvePair, resolve_pairs, unresolved_by_repo_kind
 from argus.core.enums import BugStatus, DraftStatus, TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.sanitize import clean, est_tokens, mask_json
@@ -65,9 +67,11 @@ def map_sync(ctx: Ctx, args: Args) -> str:
         raise Usage("--kind, --repo and --after narrow the batch of --status")
     conn = ctx.db()
     if status:
-        generated = sync.generated_imports(conn, ctx.config.source_repos, ctx.workspace, ctx.config.codemap.names)
-        batch = mapper_batch(conn, kind=kind, repo=repo, after=after)._replace(generated=generated)
-        return tables.map_status(pages.map_counts(conn), unresolved_by_repo_kind(conn), batch)
+        cfg = ctx.config
+        snap = codemap_status.map_status(
+            conn, cfg.source_repos, ctx.workspace, cfg.codemap.names, kind=kind, repo=repo, after=after
+        )
+        return tables.map_status(snap)
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))

@@ -44,7 +44,8 @@ import msgspec
 
 from argus.codemap import csharp, graphql, pwtest, typescript
 from argus.codemap.facts import FileFacts, file_key
-from argus.codemap.impact import pair_sources, reapply_pairs, recompute_risk, rekey_pairs
+from argus.codemap.impact import recompute_risk
+from argus.codemap.status import pair_sources, reapply_pairs, rekey_pairs
 from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
@@ -91,45 +92,6 @@ def _git(root: Path, *args: str) -> str | None:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-
-
-def _strip_jsonc(text: str) -> str:
-    text = re.sub(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or "", text, flags=re.S)
-    return re.sub(r",(\s*[}\]])", r"\1", text)
-
-
-def _compiler_options(path: Path, depth: int = 0) -> dict[str, Any]:
-    """compilerOptions of a tsconfig over those of the relative configs it extends (5 levels), the child
-    winning. baseUrl comes back absolute, since it is relative to the file that sets it."""
-    data = json.loads(_strip_jsonc(path.read_text(encoding="utf-8")))
-    if not isinstance(data, dict):
-        return {}
-    ext = data.get("extends")
-    opts: dict[str, Any] = {}
-    for parent in ([ext] if isinstance(ext, str) else ext or []) if depth < 5 else []:
-        p = path.parent / str(parent)
-        p = p if p.is_file() else p.with_name(p.name + ".json")
-        if str(parent).startswith(".") and p.is_file():
-            opts |= _compiler_options(p, depth + 1)
-    own = data.get("compilerOptions") or {}
-    if "baseUrl" in own:
-        own = own | {"baseUrl": str(path.parent / own["baseUrl"])}
-    return opts | own
-
-
-def ts_context(root: Path, repo_id: str, names: CodemapNames) -> typescript.TsContext:
-    """Path aliases from tsconfig.json or tsconfig.base.json at the repo root, following `extends`."""
-    for name in ("tsconfig.json", "tsconfig.base.json"):
-        p = root / name
-        if p.is_file():
-            try:
-                opts = _compiler_options(p)
-            except ValueError:
-                break
-            paths = tuple((k, tuple(v)) for k, v in (opts.get("paths") or {}).items())
-            base_url = os.path.relpath(opts.get("baseUrl", root), root)
-            return typescript.TsContext(repo_id=repo_id, root=str(root), base_url=base_url, aliases=paths, names=names)
-    return typescript.TsContext(repo_id=repo_id, root=str(root), names=names)
 
 
 def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts]:
@@ -271,7 +233,7 @@ def sync(
         since = None if reread or row is None else row[0]
         present, gone, dirty = _pick(root, since, head, indexed, json.loads(meta.get(f"dirty:{repo.id}", "[]")))
         removed += [(repo.id, p) for p in sorted(gone)]
-        ctx = contexts[repo.id] = ts_context(root, repo.id, names)
+        ctx = contexts[repo.id] = typescript.ts_context(root, repo.id, names)
         new_meta[f"dirty:{repo.id}"] = _encode(sorted(dirty)).decode()
         new_meta[f"tsctx:{repo.id}"] = content_hash(_encode(ctx))  # a change re-resolves every import
         for rel in sorted(present):
@@ -341,42 +303,6 @@ def _imports_found_now(conn: Any, contexts: dict[str, typescript.TsContext]) -> 
         " ON n.node_id = u.src WHERE u.kind = 'imports' AND u.reason IN ('missing_file', 'unknown_alias')"
     )
     return any(r in contexts and typescript.resolve_spec(spec, rel, contexts[r], set())[0] for r, rel, spec in rows)
-
-
-def _ignored(root: Path, paths: Sequence[str]) -> set[str]:
-    """Those of `paths` git ignores, whether or not they exist; none outside git or when git fails."""
-    try:
-        run = subprocess.run(
-            ["git", "-C", str(root), "check-ignore", "-z", "--stdin"],
-            input="\0".join(paths),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    return set(run.stdout.split("\0")) - {""} if run.returncode in (0, 1) else set()
-
-
-def generated_imports(
-    conn: Any, repos: Sequence[RepoConfig], base: Path, names: CodemapNames | None = None
-) -> tuple[tuple[str, int], ...]:
-    """(repo, count) of the unresolved imports whose file would be git-ignored: generated code not generated yet, which
-    the app's code generation and a sync resolve. Asked of git when shown; the stored reason stays."""
-    out: list[tuple[str, int]] = []
-    for repo in repos:
-        root = (base / repo.root).resolve()
-        ctx = ts_context(root, repo.id, names or CodemapNames())
-        rows = conn.execute(
-            "SELECT n.rel_path, u.target_text FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
-            " WHERE n.repo_id = ? AND u.kind = 'imports' AND u.reason IN ('missing_file', 'unknown_alias')",
-            (repo.id,),
-        ).fetchall()
-        tried = [[p for p in typescript.spec_paths(spec, rel, ctx) if not p.startswith("..")] for rel, spec in rows]
-        ignored = _ignored(root, sorted({p for paths in tried for p in paths})) if rows else set()
-        if n := sum(bool(ignored.intersection(paths)) for paths in tried):
-            out.append((repo.id, n))
-    return tuple(out)
 
 
 def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -> None:

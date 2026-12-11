@@ -1,7 +1,9 @@
 """TypeScript and TSX extraction (spec 9.2, dimensions 1-4)."""
 
+import json
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -28,6 +30,44 @@ class TsContext(msgspec.Struct, frozen=True):
     base_url: str = "."
     aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()  # ('@x/*', ('src/*',))
     names: CodemapNames = CodemapNames()
+
+
+def _strip_jsonc(text: str) -> str:
+    text = re.sub(r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or "", text, flags=re.S)
+    return re.sub(r",(\s*[}\]])", r"\1", text)
+
+
+def _compiler_options(path: Path, depth: int = 0) -> dict[str, Any]:
+    """compilerOptions of a tsconfig over those of the relative configs it extends (5 levels), child winning."""
+    data = json.loads(_strip_jsonc(path.read_text(encoding="utf-8")))
+    if not isinstance(data, dict):
+        return {}
+    ext = data.get("extends")
+    opts: dict[str, Any] = {}
+    for parent in ([ext] if isinstance(ext, str) else ext or []) if depth < 5 else []:
+        p = path.parent / str(parent)
+        p = p if p.is_file() else p.with_name(p.name + ".json")
+        if str(parent).startswith(".") and p.is_file():
+            opts |= _compiler_options(p, depth + 1)
+    own = data.get("compilerOptions") or {}
+    if "baseUrl" in own:
+        own = own | {"baseUrl": str(path.parent / own["baseUrl"])}
+    return opts | own
+
+
+def ts_context(root: Path, repo_id: str, names: CodemapNames) -> TsContext:
+    """Path aliases from tsconfig.json or tsconfig.base.json at the repo root, following `extends`."""
+    for name in ("tsconfig.json", "tsconfig.base.json"):
+        p = root / name
+        if p.is_file():
+            try:
+                opts = _compiler_options(p)
+            except ValueError:
+                break
+            paths = tuple((k, tuple(v)) for k, v in (opts.get("paths") or {}).items())
+            base_url = os.path.relpath(opts.get("baseUrl", root), root)
+            return TsContext(repo_id=repo_id, root=str(root), base_url=base_url, aliases=paths, names=names)
+    return TsContext(repo_id=repo_id, root=str(root), names=names)
 
 
 # ('@<spec>', exported name, through lazy()). The spec is resolved at resolve time, relative to the file

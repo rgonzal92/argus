@@ -14,8 +14,10 @@ from collections.abc import Callable, Collection, Sequence
 
 import msgspec
 
+from argus.codemap import impact as imp
 from argus.codemap import pwtest
-from argus.codemap.impact import DARK_KINDS, MAX_DEPTH, ImpactHit, MapFacts, impact, search_nodes, seeds_for_files
+from argus.codemap.impact import DARK_KINDS, ImpactHit, MapFacts
+from argus.codemap.impact import Node as Node
 from argus.core.enums import MacroOp
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Decision, Locator, MacroStep
@@ -32,30 +34,6 @@ GROUPS = ("component", "store", "operation/api", "handler/service", "validator")
 GROUP_OF = {"component": 0, "store": 1, "operation": 2, "api_client": 2, "handler": 3, "service": 3, "validator": 4}
 COUNTED = ("CONFIRMED", "FILED", "REGRESSED")  # bug statuses that are findings; the others are labeled by status
 RULE_RANK = {"guard_branch": 0, "required": 2, "nullable": 2, "type": 2}  # what a tester needs first; others 1
-
-_WALK = """
-WITH RECURSIVE reach(node_id, depth) AS (
-  SELECT node_id, 0 FROM page_nodes WHERE page_id IN (SELECT value FROM json_each(:pages))
-  UNION
-  SELECT value, 0 FROM json_each(:seeds)
-  UNION
-  SELECT e.{to}, r.depth + 1 FROM code_edges e JOIN reach r ON e.{frm} = r.node_id
-   WHERE r.depth < {depth} AND e.kind != 'covers'
-)
-SELECT n.node_id, n.kind, n.name, n.repo_id, n.rel_path, coalesce(n.line, 0), min(r.depth)
-  FROM reach r JOIN code_nodes n USING (node_id) GROUP BY n.node_id
-"""
-
-
-class Node(msgspec.Struct, frozen=True):
-    node_id: int
-    kind: str
-    name: str
-    repo: str
-    rel_path: str
-    line: int
-    depth: int = 0  # edges from the nearest seed or route node
-
 
 class PageInfo(msgspec.Struct, frozen=True):
     page_id: int
@@ -146,17 +124,10 @@ def _host(conn: sqlite3.Connection, page_id: int) -> int:
     return int(row[0]) if row else page_id
 
 
-def _walk(conn: sqlite3.Connection, seeds: Sequence[int], page_ids: Sequence[int] = (), *, up: bool) -> dict[int, Node]:
-    """Code nodes the seeds and the pages' route nodes lead to (down), or that lead to the seeds (up)."""
-    sql = _WALK.format(to="src" if up else "dst", frm="dst" if up else "src", depth=MAX_DEPTH)
-    rows = conn.execute(sql, {"pages": _json(page_ids), "seeds": _json(seeds)})
-    return {r[0]: Node(*r) for r in rows}
-
-
 def _reached(conn: sqlite3.Connection, seeds: Sequence[int], page_ids: Sequence[int] = ()) -> dict[int, Node]:
-    nodes = _walk(conn, seeds, page_ids, up=False)
+    nodes = imp.walk_nodes(conn, seeds, page_ids, up=False)
     if not page_ids:
-        for node_id, n in _walk(conn, seeds, up=True).items():
+        for node_id, n in imp.walk_nodes(conn, seeds, up=True).items():
             if node_id not in nodes or n.depth < nodes[node_id].depth:
                 nodes[node_id] = n
     return nodes
@@ -183,42 +154,31 @@ def _scope(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[int, str]:
 
 
 def _rules(conn: sqlite3.Connection, nodes: dict[int, Node]) -> list[Rule]:
-    sql = (
-        "SELECT node_id, field, rule, value FROM schema_constraints"
-        " WHERE node_id IN (SELECT value FROM json_each(?)) ORDER BY node_id, field, rule, value"
-    )
-    rules = [Rule(nodes[r[0]], r[1], r[2], r[3]) for r in conn.execute(sql, (_json(nodes),))]
+    rules = [Rule(nodes[nid], f, r, v) for nid, _, f, r, v in imp.constraints_for_nodes(conn, nodes)]
     return sorted(rules, key=lambda c: (RULE_RANK.get(c.rule, 1), c.node.depth, c.node.name, c.field, c.rule))
 
 
 def _dark(conn: sqlite3.Connection, nodes: dict[int, Node]) -> list[Node]:
     """Dark features the walk reached, and the ones declared in the files of the components and routes it reached."""
     files = {(n.repo, n.rel_path) for n in nodes.values() if n.kind in ("component", "route")}
-    sql = f"SELECT node_id, kind, name, repo_id, rel_path, coalesce(line, 0) FROM code_nodes WHERE kind IN {DARK_KINDS}"
-    found = {r[0]: Node(*r) for r in conn.execute(sql) if (r[3], r[4]) in files}
-    found |= {i: n for i, n in nodes.items() if n.kind in DARK_KINDS}
+    found = imp.dark_nodes_in_files(conn, files) | {i: n for i, n in nodes.items() if n.kind in DARK_KINDS}
     return sorted(found.values(), key=lambda n: (n.kind, n.depth, n.name, n.repo, n.rel_path))
 
 
 def _seeds(conn: sqlite3.Connection, mode: str, target: str, text: str, files: Sequence[str]) -> list[int]:
     if mode == "ticket":
-        by_repo: dict[str, set[str]] = {}
-        for key in files:
-            repo, _, rel = key.partition(":")
-            by_repo.setdefault(repo, set()).add(rel)
-        found = [n for repo, rels in by_repo.items() for n in seeds_for_files(conn, repo, rels)]
-        return found or [n for n, _ in search_nodes(conn, text, limit=SEARCH_NODES)]
+        return imp.seeds_for_file_keys(conn, files) or [n for n, _ in imp.search_nodes(conn, text, limit=SEARCH_NODES)]
     sql = "SELECT node_id FROM code_nodes WHERE name = ? AND kind != 'e2e_test' ORDER BY node_id"
     exact = [int(r[0]) for r in conn.execute(sql, (target,))]
-    return exact or [n for n, _ in search_nodes(conn, target, limit=SEARCH_NODES)]
+    return exact or [n for n, _ in imp.search_nodes(conn, target, limit=SEARCH_NODES)]
 
 
 def _ticket_pages(conn: sqlite3.Connection, seeds: list[int], text: str) -> list[ImpactHit]:
     """The pages the ticket's code reaches, then the ones the code its text names reaches."""
-    hits = impact(conn, seeds)
+    hits = imp.impact(conn, seeds)
     seen = {h.page_id for h in hits}
-    named = [n for n, _ in search_nodes(conn, text, limit=SEARCH_NODES)] if text else []
-    return hits + [h for h in impact(conn, named) if h.page_id not in seen]
+    named = [n for n, _ in imp.search_nodes(conn, text, limit=SEARCH_NODES)] if text else []
+    return hits + [h for h in imp.impact(conn, named) if h.page_id not in seen]
 
 
 def build(
@@ -248,7 +208,7 @@ def build(
         nodes = _reached(conn, [], [_host(conn, page)]) if page is not None else {}
     else:
         seeds = _seeds(conn, mode, target, text, files)
-        hits = _ticket_pages(conn, seeds, text) if mode == "ticket" else impact(conn, seeds)
+        hits = _ticket_pages(conn, seeds, text) if mode == "ticket" else imp.impact(conn, seeds)
         page_ids = [h.page_id for h in hits]
         nodes = _reached(conn, seeds)
     if not page_ids and not nodes:

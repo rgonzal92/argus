@@ -10,7 +10,6 @@ import sqlite3
 import subprocess
 from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import NamedTuple
 
 import msgspec
 
@@ -44,16 +43,32 @@ SELECT r.seed, pn.page_id, p.route_pattern, min(r.depth), r.variant, p.risk
   FROM reach r JOIN page_nodes pn ON pn.node_id = r.node_id JOIN pages p ON p.page_id = pn.page_id
  GROUP BY r.seed, pn.page_id, r.variant
 """
-_FORWARD = f"""
+_WALK = """
 WITH RECURSIVE reach(node_id, depth) AS (
-  SELECT node_id, 0 FROM page_nodes WHERE page_id = :page
+  SELECT node_id, 0 FROM page_nodes WHERE page_id IN (SELECT value FROM json_each(:pages))
   UNION
   SELECT value, 0 FROM json_each(:seeds)
   UNION
-  SELECT e.dst, r.depth + 1 FROM code_edges e JOIN reach r ON e.src = r.node_id WHERE r.depth < {MAX_DEPTH}
+  SELECT e.{to}, r.depth + 1 FROM code_edges e JOIN reach r ON e.{frm} = r.node_id
+   WHERE r.depth < {depth} AND e.kind != 'covers'
 )
-SELECT DISTINCT n.node_id, n.repo_id, n.rel_path, n.kind, n.name FROM reach r JOIN code_nodes n USING (node_id)
+SELECT n.node_id, n.kind, n.name, n.repo_id, n.rel_path, coalesce(n.line, 0), min(r.depth)
+  FROM reach r JOIN code_nodes n USING (node_id) GROUP BY n.node_id
 """
+
+
+def _json(values: Collection[object]) -> str:
+    return msgspec.json.encode(list(values)).decode()
+
+
+class Node(msgspec.Struct, frozen=True):
+    node_id: int
+    kind: str
+    name: str
+    repo: str
+    rel_path: str
+    line: int
+    depth: int = 0  # edges from the nearest seed or route node
 
 
 class ImpactHit(msgspec.Struct, frozen=True):
@@ -76,6 +91,24 @@ def seeds_for_files(conn: sqlite3.Connection, repo_id: str, rel_paths: set[str])
         for r in conn.execute("SELECT node_id, rel_path FROM code_nodes WHERE repo_id = ?", (repo_id,))
         if r[1] in rel_paths
     ]
+
+
+def seeds_for_file_keys(conn: sqlite3.Connection, files: Collection[str]) -> list[int]:
+    """Node ids declared in `<repo_id>:<rel_path>` file keys."""
+    by_repo: dict[str, set[str]] = {}
+    for key in files:
+        repo, _, rel = key.partition(":")
+        by_repo.setdefault(repo, set()).add(rel)
+    return [n for repo, rels in by_repo.items() for n in seeds_for_files(conn, repo, rels)]
+
+
+def walk_nodes(
+    conn: sqlite3.Connection, seeds: Collection[int] = (), page_ids: Collection[int] = (), *, up: bool = False
+) -> dict[int, Node]:
+    """Code nodes reached from seeds/pages (down), or leading to them (up), excluding e2e 'covers' edges."""
+    sql = _WALK.format(to="src" if up else "dst", frm="dst" if up else "src", depth=MAX_DEPTH)
+    rows = conn.execute(sql, {"pages": _json(page_ids), "seeds": _json(seeds)})
+    return {r[0]: Node(*r) for r in rows}
 
 
 def _ere_escape(text: str) -> str:
@@ -152,8 +185,8 @@ Deps = list[tuple[int, str, str, str, str]]
 
 def dependencies(conn: sqlite3.Connection, page_id: int | None, seeds: Collection[int] = ()) -> Deps:
     """(node_id, repo_id, rel_path, kind, name) of everything the page, or the seed nodes, depend on, across repos."""
-    args = {"page": page_id, "seeds": msgspec.json.encode(list(seeds)).decode()}
-    return [tuple(r) for r in conn.execute(_FORWARD, args)]
+    pids = (page_id,) if page_id is not None else ()
+    return [(n.node_id, n.repo, n.rel_path, n.kind, n.name) for n in walk_nodes(conn, seeds, pids).values()]
 
 
 def _endpoint_files(conn: sqlite3.Connection, endpoint: str, deps: Deps) -> set[str]:
@@ -187,26 +220,37 @@ def _frame_files(frame: str, deps: Deps) -> set[str]:
     }
 
 
+def dark_nodes_in_files(conn: sqlite3.Connection, files: set[tuple[str, str]]) -> dict[int, Node]:
+    """Dark-feature nodes declared in `(repo_id, rel_path)` files."""
+    if not files:
+        return {}
+    sql = f"SELECT node_id, kind, name, repo_id, rel_path, coalesce(line, 0) FROM code_nodes WHERE kind IN {DARK_KINDS}"
+    return {r[0]: Node(*r) for r in conn.execute(sql) if (r[3], r[4]) in files}
+
+
 def dark_features(conn: sqlite3.Connection, page_id: int) -> dict[str, list[str]]:
     """Flags, query parameters, guards, storage keys and overlays in the files the page is built from."""
     files = {(r[1], r[2]) for r in dependencies(conn, page_id) if r[3] in ("component", "route")}
     out: dict[str, list[str]] = {}
-    for repo_id, rel, kind, name in conn.execute(
-        f"SELECT repo_id, rel_path, kind, name FROM code_nodes WHERE kind IN {DARK_KINDS} ORDER BY kind, name"
-    ):
-        if (repo_id, rel) in files:
-            out.setdefault(kind, []).append(name)
+    for n in sorted(dark_nodes_in_files(conn, files).values(), key=lambda n: (n.kind, n.name)):
+        out.setdefault(n.kind, []).append(n.name)
     return out
 
 
-def constraints(conn: sqlite3.Connection, page_id: int) -> list[Constraint]:
-    ids = [r[0] for r in dependencies(conn, page_id)]
-    rows = conn.execute(
-        "SELECT n.name, c.field, c.rule, c.value FROM schema_constraints c JOIN code_nodes n USING (node_id)"
-        " WHERE c.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.name, c.field, c.rule",
-        (msgspec.json.encode(ids).decode(),),
+def constraints_for_nodes(conn: sqlite3.Connection, node_ids: Collection[int]) -> list[tuple[int, str, str, str, str]]:
+    """(node_id, node_name, field, rule, value) for schema_constraints attached to any of `node_ids`."""
+    if not node_ids:
+        return []
+    sql = (
+        "SELECT c.node_id, n.name, c.field, c.rule, c.value FROM schema_constraints c JOIN code_nodes n"
+        " USING (node_id) WHERE c.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.name, c.field, c.rule, c.value"
     )
-    return [Constraint(node=r[0], field=r[1], rule=r[2], value=r[3]) for r in rows]
+    return [(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (_json(node_ids),))]
+
+
+def constraints(conn: sqlite3.Connection, page_id: int) -> list[Constraint]:
+    rows = constraints_for_nodes(conn, [r[0] for r in dependencies(conn, page_id)])
+    return [Constraint(node=name, field=f, rule=r, value=v) for _, name, f, r, v in rows]
 
 
 def oracles(conn: sqlite3.Connection, page_id: int, personas: Sequence[Persona]) -> dict[str, frozenset[str]]:
@@ -312,11 +356,7 @@ class MapFacts:
         return set(self._touched[ticket_key])
 
     def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
-        by_repo: dict[str, set[str]] = {}
-        for key in files:
-            repo, _, rel = key.partition(":")
-            by_repo.setdefault(repo, set()).add(rel)
-        return impact(self.conn, [n for repo, rels in by_repo.items() for n in seeds_for_files(self.conn, repo, rels)])
+        return impact(self.conn, seeds_for_file_keys(self.conn, files))
 
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
         return impact(self.conn, [d[0] for p in page_ids for d in dependencies(self.conn, p)])
@@ -353,174 +393,3 @@ class MapFacts:
             return {file_key(d[1], d[2]) for d in deps if d[3] == "component"} or None
         found = _endpoint_files(self.conn, obs.endpoint, deps) if obs.endpoint else set()
         return (found | (_frame_files(obs.top_frame, deps) if obs.top_frame else set())) or None
-
-
-MAPPER_BATCH = 100  # spec 9.4: the most rows one mapper run is given
-# Edges that tie a page to the backend first, then the component tree, then imports, then the rest.
-_VALUE = "CASE u.kind WHEN 'calls_operation' THEN 0 WHEN 'served_by' THEN 0 WHEN 'invokes' THEN 0"
-_VALUE += " WHEN 'renders' THEN 1 WHEN 'imports' THEN 2 ELSE 3 END"
-
-
-MapperRow = tuple[int, str, str, str, str]  # id, source '<repo_id>:<rel_path>:<line>', kind, target text, reason
-_UNRESOLVED = " FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
-
-
-class MapperBatch(NamedTuple):
-    """What `map sync --status` shows the mapper: one batch of rows, how many rows match the filters in all, the
-    reasons of the matching (repo, kind) pairs when --kind or --repo narrowed them, and the filters in words."""
-
-    rows: list[MapperRow]
-    total: int
-    reasons: list[tuple[str, str, str, int]]  # repo, kind, reason, rows: by repo, kind, then the most rows
-    scope: str  # '' when no filter was given
-    generated: tuple[tuple[str, int], ...] = ()  # (repo, imports of git-ignored files): sync.generated_imports
-
-
-def _where(kind: str | None, repo: str | None, after: int | None) -> tuple[str, list[str | int]]:
-    tests = [("u.kind = ?", kind), ("n.repo_id = ?", repo), ("u.id > ?", after)]
-    given = [(sql, value) for sql, value in tests if value is not None]
-    return (" WHERE " + " AND ".join(sql for sql, _ in given) if given else ""), [value for _, value in given]
-
-
-def unresolved_rows(
-    conn: sqlite3.Connection,
-    *,
-    limit: int = MAPPER_BATCH,
-    kind: str | None = None,
-    repo: str | None = None,
-    after: int | None = None,
-) -> list[MapperRow]:
-    """The rows the mapper answers (spec section 9.4): id, source '<repo_id>:<rel_path>:<line>', kind, the
-    target's text and why it did not resolve. With no filter, the highest-value kinds first, then oldest first.
-    With any of kind, repo (their ids) or after (only ids above it), by id, so that `after` the last id seen
-    pages through the rows without repeating or skipping one."""
-    where, params = _where(kind, repo, after)
-    order = "u.id" if where else f"{_VALUE}, u.id"
-    sql = (
-        "SELECT u.id, n.repo_id || ':' || n.rel_path || ':' || coalesce(n.line, 0), u.kind, u.target_text, u.reason"
-        f"{_UNRESOLVED}{where} ORDER BY {order} LIMIT ?"
-    )
-    return [(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (*params, limit))]
-
-
-def mapper_batch(
-    conn: sqlite3.Connection, *, kind: str | None = None, repo: str | None = None, after: int | None = None
-) -> MapperBatch:
-    """unresolved_rows with the count of every row the filters match and, for --kind or --repo, their reasons
-    (counted without `after`: the population being paged through, not what is left of it)."""
-    where, params = _where(kind, repo, after)
-    total = conn.execute(f"SELECT count(*){_UNRESOLVED}{where}", params).fetchone()[0]
-    reasons: list[tuple[str, str, str, int]] = []
-    if kind is not None or repo is not None:
-        where, params = _where(kind, repo, None)
-        sql = (
-            f"SELECT n.repo_id, u.kind, u.reason, count(*){_UNRESOLVED}{where}"
-            " GROUP BY n.repo_id, u.kind, u.reason ORDER BY n.repo_id, u.kind, count(*) DESC, u.reason"
-        )
-        reasons = [(r[0], r[1], r[2], r[3]) for r in conn.execute(sql, params)]
-    given = [("kind", kind), ("repo", repo), ("id after", after)]
-    scope = ", ".join(f"{name} {value}" for name, value in given if value is not None)
-    return MapperBatch(unresolved_rows(conn, kind=kind, repo=repo, after=after), total, reasons, scope)
-
-
-def unresolved_by_repo_kind(conn: sqlite3.Connection) -> list[tuple[str, str, int]]:
-    """(repo, edge kind, unresolved edges) for every pair that has any, the most first."""
-    sql = (
-        "SELECT n.repo_id, u.kind, count(*) FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
-        " GROUP BY n.repo_id, u.kind ORDER BY count(*) DESC, n.repo_id, u.kind"
-    )
-    return [(r[0], r[1], r[2]) for r in conn.execute(sql)]
-
-
-class ResolvePair(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
-    """The mapper's answer for one unresolved row (spec section 9.4), read by `map sync --resolve -`."""
-
-    id: int  # unresolved_edges.id
-    file: str  # the target's file key, '<repo_id>:<rel_path>'
-    name: str = ""  # the target node's name in that file; empty: every node the file declares
-
-
-PAIRS_KEY = "resolved_pairs"  # meta: [src node, its file's hash, kind, target text, target file, target name]
-Pair = tuple[int, str, str, str, str, str]
-
-
-def _targets(conn: sqlite3.Connection, src: int, file: str, name: str) -> list[int]:
-    repo, colon, rel = file.partition(":")
-    sql = "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND ? IN ('', name) AND node_id != ?"
-    return [r[0] for r in conn.execute(sql, (repo, rel, name, src))] if colon else []
-
-
-def _link(conn: sqlite3.Connection, src: int, dsts: list[int], kind: str) -> int:
-    sql = "INSERT OR IGNORE INTO code_edges(src, dst, kind) VALUES (?,?,?)"
-    return conn.executemany(sql, [(src, d, kind) for d in dsts]).rowcount
-
-
-def _pairs(conn: sqlite3.Connection, keep: list[Pair] | None = None) -> list[Pair]:
-    """The stored pairs; with `keep`, store those instead."""
-    if keep is not None:
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (PAIRS_KEY, msgspec.json.encode(keep).decode()),
-        )
-        return keep
-    row = conn.execute("SELECT value FROM meta WHERE key = ?", (PAIRS_KEY,)).fetchone()
-    return msgspec.json.decode(row[0], type=list[Pair]) if row else []
-
-
-def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tuple[int, list[int]]:
-    """Store the mapper's pairs inside the caller's write: each one adds edges, of the row's kind, from the row's
-    source node to the target nodes, and deletes the row. Returns (edges added, ids of the pairs refused because
-    the row or the target is unknown). Each pair is kept in meta and re-applied after every re-resolve."""
-    added, refused, kept = 0, [], _pairs(conn)
-    for p in pairs:
-        row = conn.execute(
-            "SELECT u.src, u.kind, u.target_text, f.blake3_hash FROM unresolved_edges u JOIN code_nodes n"
-            " ON n.node_id = u.src JOIN indexed_files f USING (repo_id, rel_path) WHERE u.id = ?",
-            (p.id,),
-        ).fetchone()
-        if not (dsts := _targets(conn, row[0], p.file, p.name) if row else []):
-            refused.append(p.id)
-            continue
-        added += _link(conn, row[0], dsts, row[1])
-        conn.execute("DELETE FROM unresolved_edges WHERE id = ?", (p.id,))
-        kept.append((row[0], row[3], row[1], row[2], p.file, p.name))
-    _pairs(conn, kept)
-    return added, refused
-
-
-def pair_sources(conn: sqlite3.Connection) -> dict[int, tuple[str, str, str, str]]:
-    """The stored pairs' source nodes by key (repo, file, kind, name), taken before files are parsed again."""
-    ids = msgspec.json.encode([p[0] for p in _pairs(conn)]).decode()
-    sql = "SELECT node_id, repo_id, rel_path, kind, name FROM code_nodes"
-    sql += " WHERE node_id IN (SELECT value FROM json_each(?))"
-    return {r[0]: (r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (ids,))}
-
-
-def rekey_pairs(conn: sqlite3.Connection, sources: dict[int, tuple[str, str, str, str]]) -> None:
-    """After files are parsed again, inside the caller's write: each pair points at the node that now has its source's
-    key (a full sync parses an unchanged file again). A pair whose source is gone is dropped."""
-    if not (pairs := _pairs(conn)):
-        return
-    sql = "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND kind = ? AND name = ?"
-    found = {old: row[0] for old, key in sources.items() if (row := conn.execute(sql, key).fetchone())}
-    _pairs(conn, [(found[p[0]], *p[1:]) for p in pairs if p[0] in found])
-
-
-def reapply_pairs(conn: sqlite3.Connection) -> int:
-    """After a re-resolve, inside the caller's write: the stored pairs add their edges again and delete the rows the
-    re-resolve brought back. A pair whose source file changed (its hash) or whose target is gone is dropped, so its
-    row goes back to the mapper. Returns the number of pairs kept."""
-    kept = []
-    for src, digest, kind, text, file, name in _pairs(conn):
-        same = conn.execute(
-            "SELECT 1 FROM code_nodes n JOIN indexed_files f USING (repo_id, rel_path)"
-            " WHERE n.node_id = ? AND f.blake3_hash = ?",
-            (src, digest),
-        ).fetchone()
-        if same and (dsts := _targets(conn, src, file, name)):
-            _link(conn, src, dsts, kind)
-            conn.execute(
-                "DELETE FROM unresolved_edges WHERE src = ? AND kind = ? AND target_text = ?", (src, kind, text)
-            )
-            kept.append((src, digest, kind, text, file, name))
-    return len(_pairs(conn, kept))
