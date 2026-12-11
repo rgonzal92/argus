@@ -185,6 +185,7 @@ not grids are real `<table><thead><th>…<tbody><tr><td>`. Disabled means the `d
 | Build `b` renames `UnitOverview-scheduleCheck-button` to `UnitOverview-scheduleCheckAction-button` | unit overview | locator heal |
 | `UpdateUnitSettings` accepts `airflowLimit` 201–299; the validator allows 20–200 | unit settings | `probe_boundary_inputs` |
 | `table.wide-report` overflows at 390 px | `/zone-reports` | pre-pass layout check |
+| A failed `ZoneReportStats` throws an uncaught `TypeError` (the page reads the result without checking it) | `/zone-reports` | `probe_network_fault` |
 
 `CreateUnit` / `DeleteUnit` and `CreateUnitCheck` / `DeleteUnitCheck` (admin only) give the write probes seed and
 teardown calls.

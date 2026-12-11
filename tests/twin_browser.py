@@ -109,8 +109,24 @@ def config_tool_frame(page: Page) -> FrameLocator:
     return page.frame_locator("#module-config-tool")
 
 
+def _documents() -> dict[str, str]:
+    """The main app's GraphQL documents by operation name, read from its .graphql files (one blank-line-separated
+    document per operation)."""
+    docs = {}
+    for f in sorted((TWIN_DIR / "web/apps/main/src/graphql").glob("*.graphql")):
+        for doc in f.read_text(encoding="utf-8").split("\n\n"):
+            if m := re.match(r"\s*(?:query|mutation|subscription) (\w+)", doc):
+                docs[m.group(1)] = doc.strip()
+    return docs
+
+
+_DOCUMENTS = _documents()
+
+
 def _gql(op: str, **variables: object) -> SeedCall:
-    return SeedCall(method="POST", url="/graphql", body={"operationName": op, "variables": variables})
+    """A seed/restore call as the app sends it: Atlas Ops needs the query text, not just the operation name."""
+    body = {"operationName": op, "query": _DOCUMENTS[op], "variables": variables}
+    return SeedCall(method="POST", url="/graphql", body=body)
 
 
 def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
