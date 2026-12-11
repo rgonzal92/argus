@@ -1,8 +1,8 @@
 """Wall-clock latency ceilings (spec 12.4), each the best of 3 batches of 20 calls, as a person or Claude Code would
 meet them: a hook through `sh hooks/gate.sh` (as hooks.json runs it) in a project with and without .argus/; the
 installed `argus` script asking a running daemon for `ping`; `argus --no-daemon ping`; in process, the daemon
-decoding one ping request and dispatching it to its handler; and the median of 5 warm replays of a 3-step navigation
-macro in the synthetic twin.
+decoding one ping request and dispatching it to its handler; the median of 5 warm replays of a 3-step navigation
+macro in the synthetic twin; and, in process, the best of 100 bug searches.
 
 The ceilings are the spec's and are never raised here. Every number measured is printed and written to
 argus-latency.txt in the session's pytest temp folder (one line per path; the path is printed too), so a run
@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -25,8 +26,11 @@ import pytest
 
 import test_guard
 import test_macros
+import test_store
+from argus.core.models import BugObservation
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import replay
+from argus.store import bugs, db
 from argus.surface import cli, context
 from argus.surface.daemon import Daemon
 from conftest import ROOT
@@ -173,3 +177,25 @@ async def test_warm_three_step_macro_replay(admin: Lease, twin: Twin, twin_store
         timings.append((time.perf_counter() - t) * 1000)
         assert r.ok, r
     assert report("warm 3-step macro replay (median of 5)", statistics.median(timings), 400) < 400
+
+
+def test_bug_search(conn: sqlite3.Connection, report: Report) -> None:
+    """Spec budget: the three search tiers in 1.5 ms, in process, the best of 100 searches over 300 bugs. Measured
+    here, not beside the store tests: under a full parallel run a slower laptop's best of 100 was 1.65-1.90 ms."""
+    with db.write(conn):
+        for i in range(300):
+            o = test_store.OBS[i % 3]
+            obs = BugObservation(f"/p{i}", f"{o.title} {i}", o.symptom, o.severity, top_frame=f"at f{i} (/x.js:1:1)")
+            bugs.insert_bug(conn, obs)
+    bugs.search(conn, "badge shows NaN")  # warm
+    runs = []
+    tracer = sys.gettrace()  # CI runs under --cov: its tracer, not the search, dominates a sub-millisecond call
+    sys.settrace(None)
+    try:
+        for _ in range(100):
+            t = time.perf_counter()
+            bugs.search(conn, "the overdue badge displays NaN", fingerprint="0" * 64)
+            runs.append(time.perf_counter() - t)
+    finally:
+        sys.settrace(tracer)
+    assert report("bug search, three tiers (best of 100, in process)", min(runs) * 1000, 1.5) < 1.5

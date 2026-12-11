@@ -1099,7 +1099,7 @@ Measured on the build PC on 2026-12-09, mean of 40 runs (Python 3.14 system inte
 | Daemon: decode and dispatch one request | 2 ms | In-process only | 0.04–0.05 ms (in process: frame, decode, handler in a worker thread, reply) | 2 ms, in process |
 | Impact query | 5 ms | In-process only | Not measured in Phase 5 | n/a |
 | Locator cache hit | 5 ms | In-process only | Not measured in Phase 5 | n/a |
-| Bug search, three tiers | 1.5 ms | In-process only | Not measured in Phase 5 | n/a |
+| Bug search, three tiers | 1.5 ms | In-process only | 0.89 ms, best of 100 over 300 bugs (2026-12-11) | 1.5 ms, in process |
 | Warm 3-step macro replay (synthetic twin) | 400 ms | n/a | 250 ms, median of 5 (2026-12-11) | 400 ms |
 
 Against the roadmap's in-process budgets, the wall-clock measurements meet the thin CLI round trip (14–16 ms for 15 ms, with the daemon running) and the daemon's dispatch (0.05 ms for 2 ms). They do not meet the hook's 10 ms (13–14 ms, mostly the interpreter starting; the shell pre-gate alone is 0.8 ms) or the `--no-daemon` 40 ms (67–75 ms, the interpreter and argus's imports). Both stay inside the ceilings the test asserts. The `--no-daemon` path is the fallback; the daemon path is the one sized for an agent's command loop.
