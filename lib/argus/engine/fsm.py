@@ -233,18 +233,23 @@ def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
 
 
 def close_gate(conn: Conn, run: RunRecord) -> list[str]:
-    """6.4: an OPEN obligation (drift is one), the Run's own blocking question (an unplaced bug), --review."""
+    """6.4: an OPEN obligation (drift is one), the Run's own blocking question (an unplaced bug), a SUSPECTED bug
+    with no second-strike attempt (a sweep at the close Gate finds one), --review."""
     questions = _ask_reasons(_questions(conn, run, run_only=True))
-    return _still_open(conn, run) + questions + _unless(not run.review, REVIEW)
+    unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
+    return _still_open(conn, run) + questions + unchecked + _unless(not run.review, REVIEW)
 
 
 def qa_status(conn: Conn, run: RunRecord) -> QAStatus | None:
-    """6.5: FAILED by a confirmed own-change bug sighted in this Run, else BLOCKED unless all VERIFIED, else PASSED."""
+    """6.5: FAILED by a confirmed own-change bug sighted in this Run (for a FAILED sweep, any bug a sweep found),
+    else BLOCKED unless all VERIFIED, else PASSED."""
     if run.mode is RunMode.EXPLORE:
         return None
     own = {s.bug_id for s in bugs.run_sightings(conn, run.run_id) if s.own_change and s.bug_status in CONFIRMED}
+    swept = [e.payload.get("bug_ids") for e in events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id)]
+    mine = any(b in own for ids in swept if isinstance(ids, list) for b in ids)
     obligations = coverage.for_run(conn, run.run_id)
-    if any(o.status is O.FAILED and o.bug_id in own for o in obligations):
+    if any(o.status is O.FAILED and (o.bug_id in own or (mine and o.kind is K.BACKEND_SWEEP)) for o in obligations):
         return QAStatus.FAILED
     return QAStatus.BLOCKED if any(o.status is not O.VERIFIED for o in obligations) else QAStatus.PASSED
 
@@ -320,8 +325,11 @@ def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
     an unplaced bug's question (triage) sets its sightings' own_change here: a yes makes it the ticket's own."""
     with db.write(conn):
         _get(conn, run_id, live=True)
-        if not decisions.answer(conn, decision_id, text) or (asked := decisions.get(conn, decision_id)) is None:
+        if (asked := decisions.get(conn, decision_id)) is None:
             raise FsmError(f"no decision {decision_id}")
+        if (owner := decisions.scoped_run(asked.question)) not in (None, run_id):
+            raise FsmError(f"decision {decision_id} is {owner}'s, not {run_id}'s")
+        decisions.answer(conn, decision_id, text)
         for bug_id in dict.fromkeys(s.bug_id for s in bugs.run_sightings(conn, run_id)):
             if asked.question == unplaced_question(run_id, bug_id):
                 bugs.set_own_change(conn, bug_id, run_id, affirmative(text))
@@ -430,7 +438,7 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
         return f"argus run record-page {(live or busy)[0].lease_id}"
     if s is S.EXPLORING and live:
         return f"argus run record-page {live[0].lease_id}"
-    if s is S.EXPLORING and (unchecked := _unchecked(conn, run)):
+    if (closing or s is S.EXPLORING) and (unchecked := _unchecked(conn, run)):
         return f"argus bug reverify {unchecked[0]}"
     if closing and any(o.page_id is not None for o in opened):
         return f"argus run close --requeue {r}"

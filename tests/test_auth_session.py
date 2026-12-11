@@ -226,6 +226,12 @@ def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() ->
     assert setup.auth_status([]) == ("no personas: add [[auth.personas]] to .argus/config.toml\n", True)
 
 
+def test_a_persona_with_no_checks_is_not_signed_in() -> None:
+    """Empty [auth] origins means nothing was checked: never a pass."""
+    status = PersonaAuthStatus(name="admin")
+    assert not status.signed_in and not LoginResult(status=status).ok
+
+
 def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_verdict() -> None:
     now = time.mktime((2026, 12, 10, 22, 21, 0, 0, 0, -1))
     cookies = CookieReport(hosts=(CookieHostSummary(host="app.staging.example.com", has_cookies=True),))

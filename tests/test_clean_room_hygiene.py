@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from argus.core.allowlists import is_reserved_host
 from conftest import ROOT
 
 DENY_TERMS = Path(os.environ.get("ARGUS_DENY_TERMS", "~/.local/share/qa-sdet-brain/deny-terms.txt")).expanduser()
@@ -25,6 +24,15 @@ TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,14})-\d+\b")
 PUBLIC_KEY_PREFIXES = {"ADR", "SHA", "UTF", "ISO", "RFC", "PEP", "CVE", "DEMO", "PROJ", "TOOL"}
 HOME = re.compile(r"/(?:home|Users)/(?!you\b)[^\s/`'\")]+")
 OK_IPS = {"127.0.0.1", "0.0.0.0"}
+RESERVED_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})
+RESERVED_HOST_SUFFIXES = (".example.com", ".example.org", ".example.net", ".test", ".localhost", ".invalid")
+
+
+def is_reserved_host(host: str) -> bool:
+    h = host.lower().rstrip(".")
+    return (
+        h in RESERVED_HOSTS or h in {"example.com", "example.org", "example.net"} or h.endswith(RESERVED_HOST_SUFFIXES)
+    )
 
 
 def _files() -> list[Path]:

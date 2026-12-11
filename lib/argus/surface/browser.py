@@ -11,15 +11,15 @@ from argus.codemap.impact import MapFacts
 from argus.core.config import SYSTEM_CLOCK, Clock
 from argus.core.enums import FixtureStatus, MacroOp
 from argus.core.models import Fixture, encode_json
-from argus.core.sanitize import mask
-from argus.engine import fsm, hydrator, prepass, triage
-from argus.integrations import jira
+from argus.core.sanitize import fence, mask
+from argus.engine import fsm, prepass, triage
 from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, PersonaNotSignedIn, SignInWaiter
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused, sample_path
 from argus.integrations.session import batch_steps
 from argus.store import events, pages, runs
+from argus.surface.cmd_run import drift_note
 from argus.surface.context import (
     EXIT_FAILED,
     Args,
@@ -176,17 +176,19 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     rt, base = runtime_for(ctx), checked_base(ctx)
     with _errors():
         env = await rt.env_check(base, run.persona)
-    if run.ticket_key:
-        raw = await asyncio.to_thread(jira.view_for, run.ticket_key, cfg.jira)
-        hydrator.check_drift(conn, run_id, hydrator.ticket_from_json(raw))
+    note = await asyncio.to_thread(drift_note, ctx, run)  # Jira and the store's write lock, off the loop
+    lead = f"{note}\n" if note else ""
     try:
         async with asyncio.timeout(max_s):
             n = cfg.browser.max_explorers
             with _errors():
                 run = await prepass.run(conn, run_id, env, rt.page_check, facts=MapFacts(conn), concurrency=n)
     except TimeoutError:
-        return view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
-    head = f"run {run_id}: {run.status}, build {run.build or 'unknown'}, {env.detail or 'healthy'}"
+        return lead + view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
+    except (prepass.PrepassError, fsm.FsmError) as e:
+        raise Refused(str(e), next_step=fsm.next_step(conn, run_id)) from None
+    said = fence(env.detail) if env.detail else "healthy"
+    head = f"{lead}run {run_id}: {run.status}, build {run.build or 'unknown'}, {said}"
     return view.status(conn, run_id, head=head)
 
 

@@ -27,8 +27,10 @@ from argus.core.auth import (
     summarize_storage,
 )
 from argus.core.config import ANON, SYSTEM_CLOCK, AuthConfig, Clock, GuardPolicy, WorkspaceSettings
+from argus.core.jsondoc import MISSING, parse_json, raw_at
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease, Pool, ProfileError, Stored, split_state
+from argus.integrations.macros import first_line
 from argus.integrations.netlayer import API_RESOURCE_TYPES, Block, Blocked, Net, is_auth_call, origin_of
 from argus.integrations.vault import Vault, VaultError
 
@@ -101,48 +103,15 @@ class WindowSignIn:
             raise AuthRefused("the sign-in window was closed before signing in")
 
 
-class ScriptedSignIn:
-    """Headless test adapter: runs `act(page)` directly, or concurrently with `WindowSignIn` when `wait_close=True`."""
-
-    def __init__(
-        self, act: WaitForHuman, *, headless: bool = True, wait_close: bool = False, timeout_s: float = LOGIN_TIMEOUT_S
-    ) -> None:
-        self._act, self._headless, self._wait_close, self._timeout_s = act, headless, wait_close, timeout_s
-
-    @property
-    def headless(self) -> bool:
-        return self._headless
-
-    async def wait(self, page: Page, policy: GuardPolicy) -> None:
-        if not self._wait_close:
-            await self._act(page)
-            return
-        acting: asyncio.Future[object] = asyncio.ensure_future(self._act(page))
-        try:
-            await WindowSignIn(timeout_s=self._timeout_s, headless=self._headless).wait(page, policy)
-        finally:
-            await acting
-
-
 def summarize(state: StorageState) -> SessionSummary:
     return summarize_storage(state.get("cookies", []), state.get("origins", []))
 
 
-def _first_line(e: BaseException) -> str:
-    return (str(e).strip().splitlines() or [type(e).__name__])[0]
-
-
 def _holds(body: bytes, expect: str) -> bool:
-    text = body.decode(errors="replace")
-    try:
-        doc: object = json.loads(text)
-    except ValueError:
-        return expect in text
-    if not isinstance(doc, dict):
-        return expect in text
-    for key in expect.split("."):
-        doc = doc.get(key) if isinstance(doc, dict) else None
-    return doc is not None
+    """A JSON object holds a value at the dotted key; any other body holds the text."""
+    if isinstance(doc := parse_json(body), dict):
+        return (got := raw_at(doc, expect)) is not MISSING and got is not None
+    return expect in body.decode(errors="replace")
 
 
 def verdict(
@@ -174,7 +143,7 @@ async def _checks(net: Net, auth: AuthConfig) -> list[AuthCheck]:
                 auth.check_method, url, body=body, headers={"content-type": kind} if body else None, max_redirects=0
             )
         except (Blocked, Error) as e:
-            out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=_first_line(e)))
+            out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=first_line(e)))
             continue
         try:
             got = await resp.body() if auth.check_expect and 200 <= resp.status < 300 else b""
@@ -279,19 +248,15 @@ async def sign_in(
         raise ValueError("sign_in needs at least one origin (auth.origins)")
     if persona == ANON:
         raise ValueError(f"{ANON!r} is built in and never signs in")
-    if callable(wait_for_human):
-        run_headless = True if headless is None else headless
-        async with pool.sign_in_context(persona, headless=run_headless) as (ctx, net):
-            state = await _human(ctx, net, origins, wait_for_human, blocked=blocked, seen=seen)
-    else:
-        run_headless = wait_for_human.headless if headless is None else headless
-        async with pool.sign_in_context(persona, headless=run_headless) as (ctx, net):
-            waiter = wait_for_human
+    waiter = wait_for_human
+    if headless is None:
+        headless = True if callable(waiter) else waiter.headless
+    async with pool.sign_in_context(persona, headless=headless) as (ctx, net):
 
-            async def _wait(p: Page) -> None:
-                await waiter.wait(p, net.cfg.policy)
+        async def _wait(p: Page) -> None:
+            await (waiter(p) if callable(waiter) else waiter.wait(p, net.cfg.policy))
 
-            state = await _human(ctx, net, origins, _wait, blocked=blocked, seen=seen)
+        state = await _human(ctx, net, origins, _wait, blocked=blocked, seen=seen)
     lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, persona=persona, signing_in=True)
     stored: Stored = {}
     try:
@@ -349,9 +314,6 @@ class Auth:
         if self._log is not None:
             self._log(mask(line))
 
-    def is_signing_in(self, persona: str) -> bool:
-        return persona in self._signing_in
-
     def state(self, persona: str) -> StorageState | None:
         if persona == ANON:
             return None
@@ -363,10 +325,6 @@ class Auth:
     def signed_personas(self) -> tuple[str, ...]:
         saved = self._vault.names()
         return (ANON, *(p.name for p in self._settings.config.auth.personas if p.name in saved))
-
-    def default_persona(self) -> str:
-        saved = self._vault.names()
-        return next((p.name for p in self._settings.config.auth.personas if p.name in saved), ANON)
 
     def warm_until(self, persona: str) -> float:
         used = self._pool.used.get(persona, 0.0)
@@ -387,9 +345,8 @@ class Auth:
             return
         self._pool.refresh_net_cfg()
         t = self._clock.monotonic() if now is None else now
-        active = self.warm(t)
         for p in self._pool.warm():
-            if p not in active:
+            if p not in self.warm(t):  # read live: a lease may open while an earlier persona's keep-alive runs
                 await self._pool.close_profile(p)
                 self._emit(f"argusd: session {p}: cooled down; its profile is closed until its next use")
             elif t - self._kept.get(p, 0.0) >= self._keep_alive_s:
@@ -406,7 +363,7 @@ class Auth:
             state, net = await self._pool.keep_alive(p, auth.origins, state=saved)
             checks = await _checks(net, auth)
         except (Error, ProfileError, VaultError, ValueError) as e:
-            self._emit(f"argusd: session {p}: keep-alive failed ({_first_line(e)}); the next tick tries again")
+            self._emit(f"argusd: session {p}: keep-alive failed ({first_line(e)}); the next tick tries again")
             return
         if any(c.verdict == SIGNED_OUT for c in checks):
             await self._pool.close_profile(p)
@@ -471,7 +428,7 @@ class Auth:
         except AuthRefused as e:
             raise AuthRefused(e.reason, refused=self._classify_blocks(blocked)) from None
         except (ValueError, Error, ProfileError) as e:
-            why = f"auth login {persona}: {_first_line(e)}"
+            why = f"auth login {persona}: {first_line(e)}"
             raise AuthRefused(why, refused=self._classify_blocks(blocked)) from None
         finally:
             self._signing_in.discard(persona)

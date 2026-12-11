@@ -1,9 +1,12 @@
 """A recording HTTP server on 127.0.0.1, for the network layer's redirect tests. `/r<code>?to=<url>` answers with
-that redirect status and Location, `/html?fetch=<url>` with a page that fetches the URL; anything else answers 200
-'ok'. Every request it receives is kept in `hits`. Its origin uses the host name it is given, so one named
-'127.0.0.1' and one named 'localhost' are two origins, one of which can be staging and the other not."""
+that redirect status and Location (`?to=hex:<hex>` names the Location in hex, so nothing in the first URL spells
+it), `/html?fetch=<url>` with a page that fetches the URL, `/sse` with an event stream that sends one event and
+stays open; anything else answers 200 'ok'. Every request it receives is kept in `hits`. Its origin uses the host
+name it is given, so one named '127.0.0.1' and one named 'localhost' are two origins, one of which can be staging
+and the other not."""
 
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -39,7 +42,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.record.hits.append(Hit(self.command, self.path, headers, body))
         status, extra, payload = 200, {"content-type": "text/plain"}, b"ok"
         if self.path.startswith("/r") and "?to=" in self.path:
-            status, extra, payload = int(self.path[2:5]), {"location": self.path.split("?to=", 1)[1]}, b""
+            to = self.path.split("?to=", 1)[1]
+            location = bytes.fromhex(to[4:]).decode() if to.startswith("hex:") else to
+            status, extra, payload = int(self.path[2:5]), {"location": location}, b""
+        elif self.path == "/sse":
+            self._stream()
+            return
         elif self.path.startswith("/html?fetch="):  # a page that calls the given URL as soon as it loads
             extra, payload = {"content-type": "text/html"}, f"<script>fetch({self.path[12:]!r})</script>".encode()
         self.send_response(status)
@@ -48,6 +56,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _stream(self) -> None:
+        """One event, then a comment line every 100 ms for up to 20 s: a stream whose body never ends on its own."""
+        self.send_response(200)
+        for k, v in {"content-type": "text/event-stream", "cache-control": "no-cache"}.items():
+            self.send_header(k, v)
+        self.send_header("access-control-allow-origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.write(b"data: hello\n\n")
+            for _ in range(200):
+                self.wfile.flush()
+                time.sleep(0.1)
+                self.wfile.write(b": keep-alive\n\n")
+        except OSError:  # the client went away
+            return
 
     do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = _answer
 

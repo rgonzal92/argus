@@ -5,6 +5,7 @@ reloads the origins and exports the state, and sign-in names the hosts it refuse
 against the twin's GraphQL endpoint (`[auth] check_method`). Skips without Chrome or Edge, like twin_browser."""
 
 import secrets
+from asyncio import Event, create_task, gather, sleep
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,12 +13,12 @@ from typing import Any, cast
 
 import msgspec
 import pytest
-from playwright.async_api import Page
+from playwright.async_api import BrowserContext, Page
 
 from argus.core.auth import CHECK_FAILED, SIGNED_IN, SIGNED_OUT, session_text
 from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
 from argus.integrations.auth import check_sign_in, sign_in, summarize
-from argus.integrations.browser_pool import Lease, Pool, ProfileError
+from argus.integrations.browser_pool import Lease, Pool, ProfileError, profile_dir
 from argus.integrations.netlayer import Block, NetConfig
 from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, members_frame, require_channel
@@ -258,3 +259,61 @@ async def test_a_get_check_reads_a_redirect_to_the_sign_in_host_as_signed_out(
 ) -> None:
     assert await verdicts(admin, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
     assert await verdicts(anon, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]
+
+
+async def _pause_first_open(pool: Pool, monkeypatch: pytest.MonkeyPatch) -> tuple[Event, Event, list[object]]:
+    """The pool's first profile launch waits, its Chrome up, until `go` is set; `live` lists the open profiles."""
+    opened, go, real, live = Event(), Event(), pool.launch_profile, list[object]()
+
+    async def launching(persona: str, *, headless: bool = True) -> BrowserContext:
+        ctx = await real(persona, headless=headless)
+        live.append(ctx)
+        ctx.on("close", lambda _: live.remove(ctx))
+        if not opened.is_set():
+            opened.set()
+            await go.wait()
+        return ctx
+
+    monkeypatch.setattr(pool, "launch_profile", launching)
+    return opened, go, live
+
+
+@BROWSER
+async def test_a_sign_in_waits_for_a_profile_a_lease_is_opening(
+    shared: Pool, net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        profile_dir(tmp_path / "profiles", "admin")
+        opened, go, live = await _pause_first_open(pool, monkeypatch)
+        leasing = create_task(pool.lease("a", None, persona="admin"))
+        await opened.wait()
+        during: list[int] = []
+
+        async def signing() -> None:
+            async with pool.sign_in_context("admin"):
+                during.append(len(live))
+
+        task = create_task(signing())
+        await sleep(0)  # the sign-in reaches close_profile while the lease's Chrome is still opening
+        go.set()
+        await task
+        await gather(leasing, return_exceptions=True)
+    assert during == [1], "two browsers on one profile"
+
+
+@BROWSER
+async def test_stop_closes_a_profile_a_lease_is_opening(
+    net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = Pool(net_cfg, profiles=tmp_path / "profiles")
+    await pool.start(require_channel(), tmp_path / "browsers")
+    profile_dir(tmp_path / "profiles", "admin")
+    opened, go, live = await _pause_first_open(pool, monkeypatch)
+    leasing = create_task(pool.lease("a", None, persona="admin"))
+    await opened.wait()
+    stopping = create_task(pool.stop())
+    await sleep(0)
+    go.set()
+    await stopping
+    await gather(leasing, return_exceptions=True)
+    assert live == [] and pool.warm() == []

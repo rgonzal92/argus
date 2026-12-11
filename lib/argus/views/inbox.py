@@ -66,7 +66,8 @@ def inbox(
     if isinstance(fixed, str):
         lines.append(f"Not checked: {fixed}")
     else:
-        lines += [f"- {b.bug_id} FILED -> FIXED ({b.jira_key}): {b.title}" for b in fixed] or ["None."]
+        rows = [f"- {b.bug_id} FILED -> FIXED ({b.jira_key}): {b.title}" for b in fixed]
+        lines += [fence("\n".join(rows))] if rows else ["None."]
         lines += [f"Not checked: {unchecked}"] if unchecked else []
         lines += [f"Not found in Jira (left FILED): {', '.join(missing)}"] if missing else []
     n = len(assigned) if not isinstance(assigned, str) else 0

@@ -16,11 +16,11 @@ import pytest
 
 import twin_workspace as tw
 from argus.codemap import sync
-from argus.core.enums import BugStatus, DraftStatus, RunMode, Severity, SignalKind, TokenKind
+from argus.core.enums import BugStatus, DraftAction, DraftStatus, RunMode, Severity, SignalKind, TokenKind
 from argus.core.models import BugObservation, JsonValue, Locator
 from argus.engine import ci_triage, triage
 from argus.integrations import jira
-from argus.store import bugs, db, drafts, events, navigation, pages, runs, signals
+from argus.store import approvals, bugs, db, drafts, events, navigation, pages, runs, signals
 from argus.surface import cmd_misc
 from argus.surface.context import Ctx, Handler, Reply, invoke
 from conftest import ROOT
@@ -581,3 +581,10 @@ def test_no_daemon_modules_import_no_asyncio_or_playwright() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "[]"
+
+
+def test_admin_gc_sweeps_expired_approval_tokens(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    approvals.mint(ctx.approvals_dir, "draft_1", DraftAction.COMMENT, "DEMO-1", "0" * 64)
+    monkeypatch.setattr(approvals, "now_ms", lambda: db.now_ms() + approvals.TTL_MS + 1)
+    assert call(ctx, cmd_misc.admin_gc).exit == 0
+    assert list(ctx.approvals_dir.iterdir()) == []

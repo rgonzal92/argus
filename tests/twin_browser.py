@@ -27,7 +27,8 @@ Fixtures (scope), all lazy: a test that asks for none of them starts no twin and
   admin, readonly, anon (function)  a fresh Lease per test with that persona's state, its events written to the
                           module's twin_store as actor 'prepass', released afterwards
 
-Helpers: `click_sign_in(persona)` is the sign-in callback; `app_url(twin, path)` and `members_frame(page)`;
+Helpers: `click_sign_in(persona)` is the sign-in callback, and `ScriptedSignIn` runs one as `Auth`'s sign-in waiter;
+`app_url(twin, path)` and `members_frame(page)`;
 `seed_recipes(twin)` (item, reservation and member recipes, as an untracked config would hold them),
 `RESTORE_LIMITS` (a restore recipe for item 1's loan limits on north) and `new_run(store)`, a fresh `runs` row
 for the fixtures ledger to hang on (its tenant NULL). `BorrowedPool` is a Pool of its own
@@ -35,6 +36,7 @@ for the fixtures ledger to hang on (its tenant NULL). `BorrowedPool` is a Pool o
 
 No tracked file holds the twin's ports: every host and origin above is built at run time."""
 
+import asyncio
 import os
 import re
 import secrets
@@ -66,9 +68,9 @@ from argus.core.config import (
     find_channel,
     parse_config,
 )
-from argus.integrations.auth import WaitForHuman
+from argus.integrations.auth import LOGIN_TIMEOUT_S, WaitForHuman, WindowSignIn
 from argus.integrations.browser_pool import Lease, NetConfigSource, Pool, launch_args
-from argus.integrations.netlayer import Sink, StoreSink
+from argus.integrations.netlayer import StoreSink
 from argus.store import db
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -181,6 +183,29 @@ def click_sign_in(persona: str) -> WaitForHuman:
     return click
 
 
+class ScriptedSignIn:
+    """Headless test adapter: runs `act(page)` directly, or concurrently with `WindowSignIn` when `wait_close=True`."""
+
+    def __init__(
+        self, act: WaitForHuman, *, headless: bool = True, wait_close: bool = False, timeout_s: float = LOGIN_TIMEOUT_S
+    ) -> None:
+        self._act, self._headless, self._wait_close, self._timeout_s = act, headless, wait_close, timeout_s
+
+    @property
+    def headless(self) -> bool:
+        return self._headless
+
+    async def wait(self, page: Page, policy: GuardPolicy) -> None:
+        if not self._wait_close:
+            await self._act(page)
+            return
+        acting: asyncio.Future[object] = asyncio.ensure_future(self._act(page))
+        try:
+            await WindowSignIn(timeout_s=self._timeout_s, headless=self._headless).wait(page, policy)
+        finally:
+            await acting
+
+
 def require_channel() -> Channel:
     channel = find_channel()
     if channel is None:
@@ -244,7 +269,7 @@ class BorrowedPool(Pool):
     def __init__(
         self,
         net_cfg: NetConfigSource,
-        sink: Sink | None = None,
+        sink: StoreSink | None = None,
         *,
         shared: Pool,
         profiles: Path | None = None,

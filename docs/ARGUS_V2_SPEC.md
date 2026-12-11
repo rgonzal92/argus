@@ -713,7 +713,7 @@ A Gate waits for a human only when one of its conditions holds. Otherwise it pas
 | Gate | Waits when |
 |---|---|
 | Plan approval | A blocking ambiguity is open. Drift is detected. `env check` found the app unhealthy. The Build changed since the Run was planned. The Run was started with `--review`. |
-| Close decision | An obligation is `OPEN`. Drift is detected. A bug's cause cannot be placed (6.5). The Run was started with `--review`. |
+| Close decision | An obligation is `OPEN`. Drift is detected. A bug's cause cannot be placed (6.5). A `SUSPECTED` bug of the Run has had no second-strike attempt (a sweep run at the close Gate can find one). The Run was started with `--review`. |
 
 At the plan Gate the human answers ambiguities (`run plan --answer`, which stores a Decision) and approves. At the close Gate the human waives an obligation with a reason, re-queues its page, or aborts.
 
@@ -721,7 +721,7 @@ At the plan Gate the human answers ambiguities (`run plan --answer`, which store
 
 Decided once, at T11, for a VERIFY Run. An EXPLORE Run has none; its report lists bugs and signals.
 
-1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` (or since `FILED`, or `REGRESSED`) bug whose sighting in this Run has `own_change = 1`.
+1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` (or since `FILED`, or `REGRESSED`) bug whose sighting in this Run has `own_change = 1`. A `FAILED` `backend_sweep` obligation counts every bug the Run's sweeps found, not only the one it names.
 2. Otherwise `BLOCKED` when any obligation is not `VERIFIED`: it was waived, or it failed for a bug that is only `SUSPECTED` or is not the ticket's own.
 3. Otherwise `PASSED`.
 
@@ -955,7 +955,7 @@ Argus never speaks MCP. It synthesizes the exact arguments of each Grafana MCP c
 | One trace | The explorer needs the span tree | Fetch the trace by id from Tempo | One trace |
 | Pre-close sweep | Before the close Gate, every budget | LogQL: the stream selector of every service the Run touched, filtered by an error pattern and by the Run's trace ids and fixture ids | From `prepass_started_ms` to now, split into calls of at most 1 hour; at most 50 ids per call; limit 40 |
 
-The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does. With no Loki datasource stored, `run close --sweep --results -` takes `null`: the sweep is recorded as not run, the obligation stays `OPEN`, the Run leaves `EXPLORING` (T10), and the close Gate's next step is to waive it. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
+The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines, `FAILED` with a bug when one does: one bug per trace id the lines name, keyed by the first exception class and stack frame in its records (`BackendLogError` when no class shows), and the obligation names an own-change bug when the sweep found one. A JSON log record (one with `level`, `msg` or `message`) is a line, never unwrapped as a reply. With no Loki datasource stored, `run close --sweep --results -` takes `null`: the sweep is recorded as not run, the obligation stays `OPEN`, the Run leaves `EXPLORING` (T10), and the close Gate's next step is to waive it. `bug attach-logs` takes an MCP result on standard input, sanitizes it and stores it as evidence.
 
 ### 10.3 Tool binding
 
@@ -1032,7 +1032,7 @@ All values below are fictional.
   },
   "secrets": {
     "deny_paths": [".argus/vault/", ".argus/approvals/", "~/.local/share/argus/"],
-    "mask_patterns": ["(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+"]
+    "mask_patterns": ["(?i)(authorization|cookie|set-cookie|x-api-key)[\"']?\\s*[:=]\\s*[\"']?[^'\"\\n]*", "(?i)bearer\\s+[a-z0-9._~+/=-]+"]
   },
   "approvals": {"dir": ".argus/approvals", "ttl_s": 300},
   "breaker": {"max_consecutive_failures": 5}
@@ -1077,7 +1077,7 @@ All values below are fictional.
 
 `env check` runs through a persona's session on the daemon (the first `[auth]` persona that is signed in, else `anon`): `cli.DAEMON_FORMS` names the handler the daemon runs instead of the `OPS` one. On the `--no-daemon` path it has no session and uses plain HTTP(S) with no cookies: any redirect there is reported as not checked (a warning), not as a failure. Both print `env: build <id or unknown>, healthy|unhealthy`, then a `warning:` line and the failure, when there are any, and exit 1 only when unhealthy.
 
-`run plan` has two forms, told apart by its first positional. A run id (`run_` followed by lowercase letters and digits) names the Run whose plan Gate it is: `run plan <run> [--page <route>...]` plans, and `--approve`, `--replan` and `--answer <decision_id> <text>` (which advances the Run) are as in 6.4. Anything else is standalone and involves no Run, so it creates no `runs` row and is a coordinator operation (the guard's subagent fence denies `run plan` to `argus-explorer` and `argus-mapper`):
+`run plan` has two forms, told apart by its first positional. A run id (`run_` followed by lowercase letters and digits) names the Run whose plan Gate it is: `run plan <run> [--page <route>...]` plans, and `--approve`, `--replan` and `--answer <decision_id> <text>` (which advances the Run, and refuses another Run's own question) are as in 6.4. Anything else is standalone and involves no Run, so it creates no `runs` row and is a coordinator operation (the guard's subagent fence denies `run plan` to `argus-explorer` and `argus-mapper`):
 
 - `run plan --ask "<question>" [--page <route_pattern>] [--ticket <key>] [--tenant <t>] [--assumption "<text>"]` parks a non-blocking Decision with no `[<run_id>]` prefix and prints `decision <id> parked` and the command that answers it. `--page` must equal the `route_pattern` of an existing `pages` row (a Section's is `<host route>#<section path>`); an unknown route is refused with `argus map sync` as the next step, and no page is created from free text. `--ticket` must be a ticket key. Asking the same question again (same page, question and tenant) returns the existing id and leaves its answer alone.
 - `run plan --answer <decision_id> "<answer>"` stores the answer for a Decision that is not a Run's own: a parked question, or a ticket's ambiguity. A Run's own question (its `[<run_id>] ` prefix: an env failure, a Build change, an unplaced bug) is refused, answers nothing, and names `run plan <run> --answer <decision_id> "<answer>"` as the next step, since only the Run form applies the answer's effects (an unplaced bug's own-change flag, the Gate). A blank answer or a non-numeric id is a usage error; an unknown id is refused.

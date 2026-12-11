@@ -38,7 +38,7 @@ from playwright.async_api import (
 )
 
 from argus.core.config import ANON, CHANNELS, SYSTEM_CLOCK, Channel, Clock, find_channel
-from argus.integrations.netlayer import Net, NetConfig, Sink, install
+from argus.integrations.netlayer import Net, NetConfig, StoreSink, install
 from argus.integrations.recorder import Recorder
 
 RouteHandler = Callable[[Route, Request], Awaitable[None]]
@@ -84,7 +84,7 @@ def profile_dir(root: Path, persona: str) -> Path:
     return root / persona
 
 
-def _page_of(event: object) -> Page | None:
+def page_of(event: object) -> Page | None:
     """The page a context event came from (a page, a request's or response's frame's, a console message's, a page
     error's); None when it has none, such as a worker's request."""
     try:
@@ -135,7 +135,7 @@ class Share:
 
     def on(self, event: str, f: Callable[[Any], Any]) -> None:
         def heard(arg: Any) -> Any:
-            return f(arg) if self.owns(_page_of(arg)) else None
+            return f(arg) if self.owns(page_of(arg)) else None
 
         self._heard[(event, f)] = heard
         self.warm.context.on(cast(Any, event), heard)
@@ -207,7 +207,7 @@ class Warm:
 
     async def route(self, route: Route, request: Request) -> None:
         """The context's one route: each request goes to the network layer of the share that owns its page."""
-        page = _page_of(request)
+        page = page_of(request)
         share = next((s for s in self.shares if s.owns(page)), self.rest)
         if share.handler is None:  # its layer is not installed yet: nothing goes out unchecked
             await route.abort("blockedbyclient")
@@ -233,7 +233,7 @@ class Pool:
     def __init__(
         self,
         net_cfg: NetConfigSource,
-        sink: Sink | None = None,
+        sink: StoreSink | None = None,
         *,
         profiles: Path | None = None,
         browsers_dir: Path | None = None,
@@ -326,7 +326,7 @@ class Pool:
                 warm.keep[1].cfg = self._cfg(True)
 
     async def context(
-        self, state: StorageState | None = None, *, signing_in: bool = False, sink: Sink | None = None
+        self, state: StorageState | None = None, *, signing_in: bool = False, sink: StoreSink | None = None
     ) -> tuple[BrowserContext, Net]:
         """A new context with the persona's sign-in state (none for anon) and the network layer installed.
         `signing_in` lets writes reach the sign-in hosts; only sign-in uses it."""
@@ -400,10 +400,11 @@ class Pool:
             del self._warm[warm.persona]
 
     async def close_profile(self, persona: str) -> None:
-        """Close the persona's Warm context; the pages of its leases close with it."""
-        if (warm := self._warm.pop(persona, None)) is not None:
-            with contextlib.suppress(Error):
-                await warm.context.close()
+        """Close the persona's Warm context, once any open of it in flight is done; its leases' pages close with it."""
+        async with self._opening.setdefault(persona, asyncio.Lock()):
+            if (warm := self._warm.pop(persona, None)) is not None:
+                with contextlib.suppress(Error):
+                    await warm.context.close()
 
     async def lease(
         self,
@@ -411,7 +412,7 @@ class Pool:
         state: StorageState | None = None,
         *,
         persona: str = ANON,
-        sink: Sink | None = None,
+        sink: StoreSink | None = None,
         signing_in: bool = False,
     ) -> Lease:
         """A context lent out under `lease_id`: a Share of the persona's profile when it has one, else a context of
@@ -516,7 +517,7 @@ class Pool:
         self._stopping = True
         for lease_id in list(self._leases):
             await self.release(lease_id)
-        for persona in list(self._warm):
+        for persona in list(self._opening):  # every profile ever opened, or opening now
             await self.close_profile(persona)
         if self._browser is not None:
             await self._browser.close()

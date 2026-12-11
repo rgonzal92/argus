@@ -1,10 +1,12 @@
 """The vault: ChaCha20-Poly1305 files under a Scrypt key held in a 0600 keyfile (spec section 8.1)."""
 
 import os
+import signal
 import stat
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -137,3 +139,60 @@ def test_keyfile_is_never_world_readable_even_under_a_loose_umask(tmp_path: Path
         os.umask(old)
     assert stat.S_IMODE((tmp_path / "data" / "vault.key").stat().st_mode) == 0o600
     assert stat.S_IMODE((tmp_path / "vault").stat().st_mode) == 0o700
+
+
+def _at_once(call: Callable[[], object]) -> None:
+    """Run `call`, failing instead of hanging when it blocks (opening a FIFO for reading waits for a writer)."""
+
+    def hung(*_: object) -> None:
+        pytest.fail("the call blocked")  # not an OSError, which the code under test may catch
+
+    old = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(5)
+    try:
+        call()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_a_symlinked_vault_directory_or_keyfile_folder_is_refused(tmp_path: Path) -> None:
+    for name in ("vault-real", "data-real"):
+        (tmp_path / name).mkdir(mode=0o700)
+    (tmp_path / "vault").symlink_to(tmp_path / "vault-real")
+    with pytest.raises(VaultError, match="vault directory"):
+        Vault(tmp_path / "vault", tmp_path / "data").put("admin", b"x")
+    (tmp_path / "data").symlink_to(tmp_path / "data-real")
+    with pytest.raises(VaultError, match="keyfile"):
+        Vault(tmp_path / "vault-real", tmp_path / "data").put("admin", b"x")
+    assert not list((tmp_path / "vault-real").iterdir()) and not list((tmp_path / "data-real").iterdir())
+
+
+def test_a_keyfile_folder_others_may_write_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir(mode=0o700)
+    (tmp_path / "data").chmod(0o757)
+    with pytest.raises(VaultError, match="keyfile"):
+        Vault(tmp_path / "vault", tmp_path / "data").put("admin", b"x")
+    (tmp_path / "data").chmod(0o755)  # readable by others, as a browser folder made with the umask leaves it
+    Vault(tmp_path / "vault", tmp_path / "data").put("admin", b"x")
+
+
+def test_a_symlinked_entry_is_refused(vault: Vault, tmp_path: Path) -> None:
+    vault.put("admin", b"state")
+    entry = tmp_path / "vault" / "admin.bin"
+    (tmp_path / "copy.bin").write_bytes(entry.read_bytes())
+    entry.unlink()
+    entry.symlink_to(tmp_path / "copy.bin")
+    with pytest.raises(VaultError, match="admin"):
+        vault.get("admin")
+
+
+def test_a_fifo_for_an_entry_or_the_keyfile_fails_at_once(vault: Vault, tmp_path: Path) -> None:
+    vault.put("admin", b"x")
+    os.mkfifo(tmp_path / "vault" / "fifo.bin")
+    with pytest.raises(VaultError, match="fifo"):
+        _at_once(lambda: vault.get("fifo"))
+    (tmp_path / "data2").mkdir(mode=0o700)
+    os.mkfifo(tmp_path / "data2" / "vault.key", 0o600)
+    with pytest.raises(VaultError, match=r"vault\.key"):
+        _at_once(lambda: Vault(tmp_path / "vault", tmp_path / "data2").get("admin"))

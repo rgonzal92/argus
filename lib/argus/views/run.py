@@ -51,7 +51,7 @@ def status(
     what = f"{run.mode} {run.ticket_key or 'explore'}, {run.budget}, persona {run.persona}, build {run.build or '-'}"
     lines = [*([head] if head else []), f"run {run_id} {run.status} ({what})"]
     lines += [f"QA Status: {run.qa_status}"] if run.qa_status else []
-    lines += [f"env warning: {w}"] if (w := env_warning(conn, run_id)) else []
+    lines += [f"env warning: {fence(w)}"] if (w := env_warning(conn, run_id)) else []
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := gate(conn, run)) else []
     lines.append(f"pages ({len(pages)}):")
     lines += _rows([f"- {p.route} {p.status} prepass {p.prepass or '-'} tries {p.attempts}" for p in pages])
@@ -61,7 +61,8 @@ def status(
     )
     if with_events:
         shown = events.for_run(conn, run_id)[-EVENTS:]
-        lines += ["events:", *(f"- {e.seq} {e.event_type} {e.actor} {encode_json(e.payload).decode()}" for e in shown)]
+        said = [f"- {e.seq} {e.event_type} {e.actor} {encode_json(e.payload).decode()}" for e in shown]
+        lines += ["events:", fence("\n".join(said))] if said else []
     return ended(mask(clean("\n".join(lines))), fsm.next_step(conn, run_id, max_explorers=most))
 
 
@@ -72,9 +73,9 @@ def env_warning(conn: sqlite3.Connection, run_id: str) -> str:
 
 
 def env(report: EnvReport) -> str:
-    state, detail = "healthy" if report.healthy else "unhealthy", mask(clean(report.detail))
-    said = f"warning: {mask(clean(report.warning))}\n" * bool(report.warning)
-    return f"env: build {report.build or 'unknown'}, {state}\n" + said + f"{detail}\n" * bool(detail)
+    state, detail = "healthy" if report.healthy else "unhealthy", mask(fence(report.detail))
+    said = f"warning: {mask(fence(report.warning))}\n" * bool(report.warning)
+    return f"env: build {report.build or 'unknown'}, {state}\n" + said + f"{detail}\n" * bool(report.detail)
 
 
 def reverified(conn: sqlite3.Connection, run_id: str, bug_id: str, state: str, again: bool | None) -> str:
@@ -93,7 +94,7 @@ def drift(run: RunRecord) -> str:
 def recorded(lease: str, page: RunPage, bug: Bug | None, own: bool | None) -> str:
     """The head of `run record-page`: the page's new state, and the bug it filed."""
     mine = "unknown: the code map cannot place it" if own is None else "yes" if own else "no"
-    found = f"\nbug {bug.bug_id} {bug.status}: {bug.title} (the ticket's own change: {mine})" if bug else ""
+    found = f"\nbug {bug.bug_id} {bug.status} (the ticket's own change: {mine}):\n{fence(bug.title)}" if bug else ""
     return f"lease {lease}: page {page.route} {page.status}{found}"
 
 
@@ -135,20 +136,23 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     lines = [f"# Run report: {run.run_id}", ""]
     lines.append(f"- {run.mode} {run.ticket_key or '(explore)'}, budget {run.budget}, persona {run.persona}")
     lines.append(f"- Build: {run.build or 'unknown'}; QA Status: {run.qa_status or 'none (explore)'}")
-    lines += [f"- Env warning: {w}"] if (w := env_warning(conn, run.run_id)) else []
+    lines += [f"- Env warning: {fence(w)}"] if (w := env_warning(conn, run.run_id)) else []
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
-    lines += ["", "## Coverage", ""]
+    rows = []
     for o in coverage.for_run(conn, run.run_id):
         note = f" (waived: {o.waiver_reason})" if o.waiver_reason else f" (bug {o.bug_id})" if o.bug_id else ""
-        lines.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
-    lines += ["", "## Bugs seen", ""] + ([] if sightings else ["None."])
+        rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
+    lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
+    rows = []
     for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
         own = any(s.own_change for s in sightings if s.bug_id == bug.bug_id)
         note = " (to check)" * (bug.status == "SUSPECTED") + " [this change]" * own
-        lines.append(f"- {bug.jira_key or bug.bug_id} {bug.status} {bug.severity}: {bug.title}{note}")
+        rows.append(f"- {bug.jira_key or bug.bug_id} {bug.status} {bug.severity}: {bug.title}{note}")
+    lines += ["", "## Bugs seen", "", fence("\n".join(rows)) if rows else "None."]
     found = [s for p in run_pages.for_run(conn, run.run_id) for s in signals.active(conn, p.page_id, limit=10)]
-    lines += ["", "## Signals", "", *(_rows([f"- {s.route} {s.kind}: {s.sig_key}" for s in found]) or ["None."])]
+    rows = _rows([f"- {s.route} {s.kind}: {s.sig_key}" for s in found])
+    lines += ["", "## Signals", "", fence("\n".join(rows)) if rows else "None."]
     lines += ["", "## By hand", "", "Attachments and ticket status changes are not automated: attach the evidence"]
     lines.append("and move the ticket in Jira by hand once the comment is published.")
     return mask(clean("\n".join(lines))) + "\n"

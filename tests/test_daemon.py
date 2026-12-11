@@ -427,3 +427,28 @@ def test_a_chore_failure_goes_to_the_log_masked(capsys: pytest.CaptureFixture[st
     asyncio.run(daemon._tend("finish lease L1", chore()))
     err = capsys.readouterr().err
     assert "argusd: finish lease L1: RuntimeError" in err and "abc.def" not in err
+
+
+def test_a_stop_skips_the_watchdogs_browser_chores(ws: Path) -> None:
+    rt = FakeRuntime()
+    with running(ws, browser=rt) as (d, result):  # the first watchdog tick is 30 s away
+        assert ask(d.path, request("admin daemon-stop"))
+        wait_for(lambda: bool(result))
+    assert rt.calls == [("stop_sessions",), ("shutdown",)]
+
+
+def test_a_store_it_cannot_open_leaves_ping_and_stop_and_refuses_the_rest(
+    ws: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def older(path: Path, **kw: object) -> sqlite3.Connection:
+        raise db.SchemaError("argus.db holds a table from an older argus: repos")
+
+    monkeypatch.setattr(db, "connect", older)
+    with running(ws) as (d, result):
+        assert ask(d.path, request("ping")) == {"ok": True, "out": "pong\n", "err": "", "exit": 0}
+        reply = ask(d.path, request("test nap", "x"))
+        assert reply and reply["exit"] == 3 and "older argus" in str(reply["err"]) and "next: " in str(reply["err"])
+        stopped = ask(d.path, request("admin daemon-stop"))
+        assert stopped and stopped["out"] == "argus daemon stopping\n" and stopped["exit"] == 0
+        wait_for(lambda: bool(result))
+    assert result == [0] and "older argus" in capsys.readouterr().err

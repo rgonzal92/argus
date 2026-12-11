@@ -3,7 +3,6 @@
 
 import os
 import re
-import shutil
 import sys
 import time
 import tomllib
@@ -13,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 import msgspec
 
 from argus.core.enums import BudgetMode
-from argus.core.models import JsonValue, encode_json
+from argus.core.models import JsonValue, Struct, encode_json
 
 HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 ANON = "anon"  # the built-in persona with empty sign-in state
@@ -22,10 +21,6 @@ _PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]+")
 _SERVER = re.compile(r"[A-Za-z0-9_-]+")
 _LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 FIELD_ID = re.compile(r"customfield_[0-9]+|[a-z][a-zA-Z]*")  # a custom field's id, or a system one: 'fixVersions'
-
-
-class _Cfg(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
-    pass
 
 
 def _split_host(text: str) -> tuple[str, int | None]:
@@ -61,12 +56,23 @@ def ambiguous_url(url: str) -> bool:
 
 def _check_hosts(field: str, entries: tuple[str, ...]) -> None:
     for e in entries:
-        try:
-            _split_host(e)
-        except ValueError:
-            raise ValueError(f"{field}: {e!r} is not a host or host:port") from None
-        if "@" in e:
+        if not host_allowed(e, e):  # an entry is well formed when it admits itself
             raise ValueError(f"{field}: {e!r} is not a host or host:port")
+
+
+def _check_origins(field: str, origins: tuple[str, ...]) -> None:
+    """Each an unambiguous 'http(s)://host[:port]', with nothing after it but an optional '/'."""
+    for o in origins:
+        parts = urlsplit(o)
+        if (
+            parts.scheme not in ("http", "https")
+            or not host_allowed(parts.netloc, parts.netloc)
+            or parts.path not in ("", "/")
+            or "?" in o
+            or "#" in o
+            or ambiguous_url(o)
+        ):
+            raise ValueError(f"{field}: {o!r} is not an origin")
 
 
 def _check_url(field: str, url: str, staging_hosts: tuple[str, ...]) -> None:
@@ -80,14 +86,14 @@ def _check_url(field: str, url: str, staging_hosts: tuple[str, ...]) -> None:
         raise ValueError(f"{field}: {parts.netloc!r} is not in app.staging_hosts")
 
 
-class RepoConfig(_Cfg, frozen=True):
+class RepoConfig(Struct, frozen=True):
     id: str
     root: str
     role: Literal["frontend", "backend", "tests", "other"]
     service_name: str | None = None
 
 
-class AppConfig(_Cfg, frozen=True):
+class AppConfig(Struct, frozen=True):
     staging_hosts: tuple[str, ...]  # 'host' or 'host:port' (see host_allowed)
     auth_hosts: tuple[str, ...] = ()
     api_origins: tuple[str, ...] = ()  # first-party API origins: trace capture and fault injection apply here only
@@ -97,21 +103,23 @@ class AppConfig(_Cfg, frozen=True):
     def __post_init__(self) -> None:
         _check_hosts("app.staging_hosts", self.staging_hosts)
         _check_hosts("app.auth_hosts", self.auth_hosts)
+        _check_origins("app.api_origins", self.api_origins)
         for e in self.ignore_noise:
-            if _CONTROL.search(e) or not e.rpartition(" ")[2].startswith("/"):
+            verb, _, path = e.rpartition(" ")
+            if _CONTROL.search(e) or not path.startswith("/") or verb.upper() not in {"", "*", *HTTP_METHODS}:
                 raise ValueError(f"app.ignore_noise: {e!r} is not '/path-glob' or 'METHOD /path-glob'")
         if self.base_url:
             _check_url("app.base_url", self.base_url, self.staging_hosts)
 
 
-class Persona(_Cfg, frozen=True):
+class Persona(Struct, frozen=True):
     name: str
     # The app roles (or [Authorize] policy names) this persona holds. The auth matrix expects it refused a call
     # that reaches an [Authorize] guard naming none of them; empty: no expectation beyond what anon gets.
     roles: tuple[str, ...] = ()
 
 
-class AuthConfig(_Cfg, frozen=True):
+class AuthConfig(Struct, frozen=True):
     origins: tuple[str, ...] = ()  # every origin signed into at `auth login`, each checked by `auth status`
     check_path: str = "/"  # a cheap authenticated request, made on each origin by `auth status`
     check_method: Literal["GET", "POST"] = "GET"
@@ -125,21 +133,17 @@ class AuthConfig(_Cfg, frozen=True):
         names = [p.name for p in self.personas]
         if len(names) != len(set(names)) or not all(names) or ANON in names:
             raise ValueError(f"auth.personas: names must be unique, non-empty and not {ANON!r} (built in)")
-        if not self.check_path.startswith("/"):
-            raise ValueError("auth.check_path: must start with '/'")
+        _check_path("auth.check_path", self.check_path)
         if self.check_body and self.check_method != "POST":
             raise ValueError("auth.check_body: only a POST check sends a body (set check_method = 'POST')")
         if self.check_expect != self.check_expect.strip():
             raise ValueError("auth.check_expect: must not be blank or start or end with a space")
         if not 1 <= self.keep_warm_hours <= 24:
             raise ValueError("auth.keep_warm_hours: must be 1 to 24")
-        for o in self.origins:
-            parts = urlsplit(o)
-            if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):
-                raise ValueError(f"auth.origins: {o!r} is not an origin")
+        _check_origins("auth.origins", self.origins)
 
 
-class SeedCall(_Cfg, frozen=True):
+class SeedCall(Struct, frozen=True):
     method: str
     url: str  # a path on app.base_url, or an absolute URL on a staging host
     body: JsonValue = None  # JSON request body; none when absent
@@ -151,7 +155,7 @@ class SeedCall(_Cfg, frozen=True):
             raise ValueError(f"seed.recipes: url {self.url!r} is empty or ambiguous")
 
 
-class SeedRecipe(_Cfg, frozen=True):
+class SeedRecipe(Struct, frozen=True):
     """How to create one kind of fixture and remove it again (spec section 8.6). App-specific: it lives in the
     untracked `.argus/config.toml` only."""
 
@@ -174,7 +178,7 @@ class SeedRecipe(_Cfg, frozen=True):
             raise ValueError(f"seed.recipes[{self.kind}]: teardown must name the record with '{{id}}'")
 
 
-class RestoreRecipe(_Cfg, frozen=True):
+class RestoreRecipe(Struct, frozen=True):
     """How to probe a designated record that cannot be created: read a baseline, let the probe change the record,
     write the baseline back (spec section 8.6). App-specific: it lives in the untracked `.argus/config.toml` only."""
 
@@ -209,7 +213,7 @@ class RestoreRecipe(_Cfg, frozen=True):
             raise ValueError(f"{where}: stands_in_for names the calls a probe may aim at the record")
 
 
-class SeedConfig(_Cfg, frozen=True):
+class SeedConfig(Struct, frozen=True):
     allowed_tenants: tuple[str, ...] = ()  # when set, write probes run only in a Run of one of these tenants
     recipes: tuple[SeedRecipe, ...] = ()
     restores: tuple[RestoreRecipe, ...] = ()
@@ -225,12 +229,12 @@ class SeedConfig(_Cfg, frozen=True):
             raise ValueError(f"seed.restores{bad}: tenant must be one of seed.allowed_tenants")
 
 
-class BrowserConfig(_Cfg, frozen=True):
+class BrowserConfig(Struct, frozen=True):
     channel: Literal["chrome", "msedge"] = "chrome"
     max_explorers: int = 3
 
 
-class CodemapNames(_Cfg, frozen=True):
+class CodemapNames(Struct, frozen=True):
     """App-specific identifiers the public rule catalog takes as parameters (spec section 9.2)."""
 
     flag_accessors: tuple[str, ...] = ()  # e.g. the object or hook capability booleans are read from
@@ -238,7 +242,7 @@ class CodemapNames(_Cfg, frozen=True):
     guard_hooks: tuple[str, ...] = ()  # permission hooks
 
 
-class CodemapConfig(_Cfg, frozen=True):
+class CodemapConfig(Struct, frozen=True):
     names: CodemapNames = CodemapNames()
 
 
@@ -247,7 +251,7 @@ def _check_path(field: str, path: str) -> None:
         raise ValueError(f"{field}: {path!r} must be an unambiguous path starting with '/'")
 
 
-class EnvConfig(_Cfg, frozen=True):
+class EnvConfig(Struct, frozen=True):
     """`env check`: GET these paths on app.base_url; an empty one is not requested."""
 
     version_path: str = "/version"
@@ -262,7 +266,7 @@ class EnvConfig(_Cfg, frozen=True):
             raise ValueError(f"env.build_key: {self.build_key!r} is not a dotted path such as 'build'")
 
 
-class JiraFields(_Cfg, frozen=True):
+class JiraFields(Struct, frozen=True):
     """Where the team keeps these in Jira, by field id: 'customfield_<n>' or a system id such as 'environment'.
     Never a field's name: names repeat (two fields may both be called 'Severity'). Empty: not mapped."""
 
@@ -285,7 +289,7 @@ class JiraFields(_Cfg, frozen=True):
         return {r: getattr(self, r) for r in self.__struct_fields__ if getattr(self, r)}
 
 
-class JiraConfig(_Cfg, frozen=True):
+class JiraConfig(Struct, frozen=True):
     project_key: str = ""  # where `bug update --stage` files new bugs; empty until configured
     inbox_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
     fields: JiraFields = JiraFields()
@@ -297,7 +301,7 @@ class JiraConfig(_Cfg, frozen=True):
             raise ValueError("jira.inbox_jql: must not be empty")
 
 
-class GrafanaTools(_Cfg, frozen=True):
+class GrafanaTools(Struct, frozen=True):
     """Tool names and argument keys of the installed Grafana MCP server (spec section 10.3)."""
 
     list_datasources: str = "list_datasources"
@@ -315,7 +319,7 @@ class GrafanaTools(_Cfg, frozen=True):
                 raise ValueError(f"grafana.tools.{name}: must not be empty")
 
 
-class GrafanaConfig(_Cfg, frozen=True):
+class GrafanaConfig(Struct, frozen=True):
     server: str = "grafana"  # the MCP server name: its tools are called mcp__<server>__<tool>
     service_label: str = "service_name"  # the Loki label carrying the service name
     tools: GrafanaTools = GrafanaTools()
@@ -330,12 +334,12 @@ class GrafanaConfig(_Cfg, frozen=True):
         return f"mcp__{self.server}__{tool}"
 
 
-class HttpDeny(_Cfg, frozen=True):
+class HttpDeny(Struct, frozen=True):
     method: str  # upper case, or '*' for any
     path: str  # '*' matches any run of characters
 
 
-class DenyConfig(_Cfg, frozen=True):
+class DenyConfig(Struct, frozen=True):
     """The app's deny list (spec section 11.3). `admin setup` copies it into guard_policy.json."""
 
     routes: tuple[str, ...] = ()  # route patterns with '*'
@@ -349,9 +353,11 @@ class DenyConfig(_Cfg, frozen=True):
         for h in self.http:
             if h.method != "*" and h.method not in HTTP_METHODS:
                 raise ValueError(f"deny.http: method {h.method!r} is not '*' or an upper-case HTTP method")
+            if h.path[:1] not in ("/", "*"):  # '*' matches across '/': '*/delete' is a working rule
+                raise ValueError(f"deny.http: path {h.path!r} must start with '/' or '*'")
 
 
-class WorkspaceConfig(_Cfg, frozen=True):
+class WorkspaceConfig(Struct, frozen=True):
     app: AppConfig
     source_repos: tuple[RepoConfig, ...] = ()
     browser: BrowserConfig = BrowserConfig()
@@ -438,26 +444,18 @@ CHANNEL_PATHS: dict[str, dict[Channel, str]] = {
         "msedge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     },
 }
-_CHANNEL_BINS: dict[Channel, tuple[str, ...]] = {
-    "chrome": ("/opt/google/chrome/chrome", "google-chrome"),
-    "msedge": ("/opt/microsoft/msedge/msedge", "microsoft-edge"),
-}
 
 
 def find_channel(preferred: Channel = "chrome") -> Channel | None:
-    """The installed system channel, the preferred one first; None when neither is installed."""
-    paths = CHANNEL_PATHS.get(sys.platform, {})
-    for channel in (preferred, *[c for c in CHANNELS if c != preferred]):
-        path = paths.get(channel)
-        if path and os.access(path, os.X_OK):
-            return channel
-    return None
+    """The installed system channel, the preferred one first; None when neither is installed. Installed means
+    what `admin doctor` checks (`channel_installed`), so the two never disagree."""
+    return next((c for c in (preferred, *CHANNELS) if channel_installed(c)), None)
 
 
 def channel_installed(channel: Channel) -> bool:
-    """Whether `channel` is installed (path check or PATH lookup, for `admin doctor`)."""
+    """Whether `channel` is installed where Playwright launches it from: its fixed path, never a command on PATH."""
     path = CHANNEL_PATHS.get(sys.platform, {}).get(channel)
-    return bool((path and os.access(path, os.X_OK)) or any(map(shutil.which, _CHANNEL_BINS[channel])))
+    return bool(path and os.access(path, os.X_OK))
 
 
 class Clock(Protocol):

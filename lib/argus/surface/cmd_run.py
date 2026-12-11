@@ -57,7 +57,8 @@ def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
     return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira))
 
 
-def _drift(ctx: Ctx, run: RunRecord) -> str:
+def drift_note(ctx: Ctx, run: RunRecord) -> str:
+    """The drift line for a Run's ticket read afresh; when Jira cannot read it, why drift was not checked."""
     if run.ticket_key is None or run.ticket_hash is None:
         return ""
     try:
@@ -173,7 +174,7 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         note = ""
         if not events.of_type(conn, DRIFT_CHECKED, run_id=run_id):
-            note = _drift(ctx, view.run_of(conn, run_id))
+            note = drift_note(ctx, view.run_of(conn, run_id))
             with db.write(conn):
                 events.append(conn, run_id, "coordinator", DRIFT_CHECKED, {})
         most, g = _most(ctx), ctx.config.grafana
@@ -255,7 +256,7 @@ def run_close(ctx: Ctx, args: Args) -> str:
             g = ctx.config.grafana
             plan = triage.sweep_plan_for_run(conn, run_id, g.service_label, facts=MapFacts(conn))
             return view.sweep_calls(run_id, plan, grafana.source(conn, "loki"), g)
-        note = _drift(ctx, view.run_of(conn, run_id))
+        note = drift_note(ctx, view.run_of(conn, run_id))
         if sweep:
             note += f"\nsweep {triage.record_sweep(conn, run_id, lines, facts=MapFacts(conn))}"
         elif waive:
@@ -285,6 +286,8 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
     if not run_id and not macros:
         raise Usage("name a run, or macros with --macro <name>")
     with _engine(ctx, run_id) as conn:
+        if run_id:
+            view.run_of(conn, run_id)  # an unknown id names no file: refused before one is written
         b = spec_compiler.compile(conn, ctx.cas, base_url=ctx.config.app.base_url, run_id=run_id, macros=macros)
         name, out = run_id or "macros", ctx.views_dir / "specs"
         files = {".spec.ts": b.playwright, ".curl.sh": b.curl, ".har": json.dumps(b.har, indent=1), ".py": b.pytest}

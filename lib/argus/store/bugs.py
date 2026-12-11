@@ -21,7 +21,7 @@ from argus.store.pages import ensure_page
 RRF_K = 60
 CANDIDATES = 50
 _WORD = re.compile(r"\w+")
-_FRAGMENT = re.compile(r"[^\s\"]{3,}")
+_FRAGMENT = re.compile(r"[^\s\"\x00]{3,}")  # FTS5 cannot parse a NUL in a phrase
 
 
 def find_by_fingerprint(conn: sqlite3.Connection, fingerprint: str) -> str | None:

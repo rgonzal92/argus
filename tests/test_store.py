@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 import zstandard
@@ -213,6 +214,10 @@ def test_tier3_rerank_ranks_a_paraphrase_first(conn: sqlite3.Connection, bug_ids
     hits = bugs.search(conn, "the overdue badge displays NaN once the branch is switched")
     assert hits[0].bug_id == bug_ids[1] and hits[0].tier == 3
     assert hits == sorted(hits, key=lambda h: h.score, reverse=True)
+
+
+def test_search_text_with_a_nul_byte_still_searches(conn: sqlite3.Connection, bug_ids: list[str]) -> None:
+    assert bugs.search(conn, "veLimi\x00 api/members\x00x", rerank=False)  # FTS5 cannot parse a NUL in a phrase
 
 
 def test_search_follows_updates(conn: sqlite3.Connection, bug_ids: list[str]) -> None:
@@ -494,3 +499,23 @@ def test_a_malformed_token_file_is_an_approval_error(tmp_path: Path) -> None:
     (d / f"{t.token_id}.json").write_bytes(b"not json")
     with pytest.raises(approvals.ApprovalError, match="malformed"):
         approvals.check(d, t.token_id, "draft_1", DraftAction.COMMENT, "DEMO-7")
+
+
+def test_connect_closes_the_connection_when_opening_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[sqlite3.Connection] = []
+    real = sqlite3.connect
+
+    def tracked(path: Path, **kw: Any) -> sqlite3.Connection:
+        conn: sqlite3.Connection = real(path, **kw)
+        opened.append(conn)
+        return conn
+
+    def newer(conn: sqlite3.Connection) -> int:
+        raise RuntimeError("store schema v99 is newer than this argus")
+
+    monkeypatch.setattr(sqlite3, "connect", tracked)
+    monkeypatch.setattr(db, "migrate", newer)
+    with pytest.raises(RuntimeError, match="newer"):
+        db.connect(tmp_path / "argus.db")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")

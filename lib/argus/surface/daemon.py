@@ -71,6 +71,7 @@ class Daemon:
         self.busy, self.last = 0, time.monotonic()
         self._stopping = asyncio.Event()
         self._server: asyncio.Server | None = None
+        self._down: context.Unavailable | None = None  # a store it cannot open: why, and the way out
 
     def stop(self) -> None:
         """Stop accepting at once (the socket goes too), then drain the requests in flight and exit."""
@@ -98,7 +99,11 @@ class Daemon:
                 return 0
             with suppress(FileNotFoundError):
                 os.unlink(self.path)  # stale: whoever made it no longer holds the lock
-            await asyncio.to_thread(self.ctx.db)  # applies forward migrations before the first request
+            try:
+                await asyncio.to_thread(self.ctx.db)  # applies forward migrations before the first request
+            except context.Unavailable as e:  # served all the same, so a client gets the way out at once
+                self._down = e
+                print(mask(f"argusd: {e.reason}"), file=sys.stderr)
             if threading.current_thread() is threading.main_thread():  # before listening: a client may signal at once
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     asyncio.get_running_loop().add_signal_handler(sig, self.stop)
@@ -109,6 +114,8 @@ class Daemon:
             while not self._stopping.is_set():  # the watchdog
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), min(30.0, self.idle_s / 4))
+                if self._stopping.is_set():
+                    break  # no reap or keep-warm round trip while a reload waits for the lock
                 warm = False
                 if (rt := self.ctx.browser) is not None:
                     await _tend("drop dead sessions", rt.drop_dead(now_ms()))
@@ -156,6 +163,8 @@ class Daemon:
         if req.v != self.version:
             self.stop()
             return Reply(err="argus: the daemon runs another argus version; restarting it\n", exit=context.EXIT_RELOAD)
+        if self._down is not None and req.op not in ("ping", "admin daemon-stop"):  # the way out starts with a stop
+            return context.reply_for(self._down)
         try:
             fn = cli.resolve(req.op, daemon=True)
         except KeyError:

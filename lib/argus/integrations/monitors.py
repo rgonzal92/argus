@@ -28,7 +28,7 @@ from argus.core.fingerprint import ID_IN_TEXT, normalize_frame, normalize_route
 from argus.core.models import MonitorHit
 from argus.core.sanitize import clean, mask
 from argus.integrations.audits import Finding, run_in_frames, wcag_key
-from argus.integrations.browser_pool import Lease
+from argus.integrations.browser_pool import Lease, page_of
 from argus.integrations.netlayer import API_RESOURCE_TYPES, graphql_ops, is_auth_call, origin_of
 from argus.store import db
 from argus.store.cas import CAS
@@ -90,13 +90,6 @@ def _one_line(text: str) -> str:
 
 def _call_key(method: str, url: str, operation: str) -> str:
     return " ".join(p for p in (method.upper(), normalize_route(urlsplit(url).path or "/"), operation) if p)
-
-
-def _page_of(request: Request) -> Page | None:
-    try:
-        return request.frame.page
-    except Error:  # a worker's request has no frame
-        return None
 
 
 def _operation(request: Request) -> str:
@@ -373,7 +366,7 @@ class Monitor:
         took = int((time.monotonic() - start) * 1000)
         if took >= self.slow_ms:
             key = _call_key(request.method, request.url, _operation(request))
-            self._hit(_page_of(request), SignalKind.SLOW_CALL, key, f"{key} took {took} ms")
+            self._hit(page_of(request), SignalKind.SLOW_CALL, key, f"{key} took {took} ms")
 
     def _on_failed(self, request: Request) -> None:
         self._started.pop(request, None)
@@ -385,7 +378,7 @@ class Monitor:
         if mask(request.url) in {b.url for b in self.lease.network.blocks}:  # the network layer refused it
             return
         call = _call_key(request.method, request.url, _operation(request))
-        self._hit(_page_of(request), SignalKind.HTTP_ERROR, f"failed {call} {failure}", f"{call} failed: {failure}")
+        self._hit(page_of(request), SignalKind.HTTP_ERROR, f"failed {call} {failure}", f"{call} failed: {failure}")
 
     def _on_response(self, response: Response) -> None:
         request = response.request
@@ -404,7 +397,7 @@ class Monitor:
     def _http_error(self, response: Response, operation: str) -> None:
         call = _call_key(response.request.method, response.url, operation)
         status = response.status
-        self._hit(_page_of(response.request), SignalKind.HTTP_ERROR, f"{status} {call}", f"{call} -> {status}")
+        self._hit(page_of(response.request), SignalKind.HTTP_ERROR, f"{status} {call}", f"{call} -> {status}")
 
     async def _check_graphql(self, response: Response, operation: str, is_json: bool) -> None:
         body, size = None, response.headers.get("content-length") or "0"
@@ -416,12 +409,12 @@ class Monitor:
         drift = _graphql_drift(body) if is_json else "non-json" if body else None
         if error is not None:
             key, message = f"{status} {call}: {normalize_message(error)}", f"{call} returned errors (HTTP {status})"
-            self._hit(_page_of(response.request), SignalKind.GRAPHQL_ERROR, key, f"{message}: {error}")
+            self._hit(page_of(response.request), SignalKind.GRAPHQL_ERROR, key, f"{message}: {error}")
         elif status >= 400:
             self._http_error(response, operation)
         elif drift and status < 300 and not is_auth_call(self.lease.network.cfg.policy, response.url, operation):
             key, message = f"{status} {call}: {drift}", f"{call} returned {drift} (HTTP {status})"
-            self._hit(_page_of(response.request), SignalKind.SCHEMA_DRIFT, key, message)
+            self._hit(page_of(response.request), SignalKind.SCHEMA_DRIFT, key, message)
 
 
 def attach(

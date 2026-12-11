@@ -40,6 +40,16 @@ def test_find_channel_prefers_the_asked_channel(monkeypatch: pytest.MonkeyPatch,
     assert find_channel("msedge") == "msedge"
 
 
+def test_a_channel_only_on_path_is_not_installed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Playwright launches a channel from its fixed path only: `admin doctor` and the pool both say not installed."""
+    monkeypatch.setattr(core_config, "CHANNEL_PATHS", {sys.platform: {}})
+    edge = tmp_path / "microsoft-edge"
+    edge.write_text("")
+    edge.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert not core_config.channel_installed("msedge") and find_channel() is None
+
+
 def test_launch_args_isolate_origins() -> None:
     lna = "--disable-features=LocalNetworkAccessChecks"
     assert launch_args() == [lna]

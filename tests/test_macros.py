@@ -133,3 +133,15 @@ async def test_a_failed_replay_is_booked_and_unverifies_the_macro(
     assert "no such button" in r.error
     row = _macro_row(twin_store.conn, "settings broken")
     assert (row["fail_count"], row["verified_build"]) == (1, None)
+
+
+def test_harvest_stores_nothing_when_every_step_is_left_out(conn: sqlite3.Connection) -> None:
+    """An empty macro would replay as a pass on about:blank."""
+    with db.write(conn):
+        pid = ensure_page(conn, "/reset")
+    taken = [
+        Taken(MacroStep(op=GOTO, target="/reset?api_key=abcdef123456"), 100),
+        Taken(MacroStep(op=FILL, target="password textbox", value="hunter2"), 110, secret=True),
+    ]
+    assert harvest(conn, taken, writes=False, name="all secret", target_page_id=pid) is None
+    assert conn.execute("SELECT COUNT(*) FROM nav_macros").fetchone()[0] == 0

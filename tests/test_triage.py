@@ -600,3 +600,37 @@ def test_stage_drafts_a_confirmed_bug_masked_and_capped_without_acli(
     assert "s3cr3tvalue" not in description and "[masked]" in description
     assert len(description) <= triage.DESCRIPTION_TOKENS * 4 and "more lines left out" in description
     assert _bug(conn, bug_id).status is BugStatus.CONFIRMED
+
+
+@pytest.mark.parametrize(
+    ("reply", "lines"),
+    [
+        ('{"level":"ERROR","msg":"db failed","result":null}', ['{"level":"ERROR","msg":"db failed","result":null}']),
+        ('{"level":"error","line":42,"msg":"x"}', ['{"level":"error","line":42,"msg":"x"}']),
+        (f'{{"text":"boom","trace_id":"{TRACE_A}"}}', [f'{{"text":"boom","trace_id":"{TRACE_A}"}}']),
+        ([{"message": "db failed", "result": None}], ['{"message":"db failed","result":null}']),
+    ],
+)
+def test_a_structured_json_log_line_is_a_line_not_a_reply(reply: JsonValue, lines: list[str]) -> None:
+    assert triage._log_lines(reply) == lines
+
+
+def test_sweep_bugs_are_told_apart_by_exception_class_and_top_frame(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    _net_trace(conn, run.run_id, "/items/:id", TRACE_B)
+    lines = [
+        f"ERROR trace_id={TRACE_A} java.lang.IllegalStateException: boom",
+        "\tat com.acme.Orders.save(Orders.java:10)",
+        f"ERROR trace_id={TRACE_B} java.lang.NullPointerException: npe",
+        "\tat com.acme.Items.load(Items.java:5)",
+        "level=error db failed",
+    ]
+    assert _record(conn, run.run_id, [lines]) is ObligationStatus.FAILED
+    found = {(b.error_class, b.top_frame) for b in (_bug(conn, s.bug_id) for s in bugs.run_sightings(conn, run.run_id))}
+    assert found == {
+        ("java.lang.IllegalStateException", "com.acme.Orders.save(Orders.java:10)"),
+        ("java.lang.NullPointerException", "com.acme.Items.load(Items.java:5)"),
+        (triage.SWEEP_ERROR_CLASS, None),
+    }

@@ -54,8 +54,8 @@ class Vault:
     def get(self, name: str) -> bytes:
         _check_name(name)
         self._ensure_dir()
-        try:
-            blob = (self._dir / f"{name}.bin").read_bytes()
+        try:  # an entry is a browser state: one past 64 MiB is read cut short and fails as tampered
+            blob = _read_regular(self._dir / f"{name}.bin", 64 << 20)[1]
         except FileNotFoundError:
             raise VaultError(f"no vault entry named {name!r}") from None
         if len(blob) < _NONCE_LEN + _TAG_LEN:
@@ -78,8 +78,7 @@ class Vault:
 
     def _ensure_dir(self) -> None:
         self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if stat.S_IMODE(self._dir.stat().st_mode) & 0o077:
-            raise VaultError(f"vault directory {self._dir} is wider than 0700; run chmod 700 on it")
+        _check_dir(self._dir, 0o077, "vault directory")
 
     def _derived_key(self) -> bytes:
         if self._key is None:
@@ -90,7 +89,10 @@ class Vault:
 
     def _read_keyfile(self) -> bytes:
         """Read the keyfile, creating it first when absent. Creation is a private temp file linked into place:
-        of several creators exactly one link succeeds, the rest read the winner's, and no reader sees a partial file."""
+        of several creators exactly one link succeeds, the rest read the winner's, and no reader sees a partial file.
+        Its folder may be readable by others (the data folder also holds the browser folder), never writable."""
+        self._keyfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_dir(self._keyfile.parent, 0o022, "vault keyfile folder")
         for _ in range(2):
             try:
                 return self._load_keyfile()
@@ -99,7 +101,6 @@ class Vault:
         raise VaultError(f"vault keyfile {self._keyfile} keeps disappearing")
 
     def _create_keyfile(self) -> None:
-        self._keyfile.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self._keyfile.parent, prefix=".tmp-key-")
         try:
             with os.fdopen(fd, "wb") as f:
@@ -110,20 +111,37 @@ class Vault:
             os.unlink(tmp)
 
     def _load_keyfile(self) -> bytes:
-        try:
-            fd = os.open(self._keyfile, os.O_RDONLY | os.O_NOFOLLOW)
-        except OSError as e:
-            if isinstance(e, FileNotFoundError):
-                raise
-            raise VaultError(f"cannot open vault keyfile {self._keyfile}: {e.strerror}") from None
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o177:
-                raise VaultError(f"vault keyfile {self._keyfile} must be a regular file owned by you with mode 0600")
-            raw = f.read()
+        st, raw = _read_regular(self._keyfile, _SALT_LEN + _SECRET_LEN + 1)
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o177:
+            raise VaultError(f"vault keyfile {self._keyfile} must be a regular file owned by you with mode 0600")
         if len(raw) != _SALT_LEN + _SECRET_LEN:
             raise VaultError(f"vault keyfile {self._keyfile} is malformed")
         return raw
+
+
+def _check_dir(path: Path, mask: int, what: str) -> None:
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & mask:
+        raise VaultError(
+            f"{what} {path} is a symlink, not a folder, not yours, or wider than {0o777 & ~mask:04o}; "
+            "make it a folder of yours and run chmod 700 on it"
+        )
+
+
+def _read_regular(path: Path, limit: int) -> tuple[os.stat_result, bytes]:
+    """At most `limit` bytes of a regular file, opened without following a symlink or waiting on a FIFO's writer.
+    FileNotFoundError when it is missing; VaultError for a symlink, a FIFO or any other file that is not regular."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise VaultError(f"cannot open {path}: {e.strerror}") from None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise VaultError(f"{path} is not a regular file")
+        return st, f.read(limit)
 
 
 def _check_name(name: str) -> None:

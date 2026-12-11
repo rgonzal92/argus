@@ -61,14 +61,6 @@ class PageIntel(Protocol):
     def constraints(self, page_id: int) -> Sequence[probes.Bound]: ...
 
 
-class _EmptyIntel:
-    def oracles(self, page_id: int, personas: Sequence[Persona]) -> probes.Oracles:
-        return {}
-
-    def constraints(self, page_id: int) -> Sequence[probes.Bound]:
-        return ()
-
-
 def sample_path(route: str) -> str:
     """A path the browser can load for a route pattern: '/items/:id' -> '/items/1'."""
     return re.sub(r":\w+", "1", route)
@@ -112,7 +104,7 @@ def page_check(
     oracles_for: Callable[[int], probes.Oracles] | None = None,
     allowed_tenants: Sequence[str] = (),
 ) -> PageCheck:
-    """Pre-pass check of one page: reach it, compare visual baseline, replay AC macros, scan, audit layout/WCAG,
+    """Pre-pass check of one page: reach it, compare visual baseline, scan, audit layout/WCAG, replay AC macros,
     and run PREPASS_PROBES with monitors attached. A Section skips nav_resilience."""
 
     async def lease_as(persona: str) -> Lease:
@@ -146,6 +138,7 @@ def page_check(
     async def check(task: PageTask) -> PageOutcome:
         lease = await lease_as(task.persona)
         run_probe = {"nav_resilience": nav, "auth_matrix": matrix}
+        mon: monitors.Monitor | None = None
         try:
             mon = monitors.attach(lease, conn, cas, run_id=task.run_id, build=task.build)
             page = await lease.page()
@@ -165,7 +158,9 @@ def page_check(
                 why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
                 return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
             looked = signals.has_baseline(conn, task.page_id)  # before this look stores one
-            look = audits.perceptual_diff(conn, cas, task.page_id, "1440x900", shot, tenant=look_key(task))
+            look = audits.perceptual_diff(
+                conn, cas, task.page_id, "1440x900", shot, tenant=look_key(task), build=task.build
+            )
             drift = audits.Finding(
                 kind=SignalKind.VISUAL_DRIFT,
                 rule="baseline",
@@ -173,11 +168,6 @@ def page_check(
                 frame_url=page.url,
                 message=f"{look.ratio:.1%} differs from the baseline",
             )
-            passed = []
-            for name in task.ac_macros:
-                found = navigation.macro_by_name(conn, name)
-                if found and (await macros.replay(conn, lease, found, base_url=base, run_id=task.run_id)).ok:
-                    passed.append(name.rsplit(":", 2)[1])  # ac:<ticket>:<AC id>:<text hash>
             await mon.scan(page)
             # WCAG: a page's first look ever is its baseline; after that only a finding not stored before is news.
             # Stored where the monitor records: a Section's on its host page.
@@ -189,6 +179,14 @@ def page_check(
             mon.record_baseline(page.url, [f for f in wcag if first or f.sig_key in prior])
             audited = [*await audits.layout(page), *[f for f in wcag if not first and f.sig_key not in prior]]
             await mon.report(page, [drift, *audited] if look.drifted else audited)
+            # After the audits, which look at this page: a criterion's macro may go elsewhere. The monitor still
+            # reports what it raises there, on the page it raised it.
+            passed = [  # ac:<ticket>:<AC id>:<text hash>
+                name.rsplit(":", 2)[1]
+                for name in task.ac_macros
+                if (found := navigation.macro_by_name(conn, name))
+                and (await macros.replay(conn, lease, found, base_url=base, build=task.build, run_id=task.run_id)).ok
+            ]
             bad: list[BugObservation] = []
             url_less = pages.is_section(conn, task.page_id)
             for name in PREPASS_PROBES:
@@ -204,7 +202,10 @@ def page_check(
             return PageOutcome(
                 result, hits, tuple(bad), ac_passed=tuple(passed), trace_ids=traces, evidence_cas=evidence
             )
-        finally:
+        finally:  # an early return, an error or a time limit still waits for the hits being recorded
+            if mon is not None:
+                with contextlib.suppress(Exception):
+                    await mon.settle()
             await pool.release(lease.lease_id)
 
     return check
@@ -227,7 +228,7 @@ class BrowserRuntime:
         breaker: int = BREAKER,
     ) -> None:
         self._pool, self.auth, self.conn, self.cas, self._settings = pool, auth, conn, cas, settings
-        self._intel: PageIntel = intel or _EmptyIntel()
+        self._intel = intel  # None: no code map facts, so no oracles and no constraints
         self._clock, self.command_s, self.breaker = clock, command_s, breaker
         self.sessions: dict[str, Session] = {}
         self.fails: dict[str, int] = {}
@@ -238,8 +239,10 @@ class BrowserRuntime:
                 recipes=lambda: self._settings.config.seed.recipes,
                 restores=lambda: self._settings.config.seed.restores,
                 allowed_tenants=lambda: self._settings.config.seed.allowed_tenants,
-                oracles=lambda pid: self._intel.oracles(pid, self._settings.config.auth.personas),
-                constraints=lambda pid: self._intel.constraints(pid),
+                oracles=lambda pid: (
+                    self._intel.oracles(pid, self._settings.config.auth.personas) if self._intel is not None else {}
+                ),
+                constraints=lambda pid: self._intel.constraints(pid) if self._intel is not None else (),
                 personas=self.auth.signed_personas,
                 lease_for=self.lease_for,
                 release=self.release,
@@ -287,7 +290,7 @@ class BrowserRuntime:
             self.conn,
             self.cas,
             cfg.seed.recipes,
-            lambda pid: self._intel.oracles(pid, cfg.auth.personas),
+            lambda pid: self._intel.oracles(pid, cfg.auth.personas) if self._intel is not None else {},
             cfg.seed.allowed_tenants,
         )
         return await check(task)
@@ -389,10 +392,11 @@ class BrowserRuntime:
                         }
                         events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=s.page_id)
             if failed is not None:
-                self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
+                if lease_id in self.sessions:  # not once drop() has run: it would count a dead lease forever
+                    self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
                 why = f"did not finish within {self.command_s:g} s" if limit.expired() else macros.first_line(failed)
                 raise LeaseRefused(f"{op}: {why}", next_step=f"argus browser snapshot {lease_id}")
-            self.fails[lease_id] = 0
+            self.fails.pop(lease_id, None)  # a success resets the count
         return out
 
     async def command(
@@ -439,24 +443,30 @@ class BrowserRuntime:
             mon = monitors.attach(lease, self.conn, self.cas, run_id=run_id, build=run.build)
             base = self._settings.config.app.base_url
             try:
-                for s in (s for s in steps if s.get("op") in STEP_OPS):
-                    step = MacroStep(op=MacroOp(str(s["op"])), target=str(s.get("target")), value=str(s.get("value")))
-                    await macros.run_step(
-                        self.conn, lease, step, base_url=base, fallback_page_id=bug.page_id, run_id=run_id
-                    )
-                    await lease.network.idle(quiet_ms=300)
-            except (locators.LocatorMiss, Error, TimeoutError):
-                return None
-            page = await lease.page()
-            try:
-                for text in texts:
-                    await macros.wait_for_text(page, text, 3_000)
-                shown = True
-            except TimeoutError:
-                shown = False
-            await mon.scan(page)
-            await mon.settle()
-            hit = bool(keys) and any(all(k in f"{h.sig_key} {h.message}" for k in keys) for h in mon.drain())
+                try:
+                    for s in (s for s in steps if s.get("op") in STEP_OPS):
+                        step = MacroStep(
+                            op=MacroOp(str(s["op"])), target=str(s.get("target")), value=str(s.get("value"))
+                        )
+                        await macros.run_step(
+                            self.conn, lease, step, base_url=base, fallback_page_id=bug.page_id, run_id=run_id
+                        )
+                        await lease.network.idle(quiet_ms=300)
+                except (locators.LocatorMiss, Error, TimeoutError):
+                    return None
+                page = await lease.page()
+                try:
+                    for text in texts:
+                        await macros.wait_for_text(page, text, 3_000)
+                    shown = True
+                except TimeoutError:
+                    shown = False
+                await mon.scan(page)
+                await mon.settle()
+                hit = bool(keys) and any(all(k in f"{h.sig_key} {h.message}" for k in keys) for h in mon.drain())
+            finally:  # a step that failed still waits for the hits being recorded
+                with contextlib.suppress(Exception):
+                    await mon.settle()
         return (bool(texts) and shown) or hit
 
     async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
@@ -478,7 +488,9 @@ class BrowserRuntime:
 
     async def drop_dead(self, now: int) -> list[str]:
         live = {p.lease_id for p in run_pages.live_leases(self.conn, now)}
-        dead = [lease_id for lease_id in dict.fromkeys([*self.sessions, *self._locks]) if lease_id not in live]
+        dead = [
+            lease_id for lease_id in dict.fromkeys([*self.sessions, *self._locks, *self.fails]) if lease_id not in live
+        ]
         for lease_id in dead:
             await self.drop(lease_id)
         return dead

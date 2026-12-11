@@ -557,3 +557,26 @@ async def test_write_probes_fail_closed_outside_the_allowed_tenants(
 
     allowed = await probes.boundary_inputs(in_tenant("north", None), admin, target="NoSuchCall", constraints=[])
     assert not allowed.ran and "no captured call" in allowed.reason  # past the gate
+
+
+@BROWSER
+async def test_double_submit_passes_a_server_that_refuses_the_duplicate_with_a_graphql_error(
+    admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
+) -> None:
+    run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
+    reserve, reserves = _reserve_macro(twin_store, "reserve item 1, the duplicate refused"), [0]
+    duplicate = '{"data": {"reserveItem": null}, "errors": [{"message": "duplicate"}]}'
+
+    async def refuse_the_second_click(route: Route) -> None:
+        if "ReserveItem" in (route.request.post_data or ""):
+            reserves[0] += 1
+            if reserves[0] == 3:  # the check, the first click, then this one: an idempotency guard's HTTP 200
+                await route.fulfill(status=200, content_type="application/json", body=duplicate)
+                return
+        await route.fallback()
+
+    await admin.context.route("**/graphql", refuse_the_second_click)
+    result = await probes.double_submit(_writes(twin_store, reviewed, recipes, base, run_id), admin, reserve)
+    assert result.ran and not result.findings and len(result.created_ids) == 2, result.reason
+    assert not [e for e in events.for_run(twin_store.conn, run_id) if e.event_type == "fixture.orphaned"]
+    await _torn_down(twin_store, admin, run_id)

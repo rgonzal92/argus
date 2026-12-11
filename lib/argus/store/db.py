@@ -61,12 +61,16 @@ def connect(path: Path, *, notice: Callable[[str], None] | None = None) -> sqlit
     if sqlite3.sqlite_version_info < MIN_SQLITE:
         raise RuntimeError(f"SQLite {sqlite3.sqlite_version} is too old: argus needs 3.38 or newer")
     conn = sqlite3.connect(path, autocommit=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    for pragma in PRAGMAS:
-        conn.execute(pragma)
-    _enable_wal(conn)
-    migrate(conn)
-    note = upgrade(conn, path)
+    try:
+        conn.row_factory = sqlite3.Row
+        for pragma in PRAGMAS:
+            conn.execute(pragma)
+        _enable_wal(conn)
+        migrate(conn)
+        note = upgrade(conn, path)
+    except BaseException:
+        conn.close()
+        raise
     if note and notice:
         notice(note)
     return conn

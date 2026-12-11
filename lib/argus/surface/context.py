@@ -260,7 +260,10 @@ def _failed(e: Exception) -> Reply:
 
 def _noted(ctx: Ctx, r: Reply) -> Reply:
     """The reply with what opening the store did (an upgrade) first on stderr."""
-    notes = [ctx.notices.pop(0) for _ in range(len(ctx.notices))]
+    notes: list[str] = []
+    with contextlib.suppress(IndexError):  # pop until empty: another thread's reply may take a notice first
+        while True:
+            notes.append(ctx.notices.pop(0))
     return msgspec.structs.replace(r, err=mask("".join(f"{n}\n" for n in notes)) + r.err) if notes else r
 
 

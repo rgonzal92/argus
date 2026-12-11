@@ -29,7 +29,7 @@ from argus.core.jsondoc import MISSING, SeedError, parse_json, raw_at, resolve_b
 from argus.core.models import Fixture, JsonValue, encode_json
 from argus.integrations.browser_pool import Lease
 from argus.integrations.netlayer import Blocked, Net, classify
-from argus.store import db, events, fixtures
+from argus.store import events, fixtures
 from argus.store.write_queue import awrite
 
 GONE = frozenset({404, 410})  # the record is already gone: nothing left to remove
@@ -54,8 +54,9 @@ def call_matches(key: str, method: str, url: str, operation: str) -> bool:
     return bool(operation) and key == operation
 
 
-def _register(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
-    """Enter the record with the recipe's teardown call, its '{id}' resolved; inside a write transaction."""
+async def aenter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
+    """Enter a created record in the ledger with the recipe's teardown call, its '{id}' resolved. Waits for the
+    write lock without blocking the event loop."""
     call = recipe.teardown
     url = urljoin(base_url, call.url.replace("{id}", remote_id))
     args: dict[str, JsonValue] = {
@@ -64,19 +65,8 @@ def _register(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base
         "body": resolve_baseline(call.body, MISSING, remote_id),
     }
     fx = Fixture(run_id, recipe.kind, remote_id, f"{call.method} {url}", args)
-    return msgspec.structs.replace(fx, fixture_id=fixtures.register(conn, fx))
-
-
-def enter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
-    """Enter a created record in the ledger with the recipe's teardown call, its '{id}' resolved."""
-    with db.write(conn):
-        return _register(conn, recipe, remote_id, base_url, run_id)
-
-
-async def aenter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, base_url: str, run_id: str) -> Fixture:
-    """`enter` from the event loop: waits for the write lock without blocking the loop."""
     async with awrite(conn):
-        return _register(conn, recipe, remote_id, base_url, run_id)
+        return msgspec.structs.replace(fx, fixture_id=fixtures.register(conn, fx))
 
 
 def accepted(status: int, raw: bytes) -> bool:
@@ -108,9 +98,9 @@ async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, ba
     except Error as e:
         await _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} got no response ({e})")
         raise SeedError(f"seed {recipe.kind}: {e}") from None
-    remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None
+    remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None  # an id: it exists
     if remote_id is None:
-        if 200 <= status < 300:
+        if accepted(status, raw):  # an id-less GraphQL errors[] is a refusal: nothing was created
             await _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} returned no id")
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")
     return await aenter(conn, recipe, remote_id, base_url, run_id)
@@ -204,13 +194,21 @@ class CreateWatch:
 
     async def _record(self, response: Response, recipe: SeedRecipe) -> None:
         try:
-            remote_id = value_at(parse_json(await response.body()), recipe.id_path)
+            raw = await response.body()
         except Error:
-            remote_id = None
-        if remote_id is None:
-            self.missed.append(f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path} returned no id")
+            raw = b""
+        if not 200 <= response.status < 300:
+            return
+        if (remote_id := value_at(parse_json(raw), recipe.id_path)) is None:  # an id: created, even beside errors[]
+            if accepted(response.status, raw):  # an id-less GraphQL errors[] is a refusal: nothing was created
+                self.missed.append(
+                    f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path} returned no id"
+                )
         else:
-            self.created.append(await aenter(self.conn, recipe, remote_id, self.base_url, self.run_id))
+            try:
+                self.created.append(await aenter(self.conn, recipe, remote_id, self.base_url, self.run_id))
+            except (sqlite3.Error, SeedError) as e:  # settle() would drop it: the person removes it by hand
+                self.missed.append(f"{recipe.kind} {remote_id}: created, not ledgered ({e})")
 
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.get_running_loop().create_task(coro)

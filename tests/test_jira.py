@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from argus.core.config import JiraConfig
 from argus.core.enums import DraftAction, DraftStatus, Severity
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.integrations import jira
@@ -425,3 +426,46 @@ def test_jira_and_vault_import_neither_asyncio_nor_playwright() -> None:
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
+
+
+# ---------------------------------------------------------------- argument safety
+
+
+@pytest.mark.parametrize(("action", "target"), [(DraftAction.COMMENT, "--edit-last"), (DraftAction.CREATE_BUG, "-x")])
+def test_a_draft_target_that_is_not_a_key_is_refused_before_its_token_is_spent(
+    conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path, action: DraftAction, target: str
+) -> None:
+    obs = BugObservation(route_pattern="/x", title="t", symptom="s", severity=Severity.LOW)
+    with db.write(conn):
+        draft = drafts.stage(conn, action, target, {"body": "x"}, bug_id=bugs.insert_bug(conn, obs))
+    directory = tmp_path / "approvals"
+    token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    with pytest.raises(JiraError, match="key"):
+        jira.publish(conn, directory, draft.draft_id, token.token_id)
+    assert (directory / f"{token.token_id}.json").exists() and _writes(fake_dir) == []
+    assert _draft(conn, draft.draft_id).status is DraftStatus.STAGED
+
+
+@pytest.mark.parametrize("jql", ["-flag", "  --help"])
+def test_jql_that_reads_as_a_flag_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jql: str) -> None:
+    _stub(tmp_path, monkeypatch, "import json, sys; print(json.dumps(sys.argv[1:]))")
+    with pytest.raises(JiraError, match="'-'"):
+        jira.search(jql)
+
+
+def test_search_text_keeps_line_breaks_out_of_the_jql(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    def search_tickets(jql: str, **_: object) -> list[object]:
+        seen.append(jql)
+        return []
+
+    monkeypatch.setattr(jira, "search_tickets", search_tickets)
+    jira.search_text("badge\r\nshows\nNaN", JiraConfig(project_key="DEMO"))
+    assert seen == ['project = DEMO AND text ~ "badge shows NaN" ORDER BY updated DESC']
+
+
+@pytest.mark.parametrize("size", [-1, -50])
+def test_a_negative_batch_size_is_an_error(size: int) -> None:
+    with pytest.raises(ValueError, match="batch"):
+        jira.lookup_keys(["DEMO-1"], batch_size=size)

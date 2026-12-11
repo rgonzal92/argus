@@ -5,14 +5,16 @@ from pathlib import Path
 from typing import Any
 
 from argus.core.config import DenyConfig, GuardPolicy, WorkspaceConfig
+from argus.core.observability import MAX_LIMIT, MAX_RANGE_MS
 
 APPROVAL_TTL_MS = 300_000
-MAX_GRAFANA_LIMIT = 50
-MAX_GRAFANA_RANGE_S = 3600
 BREAKER_MAX_FAILURES = 5
 FIELD_EXPORT = "jira_fields.json"  # Jira's field list saved in .argus/: doctor checks [jira.fields] ids against it
 
-MASK_PATTERNS = ("(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+")
+MASK_PATTERNS = (  # a header's whole value up to its quote (Basic b64, every cookie), and base64 bearer tokens
+    r"""(?i)(authorization|cookie|set-cookie|x-api-key)["']?\s*[:=]\s*["']?[^'"\n]*""",
+    r"(?i)bearer\s+[a-z0-9._~+/=-]+",
+)
 # The only `acli jira` commands the guard lets run raw: leaf reads, so no word after one is a subcommand.
 _ACLI_READS = [
     "workitem view",
@@ -31,10 +33,6 @@ JIRA: dict[str, list[str]] = {
     "mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
     "mcp_read_tools": [],
 }
-
-
-def deny_entries(d: DenyConfig) -> tuple[object, ...]:
-    return (d.routes, d.graphql_operations, d.http)
 
 
 def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int = 0) -> dict[str, Any]:
@@ -56,9 +54,9 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
             "read_tools": [tools.list_datasources, tools.query_loki],
             "bounded_tools": [tools.query_loki],
             "limit_key": tools.limit,
-            "max_limit": MAX_GRAFANA_LIMIT,
+            "max_limit": MAX_LIMIT,
             "range_keys": [tools.start, tools.end],
-            "max_range_s": MAX_GRAFANA_RANGE_S,
+            "max_range_s": MAX_RANGE_MS // 1000,
         },
         "secrets": {
             "deny_paths": [".argus/vault/", ".argus/approvals/", f"{data_dir}/"],
@@ -73,7 +71,9 @@ def guard_policy(
     cfg: WorkspaceConfig, previous: GuardPolicy | None, data_dir: Path, *, reviewed_ms: int | None = None
 ) -> tuple[str, int]:
     """(guard_policy.json text, its deny.reviewed_ms). A review is kept only while the deny entries are unchanged."""
-    same = previous is not None and deny_entries(previous.deny) == deny_entries(cfg.deny)
+    same = previous is not None and all(
+        getattr(previous.deny, f) == getattr(cfg.deny, f) for f in DenyConfig.__struct_fields__
+    )
     reviewed = reviewed_ms if reviewed_ms is not None else previous.deny.reviewed_ms if previous and same else 0
     doc = build_policy_doc(cfg, data_dir, reviewed_ms=reviewed)
     return json.dumps(doc, indent=2) + "\n", reviewed

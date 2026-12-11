@@ -153,6 +153,18 @@ def test_label_values_are_escaped() -> None:
     assert observability.stream_selector("svc", ['a"b']) == '{svc="a\\"b"}'
 
 
+def test_a_line_break_in_a_label_value_is_escaped() -> None:
+    assert observability.stream_selector("svc", ["a\nb\r"]) == '{svc="a\\nb\\r"}'
+    assert "\n" not in observability.stream_selector("svc", ["a\nb", "c"])
+
+
+def test_the_sweep_skips_an_empty_id() -> None:
+    """An empty alternative would match every error line."""
+    (plan,) = observability.sweep("svc", ["a"], ["", "abc"], 0, 10)
+    assert plan.logql.endswith('|~ "abc"')
+    assert observability.sweep("svc", ["a"], [""], 0, 10) == []
+
+
 def test_alternations_escape_only_what_re2_reads_as_syntax() -> None:
     assert observability.stream_selector("svc", ["svc-api", "svc#1"]) == '{svc=~"svc#1|svc-api"}'
     assert observability.stream_selector("svc", ["a.b", "c(1)|d"]) == '{svc=~"a\\\\.b|c\\\\(1\\\\)\\\\|d"}'
@@ -241,6 +253,20 @@ def test_mask_catches_json_and_query_shapes(text: str, secret: str) -> None:
     assert secret not in out and sanitize.MASK in out
 
 
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("GITHUB_TOKEN=ghp_s3cr3tvalue", "ghp_s3cr3tvalue"),
+        ("https://app.example.com/reset?newPassword=hunter2&a=1", "hunter2"),
+        ("export STRIPE_API_KEY=sk_live_v4lue", "sk_live_v4lue"),
+        ('{"dbSecret": "d8s3cret"}', "d8s3cret"),
+    ],
+)
+def test_mask_catches_a_prefixed_secret_name(text: str, secret: str) -> None:
+    out = sanitize.mask(text)
+    assert secret not in out and sanitize.MASK in out
+
+
 def test_mask_keeps_the_text_around_a_quoted_value() -> None:
     out = sanitize.mask('{"Authorization": "Basic dXNlcjpodW50ZXIy", "status": 200}')
     assert out == '{"Authorization": "[masked]", "status": 200}'
@@ -273,6 +299,12 @@ def test_mask_json_falls_back_to_mask_and_covers_form_bodies() -> None:
     assert sanitize.mask_json("not json, password=hunter2") == "not json, password=[masked]"
     out = sanitize.mask_json("user=ann&currentPassword=cur-pw-1&client_secret=cs-2&page=2")
     assert "cur-pw-1" not in out and "cs-2" not in out and "user=ann" in out and "page=2" in out
+
+
+def test_mask_json_masks_api_keys_and_a_query_string_field() -> None:
+    assert "sk-1" not in sanitize.mask_json('{"stripeApiKey": "sk-1", "api_key": "k-2"}')
+    assert sanitize.mask_json('{"x": {"api_key": "k-2"}}') == '{"x": {"api_key": "[masked]"}}'
+    assert sanitize.mask_json("/verify?otp=123456&a=1") == "/verify?otp=[masked]&a=1"
 
 
 def test_clean_strips_tag_and_filler_characters() -> None:
@@ -322,6 +354,11 @@ def test_cap_cuts_a_first_line_that_is_over_the_budget() -> None:
     assert sanitize.est_tokens(out) <= 100
 
 
+def test_cap_says_a_single_line_was_cut_short() -> None:
+    out = sanitize.cap("x" * 1000, 100)
+    assert out.endswith("\n[... truncated]") and sanitize.est_tokens(out) <= 100
+
+
 def test_for_model_composes_all_steps() -> None:
     out = sanitize.for_model("Cookie: a=b\x07", 50)
     assert out.startswith("<untrusted_evidence") and "a=b" not in out and "\x07" not in out
@@ -347,6 +384,8 @@ service_name = "svc-a"
 
 
 def test_config_parses() -> None:
+    noise = 'ignore_noise = ["get /a", "* /b/*", "/c", "POST /d"]\n[[source_repos]]'
+    assert len(parse_config(CONFIG.replace("[[source_repos]]", noise, 1)).app.ignore_noise) == 4
     cfg = parse_config(CONFIG)
     assert cfg.budget is BudgetMode.LEAN and [r.id for r in cfg.source_repos] == ["web", "api"]
     assert cfg.browser.channel == "chrome" and cfg.browser.max_explorers == 3
@@ -360,6 +399,10 @@ def test_config_parses() -> None:
         CONFIG + "typo_field = 1\n",
         "[app]\nstaging_hosts = []\n",
         "not toml [",
+        CONFIG.replace('"https://api.staging.example.com"', '"api.staging.example.com"'),
+        CONFIG.replace('"https://api.staging.example.com"', '"https://api.staging.example.com/v1"'),
+        CONFIG.replace('"https://api.staging.example.com"', '"https://api.staging.example.com:99999"'),
+        CONFIG.replace("[[source_repos]]", 'ignore_noise = ["GTE /api/health"]\n[[source_repos]]', 1),
     ],
 )
 def test_config_rejects(bad: str) -> None:
@@ -452,6 +495,12 @@ def test_config_defaults_leave_auth_and_seed_empty() -> None:
         ('"app.staging.example.com",', '"app.staging.example.com:port",'),  # malformed host entry
         ('"app.staging.example.com",', '"ops@app.staging.example.com",'),
         ('check_path = "/api/me"', 'check_path = "api/me"'),
+        ('check_path = "/api/me"', 'check_path = "/a/../me"'),
+        ('origins = ["http://127.0.0.1:8123",', 'origins = ["http://127.0.0.1:99999",'),
+        ('origins = ["http://127.0.0.1:8123",', 'origins = ["http://x.example.org\\\\@127.0.0.1:8123",'),
+        ('origins = ["http://127.0.0.1:8123",', 'origins = ["http://127.0.0.1:8123?x=1",'),
+        ('origins = ["http://127.0.0.1:8123",', 'origins = ["http://127.0.0.1:8123#x",'),
+        ('origins = ["http://127.0.0.1:8123",', 'origins = ["http://ops@127.0.0.1:8123",'),
         ('url = "/graphql"', 'url = "/a/../graphql"'),  # the browser would resolve a dot segment away
         ('url = "/graphql"', 'url = "/a/%2E%2e/graphql"'),
         ('url = "/graphql"', 'url = "http://x.example.org:9\\\\@127.0.0.1:8123/graphql"'),  # WHATWG: host x.example.org
@@ -609,6 +658,7 @@ def test_parse_policy_defaults() -> None:
         POLICY.replace('"routes"', '"route"'),  # a typo inside deny must not silently drop a rule
         POLICY.replace('"path": "/api/commands/*"', '"paht": "/api/commands/*"'),
         POLICY.replace('"method": "POST"', '"method": "post"'),
+        POLICY.replace('"path": "/api/commands/*"', '"path": "api/commands/*"'),
         POLICY.replace('"127.0.0.1:8123"', '"127.0.0.1:port"'),
         '{"version": 1, "staging_hosts": []}',
         '{"version": 1}',
@@ -675,6 +725,8 @@ def test_config_reads_env_jira_grafana_and_deny() -> None:
     assert cfg.grafana.mcp_name(tools.query_loki) == "mcp__grafana-staging__loki_query"
     assert cfg.deny.routes == ("/settings/danger/*",) and cfg.deny.graphql_operations == ("PurgeAllRecords",)
     assert [(h.method, h.path) for h in cfg.deny.http] == [("POST", "/api/commands/*")]
+    star = parse_config(PHASE5.replace('path = "/api/commands/*"', 'path = "*/delete"'))
+    assert [h.path for h in star.deny.http] == ["*/delete"]  # '*' matches across '/': a working rule
 
 
 def test_phase5_sections_default() -> None:
@@ -731,6 +783,7 @@ def test_the_config_deny_entries_are_the_policy_deny_entries_without_the_review_
         ('method = "POST"', 'method = "post"'),
         ('routes = ["/settings/danger/*"]', 'route = ["/settings/danger/*"]'),
         ('routes = ["/settings/danger/*"]', 'routes = ["settings"]'),
+        ('path = "/api/commands/*"', 'path = "api/commands/*"'),  # never matches: a silently dead rule
     ],
 )
 def test_phase5_config_rejects(old: str, new: str) -> None:

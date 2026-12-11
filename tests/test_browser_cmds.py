@@ -16,6 +16,7 @@ import shutil
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import msgspec
 import pytest
@@ -46,8 +47,8 @@ from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, env_seed, jira, monitors, probes, runtime
-from argus.integrations.auth import KEEP_ALIVE_S, ScriptedSignIn
-from argus.integrations.browser_pool import Pool
+from argus.integrations.auth import KEEP_ALIVE_S
+from argus.integrations.browser_pool import Pool, profile_dir
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs, signals
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
@@ -55,7 +56,15 @@ from argus.surface import browser, cli
 from argus.surface.context import EXIT_FAILED, EXIT_USAGE, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_HTTP, RESTORE_LIMITS, BorrowedPool, click_sign_in, seed_recipes
+from twin_browser import (
+    BROWSER,
+    DENY_HTTP,
+    RESTORE_LIMITS,
+    BorrowedPool,
+    ScriptedSignIn,
+    click_sign_in,
+    seed_recipes,
+)
 
 acli = tw.acli  # the fake acli, serving the ticket KEY
 
@@ -448,7 +457,7 @@ async def test_abort_lists_the_fixtures_it_could_not_remove(ctx: Ctx, twin: Twin
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     stuck = SeedCall(method="POST", url=DENY_HTTP.path.replace("*", "undo") + "/{id}")  # the deny list refuses it
     recipe = msgspec.structs.replace(seed_recipes(twin)["item"], teardown=stuck)
-    env_seed.enter(conn, recipe, "4242", ctx.config.app.base_url, run_id)
+    await env_seed.aenter(conn, recipe, "4242", ctx.config.app.base_url, run_id)
     out = await _ok(browser.run_abort, ctx, run_id, "the test is over")
     assert "item 4242: ORPHANED" in out and "remove it by hand" in out and "/api/commands/undo/4242" in out
     run = runs.get(conn, run_id)
@@ -667,18 +676,16 @@ async def test_auth_status_exits_non_zero_for_a_signed_out_persona(ctx: Ctx) -> 
 
 @BROWSER
 async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx) -> None:
-    go = asyncio.Event()
+    go, waiting = asyncio.Event(), asyncio.Event()
 
     async def slow_person(page: Page) -> None:
+        waiting.set()  # the sign-in window is open
         await go.wait()
         await _signs_in_and_closes(page)
 
-    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(slow_person, wait_close=True))
+    browser.runtime_for(ctx, waiter=ScriptedSignIn(slow_person, wait_close=True))
     login = asyncio.ensure_future(_call(browser.auth_login, ctx, "readonly"))
-    for _ in range(200):
-        if rt.auth.is_signing_in("readonly"):
-            break
-        await asyncio.sleep(0.02)
+    await asyncio.wait_for(waiting.wait(), 10)
     during = await _call(browser.auth_status, ctx, "readonly")
     assert during.exit == EXIT_FAILED
     assert during.out == "readonly: sign-in in progress: close the browser window to finish\n"
@@ -1043,3 +1050,100 @@ async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselini
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and "open-broken" in outcome.error
     assert get_baseline(conn, section, "1440x900", tenant="|admin|v2") is None
+
+
+@BROWSER
+async def test_a_keep_warm_tick_never_cools_a_persona_leased_during_it(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
+    await _ok(browser.auth_login, ctx, "readonly")
+    pool, now = await rt.pool(), time.monotonic()
+    profile_dir(ctx.data_dir / "profiles", "admin")
+    await pool.lease("before", rt.auth.state("admin"), persona="admin")
+    await pool.release("before")
+    pool.used["admin"] = now - ctx.config.auth.keep_warm_hours * 3600 - 10  # cooled down: the tick may close it
+    assert pool.warm() == ["readonly", "admin"] and rt.warm(now + KEEP_ALIVE_S + 2) == ["readonly"]
+
+    async def leases_admin(persona: str) -> None:  # during readonly's keep-alive, an explorer leases admin
+        if persona == "readonly":
+            await pool.lease("during", rt.auth.state("admin"), persona="admin")
+
+    monkeypatch.setattr(rt.auth, "_keep_alive", leases_admin)
+    await rt.keep_warm(now + KEEP_ALIVE_S + 2)
+    assert pool.warm() == ["readonly", "admin"], "the profile closed under the lease"
+
+
+@BROWSER
+async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_away(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    page_id = pages.page_for_path(conn, "/catalog")
+    assert page_id is not None
+    name = ac_macro_name(e2e.KEY, f"AC-{3}", "the dashboard opens")  # /dashboard: NaN, hydration, 390 px overflow
+    with db.write(conn):
+        step = MacroStep(op=MacroOp.GOTO, target="/dashboard")
+        navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
+    task = PageTask(run_id=run_id, page_id=page_id, route="/catalog", build="a", persona="admin", ac_macros=(name,))
+    outcome = await browser.runtime_for(ctx).page_check(task)
+    assert outcome.ac_passed == (f"AC-{3}",), outcome
+    audited = (SignalKind.BAD_TEXT, SignalKind.OVERFLOW, SignalKind.WCAG, SignalKind.VISUAL_DRIFT)
+    assert not [h for h in outcome.hits if h.kind in audited], "the scan and audits looked at /catalog, not /dashboard"
+    raised = {(h.kind, urlsplit(h.url).path) for h in outcome.hits}
+    assert (SignalKind.HYDRATION, "/dashboard") in raised, "what the macro's page raised is still reported"
+    look = conn.execute("SELECT build FROM visual_baselines WHERE page_id = ?", (page_id,)).fetchall()
+    verified = conn.execute("SELECT verified_build FROM nav_macros WHERE name = ?", (name,)).fetchone()
+    assert [r[0] for r in look] == ["a"] and verified[0] == "a"
+
+
+@BROWSER
+async def test_a_page_check_or_reproduce_that_stops_early_still_settles_its_monitors(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, settled = monitors.attach, list[int]()
+
+    def attach(*a: object, **kw: object) -> monitors.Monitor:
+        mon = real(*a, **kw)  # type: ignore[arg-type]
+        inner = mon.settle
+
+        async def settle() -> None:
+            await inner()
+            settled.append(len(mon._tasks))
+
+        monkeypatch.setattr(mon, "settle", settle)
+        return mon
+
+    monkeypatch.setattr(monitors, "attach", attach)
+    conn = ctx.db()
+    run_id, _ = await _dispatched(ctx)
+    page_id = pages.page_for_path(conn, "/dashboard")
+    assert page_id is not None
+    pool, base = await browser.runtime_for(ctx).pool(), ctx.config.app.base_url
+    check = runtime.page_check(pool, {"admin": None}, base, conn, ctx.cas)  # no sign-in state: it ends on sign-in
+    task = PageTask(run_id=run_id, page_id=page_id, route="/dashboard", build="a", persona="admin")
+    assert (await check(task)).auth_expired and settled == [0]
+    with db.write(conn):
+        bug_id = triage.observe(conn, run_id, e2e.NAN, own_change=False, page_id=page_id, actor="prepass")
+    steps: list[dict[str, JsonValue]] = [
+        {"op": "goto", "target": "/dashboard"},  # its hydration error is being recorded as the next step fails
+        {"op": "click", "target": "no such intent"},
+        {"op": "expect", "value": "NaN"},
+    ]
+    assert await browser.runtime_for(ctx).reproduce(run_id, bug_id, steps) is None and settled == [0, 0]
+
+
+@BROWSER
+async def test_a_command_that_unwinds_after_its_lease_is_dropped_leaves_no_failure_count(ctx: Ctx) -> None:
+    _, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/catalog")
+    rt = browser.runtime_for(ctx)
+    hung = asyncio.ensure_future(_call(browser.browser_eval, ctx, lease, NEVER))
+    await asyncio.sleep(0.3)
+    leases.release(ctx.db(), lease, reason="test")  # the lease expires mid-command
+    async with asyncio.timeout(10):
+        assert await rt.drop_dead(now_ms()) == [lease]
+        assert (await hung).exit == EXIT_FAILED  # its page closed under it
+    assert lease not in rt.fails
+    rt.fails["lease_gone"] = 1  # a count with no session or lock left
+    assert await rt.drop_dead(now_ms()) == ["lease_gone"] and not rt.fails

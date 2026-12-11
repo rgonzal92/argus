@@ -4,6 +4,7 @@ pages' API calls to cURL and HAR 1.2 from masked CAS samples, never carrying aut
 The TypeScript output is checked against the golden text only; no TypeScript compiler runs here. The Python
 output is compile()d."""
 
+import ast
 import json
 import sqlite3
 from pathlib import Path
@@ -167,3 +168,21 @@ def test_curl_and_har_are_masked_and_carry_no_auth(conn: sqlite3.Connection, cas
     assert json.loads(post["request"]["postData"]["text"]) == {"name": "Widget", "password": "[masked]"}
     assert post["request"]["queryString"] == [{"name": "access_token", "value": "[masked]"}]
     assert (post["response"]["status"], "postData" in get["request"]) == (200, False)
+
+
+def test_an_unknown_run_is_refused(conn: sqlite3.Connection, cas: CAS) -> None:
+    with pytest.raises(LookupError, match="no run run_typo"):
+        spec_compiler.compile(conn, cas, base_url=BASE, run_id="run_typo")
+
+
+def test_a_goto_url_is_masked_and_an_empty_macro_still_parses(conn: sqlite3.Connection, cas: CAS) -> None:
+    with db.write(conn):
+        pid = ensure_page(conn, "/items/:id")
+        steps = (MacroStep(op=MacroOp.GOTO, target="/items/1?token=s3cr3t"),)
+        save_macro(conn, NavMacro(name="tokened", target_page_id=pid, steps=steps))
+        save_macro(conn, NavMacro(name="empty", target_page_id=pid, steps=()))
+    bundle = spec_compiler.compile(conn, cas, base_url=BASE, macros=["tokened", "empty"])
+    assert bundle.pytest is not None
+    for text in (bundle.playwright, bundle.pytest):
+        assert "s3cr3t" not in text and "/items/1?token=" in text
+    ast.parse(bundle.pytest)  # an empty macro's test has a body

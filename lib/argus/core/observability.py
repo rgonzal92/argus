@@ -6,14 +6,13 @@ from datetime import UTC, datetime
 
 import msgspec
 
-from argus.core.config import GrafanaTools
+from argus.core.config import _LABEL, GrafanaTools
 from argus.core.models import JsonValue
 
 MAX_LIMIT = 50
 MAX_RANGE_MS = 3_600_000
 MAX_IDS_PER_QUERY = 50
 ERROR_PATTERN = "(?i)(error|exception|fatal|panic)"
-_LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _RE2_META = re.compile(r"[\\^$.|?*+()\[\]{}]")
 _TRACE_ID = re.compile(
     r"(?i)\btrace[_-]?id\"?\s*[:=]\s*\"?([0-9a-f]{32})\b"
@@ -49,7 +48,7 @@ def rfc3339(ms: int) -> str:
 
 def _quote(value: str) -> str:
     """A LogQL string literal."""
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r") + '"'
 
 
 def _re2_alt(values: list[str]) -> str:
@@ -92,10 +91,10 @@ def logs_for_trace(service_label: str, service: str, trace_id: str, at_ms: int, 
 def sweep(service_label: str, services: list[str], ids: list[str], start_ms: int, end_ms: int) -> list[LogQuery]:
     """The pre-close sweep: error lines mentioning any of the Run's trace or fixture ids, split into
     one-hour windows and batches of at most 50 ids."""
-    if not ids or end_ms <= start_ms:
+    uniq = sorted(set(ids) - {""})  # an empty alternative would match every error line
+    if not uniq or end_ms <= start_ms:
         return []
     selector = stream_selector(service_label, services)
-    uniq = sorted(set(ids))
     batches = [uniq[i : i + MAX_IDS_PER_QUERY] for i in range(0, len(uniq), MAX_IDS_PER_QUERY)]
     plans = []
     for t in range(start_ms, end_ms, MAX_RANGE_MS):

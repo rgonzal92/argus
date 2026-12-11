@@ -4,7 +4,6 @@ Reads are automatic. A write happens only in `publish`, after an approval token 
 is consumed. This module runs on the no-daemon path: it imports neither asyncio nor playwright.
 """
 
-import json
 import os
 import re
 import sqlite3
@@ -18,12 +17,12 @@ import msgspec
 
 from argus.core.config import FIELD_ID, JiraConfig
 from argus.core.enums import DraftAction, DraftStatus
+from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue, RawTicket, TicketSummary
 from argus.store import approvals, db, drafts
 
 TIMEOUT_S = 60.0
 KEY_BATCH = 50  # FILED keys per `key in (...)` search: one failing batch spares the rest
-_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
 VIEW_FIELDS = ("summary", "description")  # what the hydrator reads besides the mapped fields
 _NOT_FOUND = "issue does not exist or you do not have permission to see it"  # Jira's words, lower-cased
 
@@ -83,6 +82,8 @@ def view(key: str, fields: Sequence[str] = (), *, timeout_s: float = TIMEOUT_S) 
 
 
 def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
+    if jql.lstrip().startswith("-"):  # no JQL starts so; acli could read it as a flag
+        raise JiraError(f"JQL may not start with '-': {_clip(jql)!r}")
     return _parse_json(_run(_search_argv(jql), timeout_s))
 
 
@@ -123,12 +124,6 @@ def decode_tickets(found: JsonValue) -> list[TicketSummary]:
     return out
 
 
-def text_jql(words: str, project_key: str = "") -> str:
-    """A read-only JQL text search of the configured project, newest first; the words are one quoted string."""
-    text = words.replace("\\", "\\\\").replace('"', '\\"')
-    return f'{f"project = {project_key} AND " if project_key else ""}text ~ "{text}" ORDER BY updated DESC'
-
-
 def view_for(key: str, cfg: JiraConfig, *, timeout_s: float | None = None) -> RawTicket:
     """Read one ticket with the workspace's mapped [jira.fields] always paired onto the reply."""
     mapped = cfg.fields.mapped()
@@ -142,14 +137,19 @@ def search_tickets(jql: str, *, timeout_s: float | None = None) -> list[TicketSu
 
 
 def search_text(words: str, cfg: JiraConfig, *, timeout_s: float | None = None) -> list[TicketSummary]:
-    return search_tickets(text_jql(words, cfg.project_key), timeout_s=timeout_s)
+    """A read-only JQL text search of the configured project, newest first; the words are one quoted string, its
+    line breaks and runs of white space made single spaces."""
+    text, key = " ".join(words.split()).replace("\\", "\\\\").replace('"', '\\"'), cfg.project_key
+    jql = f'{f"project = {key} AND " if key else ""}text ~ "{text}" ORDER BY updated DESC'
+    return search_tickets(jql, timeout_s=timeout_s)
 
 
 def lookup_keys(
     keys: Sequence[str], *, batch_size: int | None = None, timeout_s: float | None = None
 ) -> tuple[list[TicketSummary], list[str], list[str]]:
     """Chunked `key in (...)` lookup: (decoded tickets, keys Jira does not have, per-chunk failure messages)."""
-    step = batch_size or KEY_BATCH
+    if (step := batch_size or KEY_BATCH) < 0:
+        raise ValueError(f"batch_size must be positive, not {step}")
     found_all: list[TicketSummary] = []
     missing: list[str] = []
     failed: list[str] = []
@@ -173,7 +173,8 @@ def publish(
     """Spec section 7, step 5. Returns the Jira key (the created key, or the commented ticket's key).
 
     Raises ApprovalError, with the token untouched, when the token is unusable or the Draft's payload no longer
-    matches it. Once the token is consumed, any acli failure marks the Draft FAILED and raises JiraError.
+    matches it, and JiraError, the token untouched too, when the Draft's target is not a key of its kind. Once the
+    token is consumed, any acli failure marks the Draft FAILED and raises JiraError.
     """
     draft = drafts.get(conn, draft_id)
     if draft is None:
@@ -182,6 +183,10 @@ def publish(
         raise approvals.ApprovalError(
             f"draft {draft_id} is {draft.status}, not STAGED: it was already published or failed"
         )
+    create = draft.action is DraftAction.CREATE_BUG
+    # never an acli flag; a project key is a ticket key without its '-<n>'
+    if not TICKET_KEY_RE.fullmatch(f"{draft.target_key}-1" if create else draft.target_key):
+        raise JiraError(f"draft {draft_id} targets {draft.target_key!r}, not a {'project' if create else 'ticket'} key")
     with db.write(conn):  # one claim per draft: a second approval for it cannot run acli again
         claimed = drafts.claim(conn, draft_id)
     if not claimed:
@@ -195,7 +200,6 @@ def publish(
         with db.write(conn):
             drafts.release(conn, draft_id)
         raise
-    create = draft.action is DraftAction.CREATE_BUG
     # a key of the draft's project only: never UTF-8, RFC-9110 or SHA-256 from acli's output
     key_re = re.compile(rf"\b{re.escape(draft.target_key.split('-')[0])}-[1-9][0-9]*\b")
     fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json" if create else ".txt")  # 0600
@@ -232,7 +236,7 @@ def publish(
 
 
 def _check_keys(keys: Sequence[str]) -> None:
-    if bad := [k for k in keys if not _KEY_RE.fullmatch(k)]:
+    if bad := [k for k in keys if not TICKET_KEY_RE.fullmatch(k)]:
         raise JiraError(f"not a ticket key: {bad[0]!r}")
 
 
@@ -263,8 +267,8 @@ def _run(argv: list[str], timeout_s: float) -> str:
 
 def _parse_json(out: str) -> JsonValue:
     try:
-        parsed: JsonValue = json.loads(out)
-    except ValueError:
+        parsed: JsonValue = msgspec.json.decode(out)
+    except msgspec.DecodeError:
         raise JiraError(f"acli output is not JSON: {_clip(out)}") from None
     return parsed
 

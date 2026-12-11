@@ -63,7 +63,7 @@ class PersonaAuthStatus(Struct, frozen=True):
 
     @property
     def signed_in(self) -> bool:
-        return self.state == "checked" and all(c.verdict == SIGNED_IN for c in self.checks)
+        return self.state == "checked" and bool(self.checks) and all(c.verdict == SIGNED_IN for c in self.checks)
 
 
 class LoginResult(Struct, frozen=True):

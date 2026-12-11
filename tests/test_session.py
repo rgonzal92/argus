@@ -402,3 +402,49 @@ async def test_a_blocked_write_is_not_counted_as_a_write(admin: Lease, twin: Twi
     assert not s._wrote, "noise is no write"
     await s.eval(post.format("/api/not-denied"))
     assert s._wrote
+
+
+@BROWSER
+async def test_a_stale_scoped_snapshot_cannot_misname_a_ref(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    """Playwright binds a ref to its element's role and name, and never reuses one on the page: a renamed element
+    gets a new ref, so an older scoped snapshot cannot describe a ref differently from the latest full one."""
+    s = _session(admin, twin, twin_store)
+    await s.goto("/catalog")
+    page = await admin.page()
+    await page.set_content('<nav><button id="a">Hold</button></nav><button id="b">Keep</button>')
+    scoped = await s.snapshot(_ref(await s.snapshot(), "navigation"), depth=2)
+    old = _ref(scoped, 'button "Hold"')
+    await page.evaluate("[a.textContent, b.textContent] = ['Keep', 'Hold']")  # the names swap
+    full = await s.snapshot()
+    ref = _ref(full, 'button "Keep"')
+    assert ref != old and f"[ref={old}]" not in full
+    with pytest.raises(SessionError, match="not in the latest snapshot"):
+        await s.click(old)
+    assert 'intent "keep button" saved' in await s.click(ref)
+    pid = page_for_path(twin_store.conn, "/catalog")
+    assert pid is not None and get_locator(twin_store.conn, pid, "hold button") is None
+    loc = get_locator(twin_store.conn, pid, "keep button")
+    assert loc is not None and (loc.aria_role, loc.aria_name, loc.stable_selector) == ("button", "Keep", "#a")
+
+
+@BROWSER
+async def test_a_full_snapshot_drops_an_older_scoped_one_across_navigation(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    """A new page (a tab, a reopened context) numbers its refs from e1 again, so a ref from an older scoped
+    snapshot may name another element: a full snapshot drops it, and a click reads the latest full snapshot."""
+    s = _session(admin, twin, twin_store)
+    await s.goto("/catalog")
+    page = await admin.page()
+    await page.set_content('<nav><button id="a">Stay</button></nav>')
+    scoped = await s.snapshot(_ref(await s.snapshot(), "navigation"), depth=2)
+    old = _ref(scoped, 'button "Stay"')
+    await s.goto("/catalog")
+    await page.set_content('<nav><button id="b">Leave</button></nav>')
+    ref = _ref(await s.snapshot(), 'button "Leave"')
+    assert s._scoped == ""  # its refs could name elements of the page it came from
+    assert 'intent "leave button" saved' in await s.click(ref)
+    pid = page_for_path(twin_store.conn, "/catalog")
+    assert pid is not None and get_locator(twin_store.conn, pid, "stay button") is None
+    loc = get_locator(twin_store.conn, pid, "leave button")
+    assert loc is not None and (loc.aria_role, loc.aria_name) == ("button", "Leave"), (old, ref, loc)

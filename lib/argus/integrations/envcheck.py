@@ -1,7 +1,6 @@
 """`env check`: deployed Build and service health (cookie-less HTTP(S) and shared response assessment).
 Imports no asyncio or playwright so the `--no-daemon` path can use `env_report` directly."""
 
-import json
 import ssl
 import urllib.request
 from email.message import Message
@@ -13,6 +12,7 @@ import msgspec
 import truststore
 
 from argus.core.config import EnvConfig
+from argus.core.jsondoc import MISSING, parse_json, raw_at
 from argus.core.models import EnvReport
 
 OFF = "build tracking (Build-change drift) is off for this Run"
@@ -53,10 +53,8 @@ def _get(url: str, timeout_s: float) -> Answer:
 
 
 def _json(a: Answer) -> object:
-    try:
-        return json.loads(a.body) if a.body.lstrip()[:1] in (b"{", b"[") else None
-    except ValueError:
-        return None
+    """The body's JSON object or array; None for anything else."""
+    return doc if isinstance(doc := parse_json(a.body), dict | list) else None
 
 
 def _judge(a: Answer, session: bool) -> tuple[str, str]:
@@ -77,10 +75,8 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
     down, warn, build, why = list[str](), list[str](), None, "env.version_path is empty"
     if version is not None:
         level, why = _judge(version, session)
-        doc = _json(version) if level == "ok" else None
-        for key in env.build_key.split("."):
-            doc = doc.get(key) if isinstance(doc, dict) else None
-        build = None if doc is None or isinstance(doc, (dict, list)) else str(doc)
+        doc = raw_at(_json(version), env.build_key) if level == "ok" else None
+        build = None if doc is MISSING or doc is None or isinstance(doc, dict | list) else str(doc)
         what = f"JSON with no {env.build_key!r}" if _json(version) is not None else "a page, not JSON"
         why = why or ("" if build else f"{version.url}: HTTP {version.status} with {what}")
         if level == "down":

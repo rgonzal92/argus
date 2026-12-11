@@ -163,17 +163,16 @@ def harvest(
     target_page_id: int,
     source_run: str | None = None,
 ) -> NavMacro | None:
-    """Store the steps since the last goto as an unverified macro; None when there are none. A password fill or
+    """Store the steps since the last goto as an unverified macro; None when none are left. A password fill or
     a step the masker would change is left out. `writes`: a write call went out since that goto."""
     start = max((i for i, t in enumerate(taken) if t.step.op is MacroOp.GOTO), default=0)
-    since = taken[start:]
-    if not since:
-        return None
     steps = tuple(
         t.step
-        for t in since
+        for t in taken[start:]
         if not t.secret and mask(t.step.value) == t.step.value and mask(t.step.target) == t.step.target
     )
+    if not steps:  # none, or every one left out: an empty macro would replay as a pass on about:blank
+        return None
     macro = NavMacro(name=name, target_page_id=target_page_id, steps=steps, writes=writes)
     with db.write(conn):
         save_macro(conn, macro, source_run=source_run)

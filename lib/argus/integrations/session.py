@@ -292,6 +292,7 @@ class Session:
         return "" if self._quiet is not None else await self._full(page)
 
     async def _full(self, page: Page) -> str:
+        self._scoped = ""  # its refs may name other elements now (a new page numbers from e1 again)
         try:
             self._shown = await snapshot(page)
         except Error:  # the page navigated under the snapshot: wait for the new document once

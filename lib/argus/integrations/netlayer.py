@@ -3,8 +3,10 @@
 `check` is pure and is shared by the route handler and by direct requests: a URL the browser could read differently
 is refused, then the deny list (routes, GraphQL operation names anywhere in the request, HTTP method and path globs),
 then staging-only writes, with the sign-in hosts taking writes only while signing in. A write, or a call given a
-traceparent, is sent by the layer without following redirects; a redirect's target must pass `check` before the
-browser may follow it (one hop: the browser follows any further redirect unchecked). On first-party API origins
+traceparent, is sent by the layer without following redirects; a redirect's target must pass `check` before it is
+followed. A write's next hop is sent by the layer, checked, up to five; the browser follows a redirect that makes a
+read itself, and any further redirect of that read unchecked. A direct read follows up to five, each checked, and
+a stream is passed on unchecked when no redirect answers it within 2 s. On first-party API origins
 (`app.api_origins`) the layer also adds a `traceparent` when a request has none (an existing one is never replaced),
 records the trace id with the response's correlation headers, classifies each call and upserts its shape into
 `api_calls`, keeps the last bearer header per origin in memory only, and can fail an armed call with a 500, a 429 or
@@ -13,7 +15,6 @@ response. WebSocket traffic is not covered."""
 
 import asyncio
 import contextlib
-import json
 import re
 import sqlite3
 import time
@@ -22,11 +23,12 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, Protocol
+from typing import Literal
 from urllib.parse import parse_qs, unquote, unquote_plus, urljoin, urlsplit
 
 import msgspec
 from playwright.async_api import APIResponse, BrowserContext, Error, Request, Response, Route
+from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core import traceparent
 from argus.core.config import GuardPolicy, WorkspaceConfig, ambiguous_url, host_allowed
@@ -41,6 +43,8 @@ from argus.store.write_queue import WriteQueue
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CORRELATION_HEADERS = ("traceparent", "x-request-id", "x-correlation-id")
+_OWN_HEADERS = ("authorization", "traceparent")  # dropped on a redirect to another origin
+_MAX_HOPS = 5  # redirects the layer follows itself, each checked
 API_RESOURCE_TYPES = frozenset({"fetch", "xhr"})  # what counts as an API call on a first-party API origin
 FaultKind = Literal[500, 429, "timeout"]
 _FAULT_BODY = '{"errors":[{"message":"argus: injected fault"}]}'
@@ -132,8 +136,8 @@ def graphql_ops(path: str, body: bytes | None, query: str) -> list[tuple[str, bo
     docs: list[object] = []
     if body and body.lstrip()[:1] in (b"{", b"["):
         try:
-            parsed = json.loads(body)
-        except ValueError:
+            parsed = msgspec.json.decode(body)
+        except msgspec.DecodeError:
             return []
         docs = parsed if isinstance(parsed, list) else [parsed]
     elif query:
@@ -238,24 +242,10 @@ def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape
 # ---------------------------------------------------------------- where the layer reports
 
 
-class Sink(Protocol):
-    """Where call shapes and refusals go. StoreSink writes them to the store."""
-
-    def page_id(self, page_url: str) -> int | None: ...
-
-    def record_call(self, call: ApiCall, sample: bytes | None) -> None: ...
-
-    def record_block(self, block: Block, page_id: int | None) -> None: ...
-
-    def record_trace(self, trace_id: str, page_id: int | None) -> None: ...
-
-    async def flush(self) -> None: ...
-
-
 class StoreSink:
-    """Upserts `api_calls` (with a masked request sample in the CAS for sensitive calls, when a CAS is given) and
-    appends a `net.blocked` run event for each refusal when a run is set. The writes are queued (WriteQueue), so a
-    store another process holds never stalls a page; `flush` waits for them."""
+    """Where call shapes and refusals go. Upserts `api_calls` (with a masked request sample in the CAS for sensitive
+    calls, when a CAS is given) and appends a `net.blocked` run event for each refusal when a run is set. The writes
+    are queued (WriteQueue), so a store another process holds never stalls a page; `flush` waits for them."""
 
     def __init__(
         self,
@@ -283,15 +273,13 @@ class StoreSink:
         self.writes.put(lambda conn: upsert_api_call(conn, call))
 
     def record_block(self, block: Block, page_id: int | None) -> None:
-        run_id = self.run_id
-        if run_id is None:
+        if (run_id := self.run_id) is None:
             return
         payload = {"rule": block.rule, "entry": block.entry, "method": block.method, "url": block.url}
         self.writes.put(lambda c: events.append(c, run_id, self.actor, "net.blocked", dict(payload), page_id=page_id))
 
     def record_trace(self, trace_id: str, page_id: int | None) -> None:
-        run_id = self.run_id
-        if run_id is None or not trace_id or (page_id, trace_id) in self._traces:
+        if (run_id := self.run_id) is None or not trace_id or (page_id, trace_id) in self._traces:
             return
         self._traces.add((page_id, trace_id))
         self.writes.put(
@@ -353,7 +341,7 @@ class _Pending:
 class Net:
     """The network layer of one context; made by `install`."""
 
-    def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: Sink | None) -> None:
+    def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None) -> None:
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
         self.calls: deque[CallRecord] = deque(maxlen=500)
@@ -427,33 +415,48 @@ class Net:
             if own is None and tp is not None:
                 headers = {**request.headers, "traceparent": tp.header()}
         deny = self.cfg.policy.deny
-        read_deny = bool(deny.routes or any(h.method in ("*", method) for h in deny.http))
-        check_redirect = read_deny and request.resource_type in (*API_RESOURCE_TYPES, "document")
-        if headers is None and method in READ_METHODS and not check_redirect:
-            await route.continue_()
-            return
-        stream = "text/event-stream" in request.headers.get("accept", "").lower()
-        if method in READ_METHODS and stream and not check_redirect:  # a redirect's target must be checked first
+        read_deny = bool(deny.routes or deny.graphql_operations or any(h.method in ("*", method) for h in deny.http))
+        # shortcut: an image, script, style, font or media file follows a redirect unchecked (fetching each whole
+        # would slow every page and buffer media); add its type here once a denied read is reachable through one.
+        check_redirect = read_deny and request.resource_type in (*API_RESOURCE_TYPES, "document", "eventsource")
+        stream = method in READ_METHODS and "text/event-stream" in request.headers.get("accept", "").lower()
+        if method in READ_METHODS and not check_redirect and (headers is None or stream):
             await route.continue_()  # a stream: route.fetch() would wait for a body that never ends
             return
         # Sent from here, without following redirects: the browser would send headers set by continue_() on to any
-        # redirect target, and only the first URL of a request reaches this handler. The browser follows the
-        # redirect itself, so its target is checked first, with the method and body it would carry.
-        resp = await route.fetch(headers=headers, max_redirects=0, timeout=0)
-        try:
-            location = resp.headers.get("location")
-            if 300 <= resp.status < 400 and location:
-                to_get = (resp.status == 303 and method != "HEAD") or (resp.status in (301, 302) and method == "POST")
-                target, how = urljoin(url, location), "GET" if to_get else method
-                block = check(self.cfg.policy, how, target, None if to_get else body, signing_in=self.cfg.signing_in)
-                if block is not None:
-                    self._record_block(block, request)
-                    await route.abort("blockedbyclient")
-                    return
-            await route.fulfill(response=resp)
-        finally:  # the browser holds the body until it is disposed
-            with contextlib.suppress(Error):
-                await resp.dispose()
+        # redirect target, and only the first URL of a request reaches this handler. A redirect's target is checked
+        # first, with the method and body the browser would carry. The browser follows a redirect that makes a read
+        # itself; a write's next hop is sent from here too (up to _MAX_HOPS), as the browser would send any later
+        # hop unchecked, and the last answer goes to the browser as the first URL's (`url` moves along the hops).
+        for _ in range(_MAX_HOPS):
+            try:  # a stream's body never ends: wait for a redirect only so long
+                resp = await route.fetch(url=url, headers=headers, max_redirects=0, timeout=2_000 if stream else 0)
+            except FetchTimeout:  # shortcut: the browser reopens the stream unchecked, so a redirect slower than 2 s
+                await route.continue_()  # gets through; upgrade once Playwright hands over headers before the body
+                return
+            try:
+                location = resp.headers.get("location") if 300 <= resp.status < 400 else None
+                if nxt := (urljoin(url, location) if location else ""):  # the absolute target, or ''
+                    to_get = (resp.status == 303 and method != "HEAD") or (
+                        resp.status in (301, 302) and method == "POST"
+                    )
+                    how, data = ("GET", None) if to_get else (method, body)
+                    block = check(self.cfg.policy, how, nxt, data, signing_in=self.cfg.signing_in)
+                    if block is not None:
+                        self._record_block(block, request)
+                        await route.abort("blockedbyclient")
+                        return
+                    if how not in READ_METHODS:
+                        if origin_of(nxt) != origin:  # as the browser does on a hop to another origin
+                            headers = {k: v for k, v in (headers or request.headers).items() if k not in _OWN_HEADERS}
+                        url = nxt
+                        continue
+                await route.fulfill(response=resp, headers={**resp.headers, "location": nxt} if nxt else None)
+                return
+            finally:  # the browser holds the body until it is disposed
+                with contextlib.suppress(Error):
+                    await resp.dispose()
+        raise ValueError(f"a write redirected more than {_MAX_HOPS} times")  # aborted and recorded by _route
 
     def _record_block(self, block: Block, request: Request | None) -> None:
         if request is not None:
@@ -497,25 +500,39 @@ class Net:
         corr = {h: response.headers[h] for h in CORRELATION_HEADERS if h in response.headers}
         self._finish(pending, response.url, response.status, corr, "")
 
-    def _finish(self, p: _Pending, url: str, status: int | None, corr: dict[str, str], error: str) -> None:
-        s = p.shape
+    def _append_call(
+        self,
+        s: Shape,
+        url: str,
+        status: int | None,
+        start: float,
+        trace_id: str | None,
+        injected: bool,
+        corr: dict[str, str],
+        error: str = "",
+        faulted: bool = False,
+    ) -> None:
+        """Log one finished call (a page's or a direct request's) in `calls`."""
         self.calls.append(
             CallRecord(
                 ts_ms=db.now_ms(),
                 method=s.method,
                 url=mask(url),
                 status=status,
-                duration_ms=int((time.monotonic() - p.start) * 1000),
-                trace_id=p.trace_id,
-                injected=p.injected,
+                duration_ms=int((time.monotonic() - start) * 1000),
+                trace_id=trace_id,
+                injected=injected,
                 correlation=corr,
                 operation=s.operation,
                 is_write=s.is_write,
                 sensitive=s.sensitive,
                 error=error,
-                faulted=p.faulted,
+                faulted=faulted,
             )
         )
+
+    def _finish(self, p: _Pending, url: str, status: int | None, corr: dict[str, str], error: str) -> None:
+        self._append_call(p.shape, url, status, p.start, p.trace_id, p.injected, corr, error, p.faulted)
         if self.sink is not None:
             sink = self.sink
             self._to_sink(lambda: _record_call(sink, p, status))
@@ -572,11 +589,9 @@ class Net:
     ) -> APIResponse:
         """A direct call with the context's cookies, under the same rules as the page's own requests. On a
         first-party API origin it carries a traceparent and, unless one is given, the origin's last bearer header.
-        A write never follows a redirect, whose target the rules could not check. Raises Blocked."""
-        block = check(self.cfg.policy, method, url, body, signing_in=self.cfg.signing_in)
-        if block is not None:
-            self._record_block(block, None)
-            raise Blocked(block)
+        A write never follows a redirect, whose target the rules could not check before it is sent. A read follows
+        up to _MAX_HOPS (`max_redirects` when fewer), each target checked as the first URL is, without the
+        authorization and traceparent headers once a hop leaves the first URL's origin. Raises Blocked."""
         hdrs = {k.lower(): v for k, v in (headers or {}).items()}
         origin = origin_of(url)
         shape = classify(self.cfg, method, url, body)
@@ -589,35 +604,34 @@ class Net:
                 hdrs["authorization"] = self.bearer[origin]
         own = traceparent.parse(hdrs["traceparent"]) if "traceparent" in hdrs and tp is None else None
         start = time.monotonic()
-        if shape.method not in READ_METHODS:
-            max_redirects = 0
-        resp = await self.ctx.request.fetch(
-            url, method=shape.method, headers=hdrs, data=body, max_redirects=max_redirects, timeout=timeout_ms
+        hops = (
+            min(_MAX_HOPS if max_redirects is None else max_redirects, _MAX_HOPS) if shape.method in READ_METHODS else 0
         )
+        target = url
+        for hop in range(hops + 1):
+            block = check(self.cfg.policy, method, target, body, signing_in=self.cfg.signing_in)
+            if block is not None:
+                self._record_block(block, None)
+                raise Blocked(block)
+            resp = await self.ctx.request.fetch(
+                target, method=shape.method, headers=hdrs, data=body, max_redirects=0, timeout=timeout_ms
+            )
+            if hop == hops or not (300 <= resp.status < 400 and "location" in resp.headers):
+                break
+            target = urljoin(target, resp.headers["location"])
+            await resp.dispose()
+            if origin_of(target) != origin:
+                hdrs = {k: v for k, v in hdrs.items() if k not in _OWN_HEADERS}
         corr = {h: resp.headers[h] for h in CORRELATION_HEADERS if h in resp.headers}
         trace = tp or own
-        self.calls.append(
-            CallRecord(
-                ts_ms=db.now_ms(),
-                method=shape.method,
-                url=mask(url),
-                status=resp.status,
-                duration_ms=int((time.monotonic() - start) * 1000),
-                trace_id=trace.trace_id if trace else None,
-                injected=tp is not None,
-                correlation=corr,
-                operation=shape.operation,
-                is_write=shape.is_write,
-                sensitive=shape.sensitive,
-            )
-        )
+        self._append_call(shape, url, resp.status, start, trace.trace_id if trace else None, tp is not None, corr)
         if self.sink is not None and trace is not None:
             sink, tid = self.sink, trace.trace_id
             self._to_sink(lambda: sink.record_trace(tid, None))
         return resp
 
 
-def _record_call(sink: Sink, p: _Pending, status: int | None) -> None:
+def _record_call(sink: StoreSink, p: _Pending, status: int | None) -> None:
     page_id = sink.page_id(p.page_url)
     if p.trace_id:
         sink.record_trace(p.trace_id, page_id)
@@ -657,7 +671,7 @@ def _page_closed(request: Request) -> bool:
         return False
 
 
-async def install(ctx: BrowserContext, cfg: NetConfig, sink: Sink | None = None) -> Net:
+async def install(ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = None) -> Net:
     """Apply the network layer to a context before any page opens in it."""
     net = Net(ctx, cfg, sink)
     ctx.on("request", net._on_request)

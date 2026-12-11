@@ -2,6 +2,7 @@
 a Reply with an exit code."""
 
 import asyncio
+import contextlib
 import os
 import threading
 from pathlib import Path
@@ -213,3 +214,27 @@ def test_write_file_replaces_a_file_whole_and_keeps_it_private(tmp_path: Path) -
     assert path.read_text() == "one" and path.stat().st_mode & 0o777 == 0o600
     context.write_file(path, "two")
     assert path.read_text() == "two" and [p.name for p in path.parent.iterdir()] == ["INBOX.md"]  # no temp left
+
+
+def test_two_threads_draining_the_same_notice_both_reply(ws: Path) -> None:
+    both = threading.Barrier(2, timeout=0.5)
+
+    class Notices(list[str]):
+        def __len__(self) -> int:  # a check-then-pop drain reads the length in both threads before either pops
+            n = super().__len__()
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait()
+            return n
+
+    ctx = Ctx(ws)
+    ctx.notices = Notices(["upgraded the store"])
+    replies: list[Reply] = []
+    threads = [
+        threading.Thread(target=lambda: replies.append(context.invoke(lambda c, a: "ok", ctx, []))) for _ in "ab"
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert [r.exit for r in replies] == [0, 0]
+    assert sum(r.err.count("upgraded the store") for r in replies) == 1

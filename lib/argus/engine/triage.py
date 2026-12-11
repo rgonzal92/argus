@@ -11,6 +11,7 @@ Ledger contracts defined here:
 """
 
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from typing import NamedTuple
@@ -36,6 +37,11 @@ SWEEP_ERROR_CLASS = "BackendLogError"
 SYMPTOM_TOKENS = 400
 SUMMARY_CHARS = 255
 DESCRIPTION_TOKENS = 1_500
+# A sweep record's exception class and top frame (Java, .NET, JS). shortcut: a Python or Go frame is not read, so
+# such a bug is keyed by its class alone; read `File "...", in f` and goroutine frames when those backends are swept.
+_EXCEPTION = re.compile(r"\b(?:[A-Za-z_$][\w$]*\.)*[A-Z][\w$]*(?:Exception|Error)\b")
+_FRAME = re.compile(r"^\s+at\s+(.+?)(?:\s+in\s+\S+:line\s+\d+)?\s*$", re.M)
+_RECORD = frozenset({"level", "msg", "message"})  # a structured log record's fields: never a reply envelope's
 _FIELDS = ("severity", "endpoint", "http_status", "error_class", "top_frame", "first_build", "last_build", "bug_id")
 
 
@@ -209,7 +215,8 @@ class Finding(NamedTuple):
 
 def _log_lines(reply: JsonValue) -> list[str]:
     """Extract log lines from one Grafana MCP Loki reply (text, JSON text, list, MCP content, line dict, pairs, or
-    Loki streams). Text that is JSON but no reply shape, such as one JSON log line, is kept as the line it is."""
+    Loki streams). Text that is JSON but no reply shape, such as one JSON log line, is kept as the line it is; a
+    dict with a log record's level, msg or message is that record, whatever other keys it has."""
     if isinstance(reply, str):
         try:
             return _log_lines(json.loads(reply))
@@ -219,11 +226,14 @@ def _log_lines(reply: JsonValue) -> list[str]:
         return [line for r in reply for line in _log_lines(r)]
     if not isinstance(reply, dict):
         return [] if reply is None else [str(reply)]
-    if "line" in reply:
-        return [str(reply["line"])]
+    if _RECORD & reply.keys():
+        return [json.dumps(reply, separators=(",", ":"), ensure_ascii=False)]
+    if isinstance(line := reply.get("line"), str):
+        return [line]
     if isinstance(pairs := reply.get("values"), list):
         return [str(v[1]) for v in pairs if isinstance(v, list) and len(v) == 2]
-    if key := next((k for k in ("content", "text", "result", "streams") if k in reply), None):
+    text = "text" if reply.get("type") == "text" else None  # an MCP content item
+    if key := next((k for k in ("content", "result", "streams") if k in reply), text):
         return _log_lines(reply[key])
     if isinstance(data := reply.get("data"), dict) and "result" in data:
         return _log_lines(data["result"])
@@ -247,7 +257,8 @@ def sweep_findings(
 ) -> list[Finding]:
     """The sweep's error lines as bugs, before the write opens: one per trace id the log records name (a stack
     trace stays with the line above it), on the page of the net.trace event carrying it; records naming none, or a
-    trace the browser never saw, go to the Run's top page. Asks the code map (own_change)."""
+    trace the browser never saw, go to the Run's top page. The first exception class and stack frame in a trace's
+    records key its bug (SWEEP_ERROR_CLASS without a class). Asks the code map (own_change)."""
     routes = {p.page_id: p.route for p in run_pages.for_run(conn, run_id)}
     traces: dict[str, int] = {}
     for e in events.of_type(conn, NET_TRACE, run_id=run_id):
@@ -263,13 +274,15 @@ def sweep_findings(
         page_id = traces[tid] if tid in traces else next(iter(routes), None)
         if page_id is None:
             raise ValueError(f"run {run_id} has no page to file the backend errors on")
-        route = routes[page_id]
+        route, text = routes[page_id], "\n".join(group)
+        error, frame = _EXCEPTION.search(text), _FRAME.search(text)
         obs = BugObservation(
             route_pattern=route,
             title=f"Backend errors logged during the Run on {route}",
-            symptom=sanitize.cap(sanitize.mask(sanitize.clean("\n".join(group))), SYMPTOM_TOKENS),
+            symptom=sanitize.cap(sanitize.mask(sanitize.clean(text)), SYMPTOM_TOKENS),
             severity=Severity.HIGH,
-            error_class=SWEEP_ERROR_CLASS,
+            error_class=error[0] if error else SWEEP_ERROR_CLASS,
+            top_frame=frame[1] if frame else None,
         )
         found.append(Finding(page_id, obs, own_change(conn, run_id, page_id, obs, facts), tid))
     return found
@@ -300,12 +313,12 @@ def record_sweep(
             outcome = ObligationStatus.VERIFIED
         else:
             outcome = ObligationStatus.FAILED
-            for page_id, obs, own, tid in findings:
+            for page_id, obs, own, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own first
                 found.append(
                     observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor="coordinator")
                 )
             found = list(dict.fromkeys(found))
-        if outcome is not ObligationStatus.OPEN:
+        if outcome is not ObligationStatus.OPEN:  # an own-change bug, when the sweep found one
             bug_id = found[0] if found else None
             for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):
                 coverage.resolve(conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id)

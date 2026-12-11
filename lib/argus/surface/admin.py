@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -201,8 +202,8 @@ def _sqlite_ok() -> bool:
 
 
 def _private(path: Path, mode: int) -> bool:
-    """Absent, or owned by this user with exactly this mode."""
-    return not path.exists() or ((st := path.lstat()).st_uid == os.getuid() and st.st_mode & 0o777 == mode)
+    """Absent (not even a dangling link), or owned by this user with exactly this type and mode (stat.S_IF*)."""
+    return not os.path.lexists(path) or ((st := path.lstat()).st_uid == os.getuid() and st.st_mode & 0o170777 == mode)
 
 
 def _settings_mode(path: Path) -> object:
@@ -238,7 +239,7 @@ def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
         profile = ctx.data_dir / "profiles" / p
         if p not in saved:
             ok, detail = False, "not signed in"
-        elif not _private(profile, 0o700):
+        elif not _private(profile, stat.S_IFDIR | 0o700):
             ok, detail = False, f"{profile} must be a folder of yours with mode 0700"
         elif not daemon:
             ok, detail = True, "stored, not checked (no argus daemon to check it)"
@@ -361,9 +362,9 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         *([chk(K.BROWSER_CHANNEL, channel_installed(ch), ch)] if ch else []),
         chk(K.ACLI, bool(shutil.which("acli")), "on PATH"),
         *([_jira_fields(ctx, cfg.jira.fields.mapped())] if cfg else []),
-        chk(K.VAULT_KEY, _private(ctx.data_dir / "vault.key", 0o600), str(ctx.data_dir / "vault.key")),
+        chk(K.VAULT_KEY, _private(ctx.data_dir / "vault.key", stat.S_IFREG | 0o600), str(ctx.data_dir / "vault.key")),
         *(_sign_ins(ctx, [p.name for p in cfg.auth.personas], daemon_ok) if cfg else []),
-        chk(K.SOCKET_DIR, not sock.exists() or cli.private(str(sock)), str(sock)),
+        chk(K.SOCKET_DIR, not os.path.lexists(sock) or cli.private(str(sock)), str(sock)),
         chk(K.DAEMON, daemon_ok, daemon_msg),
         chk(K.PYTHON3_FOR_HOOKS, bool(shutil.which("python3")), "on PATH"),
         chk(K.PERMISSION_MODE, perms_ok, "checked"),

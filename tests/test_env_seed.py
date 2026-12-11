@@ -13,17 +13,19 @@ from typing import cast
 import msgspec
 import pytest
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Response
 
 from argus.core.config import SeedCall, SeedRecipe
 from argus.core.enums import FixtureStatus
-from argus.core.jsondoc import SeedError, leaf_keys, resolve_baseline, value_at
+from argus.core.jsondoc import MISSING, SeedError, leaf_keys, raw_at, resolve_baseline, value_at
 from argus.core.models import Fixture
 from argus.integrations import env_seed
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import (
+    CreateWatch,
+    aenter,
     call_matches,
     capture_baseline,
-    enter,
     restore_finally,
     restore_one,
     seed,
@@ -100,7 +102,7 @@ def test_teardown_counts_a_graphql_error_as_not_removed(conn: sqlite3.Connection
                 "INSERT INTO runs(run_id, mode, persona, created_ms, updated_ms) VALUES (?, 'EXPLORE', 'admin', ?, ?)",
                 (run_id, now_ms(), now_ms()),
             )
-        enter(conn, recipe, "7", "http://app.example.com", run_id)
+        asyncio.run(aenter(conn, recipe, "7", "http://app.example.com", run_id))
         [(_, status)] = asyncio.run(teardown(conn, lambda _: cast(Net, net), run_id))
         return status
 
@@ -200,6 +202,14 @@ def test_resolve_baseline_keeps_json_types_and_fills_text() -> None:
         resolve_baseline({"x": "{baseline.nope}"}, base, "1")
     with pytest.raises(SeedError, match="owner"):
         resolve_baseline("in {baseline.owner}", base, "1")  # an object cannot go into text
+
+
+def test_a_target_id_is_filled_as_written_never_expanded_again() -> None:
+    assert resolve_baseline("id={id}", {"secret": "X"}, "{baseline.secret}") == "id={baseline.secret}"
+
+
+def test_a_non_ascii_digit_is_not_a_list_index() -> None:
+    assert raw_at([1, 2], "²") is MISSING and raw_at([1, 2], "1") == 2
 
 
 def test_capture_baseline_ledgers_the_restore_before_any_write(conn: sqlite3.Connection) -> None:
@@ -451,3 +461,55 @@ async def test_a_captured_baseline_is_written_back_and_survives_a_crash(
         assert [s for _, s in done] == [FixtureStatus.TORN_DOWN] and item["maxLoans"] == 5
     finally:
         item["maxLoans"] = 5
+
+
+# ---------------------------------------------------------------- a GraphQL refusal creates nothing
+
+
+def _create_recipe() -> SeedRecipe:
+    create = SeedCall(method="POST", url="/graphql", body={"operationName": "CreateItem"})
+    undo = SeedCall(method="POST", url="/graphql", body={"operationName": "DeleteItem", "variables": {"id": "{id}"}})
+    return SeedRecipe(kind="item", create=create, id_path="data.createItem.id", teardown=undo, persona="admin")
+
+
+REFUSED = b'{"data": {"createItem": null}, "errors": [{"message": "duplicate"}]}'
+PARTIAL = b'{"data": {"createItem": {"id": "9"}}, "errors": [{"message": "audit log write failed"}]}'
+
+
+def test_a_seed_refused_with_a_graphql_error_is_no_orphan(conn: sqlite3.Connection) -> None:
+    run_id = _new_run(conn, "run_refused")
+    with pytest.raises(SeedError, match="HTTP 200, no id"):
+        asyncio.run(seed(conn, _on(_FakeNet(200, REFUSED)), _create_recipe(), base_url=BASE, run_id=run_id))
+    assert not [e for e in events.for_run(conn, run_id) if e.event_type == "fixture.orphaned"]
+    fx = asyncio.run(seed(conn, _on(_FakeNet(200, PARTIAL)), _create_recipe(), base_url=BASE, run_id=run_id))
+    assert (fx.kind, fx.remote_id) == ("item", "9")  # GraphQL allows data beside errors[]: the record exists
+
+
+def test_a_watched_create_is_ledgered_or_missed_never_dropped(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipe, run_id = _create_recipe(), _new_run(conn, "run_watched")
+    watch = CreateWatch(conn, cast(Net, None), [recipe], base_url=BASE, run_id=run_id)
+
+    def reply(body: bytes) -> Response:
+        r = _Reply(200, body)
+        r.url, r.request = BASE + "/graphql", SimpleNamespace(method="POST")  # type: ignore[attr-defined]
+        return cast(Response, r)
+
+    async def responses(*bodies: bytes) -> None:
+        for body in bodies:
+            watch._spawn(watch._record(reply(body), recipe))
+        await watch.settle()
+
+    asyncio.run(responses(REFUSED))  # the server refused it: nothing was created, nothing is missed
+    assert (watch.created, watch.missed) == ([], [])
+    asyncio.run(responses(PARTIAL))  # created beside an errors[]: ledgered
+    assert [(f.kind, f.remote_id) for f in watch.created] == [("item", "9")] and watch.missed == []
+    watch.created.clear()
+
+    async def ledger_fails(*_: object) -> Fixture:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(env_seed, "aenter", ledger_fails)
+    asyncio.run(responses(b'{"data": {"createItem": {"id": "7"}}}'))
+    assert watch.created == [] and watch.missed == ["item 7: created, not ledgered (disk I/O error)"]

@@ -23,18 +23,18 @@ _SECRETS = (
     re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),  # JWT
     re.compile(
-        r"(?i)(?P<head>(?:[?&;\s\"']|^)(?:(?:access|refresh|id|auth)_?token|token|api_?key|passw(?:or)?d"
-        rf"|(?:client_)?secret|session_?id|csrf(?:_?token)?)[\"']?\s*[:=][ \t]*)(?:{_QUOTED}|[^&\s\"',;}}]+)"
+        r"(?i)(?P<head>(?:[?&;\s\"']|^)(?:\w*(?:token|api_?key|passw(?:or)?d|secret)|session_?id|csrf)"
+        rf"[\"']?\s*[:=][ \t]*)(?:{_QUOTED}|[^&\s\"',;}}]+)"
     ),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)[^/\s:@]+:[^/\s@]+@"),  # user:password@host
 )
 
 
 # A JSON key or form field whose value is a credential: these parts anywhere in its name, or these whole words.
-_KEY_PARTS = ("pass", "secret", "token", "session", "auth", "cookie", "credential")
+_KEY_PARTS = ("pass", "secret", "token", "session", "auth", "cookie", "credential", "apikey", "api_key")
 _KEY_WORDS = frozenset({"otp", "totp", "pin", "mfa"})
 _WORD_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^A-Za-z0-9]+")
-_FORM_PAIR = re.compile(r"(?P<head>(?:^|[&;])(?P<key>[^=&;\s]+)=)[^&;]*")
+_FORM_PAIR = re.compile(r"(?P<head>(?:^|[?&;])(?P<key>[^=?&;\s]+)=)[^&;]*")
 
 
 def _masked_value(m: re.Match[str]) -> str:
@@ -100,7 +100,8 @@ def cap(text: str, max_tokens: int) -> str:
             break
         kept.append(line)
         budget -= size
-    return "\n".join([*kept, f"[... {len(lines) - len(kept)} more lines left out]"])
+    note = f"[... {left} more lines left out]" if (left := len(lines) - len(kept)) else "[... truncated]"
+    return "\n".join([*kept, note])
 
 
 def fence(text: str, nonce: str | None = None) -> str:

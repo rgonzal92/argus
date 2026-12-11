@@ -254,6 +254,7 @@ def admin_quota(ctx: Ctx, args: Args) -> str:
 
 def admin_gc(ctx: Ctx, args: Args) -> str:
     args.finish(0, 0)
+    approvals.sweep(ctx.approvals_dir)  # expired approval tokens: nothing else removes an unused one
     return tables.counts("gc", ctx.cas.gc(ctx.db(), ctx.config.retention_days))
 
 

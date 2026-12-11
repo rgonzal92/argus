@@ -85,7 +85,9 @@ def compile(
 
 def _run_macros(conn: sqlite3.Connection, run_id: str) -> list[str]:
     run = runs.get(conn, run_id)
-    prefix = ac_macro_prefix(run.ticket_key) if run and run.ticket_key else None
+    if run is None:
+        raise LookupError(f"no run {run_id}")
+    prefix = ac_macro_prefix(run.ticket_key) if run.ticket_key else None
     return macro_names(conn, source_run=run_id, prefix=prefix)
 
 
@@ -99,7 +101,7 @@ def _steps(conn: sqlite3.Connection, macro: NavMacro, base_url: str) -> tuple[li
             url = urljoin(base_url, step.target)
             page_id = page_for_path(conn, urlsplit(url).path) or macro.target_page_id
             pages += [page_id] if page_id not in pages else []
-            out.append(_Step("goto", value=url))
+            out.append(_Step("goto", value=mask(url)))
         elif step.op is MacroOp.PRESS:
             out.append(_Step("press", value=value))
         elif step.op is MacroOp.WAIT and not step.target:
@@ -157,7 +159,7 @@ def _pytest_file(tests: list[tuple[str, list[_Step]]]) -> str:
             fn = f"{base}_{n}"
         used.add(fn)
         out += ["", "", "@pytest.mark.asyncio", f"async def {fn}(page: Page) -> None:"]
-        out += [f"    {_render(PY, s)}" for s in steps]
+        out += [f"    {_render(PY, s)}" for s in steps] or ["    pass"]
     return "\n".join(out) + "\n"
 
 

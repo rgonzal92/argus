@@ -2,9 +2,6 @@
 
 import re
 import secrets
-from typing import NewType
-
-TokenId = NewType("TokenId", str)
 
 _B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 TOKEN_ID_RE = re.compile(r"[0-9a-f]{32}")
@@ -24,5 +21,5 @@ def new_id(prefix: str, ts_ms: int) -> str:
     return f"{prefix}_{_base36(ts_ms)}{secrets.token_hex(4)}"
 
 
-def new_token_id() -> TokenId:
-    return TokenId(secrets.token_hex(16))
+def new_token_id() -> str:
+    return secrets.token_hex(16)

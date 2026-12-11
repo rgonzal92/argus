@@ -673,15 +673,17 @@ def origins() -> Iterator[tuple[Server, Server]]:
 
 
 @contextlib.asynccontextmanager
-async def _guarded(pool: Pool, staging: Server) -> AsyncIterator[tuple[Page, Net]]:
+async def _guarded(
+    pool: Pool, staging: Server, deny: DenyPolicy | None = None, *, api: bool = True
+) -> AsyncIterator[tuple[Page, Net]]:
     """A page on the staging origin, in a context guarded with that origin as the only staging host and API origin
-    and DENY_HTTP on the deny list."""
-    policy = GuardPolicy(
-        version=1, staging_hosts=(staging.origin.removeprefix("http://"),), deny=DenyPolicy(http=(DENY_HTTP,))
-    )
+    (no API origin when `api` is False, so no call gets a traceparent) and `deny` (DENY_HTTP) as the deny list."""
+    host = staging.origin.removeprefix("http://")
+    policy = GuardPolicy(version=1, staging_hosts=(host,), deny=deny or DenyPolicy(http=(DENY_HTTP,)))
     ctx = await pool.browser.new_context(service_workers="block")
     try:
-        net = await install(ctx, NetConfig(policy=policy, api_origins=frozenset({origin_of(staging.origin)})))
+        api_origins = frozenset({origin_of(staging.origin)} if api else ())
+        net = await install(ctx, NetConfig(policy=policy, api_origins=api_origins))
         page = await ctx.new_page()
         await page.goto(staging.url("/"))
         yield page, net
@@ -860,3 +862,95 @@ def test_other_operation_names_and_adversarial_ones(op: str) -> None:
     start = time.perf_counter()
     assert not is_auth_call(POLICY, f"{API}/graphql", op)
     assert time.perf_counter() - start < 1
+
+
+# ---------------------------------------------------------------- redirects every resource and direct call follows
+
+
+@BROWSER
+async def test_a_read_redirect_onto_a_denied_operation_is_aborted(pool: Pool, origins: tuple[Server, Server]) -> None:
+    """With only deny.graphql_operations set. The target is in hex: the operation's name anywhere in the first URL
+    would block that URL itself."""
+    staging, _ = origins
+    target = "hex:" + staging.url(f"/graphql?operationName={DENY_OPERATION}").encode().hex()
+    async with _guarded(pool, staging, DenyPolicy(graphql_operations=(DENY_OPERATION,)), api=False) as (page, net):
+        outcome = await page.evaluate(
+            "u => fetch(u).then(r => r.status, () => 'failed')", staging.url(f"/r302?to={target}")
+        )
+        await _settle(net)
+        blocks = net.drain_blocks()
+    assert outcome == "failed" and not [h for h in staging.hits if DENY_OPERATION in h.path]
+    assert [(b.rule, b.method) for b in blocks] == [("deny.graphql_operations", "GET")]
+
+
+@BROWSER
+async def test_an_event_source_redirect_onto_a_denied_route_is_aborted(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    staging, _ = origins
+    async with _guarded(pool, staging, DenyPolicy(routes=(DENY_ROUTE,)), api=False) as (page, net):
+        await page.evaluate(
+            "u => new Promise(done => { const s = new EventSource(u); s.onerror = () => { s.close(); done(0); }; })",
+            staging.url("/r302?to=/settings/danger/events-5"),
+        )
+        await _settle(net)
+        blocks = net.drain_blocks()
+    assert not [h for h in staging.hits if h.path == "/settings/danger/events-5"]
+    assert [(b.rule, b.resource) for b in blocks] == [("deny.routes", "eventsource")]
+
+
+@BROWSER
+async def test_a_direct_read_checks_every_redirect_and_drops_credentials_off_origin(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    staging, other = origins
+    async with _guarded(pool, staging, DenyPolicy(routes=(DENY_ROUTE,))) as (_, net):
+        with pytest.raises(Blocked, match=r"deny\.routes"):
+            await net.request("GET", staging.url("/r302?to=/r301?to=/settings/danger/direct-6"))
+        kept = await net.request("GET", staging.url("/r302?to=/settings/danger/direct-6"), max_redirects=0)
+        resp = await net.request(
+            "GET", staging.url(f"/r302?to={other.url('/landing-6')}"), headers={"authorization": "Bearer direct-6"}
+        )
+    assert kept.status == 302 and resp.status == 200
+    assert not [h for h in staging.hits if h.path == "/settings/danger/direct-6"]
+    (sent,) = [h for h in staging.hits if h.path.endswith("/landing-6")]
+    assert sent.headers["authorization"] == "Bearer direct-6" and sent.headers.get("traceparent")
+    (landed,) = [h for h in other.hits if h.path == "/landing-6"]
+    assert "authorization" not in landed.headers and "traceparent" not in landed.headers
+
+
+@BROWSER
+async def test_every_hop_of_a_page_write_redirect_is_checked(pool: Pool, origins: tuple[Server, Server]) -> None:
+    staging, other = origins
+    attempts = [
+        staging.url(f"/r307?to={staging.url('/r307?to=' + other.url('/delete-7'))}"),  # hop 2 leaves staging
+        staging.url(f"/r307?to={staging.url('/r308?to=/saved-7')}"),  # every hop on staging
+        staging.url(f"/r307?to={staging.url('/r303?to=' + other.url('/thanks-7'))}"),  # then a read, anywhere
+    ]
+    async with _guarded(pool, staging) as (page, net):
+        outcomes = await page.evaluate(
+            """us => Promise.all(us.map(u =>
+                 fetch(u, {method: 'POST', body: 'x'}).then(r => r.status, () => 'failed')))""",
+            attempts,
+        )
+        await _settle(net)
+        blocks = net.drain_blocks()
+    assert outcomes == ["failed", 200, 200]
+    assert not [h for h in other.hits if h.path == "/delete-7"]
+    assert [(h.method, h.body) for h in staging.hits if h.path == "/saved-7"] == [("POST", b"x")]
+    assert [h.method for h in other.hits if h.path == "/thanks-7"] == ["GET"]
+    assert [(b.rule, b.method) for b in blocks] == [("staging_hosts", "POST")]
+
+
+@BROWSER
+async def test_an_event_stream_flows_under_a_deny_list(pool: Pool, origins: tuple[Server, Server]) -> None:
+    """A redirect check waits for the whole response; a stream's never ends."""
+    staging, _ = origins
+    async with _guarded(pool, staging, DenyPolicy(routes=(DENY_ROUTE,))) as (page, _):
+        read = """async u => { const r = await fetch(u, {headers: {accept: 'text/event-stream'}});
+                     const reader = r.body.getReader(); const {value} = await reader.read(); reader.cancel();
+                     return new TextDecoder().decode(value); }"""
+        assert "data: hello" in await asyncio.wait_for(page.evaluate(read, staging.url("/sse")), 15)
+        listen = """u => new Promise(done => { const s = new EventSource(u);
+                       s.onmessage = e => { s.close(); done(e.data); }; })"""
+        assert await asyncio.wait_for(page.evaluate(listen, staging.url("/sse")), 15) == "hello"

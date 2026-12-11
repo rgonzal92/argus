@@ -9,6 +9,7 @@ import msgspec
 from argus.core.models import JsonValue, encode_json
 
 _BASELINE = re.compile(r"\{baseline(?:\.([^{}]+))?\}")
+_FILL = re.compile(r"\{id\}|" + _BASELINE.pattern)  # one pass: a filled id is never read again
 MISSING = object()
 
 
@@ -21,7 +22,7 @@ def raw_at(doc: object, path: str) -> object:
     for part in () if path == "." else path.split("."):
         if isinstance(doc, dict) and part in doc:
             doc = doc[part]
-        elif isinstance(doc, list) and part.isdigit() and int(part) < len(doc):
+        elif isinstance(doc, list) and part.isascii() and part.isdigit() and int(part) < len(doc):
             doc = doc[int(part)]
         else:
             return MISSING
@@ -56,9 +57,15 @@ def resolve_baseline(value: JsonValue, baseline: object, target_id: str) -> Json
         return value
     if m := _BASELINE.fullmatch(value):
         return _baseline(baseline, m)
-    return _BASELINE.sub(
-        lambda m: got if isinstance(got := _baseline(baseline, m, scalar=True), str) else encode_json(got).decode(),
-        value.replace("{id}", target_id),
+    return _FILL.sub(
+        lambda m: (
+            target_id
+            if m[0] == "{id}"
+            else got
+            if isinstance(got := _baseline(baseline, m, scalar=True), str)
+            else encode_json(got).decode()
+        ),
+        value,
     )
 
 

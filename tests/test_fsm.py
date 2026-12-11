@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 
 import pytest
+from msgspec.structs import replace
 
 from argus.core.enums import (
     BudgetMode,
@@ -1012,3 +1013,56 @@ def test_next_step_waits_on_a_lease_when_max_explorers_are_live(conn: sqlite3.Co
     assert fsm.next_step(conn, run_id, max_explorers=1) == f"argus run record-page {theirs}"
     mine = _lease(conn, run_id, "/members")
     assert fsm.next_step(conn, run_id, max_explorers=2) == f"argus run record-page {mine}"  # its own lease first
+
+
+# ---------------------------------------------------------------- a sweep's bugs at the close Gate
+
+
+def _sweep_finding(conn: sqlite3.Connection, error_class: str, own: bool | None) -> triage.Finding:
+    obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
+    return triage.Finding(ensure_page(conn, "/dashboard"), replace(obs, error_class=error_class), own, None)
+
+
+def _swept_at_the_close_gate(conn: sqlite3.Connection, *owns: bool) -> tuple[str, list[str]]:
+    """A VERIFY Run whose pages were all cleared (T9), then a sweep that finds one new bug per `owns`, in order."""
+    run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    classes = [f"{run_id}Error{i}" for i in range(len(owns))]
+    findings = [_sweep_finding(conn, c, own) for c, own in zip(classes, owns, strict=True)]
+    assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=findings) is OB.FAILED
+    found = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)[-1].payload["bug_ids"]
+    assert isinstance(found, list)
+    by_class = {b.error_class: b.bug_id for b in filter(None, (bugs.get(conn, str(i)) for i in found))}
+    return run_id, [by_class[c] for c in classes]
+
+
+def test_a_swept_bug_holds_the_close_gate_until_its_second_strike(conn: sqlite3.Connection) -> None:
+    run_id, [bug] = _swept_at_the_close_gate(conn, True)
+    run = _run(conn, run_id)
+    assert (run.status, run.qa_status) == (S.AWAITING_CLOSE_DECISION, None)
+    assert fsm.close_gate(conn, run) == [f"suspected bug {bug} has had no second-strike attempt"]
+    assert fsm.next_step(conn, run_id) == f"argus bug reverify {bug}"
+    triage.record_reverify(conn, run_id, bug, True)
+    assert (_run(conn, run_id).status, _run(conn, run_id).qa_status) == (S.CLOSED, QAStatus.FAILED)
+
+
+def test_a_sweep_links_its_own_change_bug_and_fails_on_any_of_its_bugs(conn: sqlite3.Connection) -> None:
+    run_id, [theirs, mine] = _swept_at_the_close_gate(conn, False, True)
+    [o] = coverage.for_run(conn, run_id, kind=K.BACKEND_SWEEP)
+    assert o.bug_id == mine != theirs  # the own-change bug, not the first one found
+    run_id, [first, second] = _swept_at_the_close_gate(conn, True, True)
+    triage.record_reverify(conn, run_id, first, None)  # stays SUSPECTED
+    triage.record_reverify(conn, run_id, second, True)
+    assert (_run(conn, run_id).status, _run(conn, run_id).qa_status) == (S.CLOSED, QAStatus.FAILED)
+
+
+def test_answer_refuses_another_runs_own_question(conn: sqlite3.Connection) -> None:
+    run_a, run_b = _run_at(conn, S.AWAITING_CLOSE_DECISION), _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    bug = _bug(conn, run_b)
+    asked = decisions.ask(conn, triage.unplaced_question(run_b, bug), blocking=True)
+    with pytest.raises(FsmError, match=f"decision {asked} is {run_b}'s"):
+        fsm.answer(conn, run_a, asked, "yes")
+    got = decisions.get(conn, asked)
+    assert got is not None and got.answer is None
+    assert [s.own_change for s in bugs.run_sightings(conn, run_b)] == [False]
+    assert _status(conn, run_b) is S.AWAITING_CLOSE_DECISION
