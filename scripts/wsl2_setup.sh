@@ -23,7 +23,7 @@ esac
 
 export UV_NATIVE_TLS=true PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 say "syncing the Python environment in $repo"
-(cd "$repo" && uv sync --frozen --native-tls)
+(cd "$repo" && uv sync --frozen --native-tls --no-build)
 
 bin_dir=$HOME/.local/bin
 mkdir -p "$bin_dir"

@@ -26,8 +26,10 @@ SEARCH_ALONE, SEARCH_SUPPLEMENT = 10, 3  # code-search pages: without a commit's
 _FENCE_TOKENS = est_tokens(fence("")) + 1
 _LIVE_BUGS = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
 _CLOSED = (RunStatus.CLOSED, RunStatus.REPORTED, RunStatus.ABORTED)  # QA Status is fixed: drift no longer matters
-_AC_DEF = re.compile(r"^\s*(?:[-*]\s*)?(?:AC|acceptance\s+criteri(?:on|a))\s*[-#]?\s*(\d+)\s*[:.)-]\s*(\S.*)$", re.I)
-_AC_HEADING = re.compile(r"^\s*#*\s*acceptance\s+criteri(?:a|on)s?\b\W*$", re.I)
+_AC_DEF = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:AC|acceptance\s+criteri(?:on|a))\s*(?:[-#]\s*)?(\d+)\s*[:.)-]\s*(\S.*)$", re.I
+)
+_AC_HEADING = re.compile(r"^\s*(?:#+\s*)?acceptance\s+criteri(?:a|on)s?\b\W*$", re.I)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(\S.*)$")
 _UNSETTLED = re.compile(r"\bTB[DC]\b|\?", re.I)
 _VAGUE = re.compile(

@@ -1340,3 +1340,27 @@ def test_an_endpoint_or_frame_the_map_does_not_know_cannot_be_placed(placed: sql
     assert _place(placed, "/dashboard", top_frame="at vendorFn (https://cdn.example.com/lib.js:1:2)") is None
     without = _place(placed, "/dashboard")  # neither: the components the page is built from
     assert without and {"web:src/dashboard/DashboardPage.tsx", "web:src/shared/Badge.tsx"} <= without
+
+
+DEPS: impact.Deps = [(1, "web", "src/Foo.tsx", "", "Foo"), (2, "web", "src/Dashboard.tsx", "", "DashboardPage")]
+
+
+@pytest.mark.parametrize(
+    ("frame", "want"),
+    [
+        ("at async Foo.Bar (https://app.example.com/assets/index-a1B2c3D4.js:1:2)", {"web:src/Foo.tsx"}),
+        ("DashboardPage@https://app.example.com/assets/index.js:3:4", {"web:src/Dashboard.tsx"}),
+        ("at https://app.example.com/assets/Foo.js:1:2", {"web:src/Foo.tsx"}),
+        ("at new Foo (x.js)", set()),  # 'new' is not a function name the frame grammar reads
+        ("@https://app.example.com/assets/Foo.js", set()),
+    ],
+)
+def test_frame_files_reads_chrome_and_firefox_frames(frame: str, want: set[str]) -> None:
+    assert impact._frame_files(frame, DEPS) == want
+
+
+@pytest.mark.parametrize("frame", ["at " + "a" * 20_000 + " x", "a" * 20_000 + "(" + "b" * 20_000 + " ", " " * 20_000])
+def test_frame_files_is_linear_on_adversarial_input(frame: str) -> None:
+    start = time.perf_counter()
+    assert impact._frame_files(frame, DEPS) == set()
+    assert time.perf_counter() - start < 1

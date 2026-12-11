@@ -32,15 +32,16 @@ _EVENT_COLS = "seq, run_id, page_id, actor, event_type, payload, trace_id, ts_ms
 
 
 def _event(r: sqlite3.Row) -> Event:
+    seq, run_id, page_id, actor, event_type, payload, trace_id, ts_ms = r  # _EVENT_COLS order
     return Event(
-        seq=r["seq"],
-        run_id=r["run_id"],
-        page_id=r["page_id"],
-        actor=r["actor"],
-        event_type=r["event_type"],
-        payload=decode_json_object(r["payload"]),
-        trace_id=r["trace_id"],
-        ts_ms=r["ts_ms"],
+        seq=seq,
+        run_id=run_id,
+        page_id=page_id,
+        actor=actor,
+        event_type=event_type,
+        payload=decode_json_object(payload),
+        trace_id=trace_id,
+        ts_ms=ts_ms,
     )
 
 

@@ -11,7 +11,7 @@ _ID_SEGMENT = re.compile(rf"^(?:\d+|{_UUID}|{_HEX_RUN}|(?=[^/]*\d)[A-Za-z0-9_-]{
 ID_IN_TEXT = re.compile(rf"\b(?:{_UUID}|{_HEX_RUN})\b", re.I)  # a UUID or a hex id inside free text
 _LINE_COL = re.compile(r":\d+(?::\d+)?(?=\)?$)")
 # A plain lowercase word such as 'settings' is part of the name; only hex or mixed-case/digit runs are hashes.
-_BUNDLE_HASH = re.compile(r"([\w-]+)[-.](?![a-z]*[g-z][a-z]*\.m?js\b)[0-9a-zA-Z_]{6,}(\.m?js)\b")
+_BUNDLE_HASH = re.compile(r"(?<=[\w-])[-.](?![a-f]*[g-z][a-z]*\.m?js\b)[0-9a-zA-Z_]{6,}(\.m?js)\b")
 _QUERY = re.compile(r"\?[^\s):]*")
 _ORIGIN = re.compile(r"\bhttps?://[^/\s)]+")
 
@@ -34,7 +34,7 @@ def normalize_frame(frame: str) -> str:
     """A stack frame without origin, query string, bundle hash, line or column: stable across builds."""
     f = _ORIGIN.sub("", frame.strip())
     f = _QUERY.sub("", f)
-    f = _BUNDLE_HASH.sub(r"\1\2", f)
+    f = _BUNDLE_HASH.sub(r"\1", f)
     return _LINE_COL.sub("", f).strip()
 
 

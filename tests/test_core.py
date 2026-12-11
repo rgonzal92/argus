@@ -1,5 +1,6 @@
 import json
 import re
+import time
 
 import msgspec
 import pytest
@@ -219,7 +220,7 @@ def test_clean_strips_tag_and_filler_characters() -> None:
 
 
 def test_clean_strips_control_and_invisible_characters() -> None:
-    assert sanitize.clean("a\x00b‮c​d\ne\tf") == "abcd\ne\tf"
+    assert sanitize.clean("a\x00b\u202ec\u200bd\ne\tf") == "abcd\ne\tf"
 
 
 @pytest.mark.parametrize("label", ["Password:", "password=", "Cookie:", "Authorization: ", "api_key = ", 'token: "'])
@@ -627,3 +628,26 @@ def test_jira_fields_map_roles_to_field_ids() -> None:
 def test_jira_fields_reject_names_bad_ids_and_unknown_roles(new: str) -> None:
     with pytest.raises(ValueError, match=r"jira\.fields"):
         parse_config(JIRA_FIELDS.replace('acceptance_criteria = "customfield_10001"', new, 1))
+
+
+@pytest.mark.parametrize(
+    ("frame", "want"),
+    [
+        ("at f (/a/app-deadbeef.js)", "at f (/a/app.js)"),
+        ("at f (/a/foo.bar-Ab1234.mjs)", "at f (/a/foo.bar.mjs)"),
+        ("at f (/a/app-deadbeef.js.map)", "at f (/a/app.js.map)"),
+        ("at f (/a/my-app.settings.js)", "at f (/a/my-app.settings.js)"),
+        ("at f (/a/main-12345.js)", "at f (/a/main-12345.js)"),
+        ("at f (/a/..deadbeef.js)", "at f (/a/..deadbeef.js)"),
+        ("at f (/a/-deadbeef.js)", "at f (/a/-deadbeef.js)"),
+    ],
+)
+def test_bundle_hash_edges(frame: str, want: str) -> None:
+    assert normalize_frame(frame) == want
+
+
+@pytest.mark.parametrize("frame", ["a" + "-" * 20_000, "a-" * 10_000 + "x", "a" + "-a" * 10_000 + ".jsx"])
+def test_normalize_frame_is_linear_on_adversarial_input(frame: str) -> None:
+    start = time.perf_counter()
+    normalize_frame(frame)
+    assert time.perf_counter() - start < 1

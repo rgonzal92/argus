@@ -3,6 +3,7 @@ evidence; a failing test id or role mapped to the current cached locator as a gi
 
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 import msgspec
@@ -228,3 +229,11 @@ def test_no_patch_without_a_match_or_outside_the_tests_root(conn: sqlite3.Connec
     odd = "Error: locator.click: Timeout 5000ms exceeded.\n  - waiting for getByTestId('zzz-qqq')"
     assert suggest_patch(conn, triage(_playwright("t", odd))[0], root) is None
     assert suggest_patch(conn, triage(_playwright("t", PLAYWRIGHT[K.ASSERTION]))[0], root) is None
+
+
+def test_playwright_title_padding_is_stripped_and_long_lines_parse_fast() -> None:
+    log = _playwright("pads", "Error: boom") + " " * 20_000 + "x\n" + "  > " + " " * 20_000 + "x\n"
+    start = time.perf_counter()
+    [f] = triage(log.replace("› app › pads", "› app › pads \t"))
+    assert time.perf_counter() - start < 1
+    assert f.test == "tests/app.spec.ts:5 › app › pads"

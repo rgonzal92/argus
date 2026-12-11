@@ -560,12 +560,12 @@ class Call:
             os.waitpid(os.posix_spawnp("argus", argv, dict(os.environ), file_actions=null), 0)
 
 
-def main() -> int:
+def main() -> None:
     ws = os.environ.get("ARGUS_WS", "")
     try:
         ev = json.loads(sys.stdin.buffer.read() or b"{}")
     except ValueError:
-        return 0
+        return
     try:
         with open(os.path.join(ws, ".argus", "guard_policy.json"), "rb") as f:
             pol, malformed = Policy(json.loads(f.read())), False
@@ -583,8 +583,7 @@ def main() -> int:
             call.on_subagent_stop()
     except Exception:  # noqa: S110 - only PreToolUse decides; the other events must never get in the way
         pass
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

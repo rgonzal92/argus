@@ -55,7 +55,7 @@ _RULES = (  # the first match wins: a cause before its symptom (a refused connec
 )
 _CLASSIFY = [(kind, re.compile(p, re.I | re.M)) for kind, p in _RULES]
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_CODE_FRAME = re.compile(r"^\s*>?\s*\d*\s*\|.*$", re.M)  # Playwright's source excerpt under an error
+_CODE_FRAME = re.compile(r"^[ \t]*(?:>[ \t]*)?(?:\d+[ \t]*)?\|.*$", re.M)  # Playwright's source excerpt under an error
 _TEST_ID = r"(?P<f>getByTestId|get_by_test_id)\(\s*(?P<q>['\"])(?P<id>.+?)(?P=q)\s*\)"
 _VALUE = re.compile(r"\(\?P<(id|role|name)>\.\+\?\)")  # the value groups of _TEST_ID and _ROLE
 _ROLE = (
@@ -64,7 +64,8 @@ _ROLE = (
 )
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
 # Playwright list reporter: '  1) [chromium] › tests/a.spec.ts:5:7 › suite › title ────', then '  1 flaky' lists.
-_PW_TEST = re.compile(r"^\s*(?P<n>\d+\) )?(?:\[\S+\] › )?(?P<file>[^\s:]+):(?P<line>\d+):\d+ › (?P<title>.+?)[\s─]*$")
+_PW_TEST = re.compile(r"^\s*(?P<n>\d+\) )?(?:\[\S+\] › )?(?P<file>[^\s:]+):(?P<line>\d+):\d+ › (?P<title>.+)$")
+_PW_PAD = " \t─"  # a title's trailing padding and the reporter's box rule
 _PW_SUMMARY = re.compile(r"^\s*\d+ (?P<what>failed|flaky|passed|skipped|did not run|interrupted)\b")
 # pytest: '=== FAILURES ===', '___ test_x ___', 'FAILED tests/a.py::test_x - Err', 'RERUN tests/a.py::test_x'.
 _PY_SECTION = re.compile(r"^=+ (?P<name>.+?) =+$")
@@ -98,14 +99,14 @@ def _playwright(lines: list[str]) -> list[CiFailure]:
             in_summary, in_flaky = True, s["what"] == "flaky"
         elif in_summary:
             if in_flaky and (m := _PW_TEST.match(line)):
-                flaky.add(f"{m['file']}:{m['line']} › {m['title']}")
+                flaky.add(f"{m['file']}:{m['line']} › {m['title'].rstrip(_PW_PAD)}")
         elif (h := _PW_TEST.match(line)) and h["n"]:
             blocks.append((h, []))
         elif blocks:
             blocks[-1][1].append(line)
     out = []
     for h, body in blocks:
-        test = f"{h['file']}:{h['line']} › {h['title']}"
+        test = f"{h['file']}:{h['line']} › {h['title'].rstrip(_PW_PAD)}"
         error = _CODE_FRAME.sub("", "\n".join(body))
         out.append(_failure("playwright", test, h["file"], int(h["line"]), error, test in flaky))
     return out

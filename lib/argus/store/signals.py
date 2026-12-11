@@ -142,18 +142,20 @@ def upsert_api_call(conn: sqlite3.Connection, call: ApiCall) -> int:
 
 
 def _call(r: sqlite3.Row) -> ApiCall:
+    # columns in call_id, _CALL_COLS order
+    call_id, page_id, method, path, operation, is_write, sensitive, req_cas, status, build, seen_ms = r
     return ApiCall(
-        call_id=r["call_id"],
-        page_id=r["page_id"],
-        method=r["method"],
-        path_pattern=r["path_pattern"],
-        operation=r["operation"],
-        is_write=bool(r["is_write"]),
-        sensitive=bool(r["sensitive"]),
-        request_cas=r["request_cas"],
-        last_status=r["last_status"],
-        last_build=r["last_build"],
-        last_seen_ms=r["last_seen_ms"],
+        call_id=call_id,
+        page_id=page_id,
+        method=method,
+        path_pattern=path,
+        operation=operation,
+        is_write=bool(is_write),
+        sensitive=bool(sensitive),
+        request_cas=req_cas,
+        last_status=status,
+        last_build=build,
+        last_seen_ms=seen_ms,
     )
 
 

@@ -51,7 +51,8 @@ _AUTH_SEGMENT = re.compile(
     r"(?i)(?:log|sign)-?(?:in|out)(?:-oidc)?|authori[sz]e|authenticate|oauth2?|auth|sso|saml2?|sessions?|mfa|otp|2fa"
     r"|[\w-]*(?:tokens?|passwords?|credentials?)"
 )
-_AUTH_OPERATION = re.compile(r"(?i)(?:log|sign)-?(?:in|out)\w*|authenticate\w*|\w*(?:token|session|password)\w*")
+_AUTH_OPERATION = re.compile(r"(?i)(?:(?:log|sign)-?(?:in|out)|authenticate)\w*")
+_AUTH_WORDS = ("token", "session", "password")  # inside any single \w+ operation name
 _JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
@@ -196,6 +197,7 @@ def is_auth_call(policy: GuardPolicy, url: str, operation: str = "") -> bool:
         any(host_allowed(e, netloc) for e in policy.auth_hosts)
         or any(_AUTH_SEGMENT.fullmatch(s) for s in parts.path.split("/") if s)
         or bool(operation and _AUTH_OPERATION.fullmatch(operation))
+        or bool(operation and re.fullmatch(r"\w+", operation) and any(w in operation.lower() for w in _AUTH_WORDS))
     )
 
 

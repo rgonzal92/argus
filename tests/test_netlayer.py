@@ -720,3 +720,17 @@ async def test_idle_waits_its_quiet_time_even_when_the_page_was_already_quiet(ad
     started = time.monotonic()
     assert await admin.network.idle(quiet_ms=200, timeout_ms=5_000)
     assert time.monotonic() - started >= 0.2
+
+
+@pytest.mark.parametrize("op", ["RefreshTokenMutation", "login", "Sign-Out", "authenticateUser", "GetSESSION"])
+def test_auth_operation_names(op: str) -> None:
+    assert is_auth_call(POLICY, f"{API}/graphql", op)
+
+
+@pytest.mark.parametrize(
+    "op", ["GetItems", "token-refresh", "Session.Get", "a" * 20_000 + "!", "log-" + "a" * 20_000 + "-"]
+)
+def test_other_operation_names_and_adversarial_ones(op: str) -> None:
+    start = time.perf_counter()
+    assert not is_auth_call(POLICY, f"{API}/graphql", op)
+    assert time.perf_counter() - start < 1

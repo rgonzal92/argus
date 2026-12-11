@@ -179,9 +179,9 @@ def write(conn: sqlite3.Connection, *, wait: bool = True) -> Iterator[sqlite3.Co
             conn.execute("BEGIN IMMEDIATE")
         finally:
             conn.execute(PRAGMAS[0])
+    ok = False
     try:
         yield conn
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    conn.execute("COMMIT")
+        ok = True
+    finally:
+        conn.execute("COMMIT" if ok else "ROLLBACK")

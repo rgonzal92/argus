@@ -4,6 +4,7 @@ codemap.pwtest.e2e_tests_for, the read /argus:explain lists linked tests with.""
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -258,3 +259,16 @@ def test_twin_tests_cover_its_routes_and_operations(twin: sqlite3.Connection) ->
     assert [t[0] for t in by_id] == ["catalog › reserves an item from its page"]
     counts = sync.rule_counts(twin)
     assert counts["rule.pw-test.matches"] > 0 and counts["rule.pw-test.missed"] == 1  # one title built in a loop
+
+
+@pytest.mark.parametrize(
+    ("value", "hit"), [("DashboardPage", True), ("ÉtéPage", False), ("PageéX", True), ("Page", False)]
+)
+def test_candidate_names(value: str, hit: bool) -> None:
+    assert bool(pwtest._CANDIDATE.fullmatch(value)) is hit
+
+
+def test_candidate_is_linear_on_adversarial_input() -> None:
+    start = time.perf_counter()
+    assert not pwtest._CANDIDATE.fullmatch("Aa" + "A" * 20_000 + "!")
+    assert time.perf_counter() - start < 1

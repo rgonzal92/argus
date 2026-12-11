@@ -78,7 +78,7 @@ def test_setup_is_idempotent_and_stays_in_its_lane(env: dict[str, str]) -> None:
     assert _tree(home) == tree
     assert tree - {*RC_FILES, ".config", ".config/fish"} == INSTALLED
     calls = Path(env["CALLS"]).read_text(encoding="utf-8").splitlines()
-    assert [c for c in calls if c.startswith("uv ")] == [f"uv sync --frozen --native-tls|{repo}|1|true"] * 2
+    assert [c for c in calls if c.startswith("uv ")] == [f"uv sync --frozen --native-tls --no-build|{repo}|1|true"] * 2
     assert [c for c in calls if not c.startswith("uv ")] == []  # no argus command: no workspace yet
     link = home / ".local" / "bin" / "argus"
     assert link.is_symlink() and os.readlink(link) == f"{repo}/.venv/bin/argus"

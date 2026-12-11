@@ -1,6 +1,7 @@
 """engine/hydrator.py: the ticket, its acceptance criteria and ambiguities, the Ticket dossier (T2), and drift."""
 
 import sqlite3
+import time
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
@@ -484,3 +485,15 @@ def test_a_closed_run_takes_no_drift(conn: sqlite3.Connection, cas: CAS) -> None
     conn.execute("UPDATE runs SET status = 'CLOSED' WHERE run_id = ?", (run.run_id,))
     assert not hydrator.check_drift(conn, run.run_id, hydrator.ticket_from_paste("B\nAC1: y", KEY))
     assert coverage.for_run(conn, run.run_id) == []
+
+
+def test_acceptance_criteria_survive_odd_spacing() -> None:
+    t = hydrator.ticket_from_paste("Summary\nAC\u00a0#\u00a02: shows the total\n- ac-1) saves", KEY)
+    assert t.acs == (AcceptanceCriterion(id=AC2, text="shows the total"), AcceptanceCriterion(id=AC1, text="saves"))
+
+
+@pytest.mark.parametrize("line", [" " * 20_000 + "x", "AC" + " " * 20_000 + "x", "#" * 20_000 + " " * 20_000 + "x"])
+def test_acceptance_parsing_is_linear_on_adversarial_lines(line: str) -> None:
+    start = time.perf_counter()
+    hydrator.ticket_from_paste(line, KEY)
+    assert time.perf_counter() - start < 1

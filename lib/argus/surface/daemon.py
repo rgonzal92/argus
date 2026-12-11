@@ -82,7 +82,7 @@ class Daemon:
         os.makedirs(folder := os.path.dirname(self.path), mode=0o700, exist_ok=True)
         if not cli.private(folder):
             raise PermissionError(f"{folder} must be a folder of yours with mode 0700")
-        lock = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        lock = await asyncio.to_thread(os.open, self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             for _ in range(int(LOCK_WAIT_S / 0.02)):
                 with suppress(BlockingIOError):

@@ -36,10 +36,8 @@ class CAS:
         dest = self.path(h)
         try:
             os.utime(dest)  # restart the gc grace: the new reference may not be committed yet
-            return h
         except FileNotFoundError:
-            pass
-        atomic_write(dest, zstandard.ZstdCompressor(level=6).compress(data))
+            atomic_write(dest, zstandard.ZstdCompressor(level=6).compress(data))
         return h
 
     def get(self, h: str) -> bytes:

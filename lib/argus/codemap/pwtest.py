@@ -35,7 +35,7 @@ FUNCTIONS = {"arrow_function", "function_expression", "function"}
 SEPARATOR = " › "  # how Playwright's reporters join a title path
 _TEST_ID = re.compile(r"""data-testid\s*=\s*["']?([^"'\]\s]+)""")
 _OPERATION = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_]\w*)")
-_CANDIDATE = re.compile(r"[A-Z][a-z]\w*[A-Z]\w*")
+_CANDIDATE = re.compile(r"[A-Z][a-z][^\WA-Z]*[A-Z]\w*")
 _ROUTE = re.compile(r"/(?!/)\S*")
 
 Key = tuple[int, int]  # a node's span in the source: the same node however it was reached

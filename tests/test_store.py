@@ -75,6 +75,16 @@ def test_write_rolls_back_on_error(conn: sqlite3.Connection) -> None:
     assert not conn.in_transaction
 
 
+def test_write_commits_on_success_and_rolls_back_on_base_exceptions(conn: sqlite3.Connection) -> None:
+    with db.write(conn):
+        conn.execute("INSERT INTO meta VALUES ('kept', 'v')")
+    with pytest.raises(KeyboardInterrupt), db.write(conn):
+        conn.execute("INSERT INTO meta VALUES ('dropped', 'v')")
+        raise KeyboardInterrupt
+    assert [r[0] for r in conn.execute("SELECT key FROM meta WHERE key IN ('kept', 'dropped')")] == ["kept"]
+    assert not conn.in_transaction
+
+
 def _run(
     conn: sqlite3.Connection, run_id: str = "run_1", status: str = "CREATED", closed_ms: int | None = None
 ) -> None:

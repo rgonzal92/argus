@@ -79,18 +79,20 @@ def staged(conn: sqlite3.Connection) -> list[Draft]:
 
 
 def _draft(r: sqlite3.Row) -> Draft:
+    # columns in _COLS order
+    draft_id, action, target_key, run_id, bug_id, payload, sha, status, result_key, created_ms, published_ms = r
     return Draft(
-        draft_id=r["draft_id"],
-        action=DraftAction(r["action"]),
-        target_key=r["target_key"],
-        run_id=r["run_id"],
-        bug_id=r["bug_id"],
-        payload=decode_json_object(r["payload"]),
-        payload_sha256=r["payload_sha256"],
-        status=DraftStatus(r["status"]),
-        result_key=r["result_key"],
-        created_ms=r["created_ms"],
-        published_ms=r["published_ms"],
+        draft_id=draft_id,
+        action=DraftAction(action),
+        target_key=target_key,
+        run_id=run_id,
+        bug_id=bug_id,
+        payload=decode_json_object(payload),
+        payload_sha256=sha,
+        status=DraftStatus(status),
+        result_key=result_key,
+        created_ms=created_ms,
+        published_ms=published_ms,
     )
 
 

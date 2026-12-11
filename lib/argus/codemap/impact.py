@@ -29,7 +29,7 @@ RRF_K = 60  # reciprocal rank fusion of the two code FTS rankings
 SEARCH_CANDIDATES = 50  # nodes taken from each FTS ranking
 _WORD = re.compile(r"\w+")
 _ENDPOINT = re.compile(r"^\s*(?:([A-Za-z]+)\s+)?(/\S*)(?:\s+(\w+))?")  # 'POST /graphql Op', 'DELETE /api/x/:id'
-_FRAME = re.compile(r"(?:at\s+)?(?:async\s+)?(?:([\w$.<>]+)\s*[@(]\s*)?([^\s()@]*)\)?\s*$")  # Chrome and Firefox
+_FRAME_HEAD = re.compile(r"(?:at\s+)?(?:async\s+)?(?:([\w$.<>]+)\s*[@(]\s*)?")  # Chrome and Firefox, before the file
 _ENTRY_STEMS = frozenset({"", "index", "main"})  # a bundle's entry file names no source file
 
 _BACKWARD = f"""
@@ -212,9 +212,11 @@ def _endpoint_files(conn: sqlite3.Connection, endpoint: str, deps: Deps) -> set[
 
 def _frame_files(frame: str, deps: Deps) -> set[str]:
     """The page's files (deps) the stack frame names: by its function or component, or by its file name."""
-    m = _FRAME.match(normalize_frame(frame))
+    f = normalize_frame(frame).removesuffix(")")
+    loc = re.split(r"[\s()@]", f)[-1]  # the file is the whole trailing run without whitespace, parens or '@'
+    m = _FRAME_HEAD.fullmatch(f[: len(f) - len(loc)])
     names = set((m.group(1) or "").split(".")) - {""} if m else set()
-    stem = Path(m.group(2)).stem.split(".")[0] if m else ""
+    stem = Path(loc).stem.split(".")[0] if m else ""
     return {
         file_key(d[1], d[2]) for d in deps if d[4] in names or (stem not in _ENTRY_STEMS and Path(d[2]).stem == stem)
     }
