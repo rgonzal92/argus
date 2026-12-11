@@ -1,7 +1,8 @@
 """Wall-clock latency ceilings (spec 12.4), each the best of 3 batches of 20 calls, as a person or Claude Code would
 meet them: a hook through `sh hooks/gate.sh` (as hooks.json runs it) in a project with and without .argus/; the
-installed `argus` script asking a running daemon for `ping`; `argus --no-daemon ping`; and, in process, the daemon
-decoding one ping request and dispatching it to its handler.
+installed `argus` script asking a running daemon for `ping`; `argus --no-daemon ping`; in process, the daemon
+decoding one ping request and dispatching it to its handler; and the median of 5 warm replays of a 3-step navigation
+macro in the synthetic twin.
 
 The ceilings are the spec's and are never raised here. Every number measured is printed and written to
 argus-latency.txt in the session's pytest temp folder (one line per path; the path is printed too), so a run
@@ -11,6 +12,7 @@ import asyncio
 import json
 import os
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -22,9 +24,14 @@ from pathlib import Path
 import pytest
 
 import test_guard
+import test_macros
+from argus.integrations.browser_pool import Lease
+from argus.integrations.macros import replay
 from argus.surface import cli, context
 from argus.surface.daemon import Daemon
 from conftest import ROOT
+from synthetic_twin.app.server import Twin
+from twin_browser import BROWSER, TwinStore
 
 BATCHES, CALLS = 3, 20
 ws = test_guard.ws  # a workspace with .argus/guard_policy.json and its own runtime folder (a fixture)
@@ -149,3 +156,20 @@ def test_daemon_decode_and_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     ms = asyncio.run(measure())
     d.ctx.close()
     assert report("daemon: decode and dispatch one request", ms, 2) <= 2
+
+
+@BROWSER
+async def test_warm_three_step_macro_replay(admin: Lease, twin: Twin, twin_store: TwinStore, report: Report) -> None:
+    """Roadmap: verified macros replay in under 400 ms. Measured here, not beside the other macro tests: under a
+    full parallel run on a slower laptop the median reached 758 ms, with no change in the replay (250 ms on its own
+    at 166752e and now)."""
+    macro = await test_macros._settings_macro(twin_store, "settings limits timed")
+    base = twin.origin("app")
+    assert (await replay(twin_store.conn, admin, macro, base_url=base, build="a")).ok  # warm
+    timings = []
+    for _ in range(5):
+        t = time.perf_counter()
+        r = await replay(twin_store.conn, admin, macro, base_url=base, build="a")
+        timings.append((time.perf_counter() - t) * 1000)
+        assert r.ok, r
+    assert report("warm 3-step macro replay (median of 5)", statistics.median(timings), 400) < 400

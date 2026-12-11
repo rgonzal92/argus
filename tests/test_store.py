@@ -238,8 +238,8 @@ def test_sightings_are_recorded_once(conn: sqlite3.Connection, bug_ids: list[str
 
 
 def test_search_latency(conn: sqlite3.Connection) -> None:
-    """Spec budget: three tiers in 1.5 ms in-process. The best of 30 runs is compared, so other tests running
-    in parallel on the same cores do not make it flaky."""
+    """Spec budget: three tiers in 1.5 ms in-process. The best of 100 runs is compared, so other tests running
+    in parallel on the same cores do not make it flaky (best of 30 still missed by 10 % on a slower laptop)."""
     with db.write(conn):
         for i in range(300):
             o = OBS[i % 3]
@@ -258,7 +258,7 @@ def test_search_latency(conn: sqlite3.Connection) -> None:
     tracer = sys.gettrace()  # CI runs under --cov: its tracer, not the search, dominates a sub-millisecond call
     sys.settrace(None)
     try:
-        for _ in range(30):
+        for _ in range(100):
             t = time.perf_counter()
             bugs.search(conn, "the overdue badge displays NaN", fingerprint="0" * 64)
             runs.append(time.perf_counter() - t)

@@ -289,3 +289,31 @@ def test_op_help_loads_no_handler_module(ws: Path) -> None:
     assert rc == "0"
     assert {m for m in imported if m.startswith("argus")} == {"argus", "argus.surface", "argus.surface.cli"}
     assert not {m for m in imported if m.split(".")[0] in {"asyncio", "playwright"}}
+
+
+@pytest.mark.parametrize("where", ["socket", "connect"])
+def test_a_sandbox_that_blocks_the_socket_is_one_line_and_a_next_step(
+    ws: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    """Right after `admin setup --write-settings --sandbox`, before Claude Code restarts, its sandbox refuses the
+    daemon's socket: a traceback said nothing of that."""
+
+    class _Refused:
+        def __init__(self, *_: object) -> None:
+            if where == "socket":
+                raise PermissionError(1, "Operation not permitted")
+
+        def __enter__(self) -> "_Refused":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def connect(self, _: str) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr("argus.surface.cli.socket.socket", _Refused)
+    assert cli.main(["run", "status"]) == 3
+    err = capsys.readouterr().err
+    assert err.startswith("argus: Claude Code's Bash sandbox blocks the daemon's socket\nnext: restart Claude Code")
+    assert "Traceback" not in err

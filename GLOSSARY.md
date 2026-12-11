@@ -202,7 +202,7 @@ A Jira write argus has prepared and not sent: a new bug ticket or a comment.
 _Avoid_: bug report, staged ticket
 
 **Approval token**:
-A single-use, short-lived permission for one draft, minted only after the human approves its exact content.
+A single-use, short-lived permission for one draft, minted only after the human approves its exact content. Kept in `.argus/approvals/`, which the first one creates; a Run's plan approval is a Run event, not a token.
 _Avoid_: confirm hash, approval (alone)
 
 **Publish**:

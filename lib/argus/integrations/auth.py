@@ -10,6 +10,7 @@ from typing import Protocol, cast
 from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import BrowserContext, Cookie, Error, Page, Response, StorageState
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from argus.core.auth import (
     CHECK_FAILED,
@@ -143,8 +144,13 @@ async def _checks(net: Net, auth: AuthConfig) -> list[AuthCheck]:
             resp = await net.request(
                 auth.check_method, url, body=body, headers={"content-type": kind} if body else None, max_redirects=0
             )
-        except (Blocked, Error) as e:
-            out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=first_line(e)))
+        except (Blocked, Error) as e:  # no answer is no verdict: an expired session can hang, so can a slow server
+            why = (
+                f"no answer from {auth.check_path} in 10 s: if the session expired, sign in again"
+                if isinstance(e, PlaywrightTimeout)
+                else first_line(e)
+            )
+            out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=why))
             continue
         try:
             got = await resp.body() if auth.check_expect and 200 <= resp.status < 300 else b""

@@ -1,4 +1,5 @@
-"""Single-use approval tokens for Jira writes: .argus/approvals/<token_id>.json, mode 0600, five minutes.
+"""Single-use approval tokens for Jira writes: .argus/approvals/<token_id>.json, mode 0600, five minutes. The
+folder appears with the first token; a Run's plan approval is a `gate.approved` Run event, never a token.
 
 mint() runs after the human's permission click. check() is what the guard does before the publish command
 runs; it never removes the file. consume() verifies the payload hash and then unlinks: the unlink is the

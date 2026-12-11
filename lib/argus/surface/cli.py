@@ -208,10 +208,20 @@ def version() -> str:
     return f"{zlib.crc32(f'{head(os.path.dirname(os.path.dirname(PKG)))}:{st.st_size}:{st.st_mtime_ns}'.encode()):08x}"
 
 
+SANDBOXED = (
+    "argus: Claude Code's Bash sandbox blocks the daemon's socket\n"
+    "next: restart Claude Code to load its new settings, which let the argus command out of the sandbox\n"
+)
+
+
 def ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | None:
     """One request and its reply, connecting every 20 ms for up to `tries`; None when no daemon listens."""
     for i in range(tries):
-        with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s = socket.socket(socket.AF_UNIX)
+        except PermissionError:  # a Bash sandbox turned on mid-session: argus is let out only once its settings load
+            return "", SANDBOXED, 3
+        with s:
             try:
                 s.connect(path)
                 s.sendall(struct.pack(">I", len(request)) + request)
@@ -220,6 +230,8 @@ def ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | Non
                 return str(r["out"]), str(r["err"]), int(r["exit"])
             except (FileNotFoundError, ConnectionRefusedError):
                 time.sleep(0.02 if i + 1 < tries else 0)
+            except PermissionError:
+                return "", SANDBOXED, 3
             except (OSError, ValueError, KeyError, struct.error):
                 return "", "argus: the daemon dropped the request\nnext: see .argus/daemon.log\n", 3
     return None

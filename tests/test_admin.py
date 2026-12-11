@@ -684,3 +684,25 @@ def test_doctor_fails_a_dangling_symlink_or_the_wrong_file_type(ctx: Ctx, tmp_pa
     key.rmdir()
     key.symlink_to(tmp_path / "gone")
     assert _line(call(ctx, doctor=True).out, "vault key").startswith("FAIL")
+
+
+def test_doctor_shows_the_mode_owner_and_type_it_checked(ctx: Ctx, tmp_path: Path) -> None:
+    """The guard refuses `ls -ld`/`stat` on these paths, so doctor says what it saw."""
+    call(ctx)
+    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    ctx.vault.put("admin", b"{}")
+    key, vault, approvals = ctx.data_dir / "vault.key", ctx.argus_dir / "vault", ctx.argus_dir / "approvals"
+    r = call(ctx, doctor=True).out
+    assert _line(r, "vault key") == f"PASS vault key: {key}: regular file, mode 0600, yours"
+    assert _line(r, "vault dir").startswith(f"PASS vault dir: {vault}: folder, mode 0700, yours")
+    assert _line(r, "approvals") == f"PASS approvals: {approvals}: absent (made at the first Jira write token)"
+    key.chmod(0o644)
+    ctx.data_dir.chmod(0o775)
+    vault.rename(tmp_path / "vault")
+    vault.symlink_to(tmp_path / "vault")
+    approvals.mkdir(mode=0o755)
+    r = call(ctx, doctor=True).out
+    assert _line(r, "vault key").startswith(f"FAIL vault key: {key}: regular file, mode 0644, yours: must be")
+    assert _line(r, "data dir").startswith(f"FAIL data dir: {ctx.data_dir}: folder, mode 0775, yours: must be")
+    assert _line(r, "vault dir").startswith(f"FAIL vault dir: {vault}: a symlink: must be")
+    assert _line(r, "approvals").startswith(f"FAIL approvals: {approvals}: folder, mode 0755, yours: must be")

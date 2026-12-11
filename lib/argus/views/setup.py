@@ -83,6 +83,9 @@ class CheckKind(StrEnum):
     ACLI = "acli"
     JIRA_FIELDS = "jira fields"
     VAULT_KEY = "vault key"
+    VAULT_DIR = "vault dir"
+    DATA_DIR = "data dir"
+    APPROVALS = "approvals"
     PERSONA_SIGN_INS = "persona sign-ins"
     SOCKET_DIR = "socket dir"
     DAEMON = "daemon"
@@ -112,6 +115,9 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
         f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}",
     ),
     CheckKind.VAULT_KEY: ("FAIL", "must be mode 0600 and yours"),
+    CheckKind.VAULT_DIR: ("FAIL", "must be a real folder of yours that only you can open (0700)"),
+    CheckKind.DATA_DIR: ("FAIL", "must be a real folder of yours that nobody else can write (no group or other w)"),
+    CheckKind.APPROVALS: ("FAIL", "must be a real folder of yours that only you can open (0700)"),
     CheckKind.PERSONA_SIGN_INS: (
         "WARN",
         "argus auth login <persona>, sign in, then close the window when the app has loaded",

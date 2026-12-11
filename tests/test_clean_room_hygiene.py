@@ -23,7 +23,7 @@ IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,14})-\d+\b")
 PUBLIC_KEY_PREFIXES = {"ADR", "SHA", "UTF", "ISO", "RFC", "PEP", "CVE", "DEMO", "PROJ", "TOOL"}
 HOME = re.compile(r"/(?:home|Users)/(?!you\b)[^\s/`'\")]+")
-OK_IPS = {"127.0.0.1", "0.0.0.0"}
+OK_IPS = {"127.0.0.1", "127.0.0.2", "0.0.0.0"}  # loopback: the redirect tests need a second origin
 RESERVED_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})
 RESERVED_HOST_SUFFIXES = (".example.com", ".example.org", ".example.net", ".test", ".localhost", ".invalid")
 

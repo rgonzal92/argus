@@ -4,8 +4,6 @@ macro, never a password or a value the masker would hide, and marks it as writin
 call went out (test_session.py tracks that)."""
 
 import sqlite3
-import statistics
-import time
 
 from argus.core.enums import MacroOp
 from argus.core.models import Locator, MacroStep, NavMacro
@@ -93,20 +91,16 @@ async def _settings_macro(store: TwinStore, name: str) -> NavMacro:
 
 
 @BROWSER
-async def test_a_warm_three_step_replay_takes_under_400_ms(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+async def test_warm_replays_land_on_the_target_and_are_counted(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    """Its speed (a warm 3-step replay under 400 ms) is held in test_latency_budgets.py, which runs on its own: a
+    wall-clock budget does not hold while every core runs other tests."""
     macro = await _settings_macro(twin_store, "settings limits")
     base = twin.origin("app")
     first = await replay(twin_store.conn, admin, macro, base_url=base, build="a", run_id=twin_store.run_id)
     assert first.ok, first
-    timings = []
     for _ in range(5):
-        t = time.perf_counter()
         r = await replay(twin_store.conn, admin, macro, base_url=base, build="a")
-        timings.append((time.perf_counter() - t) * 1000)
         assert r.ok, r
-    report = f"warm 3-step macro replay, median of 5: {statistics.median(timings):.0f} ms"
-    print(report)
-    assert statistics.median(timings) < 400, report
     page = await admin.page()
     assert page.url.endswith("/catalog/items/1/settings")
     row = _macro_row(twin_store.conn, "settings limits")

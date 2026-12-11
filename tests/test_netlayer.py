@@ -667,8 +667,8 @@ async def test_a_direct_write_never_follows_a_redirect(anon: Lease, twin: Twin) 
 
 @pytest.fixture(scope="module")
 def origins() -> Iterator[tuple[Server, Server]]:
-    """A staging origin on 127.0.0.1 and an origin that is not staging named localhost (both listen on 127.0.0.1)."""
-    with serving("127.0.0.1") as staging, serving("localhost") as other:
+    """A staging origin on 127.0.0.1 and one that is not staging on 127.0.0.2 (Linux answers all of 127/8)."""
+    with serving("127.0.0.1") as staging, serving("127.0.0.2") as other:
         yield staging, other
 
 
@@ -742,7 +742,9 @@ async def test_a_direct_request_the_browser_would_send_elsewhere_is_refused(
 ) -> None:
     staging, other = origins
     async with _guarded(pool, staging) as (_, net):
-        sneaky = f"{other.origin}\\@{staging.origin.removeprefix('http://')}/x-3"  # WHATWG: the host is localhost
+        sneaky = (
+            f"{other.origin}\\@{staging.origin.removeprefix('http://')}/x-3"  # WHATWG: the host is the other origin
+        )
         with pytest.raises(Blocked, match="blocked by url"):
             await net.request("POST", sneaky, body=b"{}")
         with pytest.raises(Blocked, match="blocked by url"):

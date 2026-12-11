@@ -1,13 +1,16 @@
 """Sign-in without a browser: the [auth] keys, how a sign-in check's reply is read, the masked summary of a sign-in
 state, the persona profile folder's mode, the guard fencing that folder, and the doctor's per-persona row."""
 
+import asyncio
 import json
 import os
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 from playwright.async_api import StorageState
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 import test_admin
 import test_guard
@@ -26,8 +29,10 @@ from argus.core.auth import (
 )
 from argus.core.config import AuthConfig, GuardPolicy, parse_config
 from argus.core.models import encode_json
+from argus.integrations import auth as auth_mod
 from argus.integrations.auth import summarize, verdict
 from argus.integrations.browser_pool import ProfileError, profile_dir
+from argus.integrations.netlayer import Net
 from argus.surface import admin, cli
 from argus.surface.context import Ctx
 from argus.views import setup
@@ -374,3 +379,18 @@ def test_doctor_flags_a_profile_folder_wider_than_0700(ctx: Ctx) -> None:
     os.chmod(ctx.data_dir / "profiles" / "admin", 0o755)  # noqa: S103 (the mode under test)
     detail = line(call(ctx, doctor=True).out, "persona admin")
     assert detail.startswith("WARN") and "0700" in detail
+
+
+def test_a_check_that_gets_no_answer_says_so_and_how_to_recover() -> None:
+    """A Playwright timeout is CHECK_FAILED (it proves nothing), told in words, not as a raw fetch error."""
+
+    class _Silent:
+        async def request(self, *_: object, **__: object) -> object:
+            raise PlaywrightTimeout("APIRequestContext.fetch: Timeout 10000ms exceeded.")
+
+    auth = AuthConfig(origins=("https://app.staging.example.com",), check_path="/api/me")
+    (c,) = asyncio.run(auth_mod._checks(cast(Net, _Silent()), auth))
+    assert (
+        c.verdict == CHECK_FAILED
+        and c.detail == "no answer from /api/me in 10 s: if the session expired, sign in again"
+    )

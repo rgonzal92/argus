@@ -206,6 +206,25 @@ def _private(path: Path, mode: int) -> bool:
     return not os.path.lexists(path) or ((st := path.lstat()).st_uid == os.getuid() and st.st_mode & 0o170777 == mode)
 
 
+def _folder(path: Path, loose: int) -> bool:
+    """Absent, or a real folder (no symlink) of this user's with none of the `loose` mode bits."""
+    return not os.path.lexists(path) or (
+        stat.S_ISDIR((st := path.lstat()).st_mode) and st.st_uid == os.getuid() and not st.st_mode & loose
+    )
+
+
+def _facts(path: Path) -> str:
+    """What doctor saw at the path, so nobody needs to look (the guard refuses a shell that does)."""
+    if not os.path.lexists(path):
+        return f"{path}: absent"
+    if path.is_symlink():
+        return f"{path}: a symlink"
+    st = path.lstat()
+    kind = "folder" if stat.S_ISDIR(st.st_mode) else "regular file" if stat.S_ISREG(st.st_mode) else "special file"
+    owner = "yours" if st.st_uid == os.getuid() else f"owned by uid {st.st_uid}"
+    return f"{path}: {kind}, mode {stat.S_IMODE(st.st_mode):04o}, {owner}"
+
+
 def _settings_mode(path: Path) -> object:
     try:
         return json.loads(path.read_text(encoding="utf-8")).get("permissions", {}).get("defaultMode")
@@ -240,7 +259,7 @@ def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
         if p not in saved:
             ok, detail = False, "not signed in"
         elif not _private(profile, stat.S_IFDIR | 0o700):
-            ok, detail = False, f"{profile} must be a folder of yours with mode 0700"
+            ok, detail = False, f"{_facts(profile)}; it must be a folder of yours with mode 0700"
         elif not daemon:
             ok, detail = True, "stored, not checked (no argus daemon to check it)"
         else:
@@ -362,9 +381,18 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         *([chk(K.BROWSER_CHANNEL, channel_installed(ch), ch)] if ch else []),
         chk(K.ACLI, bool(shutil.which("acli")), "on PATH"),
         *([_jira_fields(ctx, cfg.jira.fields.mapped())] if cfg else []),
-        chk(K.VAULT_KEY, _private(ctx.data_dir / "vault.key", stat.S_IFREG | 0o600), str(ctx.data_dir / "vault.key")),
+        chk(
+            K.VAULT_KEY, _private(ctx.data_dir / "vault.key", stat.S_IFREG | 0o600), _facts(ctx.data_dir / "vault.key")
+        ),
+        chk(K.VAULT_DIR, _folder(ctx.argus_dir / "vault", 0o077), _facts(ctx.argus_dir / "vault")),
+        chk(K.DATA_DIR, _folder(ctx.data_dir, 0o022), _facts(ctx.data_dir)),
+        chk(
+            K.APPROVALS,
+            _folder(approved := ctx.argus_dir / "approvals", 0o077),
+            _facts(approved) if approved.exists() else f"{approved}: absent (made at the first Jira write token)",
+        ),
         *(_sign_ins(ctx, [p.name for p in cfg.auth.personas], daemon_ok) if cfg else []),
-        chk(K.SOCKET_DIR, not os.path.lexists(sock) or cli.private(str(sock)), str(sock)),
+        chk(K.SOCKET_DIR, not os.path.lexists(sock) or cli.private(str(sock)), _facts(sock)),
         chk(K.DAEMON, daemon_ok, daemon_msg),
         chk(K.PYTHON3_FOR_HOOKS, bool(shutil.which("python3")), "on PATH"),
         chk(K.PERMISSION_MODE, perms_ok, "checked"),

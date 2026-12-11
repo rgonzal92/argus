@@ -38,7 +38,7 @@ packages = ["lib/argus"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-addopts = "-q -rf -n auto --maxprocesses=10 --dist worksteal"  # one per core, capped at 10 (12 was no faster, and wall-clock budgets need the headroom); -n0 runs serially
+addopts = "-rf -n auto --maxprocesses=10 --dist worksteal"  # one per core, capped at 10 (12 was no faster, and wall-clock budgets need the headroom); -n0 runs serially
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]

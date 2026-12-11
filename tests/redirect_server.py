@@ -1,9 +1,12 @@
-"""A recording HTTP server on 127.0.0.1, for the network layer's redirect tests. `/r<code>?to=<url>` answers with
-that redirect status and Location (`?to=hex:<hex>` names the Location in hex, so nothing in the first URL spells
-it), `/html?fetch=<url>` with a page that fetches the URL, `/sse` with an event stream that sends one event and
-stays open; anything else answers 200 'ok'. Every request it receives is kept in `hits`. Its origin uses the host
-name it is given, so one named '127.0.0.1' and one named 'localhost' are two origins, one of which can be staging
-and the other not."""
+"""A recording HTTP server on a loopback address, for the network layer's redirect tests.
+
+`/r<code>?to=<url>` answers with that redirect status and Location (`?to=hex:<hex>` names the Location in hex, so
+nothing in the first URL spells it), `/html?fetch=<url>` with a page that fetches the URL, `/sse` with an event
+stream that sends one event and stays open; anything else answers 200 'ok'. Every request it receives is kept in
+`hits`. It listens on the loopback address it is given, so '127.0.0.1' and '127.0.0.2' are two origins, one of which
+can be staging and the other not. Addresses, not names: a direct request (Playwright's APIRequestContext) looks a
+name such as 'localhost' up for IPv6 and IPv4 and waits for both, and a corporate resolver can sit on the IPv6 query
+past the request's timeout."""
 
 import threading
 import time
@@ -82,7 +85,7 @@ class _Http(ThreadingHTTPServer):
 
 @contextmanager
 def serving(host: str) -> Iterator[Server]:
-    httpd = _Http(("127.0.0.1", 0), _Handler)
+    httpd = _Http((host, 0), _Handler)
     httpd.record = Server(f"http://{host}:{httpd.server_address[1]}")
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()

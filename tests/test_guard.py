@@ -1249,6 +1249,20 @@ def test_gate_finds_the_workspace_above_cwd_or_from_the_project_dir(ws: Ws, tmp_
         assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
+def test_gate_imports_the_guard_so_its_bytecode_is_cached(ws: Ws, tmp_path: Path) -> None:
+    if not shutil.which("python3"):
+        pytest.skip("no python3 on PATH")
+    hooks = tmp_path / "plugin" / "hooks"
+    shutil.copytree(ROOT / "hooks", hooks, ignore=shutil.ignore_patterns("__pycache__"))
+    ev = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "acli jira workitem edit"}}
+    env = {k: v for k, v in ws.env.items() if k != "ARGUS_WS"}
+    res = subprocess.run(
+        ["sh", str(hooks / "gate.sh")], input=json.dumps(ev), capture_output=True, text=True, cwd=ws.root, env=env
+    )
+    assert json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny", res.stderr
+    assert list((hooks / "__pycache__").glob("guard.*.pyc"))  # the next call loads it instead of compiling guard.py
+
+
 def test_gate_passes_shellcheck() -> None:
     if not shutil.which("shellcheck"):
         pytest.skip("shellcheck is not installed")
