@@ -230,7 +230,9 @@ def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
 def _guard(ctx: Ctx) -> list[DoctorCheck]:
     """Run hooks/guard.py on a synthetic explorer PreToolUse event: it must deny under agent.scope."""
     roots = [Path(r) for r in (os.environ.get("CLAUDE_PLUGIN_ROOT"), CHECKOUT) if r]
-    script, py = next((g for r in roots if (g := r / "hooks" / "guard.py").is_file()), None), shutil.which("python3")
+    scripts = [r / "hooks" / "guard.py" for r in roots]
+    script = next((g for g in scripts if g.is_file()), None)
+    py = shutil.which("python3")
     if script is None:
         return [chk(K.GUARD_SCRIPT, False, "no hooks/guard.py under " + " or ".join(map(str, roots)))]
     raw = (ctx.argus_dir / "guard_policy.json").read_bytes() if (ctx.argus_dir / "guard_policy.json").is_file() else b""

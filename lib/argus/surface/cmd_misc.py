@@ -61,7 +61,8 @@ def _row_id(args: Args, name: str) -> int | None:
 def map_sync(ctx: Ctx, args: Args) -> str:
     status, full = args.flag("--status"), args.flag("--full")
     drop, resolve = args.opt("--drop"), args.opt("--resolve")
-    kind, repo, after = args.opt("--kind"), args.opt("--repo"), _row_id(args, "--after")
+    kind, repo = args.opt("--kind"), args.opt("--repo")
+    after = _row_id(args, "--after")
     args.finish(0, 0)
     if not status and (kind, repo, after) != (None, None, None):
         raise Usage("--kind, --repo and --after narrow the batch of --status")
@@ -105,7 +106,9 @@ def map_explain(ctx: Ctx, args: Args) -> str:
     write is the token_ledger row of its output: no Run, no browser."""
     in_jira, tenant = args.flag("--jira"), args.opt("--tenant")
     (target,) = args.finish(1, 1)
-    conn, warnings, ticket, history = ctx.db(), [], None, []
+    conn = ctx.db()
+    warnings, history = [], []
+    ticket = None
     if TICKET_KEY_RE.fullmatch(target):
         try:
             t = hydrator.ticket_from_json(jira.view_for(target, ctx.config.jira))
@@ -171,7 +174,9 @@ def bug_attach_logs(ctx: Ctx, args: Args) -> str:
 
 
 def bug_update(ctx: Ctx, args: Args) -> str:
-    status, ignore, stage = args.opt("--status"), args.int_opt("--ignore", 0), args.flag("--stage")
+    status = args.opt("--status")
+    ignore = args.int_opt("--ignore", 0)
+    stage = args.flag("--stage")
     rest = args.finish(0, 0 if ignore else 1)
     alone = status is None and not stage  # --ignore goes alone
     one = bool(rest) and (status is not None) != stage  # a bug id with exactly one of --status and --stage
@@ -193,7 +198,8 @@ def bug_update(ctx: Ctx, args: Args) -> str:
 
 def bug_publish(ctx: Ctx, args: Args) -> str:
     """Spec section 7: --preview, then --mint (the human's approval, a permission prompt), then the publish."""
-    preview, mint, token = args.flag("--preview"), args.flag("--mint"), args.opt("--approve-token")
+    preview, mint = args.flag("--preview"), args.flag("--mint")
+    token = args.opt("--approve-token")
     (draft_id,) = args.finish(1, 1)
     conn = ctx.db()
     if preview + mint + (token is not None) != 1:
@@ -256,7 +262,9 @@ def admin_clean_diag(ctx: Ctx, args: Args) -> str:
     """Integer counts only (core.allowlists.CLEAN_DIAG_KEYS): guard denials, and each code-map rule's matches and
     misses as the last `map sync` counted them."""
     args.finish(0, 0)
-    log, repos, conn = ctx.argus_dir / "guard" / "denials.log", ctx.config.source_repos, ctx.db()
+    log = ctx.argus_dir / "guard" / "denials.log"
+    repos = ctx.config.source_repos
+    conn = ctx.db()
     denials = len(log.read_text(encoding="utf-8").splitlines()) if log.is_file() else 0
     counts = {"guard.denials": denials} | sync.rule_counts(conn)
     found = feedback.clean_diag(conn, counts, [ctx.workspace / r.root for r in repos])

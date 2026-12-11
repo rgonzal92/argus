@@ -1,32 +1,72 @@
-"""Per-layer line budgets (spec section 13). Raising one needs the user's sign-off."""
+"""Per-layer statement budgets (spec section 13). Raising one needs the user's sign-off.
+
+A budget counts `ast.stmt` nodes, so docstrings, comments, blank lines and vertical formatting are free."""
+
+import ast
+from pathlib import Path
 
 from conftest import ROOT
 
-BUDGETS = {  # total 18,000: the 13,500 split scaled by 4/3, then rebalanced (spec 13)
-    "core": 1615,
-    "store": 2735,
-    "codemap": 2655,
-    "integrations": 4840,
-    "engine": 3215,
-    "views": 1020,
-    "surface": 1920,
+# ceil(measured * 1.10 / 25) * 25, measured 2026-12-10 (spec 13)
+BUDGETS = {
+    "core": 1125,
+    "store": 1050,
+    "codemap": 1925,
+    "integrations": 3250,
+    "engine": 1725,
+    "views": 575,
+    "surface": 1450,
 }
-HOOKS_BUDGET = 590
+LIB_TOTAL = 11_100
+HOOKS_BUDGET = 550
+FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 
 
-def _lines(directory: str) -> int:
-    root = ROOT / directory
-    return sum(len(p.read_text(encoding="utf-8").splitlines()) for p in root.rglob("*.py")) if root.exists() else 0
+def _count(source: str) -> int:
+    """Statements in the source; a bare string expression (a docstring) costs nothing."""
+    return sum(
+        isinstance(n, ast.stmt)
+        and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))
+        for n in ast.walk(ast.parse(source))
+    )
+
+
+def _layer(directory: str) -> dict[Path, int]:
+    return {p: _count(p.read_text(encoding="utf-8")) for p in (ROOT / directory).rglob("*.py")}
+
+
+def _layers() -> dict[str, dict[Path, int]]:
+    return {f"lib/argus/{k}": _layer(f"lib/argus/{k}") for k in BUDGETS} | {"hooks": _layer("hooks")}
+
+
+def test_the_count_skips_docstrings_comments_and_formatting() -> None:
+    source = (
+        '"""Module."""\n\n# a comment\nclass A:\n    """Class."""\n\n'
+        '    def f(\n        self,\n    ) -> int:\n        """Function."""\n        return 1\n'
+    )
+    assert _count(source) == 3  # class, def, return
 
 
 def test_budgets_sum_to_the_agreed_total() -> None:
-    assert sum(BUDGETS.values()) == 18_000
+    assert sum(BUDGETS.values()) == LIB_TOTAL
+    used = sum(sum(_layer(f"lib/argus/{k}").values()) for k in BUDGETS)
+    assert used <= LIB_TOTAL, f"lib/argus: {used} / {LIB_TOTAL} statements"
 
 
 def test_each_layer_fits_its_budget() -> None:
-    over = {k: _lines(f"lib/argus/{k}") for k in BUDGETS if _lines(f"lib/argus/{k}") > BUDGETS[k]}
-    assert not over, f"over budget: {over}"
-    assert _lines("hooks") <= HOOKS_BUDGET
+    budgets = {f"lib/argus/{k}": v for k, v in BUDGETS.items()} | {"hooks": HOOKS_BUDGET}
+    over = []
+    for name, files in _layers().items():
+        if (used := sum(files.values())) > budgets[name]:
+            top = sorted(files.items(), key=lambda kv: -kv[1])[:3]
+            largest = ", ".join(f"{p.name} {n}" for p, n in top)
+            over.append(f"{name}: {used} / {budgets[name]} statements; largest: {largest}")
+    assert not over, "over budget:\n" + "\n".join(over)
+
+
+def test_no_file_is_a_monolith() -> None:
+    big = {str(p.relative_to(ROOT)): n for files in _layers().values() for p, n in files.items() if n > FILE_CAP}
+    assert not big, f"files over {FILE_CAP} statements: {big}"
 
 
 def test_no_code_outside_a_budgeted_layer() -> None:

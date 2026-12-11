@@ -418,8 +418,11 @@ class Clock(Protocol):
 
 
 class SystemClock:
-    monotonic = staticmethod(time.monotonic)
-    wall = staticmethod(time.time)
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def wall(self) -> float:
+        return time.time()
 
 
 SYSTEM_CLOCK = SystemClock()

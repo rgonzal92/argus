@@ -15,8 +15,15 @@ FIELD_EXPORT = "jira_fields.json"  # Jira's field list saved in .argus/: doctor 
 MASK_PATTERNS = ("(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+")
 # The only `acli jira` commands the guard lets run raw: leaf reads, so no word after one is a subcommand.
 _ACLI_READS = [
-    *(f"workitem {v}" for v in ("view", "search", "list-watchers", "comment list", "link list", "attachment list")),
-    *("project list", "project view", "auth status"),
+    "workitem view",
+    "workitem search",
+    "workitem list-watchers",
+    "workitem comment list",
+    "workitem link list",
+    "workitem attachment list",
+    "project list",
+    "project view",
+    "auth status",
     "workitem create --generate-json",  # prints a template; ends in an option: those words only
 ]
 JIRA: dict[str, list[str]] = {

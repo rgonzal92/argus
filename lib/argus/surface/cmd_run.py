@@ -67,11 +67,14 @@ def _drift(ctx: Ctx, run: RunRecord) -> str:
 
 
 def plan_hydrate(ctx: Ctx, args: Args) -> str:
-    paste, (run_id,) = args.opt("--paste"), args.finish(1, 1)
+    paste = args.opt("--paste")
+    (run_id,) = args.finish(1, 1)
     if paste not in (None, "-"):
         raise Usage("--paste takes '-': pipe the ticket text in")
     with _engine(ctx, run_id) as conn:
-        run, ticket, names = view.run_of(conn, run_id), None, [p.name for p in ctx.config.auth.personas]
+        run = view.run_of(conn, run_id)
+        ticket = None
+        names = [p.name for p in ctx.config.auth.personas]
         if run.mode is RunMode.VERIFY:
             key = run.ticket_key or ""
             raw = args.stdin().decode(errors="replace") if paste else ""
@@ -81,9 +84,13 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
 
 
 def run_start(ctx: Ctx, args: Args) -> str:
-    explore, review, tg = args.flag("--explore"), args.flag("--review"), args.many("--target")
-    p, budget, tn = args.opt("--persona"), args.opt("--budget", ctx.config.budget), args.opt("--tenant")
-    keys, names = args.finish(int(not explore), int(not explore)), [n.name for n in ctx.config.auth.personas]
+    explore, review = args.flag("--explore"), args.flag("--review")
+    tg = args.many("--target")
+    p = args.opt("--persona")
+    budget = args.opt("--budget", ctx.config.budget)
+    tn = args.opt("--tenant")
+    keys = args.finish(int(not explore), int(not explore))
+    names = [n.name for n in ctx.config.auth.personas]
     keys = [ticket_key(k) for k in keys]
     p = p or next(iter(names), ANON)
     if p not in (*names, ANON) or budget not in tuple(BudgetMode):
@@ -94,7 +101,9 @@ def run_start(ctx: Ctx, args: Args) -> str:
     except VaultError as e:
         raise Refused(str(e)) from None
     with _engine(ctx) as conn:
-        mode, b, key = RunMode.EXPLORE if explore else RunMode.VERIFY, BudgetMode(budget), next(iter(keys), None)
+        mode = RunMode.EXPLORE if explore else RunMode.VERIFY
+        b = BudgetMode(budget)
+        key = next(iter(keys), None)
         run = fsm.start(
             conn, mode=mode, persona=p, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review
         )
@@ -134,8 +143,10 @@ def run_plan(ctx: Ctx, args: Args) -> str:
     <t>] [--assumption <text>]` parks a question, and `--answer <id> <text>` answers any decision but a Run's own."""
     if (question := args.opt("--ask")) is not None:
         return _park(ctx, args, question.strip())
-    approve, replan, extra = args.flag("--approve"), args.flag("--replan"), args.many("--page")
-    answer, (run_id, *text) = args.opt("--answer"), args.finish(1)
+    approve, replan = args.flag("--approve"), args.flag("--replan")
+    extra = args.many("--page")
+    answer = args.opt("--answer")
+    run_id, *text = args.finish(1)
     if answer is not None and not _RUN_ID.fullmatch(run_id):
         if approve or replan or extra:
             raise Usage("a standalone --answer takes no --approve, --replan or --page")
@@ -211,8 +222,9 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
 
 
 def run_close(ctx: Ctx, args: Args) -> str:
-    sweep, requeue, waive = args.flag("--sweep"), args.flag("--requeue"), args.opt("--waive")
-    results, (run_id, *reason) = args.opt("--results"), args.finish(1)
+    sweep, requeue = args.flag("--sweep"), args.flag("--requeue")
+    waive, results = args.opt("--waive"), args.opt("--results")
+    run_id, *reason = args.finish(1)
     if results not in (None, "-") or (results and not sweep) or sweep + requeue + bool(waive) > 1:
         raise Usage("give one of --sweep [--results -], --requeue, or --waive <id> <reason>")
     if bool(reason) != bool(waive):

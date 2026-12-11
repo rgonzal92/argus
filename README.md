@@ -97,4 +97,4 @@ uv run ruff format --check . && uv run ruff check . && uv run mypy
 shellcheck hooks/gate.sh scripts/wsl2_setup.sh
 ```
 
-Each layer under `lib/argus/` has a line budget (`tests/test_line_budgets.py`, spec section 13).
+Each layer under `lib/argus/` has a statement budget, counted as Python AST statements (`tests/test_line_budgets.py`, spec section 13).

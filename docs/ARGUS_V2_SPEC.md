@@ -25,7 +25,7 @@ Decisions 1–24 were made by the user on 2026-12-09. Defaults D1–D16 are mine
 | 7 | `argus mcp` stdio server | Cut. CLI only. The MCP framing spec item of Phase 0 is dropped with it. Handlers stay transport-neutral. | user |
 | 8 | 100% Pi parity in v2.0 | Claude Code first. Pi is Phase 6. No `pi/` in Phases 1–5. | user |
 | 9 | "Extract contracts" from v1 | v1 is reference-only. No v1 code is copied. | user |
-| 10 | ~9.5–13.5k lines | Per-layer line budgets summing to 13,500, counted by a test (section 13); later raised to 18,000 by the user. | user |
+| 10 | ~9.5–13.5k lines | Per-layer line budgets summing to 13,500, counted by a test (section 13); later raised to 18,000 by the user; counted as AST statements since 2026-12-10 (11,100). | user |
 | 11 | (all features equal) | Pre-approved first cuts: zstd dictionary training, the MinHash rerank tier, the pytest spec target. `ci triage` is protected. | user |
 | 12 | (no browser operations listed) | Argus owns the browser. New `browser` command family for explorers (section 8). | ADR 0003 |
 | 13 | `cdp_attach` leads; three backends | `system_channel` is first and default. `cdp_attach` is built only if Gap Cards 2 and 8 pass. The legacy adapter is cut. | user |
@@ -1100,31 +1100,28 @@ Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `js
 
 `tests/test_latency_budgets.py` asserts the ceilings column on the build PC and prints what it measured (also to `argus-latency.txt` in the session's pytest temp folder); a missed ceiling is reported, never raised. On the laptop, `admin doctor --bench` prints the same table and asserts nothing: WSL2 timings are unknown until then.
 
-## 13. Line budgets and phases
+## 13. Statement budgets and phases
 
-Counted as physical lines of every `.py` file under the directory, by a test that fails when a layer exceeds its budget. Tests and the synthetic twin are not counted.
+Counted as Python statements: a test parses every `.py` file under the directory with `ast.parse` and counts each `ast.stmt` node, except a bare string expression (a module, class or function docstring). Docstrings, comments, blank lines and how a statement is wrapped across lines cost nothing. Tests and the synthetic twin are not counted. The test fails when a layer exceeds its budget, when `lib/argus/` as a whole exceeds the sum of the seven layer budgets, or when any single file in `lib/argus/` or `hooks/` exceeds 600 statements, so that no one file absorbs a layer's slack.
 
-| Layer | Budget |
-|---|---|
-| `lib/argus/core/` | 1,615 |
-| `lib/argus/store/` | 2,735 |
-| `lib/argus/codemap/` | 2,655² |
-| `lib/argus/integrations/` | 4,840¹ ³ |
-| `lib/argus/engine/` | 3,215 |
-| `lib/argus/views/` | 1,020¹ ² ³ |
-| `lib/argus/surface/` | 1,920¹ ³ |
-| **Total** | **18,000** |
-| `hooks/` (separate) | 590 |
+Each budget is the layer's measured count on 2026-12-10 plus 10%, rounded up to a multiple of 25: `ceil(measured × 1.10 / 25) × 25`. The per-file ceiling is the largest file's count (`hooks/guard.py`, 480) plus 20%, rounded the same way. Physical lines are shown for reference only.
 
-History: the total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface (core 1,210, store 2,050, codemap 2,000, integrations 3,300, engine 2,410, views 720, surface 1,810), each with the user's sign-off. The user then raised the total to 18,000; every layer's budget was scaled by the same factor, 4/3, and rounded to a multiple of 5.
+| Layer | Measured Statements | Budget (+10%) | Physical Lines (reference) |
+|---|---|---|---|
+| `lib/argus/core/` | 1,002 | 1,125 | 1,632 |
+| `lib/argus/store/` | 935 | 1,050 | 2,154 |
+| `lib/argus/codemap/` | 1,731 | 1,925 | 2,653 |
+| `lib/argus/integrations/` | 2,940 | 3,250 | 4,813 |
+| `lib/argus/engine/` | 1,567 | 1,725 | 2,580 |
+| `lib/argus/views/` | 516 | 575 | 919 |
+| `lib/argus/surface/` | 1,308 | 1,450 | 1,922 |
+| **Total** | **9,999** | **11,100** | **16,673** |
+| `hooks/` (separate) | 480 | 550 | 589 |
+| Any one file (ceiling) | 480 (`hooks/guard.py`) | 600 | — |
 
-¹ (user-approved rebalance rule) The work-PC fixes (sign-in check and suggestion, per-host cookies, refused-write triage, session env check) moved 130 lines from integrations (4,400 to 4,270) to views (960 to 1,040, +80) and surface (2,410 to 2,460, +50); the total is unchanged at 18,000.
+History (physical-line era, before 2026-12-10): the budgets counted physical lines. The total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface, each with the user's sign-off. The user then raised the total to 18,000, scaling every layer by 4/3. Three user-approved rebalances followed, each keeping the total at 18,000: the work-PC fixes (130 lines from integrations to views and surface), the whole mapper batch (10 lines from codemap to views), and moving Persona sign-in, Warm profile, BrowserRuntime supervision and the cookie-less env check into `integrations/` (570 lines from surface and views). The last line budgets were core 1,615, store 2,735, codemap 2,655, integrations 4,840, engine 3,215, views 1,020, surface 1,920, and hooks 590. Line counting pushed code into crammed one-liners, so the user replaced it with statement counting.
 
-² (user-approved rebalance rule) The mapper batch printed whole (its own token cap, trimmed rows, filters and the reason breakdown) moved 10 lines from codemap (2,665 to 2,655) to views (1,040 to 1,050); the total is unchanged at 18,000.
-
-³ (user-approved rebalance rule) Moving Persona sign-in, Warm profile, BrowserRuntime supervision, and cookie-less env check out of `surface/` into `integrations/` moved 570 lines from surface (2,460 to 1,920, -540) and views (1,050 to 1,020, -30) into integrations (4,270 to 4,840, +570); the total is unchanged at 18,000.
-
-A layer may take lines from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
+A layer may take statements from another only with the user's sign-off. When a layer is about to overrun, these go first, in this order, without asking again: zstd dictionary training, the MinHash rerank tier, the pytest target of `run compile-spec`. `ci triage` is protected.
 
 Changes to the roadmap's module blueprint: `surface/mcp_server.py` and `pi/` are removed; `integrations/jira.py` wraps `acli`; `integrations/browser_pool.py` holds `system_channel` only until the `cdp_attach` build rule is met; `hooks/gate.sh` is added.
 
@@ -1132,7 +1129,7 @@ Phases after this gate, as the roadmap orders them:
 
 | Phase | Builds | Changed from the roadmap |
 |---|---|---|
-| 1 | Scaffold, DAG and hygiene tests, `core`, `store` | Line-budget test added. Importer reduced to section 5.4. Gap Card 1 must be answered first. |
+| 1 | Scaffold, DAG and hygiene tests, `core`, `store` | Statement-budget test added (line-budget until 2026-12-10). Importer reduced to section 5.4. Gap Card 1 must be answered first. |
 | 2 | Synthetic twin, `codemap` | Twin as in section 14. |
 | 3 | `integrations` | `system_channel` only. `jira.py` over `acli`. No legacy adapter. |
 | 4 | `engine` | Section 6 as amended: Gates, QA Status, Drift, budget as dispatch policy. |
