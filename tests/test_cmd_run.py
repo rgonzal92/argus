@@ -448,6 +448,20 @@ def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> 
     assert last(out) == f"next: argus run claim-page {run_id}"
 
 
+def test_run_brief_prints_the_leases_brief_again(ctx: Ctx) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    first = ok(ctx, cmd_run.run_claim_page, run_id)
+    lease = next(w.rstrip(":,") for w in first.split() if w.startswith("lease_"))
+    for argv in ((lease,), ("--lease", lease)):
+        again = ok(ctx, cmd_run.run_brief, *argv)
+        assert again.startswith("<untrusted_evidence") and "\n".join(again.splitlines()[1:-1]) in first
+    tries = {p.lease_id: p.attempts for p in run_pages.for_run(conn, run_id)}
+    assert tries[lease] == 1, "no release, so no second try"
+    assert "expected 1 arguments" in call(ctx, cmd_run.run_brief, exit=2).err
+    ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")
+    assert f"lease {lease} is not live" in call(ctx, cmd_run.run_brief, lease, exit=1).err
+
+
 def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)

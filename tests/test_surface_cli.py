@@ -35,6 +35,7 @@ EVERY_OP = DAEMON_ONLY | {
     "run start",
     "run plan",
     "run claim-page",
+    "run brief",
     "run record-page",
     "run close",
     "run status",

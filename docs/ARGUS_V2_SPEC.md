@@ -729,7 +729,7 @@ A bug is the ticket's own when the code map connects it to a file the ticket's c
 
 ### 6.6 Leases, strikes and recovery
 
-- **Claim.** `run claim-page` takes the highest-priority `QUEUED` page inside one `BEGIN IMMEDIATE`, sets it `CLAIMED` with a new lease id and an expiry 180 seconds ahead, and returns the brief.
+- **Claim.** `run claim-page` takes the highest-priority `QUEUED` page inside one `BEGIN IMMEDIATE`, sets it `CLAIMED` with a new lease id and an expiry 180 seconds ahead, and returns the brief. `run brief <lease>` prints a live lease's brief again, built from the store as it is then; the lease and its tries stay as they are.
 - **Heartbeat.** Every `browser` command carries the lease id and pushes the expiry out again. There is no separate heartbeat command.
 - **Expiry.** A claim finds an expired lease and re-queues its page first. A page that has been claimed twice without a result becomes `BLOCKED`; its obligations stay `OPEN` and surface at the close Gate.
 - **Stop.** The `SubagentStop` hook releases the stopped explorer's lease at once.
