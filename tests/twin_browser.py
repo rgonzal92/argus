@@ -7,31 +7,32 @@ and mark each async test `@BROWSER` (= pytest.mark.asyncio(loop_scope="session")
 states are session-scoped, so every browser test and fixture runs on the session's event loop.
 
 Fixtures (scope), all lazy: a test that asks for none of them starts no twin and no browser.
-  twin        (session)   the served twin, build a, on dynamic ports
+  twin        (session)   the served twin (Atlas Ops, build a) on dynamic ports; skips when ARGUS_NO_TWIN=1
   twin_ws     (session)   WorkspaceConfig (build_twin_ws): tests/synthetic_twin/config.toml plus the twin's ports.
-                          Staging hosts and API origins are the app and members origins, the sign-in host is the
-                          login origin, auth.origins are app and members (checked on /me), personas are admin and
-                          readonly.
+                          Staging hosts, API origins and auth.origins (checked on /me) are the four app origins
+                          (app = the shell, main, config_tool, analytics), the sign-in host is the login origin,
+                          personas are admin and readonly.
   twin_policy (session)   GuardPolicy (build_twin_policy) with the same hosts and the fictional deny entries
                           DENY_ROUTE, DENY_OPERATION and DENY_HTTP; `deny.reviewed_ms` is 0 (replace it in a test
                           that needs reviewed)
   twin_store  (module)    TwinStore(conn, cas, run_id): a private copy of a store holding the twin's code map (pages,
-                          mutations), built once per pytest run (load_or_build_twin_db)
+                          mutations), built once per pytest run from config.toml alone (load_or_build_twin_db),
+                          so it needs no running twin
   net_cfg     (session)   NetConfig for the twin, mutations taken from the code map
-  pool        (session)   a started headless Pool on the system channel, the members origin isolated so its
-                          iframe runs out of process, no sink of its own (a lease fixture passes its module's).
+  pool        (session)   a started headless Pool on the system channel, the module origins isolated so their
+                          iframes run out of process, no sink of its own (a lease fixture passes its module's).
                           Its own browsers folder is asserted empty at teardown. Skips when no system Chrome or
                           Edge is installed (fails instead when ARGUS_REQUIRE_BROWSER=1), and always skips when
                           ARGUS_NO_BROWSER=1.
   personas    (session)   {'admin': StorageState, 'readonly': StorageState}, signed in concurrently through sign_in
-                          with a callback that clicks `login-<persona>`
+                          with a callback that fills the sign-in form (`LoginForm-*`)
   admin, readonly, anon (function)  a fresh Lease per test with that persona's state, its events written to the
                           module's twin_store as actor 'prepass', released afterwards
 
 Helpers: `click_sign_in(persona)` is the sign-in callback, and `ScriptedSignIn` runs one as `Auth`'s sign-in waiter;
-`app_url(twin, path)` and `members_frame(page)`;
-`seed_recipes(twin)` (item, reservation and member recipes, as an untracked config would hold them),
-`RESTORE_LIMITS` (a restore recipe for item 1's loan limits on north) and `new_run(store)`, a fresh `runs` row
+`app_url(twin, path)`, `main_frame(page)` and `config_tool_frame(page)`;
+`seed_recipes(twin)` (unit, unit_check and config_transfer recipes, as an untracked config would hold them),
+`RESTORE_UNIT_SETTINGS` (a restore recipe for TEST-UNIT-01's settings) and `new_run(store)`, a fresh `runs` row
 for the fixtures ledger to hang on (its tenant NULL). `BorrowedPool` is a Pool of its own
 (leases, profiles, sink, net config) on the session's already-started browser.
 
@@ -76,7 +77,7 @@ from argus.store import db
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from conftest import ROOT
-from synthetic_twin.app.server import PERSONAS, Twin
+from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, PERSONAS, Twin
 from twin_workspace import built_once
 
 TWIN_DIR = ROOT / "tests" / "synthetic_twin"
@@ -98,9 +99,14 @@ def app_url(twin: Twin, path: str) -> str:
     return twin.origin("app") + path
 
 
-def members_frame(page: Page) -> FrameLocator:
-    """The shell's module iframe (catalog or members)."""
-    return page.frame_locator("#module")
+def main_frame(page: Page) -> FrameLocator:
+    """The shell's main-module iframe (cross-origin: the main origin)."""
+    return page.frame_locator("#module-main")
+
+
+def config_tool_frame(page: Page) -> FrameLocator:
+    """The shell's config-tool iframe (cross-origin: the config_tool origin, REST with a bearer token)."""
+    return page.frame_locator("#module-config-tool")
 
 
 def _gql(op: str, **variables: object) -> SeedCall:
@@ -108,58 +114,58 @@ def _gql(op: str, **variables: object) -> SeedCall:
 
 
 def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
-    """The twin's seed recipes: items (standing in for the settings form), reservations (made by the reserve
-    form) and members (standing in for the members REST writes)."""
-    members = twin.origin("members")
+    """The twin's seed recipes: units (standing in for the settings form), unit checks (made by the schedule-check
+    dialog) and config transfers (standing in for the config-tool REST writes)."""
+    config_tool = twin.origin("config_tool")
     return {
-        "item": SeedRecipe(
-            kind="item",
-            create=_gql("CreateItem", branch="north", input={"name": "argus fixture"}),
-            id_path="data.createItem.id",
-            teardown=_gql("DeleteItem", branch="north", id="{id}"),
+        "unit": SeedRecipe(
+            kind="unit",
+            create=_gql("CreateUnit", input={"organizationId": "org-central", "name": "argus fixture"}),
+            id_path="data.createUnit.id",
+            teardown=_gql("DeleteUnit", id="{id}"),
             persona="admin",
-            stands_in_for=("UpdateLoanLimits",),
-            bind_var="itemId",
+            stands_in_for=("UpdateUnitSettings",),
+            bind_var="unitId",
         ),
-        "reservation": SeedRecipe(
-            kind="reservation",
-            create=_gql("ReserveItem", input={"itemId": "1", "days": 7}),
-            id_path="data.reserveItem.id",
-            teardown=_gql("DeleteReservation", id="{id}"),
+        "unit_check": SeedRecipe(
+            kind="unit_check",
+            create=_gql("CreateUnitCheck", input={"unitId": LIVE_UNIT, "note": "argus fixture"}),
+            id_path="data.createUnitCheck.id",
+            teardown=_gql("DeleteUnitCheck", id="{id}"),
             persona="admin",
-            created_by=("ReserveItem",),
+            created_by=("CreateUnitCheck",),
         ),
-        "member": SeedRecipe(
-            kind="member",
-            create=SeedCall(method="POST", url=f"{members}/api/members", body={"name": "argus fixture"}),
+        "config_transfer": SeedRecipe(
+            kind="config_transfer",
+            create=SeedCall(
+                method="POST",
+                url=f"{config_tool}/api/config-transfers",
+                body={"name": "argus fixture", "presetId": "preset-01", "organizationId": "org-central"},
+            ),
             id_path="id",
-            teardown=SeedCall(method="DELETE", url=f"{members}/api/members/{{id}}"),
+            teardown=SeedCall(method="DELETE", url=f"{config_tool}/api/config-transfers/{{id}}"),
             persona="admin",
-            warm_route="/members",
-            stands_in_for=("DELETE /api/members/:memberId",),
-            bind_var="memberId",
+            warm_route="/config-tool/transfer",
+            stands_in_for=("DELETE /api/config-transfers/:transferId",),
+            bind_var="transferId",
         ),
     }
 
 
-RESTORE_LIMITS = RestoreRecipe(  # item 1 on north, probed in place: its maxLoans read first and written back after
-    kind="item_limits",
-    target_id="1",
-    read=_gql("CatalogItem", branch="north", id="{id}"),
-    baseline_path="data.item",
+_SETTINGS = ("airflowLimit", "alias", "commissionedAt", "purgeDuration", "fanSpeed", "enabledStages", "tags", "notes")
+RESTORE_UNIT_SETTINGS = RestoreRecipe(  # TEST-UNIT-01, probed in place: its settings read first and written back after
+    kind="unit_settings",
+    target_id=LIVE_UNIT,
+    read=_gql("UnitDetail", id="{id}"),
+    baseline_path="data.unit.settings",
     restore=_gql(
-        "UpdateLoanLimits",
-        branch="north",
-        input={  # every field the page's call sends, so a probe's replay changes nothing the restore misses
-            "itemId": "{id}",
-            "maxLoans": "{baseline.maxLoans}",
-            "loanDays": "{baseline.loanDays}",
-            "visibility": "{baseline.visibility}",
-        },
+        "UpdateUnitSettings",
+        # every field the page's call sends, so a probe's replay changes nothing the restore misses
+        input={"unitId": "{id}", **{f: f"{{baseline.{f}}}" for f in (*_SETTINGS, "ecoMode")}},
     ),
     persona="admin",
-    stands_in_for=("UpdateLoanLimits",),
-    bind_var="itemId",
+    stands_in_for=("UpdateUnitSettings",),
+    bind_var="unitId",
 )
 
 
@@ -175,11 +181,13 @@ def new_run(store: TwinStore) -> str:
 
 
 def click_sign_in(persona: str) -> WaitForHuman:
-    """The sign-in callback the tests use in place of a person: click the persona's button, wait for the app."""
+    """The sign-in callback the tests use in place of a person: fill the sign-in form, wait to leave it."""
 
     async def click(page: Page) -> None:
-        await page.get_by_test_id(f"login-{persona}").click()
-        await page.wait_for_url(re.compile(r"/catalog$"))
+        await page.get_by_test_id("LoginForm-username-input").fill(persona)
+        await page.get_by_test_id("LoginForm-password-input").fill(PASSWORDS[persona])
+        await page.get_by_test_id("LoginForm-submit-button").click()
+        await page.wait_for_url(re.compile(r"^[a-z]+://[^/]+/(?!authorize|login)"))
 
     return click
 
@@ -220,17 +228,24 @@ def require_channel() -> Channel:
 
 def build_twin_ws(twin: Twin) -> WorkspaceConfig:
     base = parse_config((TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
-    app, members = twin.origin("app"), twin.origin("members")
+    apps = tuple(twin.origin(r) for r in ("app", "main", "config_tool", "analytics"))
     return msgspec.structs.replace(
         base,
         app=AppConfig(
-            staging_hosts=(f"127.0.0.1:{twin.ports['app']}", f"127.0.0.1:{twin.ports['members']}"),
+            staging_hosts=tuple(o.removeprefix("http://") for o in apps),
             auth_hosts=(f"127.0.0.1:{twin.ports['login']}",),
-            api_origins=(app, members),
-            base_url=app,
-            route_params={"itemId": "1", "memberId": "1", "id": "1"},  # the twin's first item and member
+            api_origins=apps,
+            base_url=apps[0],
+            route_params={  # the twin's live unit and first group, day plan and user
+                "unitId": LIVE_UNIT,
+                "deviceId": LIVE_UNIT,
+                "groupId": "grp-01",
+                "dayPlanId": "plan-01",
+                "userId": "usr-01",
+                "tabId": "overview",
+            },
         ),
-        auth=AuthConfig(origins=(app, members), check_path="/me", personas=tuple(Persona(name=p) for p in PERSONAS)),
+        auth=AuthConfig(origins=apps, check_path="/me", personas=tuple(Persona(name=p) for p in PERSONAS)),
     )
 
 
@@ -243,12 +258,14 @@ def build_twin_policy(twin_ws: WorkspaceConfig) -> GuardPolicy:
     )
 
 
-def load_or_build_twin_db(shared_root: Path, twin_ws: WorkspaceConfig) -> Path:
-    """A store holding the twin's code map, synced once per pytest run (`built_once`); copy it, never open it."""
+def load_or_build_twin_db(shared_root: Path) -> Path:
+    """A store holding the twin's code map, synced once per pytest run (`built_once`); copy it, never open it.
+    It reads only the sources config.toml names, so it needs no running twin (nor Node)."""
+    cfg = parse_config((TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
 
     def build(base: Path) -> None:
         conn = db.connect(base / "template.db")
-        sync.sync(conn, twin_ws.source_repos, TWIN_DIR, twin_ws.codemap.names)
+        sync.sync(conn, cfg.source_repos, TWIN_DIR, cfg.codemap.names)
         conn.close()
 
     return built_once(shared_root, "twin-db", build) / "template.db"

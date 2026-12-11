@@ -232,7 +232,7 @@ export const UnitsListPage = observer(function UnitsListPage() {
       </Menu>
       <SplitView panel={panelUnit ? <UnitSidePanel unit={panelUnit} /> : null}>
         <AtlasGrid<Unit>
-          ref={gridRef}
+          gridRef={gridRef}
           testId="UnitsGrid-container"
           label="Units"
           height="clamp(360px, calc(100vh - 300px), 900px)"

@@ -2,7 +2,7 @@
 
 Fixtures:
   mapped (session, in conftest.py)  Mapped(store, base, repos): the twin's sources copied into one git repo per
-                     source repo, with a commit naming KEY that touches the dashboard page, synced into a template
+                     source repo, with a commit naming KEY that touches the zone reports page, synced into a template
                      store at `store`. Built once per pytest run by `load_or_build_mapped`, shared read-only by all
                      xdist workers.
   acli   (function)  the fake acli first on PATH, serving TICKET; returns its issues folder (writes.jsonl, the
@@ -32,13 +32,13 @@ from conftest import ROOT
 TWIN_DIR = ROOT / "tests" / "synthetic_twin"
 FAKE_BIN = TWIN_DIR / "bin"
 KEY = "DEMO-7"
-DASHBOARD = "src/dashboard/DashboardPage.tsx"
+ZONE_REPORTS = "apps/main/src/reports/ZoneReportsPage.tsx"  # in the web repo
 TICKET = {
     "key": KEY,
     "fields": {
-        "summary": "Show the overdue count on the dashboard",
-        "description": "AC1: the overdue badge on /dashboard shows a number\n"
-        "AC2: the catalog on /catalog lists the items",
+        "summary": "Show the drift minutes on the zone reports",
+        "description": "AC1: the drift badge on /zone-reports shows a number\n"
+        "AC2: the units grid on /devices/units lists the units",
     },
 }
 
@@ -74,21 +74,22 @@ def built_once(shared_root: Path, name: str, build: Callable[[Path], None]) -> P
 
 def load_or_build_mapped(shared_root: Path) -> Mapped:
     """The twin's sources copied into one git repo per source repo, with a commit naming the ticket that touches
-    the dashboard page, synced into a template store; built once per run (`built_once`)."""
+    the zone reports page, synced into a template store; built once per run (`built_once`)."""
     cfg: WorkspaceConfig = parse_config((TWIN_DIR / "config.toml").read_text(encoding="utf-8"))
     base = built_once(shared_root, "twin-mapped", lambda b: _populate_mapped(b, cfg))
     return Mapped(base / "template.db", base, cfg.source_repos)
 
 
 def _populate_mapped(base: Path, cfg: WorkspaceConfig) -> None:
-    shutil.copytree(TWIN_DIR / "src", base / "src")
+    skip = shutil.ignore_patterns("node_modules", "dist")
     for repo in cfg.source_repos:
+        shutil.copytree(TWIN_DIR / repo.root, base / repo.root, ignore=skip)
         git(base / repo.root, "init", "-q")
         commit(base / repo.root, "init")
     web = base / next(r.root for r in cfg.source_repos if r.id == "web")
-    with (web / DASHBOARD).open("a", encoding="utf-8") as f:
-        f.write("// the overdue count comes from the stats call\n")
-    commit(web, f"{KEY} show the overdue count")
+    with (web / ZONE_REPORTS).open("a", encoding="utf-8") as f:
+        f.write("// the drift minutes come from the zone report stats call\n")
+    commit(web, f"{KEY} show the drift minutes")
     conn = db.connect(base / "template.db")
     sync.sync(conn, cfg.source_repos, base, cfg.codemap.names)
     conn.close()

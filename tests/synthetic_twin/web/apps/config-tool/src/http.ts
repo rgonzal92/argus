@@ -28,7 +28,7 @@ async function send(path: string, init: RequestInit): Promise<Response> {
   });
 }
 
-export async function http<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   await ensureToken();
   let res = await send(path, init);
   if (res.status === 401) {
@@ -42,3 +42,10 @@ export async function http<T>(path: string, init: RequestInit = {}): Promise<T> 
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
+
+/** The verbs the config-tool uses, each taking a literal API path. */
+export const http = {
+  get: <T>(path: string) => call<T>(path),
+  post: <T>(path: string, body: unknown) => call<T>(path, { method: 'POST', body: JSON.stringify(body) }),
+  delete: (path: string) => call<void>(path, { method: 'DELETE' }),
+};
