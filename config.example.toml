@@ -7,6 +7,8 @@ retention_days = 14   # how long `admin gc` keeps evidence
 
 [app]
 staging_hosts = ["app.staging.example.com", "api.staging.example.com"]  # the only hosts argus may write to; "host" or "host:port"
+# Leave telemetry, analytics and feature-flag hosts out of staging_hosts: argus refuses the page's writes to them,
+# names each such host once per browser session, and files no console error that names one.
 # Sign-in hosts; writes there are allowed only during `auth login` (and its keep-alive). A single sign-on chain
 # needs every host it passes through (the identity provider, a federation or MFA host): `auth login` names each
 # host it refused a navigation, form submission or sign-in call to. Background writes it refused (telemetry

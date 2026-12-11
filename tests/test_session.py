@@ -402,6 +402,29 @@ async def test_a_blocked_write_is_not_counted_as_a_write(admin: Lease, twin: Twi
 
 
 @BROWSER
+async def test_a_host_that_is_no_staging_host_is_named_once_and_a_deny_rule_every_time(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    """A page's telemetry posts on every command: each output carried its refusals again."""
+    s = _session(admin, twin, twin_store)
+    await s.goto("/catalog")
+    post = "fetch('{}', {{method: 'POST', body: '{{}}'}}).then(() => 'sent', () => 'refused')"
+    beacon, denied = (
+        post.format("https://Beacon.Example.com/collect"),
+        post.format(DENY_HTTP.path.replace("*", "purge")),
+    )
+    first = await s.eval(beacon)
+    assert '"refused"' in first and "blocked by staging_hosts 'beacon.example.com'" in first
+    assert "(more writes to this host are refused without a line)" in first
+    again = await s.eval(beacon)
+    assert '"refused"' in again and "blocked by" not in again
+    assert admin.network.refused_hosts == {"beacon.example.com"}
+    for _ in range(2):
+        assert "blocked by deny.http" in await s.eval(denied)
+    assert admin.network.refused_hosts == {"beacon.example.com"}, "only hosts that are no staging host"
+
+
+@BROWSER
 async def test_a_stale_scoped_snapshot_cannot_misname_a_ref(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     """Playwright binds a ref to its element's role and name, and never reuses one on the page: a renamed element
     gets a new ref, so an older scoped snapshot cannot describe a ref differently from the latest full one."""

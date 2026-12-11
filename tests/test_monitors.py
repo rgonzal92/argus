@@ -318,6 +318,24 @@ async def test_monitor_collect_scans_settles_drains_and_suppresses_closed_page_s
 
 
 @BROWSER
+async def test_a_console_error_that_names_a_refused_host_is_no_hit_even_after_a_drain(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    """A telemetry client logs its failed send, often on a later retry: every page showed a console_error hit."""
+    page = await admin.page()
+    await page.goto(app_url(twin, "/catalog"))
+    mon = _monitor(admin, twin_store)
+    url = "https://beacon.example.com:443/collect"
+    admin.network._record_block(
+        Block(rule="staging_hosts", entry="Beacon.Example.com:443", method="POST", url=url), None
+    )
+    admin.network.drain_blocks()  # a command reported the refusal; the page complains after it
+    await page.evaluate("console.error('send to https://beacon.example.com/collect failed'); console.error('own bug')")
+    await mon.settle()
+    assert [h.message for h in mon.drain() if h.kind is SignalKind.CONSOLE_ERROR] == ["own bug"]
+
+
+@BROWSER
 async def test_blocked_suppression_uses_request_identity_not_masked_url(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:

@@ -112,6 +112,7 @@ class Session:
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
         self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
+        self._told: set[str] = set()  # hosts whose refused writes an output has named
         self._write_mark = lease.network.allowed_writes  # allowed writes since the last goto
 
     # ---------------------------------------------------------------- commands
@@ -379,7 +380,12 @@ class Session:
         hits = await self.monitor.collect(page) if self.monitor is not None else ()
         self.page_id = page_id_of(self.conn, page)
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
-        lines += [str(b) for b in self.lease.network.drain_blocks()]
+        for b in self.lease.network.drain_blocks():  # a deny rule's block every time; a host that is no staging
+            if b.rule != "staging_hosts":  # host once, since a page's telemetry retries on every command
+                lines.append(str(b))
+            elif b.entry not in self._told:
+                self._told.add(b.entry)
+                lines.append(f"{b} (more writes to this host are refused without a line)")
         if len(lines) > MAX_NOTE_LINES:
             lines = [*lines[:MAX_NOTE_LINES], f"... and {len(lines) - MAX_NOTE_LINES} more"]
         return render(
