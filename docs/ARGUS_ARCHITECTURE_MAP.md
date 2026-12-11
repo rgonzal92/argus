@@ -24,8 +24,10 @@ A layer imports only from layers of a lower level, and surface also from views
 
 - `argus.core.allowlists`: Public values that may appear in tracked files and in diagnostics leaving the laptop.
   - public: `RESERVED_HOSTS`, `RESERVED_HOST_SUFFIXES`, `is_reserved_host`, `RULE_NAMES`, `DETECTED_PACKAGES`, `CLEAN_DIAG_KEYS`
+- `argus.core.auth`: Playwright-free Persona sign-in status structs and pure cookie/refusal classifiers (spec section 8.1).
+  - public: `AuthVerdict`, `PersonaState`, `SIGNED_IN`, `SIGNED_OUT`, `CHECK_FAILED`, `NONCE_S`, `AuthCheck`, `CookieHostSummary`, `CookieReport`, `SessionSummary`, `RefusedHost`, `RefusedSummary`, `PersonaAuthStatus`, `LoginResult`, `summarize_storage`, `summarize_cookies`, `classify_refused`, `expiry_text`, `session_text`
 - `argus.core.config`: Workspace configuration, parsed from the text of `.argus/config.toml`, and the network sections of `guard_policy.json` (spec section 11.3).
-  - public: `HTTP_METHODS`, `ANON`, `FIELD_ID`, `host_allowed`, `ambiguous_url`, `RepoConfig`, `AppConfig`, `Persona`, `AuthConfig`, `SeedCall`, `SeedRecipe`, `SeedConfig`, `BrowserConfig`, `CodemapNames`, `CodemapConfig`, `EnvConfig`, `JiraFields`, `JiraConfig`, `GrafanaTools`, `GrafanaConfig`, `HttpDeny`, `DenyConfig`, `WorkspaceConfig`, `parse_config`, `DenyPolicy`, `GuardPolicy`, `parse_policy`
+  - public: `HTTP_METHODS`, `ANON`, `FIELD_ID`, `host_allowed`, `ambiguous_url`, `RepoConfig`, `AppConfig`, `Persona`, `AuthConfig`, `SeedCall`, `SeedRecipe`, `SeedConfig`, `BrowserConfig`, `CodemapNames`, `CodemapConfig`, `EnvConfig`, `JiraFields`, `JiraConfig`, `GrafanaTools`, `GrafanaConfig`, `HttpDeny`, `DenyConfig`, `WorkspaceConfig`, `parse_config`, `DenyPolicy`, `GuardPolicy`, `parse_policy`, `Channel`, `CHANNELS`, `CHANNEL_PATHS`, `find_channel`, `channel_installed`, `Clock`, `SystemClock`, `SYSTEM_CLOCK`, `WorkspaceSettings`
 - `argus.core.enums`: Closed vocabularies.
   - public: `RunMode`, `RunStatus`, `BudgetMode`, `QAStatus`, `PageQueueStatus`, `ObligationKind`, `ObligationStatus`, `BugStatus`, `Severity`, `MacroOp`, `FixtureStatus`, `DraftAction`, `TokenKind`, `DraftStatus`, `SignalKind`, `PrepassResult`, `PageReason`, `ResolvedBy`
 - `argus.core.fingerprint`: BLAKE3 hashing and the tier-1 bug fingerprint.
@@ -39,7 +41,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.observability`: Loki LogQL query plans.
   - public: `MAX_LIMIT`, `MAX_RANGE_MS`, `MAX_IDS_PER_QUERY`, `ERROR_PATTERN`, `LogQuery`, `rfc3339`, `stream_selector`, `logs_for_trace`, `sweep`
 - `argus.core.policy`: Canonical guard_policy.json generation, policy drift checks, Claude Code permission rules, Grafana datasource selection and Jira field export validation (spec section 11.3).
-  - public: `APPROVAL_TTL_MS`, `MAX_GRAFANA_LIMIT`, `MAX_GRAFANA_RANGE_S`, `BREAKER_MAX_FAILURES`, `FIELD_EXPORT`, `MASK_PATTERNS`, `JIRA`, `deny_entries`, `build_policy_doc`, `guard_policy`, `policy_matches`, `settings_rules`, `merge_settings`, `grafana_sources`, `jira_fields`, `CheckKind`, `doctor_check`
+  - public: `APPROVAL_TTL_MS`, `MAX_GRAFANA_LIMIT`, `MAX_GRAFANA_RANGE_S`, `BREAKER_MAX_FAILURES`, `FIELD_EXPORT`, `MASK_PATTERNS`, `JIRA`, `deny_entries`, `build_policy_doc`, `guard_policy`, `policy_matches`, `settings_rules`, `merge_settings`, `grafana_sources`, `jira_fields`
 - `argus.core.sanitize`: Make outside text safe to show a model: strip control and invisible characters, mask credentials, cap its size, and fence it as untrusted evidence so instructions inside it are read as data.
   - public: `MASK`, `clean`, `mask`, `sensitive_key`, `mask_json`, `est_tokens`, `cap`, `fence`, `for_model`
 - `argus.core.traceparent`: W3C Trace Context `traceparent` header: parse, validate and create.
@@ -130,8 +132,10 @@ A layer imports only from layers of a lower level, and surface also from views
 
 - `argus.integrations.audits`: Audits run on demand (roadmap 3.D): built-in WCAG checks, horizontal overflow at the two layout viewports, and a Pillow perceptual diff against the page's visual baseline.
   - public: `VIEWPORTS`, `LIMIT`, `THUMB_WIDTH`, `PIXEL_TOLERANCE`, `DRIFT_RATIO`, `Finding`, `PRELUDE`, `WCAG_JS`, `LAYOUT_JS`, `run_in_frames`, `wcag`, `layout`, `DiffResult`, `changed_ratio`, `perceptual_diff`
+- `argus.integrations.auth`: Persona sign-in, live sign-in status inspection and Warm profile lifecycle (spec section 8.1).
+  - public: `POLL_S`, `CANDIDATES`, `LOGIN_TIMEOUT_S`, `KEEP_ALIVE_S`, `SaveState`, `WaitForHuman`, `Log`, `ANCHOR`, `SignInWaiter`, `AuthError`, `AuthInProgress`, `AuthRefused`, `PersonaNotSignedIn`, `WindowSignIn`, `ScriptedSignIn`, `summarize`, `verdict`, `check_sign_in`, `suggest_check`, `sign_in`, `Auth`
 - `argus.integrations.browser_pool`: The browser pool (spec section 8.1, `system_channel`): one system Chrome or Edge per process, driven through Playwright's async API, and one network-guarded context per lease.
-  - public: `Channel`, `CHANNELS`, `CHANNEL_PATHS`, `SaveState`, `WaitForHuman`, `RouteHandler`, `PROFILE_NAME`, `POLL_S`, `CANDIDATES`, `SIGNED_IN`, `SIGNED_OUT`, `CHECK_FAILED`, `ProfileError`, `find_channel`, `launch_args`, `profile_dir`, `Share`, `Warm`, `Lease`, `Pool`, `ANCHOR`, `sign_in`, `SessionSummary`, `summarize`, `AuthCheck`, `verdict`, `check_sign_in`, `suggest_check`
+  - public: `RouteHandler`, `NetConfigSource`, `PROFILE_NAME`, `ProfileError`, `ChannelUnavailable`, `launch_args`, `profile_dir`, `Share`, `Warm`, `Lease`, `Pool`
 - `argus.integrations.env_seed`: Environment seeding (spec section 8.6): records argus creates in the app, and their removal.
   - public: `GONE`, `JSON_HEADERS`, `WARM_QUIET_MS`, `SeedError`, `call_matches`, `value_at`, `enter`, `parse_json`, `accepted`, `send`, `seed`, `CreateWatch`, `watch_creates`, `teardown`
 - `argus.integrations.jira`: Jira through the `acli` binary (spec section 7): synchronous subprocess calls, no shell, no stored credential.
@@ -158,9 +162,9 @@ A layer imports only from layers of a lower level, and surface also from views
 ### surface (level 3)
 
 - `argus.surface.admin`: `admin setup`: guard_policy.json (0600, atomic), the Claude Code permission rules (printed; merged with --write-settings) and, with `--grafana -`, the datasources.
-  - public: `WHEELS`, `LOCAL_SETTINGS`, `CHANNELS`, `CHECKOUT`, `admin_setup`, `admin_doctor`
+  - public: `WHEELS`, `LOCAL_SETTINGS`, `CHECKOUT`, `admin_setup`, `admin_doctor`
 - `argus.surface.browser`: The daemon's browser commands (spec section 8.3).
-  - public: `BREAKER`, `COMMAND_S`, `STEP_OPS`, `AUTHORIZE`, `PREPASS_PROBES`, `LOGIN_HEADLESS`, `LOGIN_TIMEOUT_S`, `KEEP_ALIVE_S`, `States`, `oracles`, `look_key`, `page_check`, `BrowserHub`, `hub_for`, `stop_sessions`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `env_via`, `env_check`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `human_signs_in`, `log`, `session_text`, `auth_login`, `auth_status`
+  - public: `BREAKER`, `COMMAND_S`, `STEP_OPS`, `AUTHORIZE`, `PREPASS_PROBES`, `States`, `oracles`, `look_key`, `page_check`, `BrowserHub`, `hub_for`, `stop_sessions`, `shutdown`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `probe`, `env_via`, `env_check`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `log`, `auth_login`, `auth_status`
 - `argus.surface.cli`: `argus`, the thin client (spec section 12.2).
   - public: `DAEMON_ONLY`, `READS_STDIN`, `OPS`, `DAEMON_FORMS`, `LOGIN_HINT`, `PKG`, `USAGE`, `daemon_only`, `reads_stdin`, `split`, `resolve`, `socket_path`, `private`, `head`, `about`, `usage`, `version`, `ask`, `main`
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
@@ -185,7 +189,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.views.run`: What the run ops print, and the REPORT file (spec 6.7, 7, 10.3).
   - public: `ROWS`, `EVENTS`, `ended`, `run_of`, `gate`, `status`, `env_warning`, `env`, `reverified`, `paused`, `drift`, `recorded`, `claimed`, `sweep`, `sweep_calls`, `sweep_results`, `report_md`, `reported`, `written`
 - `argus.views.setup`: Text for `admin setup`, `admin doctor` and `admin clean-diag`: the setup summary, the doctor report, the latency table (spec section 12.4) and CLEAN_DIAG.json.
-  - public: `BENCH_ROWS`, `grafana_stored`, `setup_report`, `doctor_report`, `bench_table`, `clean_diag_text`, `SIGNED_IN`, `CHECK_FAILED`, `IN_PROGRESS`, `login_next`, `SignIn`, `expiry_text`, `NONCE_S`, `cookie_hosts`, `session_text`, `refused_hosts`, `NO_SUGGESTION`, `signed_in`, `auth_status`
+  - public: `BENCH_ROWS`, `IN_PROGRESS`, `NO_SUGGESTION`, `CheckKind`, `auth_status`, `bench_table`, `clean_diag_text`, `cookie_hosts_text`, `doctor_check`, `doctor_report`, `expiry_text`, `first_auth_problem`, `grafana_stored`, `login_next`, `refused_hosts_text`, `session_text`, `setup_report`, `signed_in`
 - `argus.views.tables`: Short tables for the code-map, bug, CI, navigation and store commands.
   - public: `BODY_TOKENS`, `MAPPER_TOKENS`, `MAPPER_TEXT`, `HEALTHY_SHARE`, `TABLE_ROWS`, `counts`, `unresolved`, `sync_report`, `map_status`, `resolved`, `impact_hits`, `top_pages`, `bug_hits`, `jira_hits`, `bug_list`, `signal_rows`, `preview`, `minted`, `ci_failures`, `nav_stats`, `quota`
 
@@ -205,6 +209,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.codemap.pwtest` | `argus.codemap.facts`, `argus.codemap.typescript`, `argus.store.pages` |
 | `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.pwtest`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
+| `argus.core.auth` | `argus.core.models` |
 | `argus.core.config` | `argus.core.enums`, `argus.core.models` |
 | `argus.core.models` | `argus.core.enums` |
 | `argus.core.policy` | `argus.core.config`, `argus.core.models` |
@@ -220,6 +225,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.engine.spec_compiler` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.ports`, `argus.store.cas`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals` |
 | `argus.engine.triage` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.decisions`, `argus.store.drafts`, `argus.store.events`, `argus.store.fixtures`, `argus.store.pages`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.integrations.audits` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.store.cas`, `argus.store.db`, `argus.store.signals` |
+| `argus.integrations.auth` | `argus.core.auth`, `argus.core.config`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.integrations.vault` |
 | `argus.integrations.browser_pool` | `argus.core.config`, `argus.integrations.netlayer`, `argus.integrations.recorder` |
 | `argus.integrations.env_seed` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures` |
 | `argus.integrations.jira` | `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.store.approvals`, `argus.store.db`, `argus.store.drafts` |
@@ -247,8 +253,8 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.store.runs` | `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.db` |
 | `argus.store.signals` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.store.db` |
 | `argus.store.write_queue` | `argus.store.db` |
-| `argus.surface.admin` | `argus.codemap.impact`, `argus.core.config`, `argus.core.models`, `argus.core.policy`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.pages`, `argus.surface.cli`, `argus.surface.context`, `argus.views.setup` |
-| `argus.surface.browser` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.ports`, `argus.engine.prepass`, `argus.engine.triage`, `argus.integrations.audits`, `argus.integrations.browser_pool`, `argus.integrations.env_seed`, `argus.integrations.jira`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.monitors`, `argus.integrations.netlayer`, `argus.integrations.probes`, `argus.integrations.session`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures`, `argus.store.navigation`, `argus.store.pages`, `argus.store.run_pages`, `argus.store.runs`, `argus.surface.context`, `argus.surface.envcheck`, `argus.views.run`, `argus.views.setup` |
+| `argus.surface.admin` | `argus.codemap.impact`, `argus.core.auth`, `argus.core.config`, `argus.core.models`, `argus.core.policy`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.pages`, `argus.surface.cli`, `argus.surface.context`, `argus.views.setup` |
+| `argus.surface.browser` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.ports`, `argus.engine.prepass`, `argus.engine.triage`, `argus.integrations.audits`, `argus.integrations.auth`, `argus.integrations.browser_pool`, `argus.integrations.env_seed`, `argus.integrations.jira`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.monitors`, `argus.integrations.netlayer`, `argus.integrations.probes`, `argus.integrations.session`, `argus.store.bugs`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures`, `argus.store.navigation`, `argus.store.pages`, `argus.store.run_pages`, `argus.store.runs`, `argus.surface.context`, `argus.surface.envcheck`, `argus.views.run`, `argus.views.setup` |
 | `argus.surface.cmd_misc` | `argus.codemap.explain`, `argus.codemap.impact`, `argus.codemap.sync`, `argus.core.enums`, `argus.core.ids`, `argus.core.sanitize`, `argus.engine.ci_triage`, `argus.engine.feedback`, `argus.engine.hydrator`, `argus.engine.triage`, `argus.integrations.jira`, `argus.store.approvals`, `argus.store.bugs`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.migrate_v1`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals`, `argus.surface.context`, `argus.views.dossier`, `argus.views.explain`, `argus.views.inbox`, `argus.views.setup`, `argus.views.tables` |
 | `argus.surface.cmd_run` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.planner`, `argus.engine.spec_compiler`, `argus.engine.triage`, `argus.integrations.jira`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.decisions`, `argus.store.events`, `argus.store.pages`, `argus.store.run_pages`, `argus.store.runs`, `argus.surface.context`, `argus.surface.envcheck`, `argus.views.inbox`, `argus.views.run` |
 | `argus.surface.context` | `argus.core.config`, `argus.core.ids`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.vault`, `argus.store.cas`, `argus.store.db` |
@@ -258,7 +264,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.views.explain` | `argus.codemap.explain`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize` |
 | `argus.views.inbox` | `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.store.decisions`, `argus.store.drafts`, `argus.store.runs` |
 | `argus.views.run` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.leases`, `argus.engine.ports`, `argus.engine.triage`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.events`, `argus.store.grafana`, `argus.store.run_pages`, `argus.store.runs`, `argus.store.signals` |
-| `argus.views.setup` | `argus.core.models` |
+| `argus.views.setup` | `argus.core.auth`, `argus.core.models`, `argus.core.policy` |
 | `argus.views.tables` | `argus.codemap.impact`, `argus.codemap.sync`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.ci_triage`, `argus.store.approvals`, `argus.store.events`, `argus.store.navigation`, `argus.store.pages`, `argus.store.signals` |
 
 ## Operations (`surface/cli.py` OPS)

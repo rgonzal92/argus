@@ -69,7 +69,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "probe": ("<name> --lease <lease> [--form <form>]", "run one named probe on the lease's page"),
     "bug reverify": ("<bug>", "replay a bug's steps in a fresh browser"),
     "auth login": ("<persona>", "sign a persona in, in a browser window; close it when the app has loaded"),
-    "auth status": ("[<persona>]", "check each persona's sign-in"),
+    "auth status": ("[--json] [<persona>]", "check each persona's sign-in"),
     "browser goto": ("<route> --lease <lease>", "open a route"),
     "browser snapshot": ("--lease <lease> [--scope <ref>] [--depth <n>]", "the page's elements"),
     "browser click": ("<ref> --lease <lease>", "click an element"),

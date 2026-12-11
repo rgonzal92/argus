@@ -13,19 +13,12 @@ from pathlib import Path, PurePosixPath
 import pytest
 from playwright.async_api import StorageState
 
-from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
+from argus.core import config as core_config
+from argus.core.auth import CHECK_FAILED, SIGNED_IN, SIGNED_OUT
+from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig, find_channel
 from argus.integrations import browser_pool
-from argus.integrations.browser_pool import (
-    CHECK_FAILED,
-    SIGNED_IN,
-    SIGNED_OUT,
-    Lease,
-    Pool,
-    check_sign_in,
-    find_channel,
-    launch_args,
-    sign_in,
-)
+from argus.integrations.auth import check_sign_in, sign_in
+from argus.integrations.browser_pool import Lease, Pool, launch_args
 from argus.integrations.netlayer import NetConfig
 from redirect_server import serving
 from synthetic_twin.app.server import Twin
@@ -37,7 +30,7 @@ from twin_browser import BROWSER, app_url, click_sign_in, members_frame
 
 def test_find_channel_prefers_the_asked_channel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     chrome, edge = tmp_path / "chrome", tmp_path / "msedge"
-    monkeypatch.setattr(browser_pool, "CHANNEL_PATHS", {sys.platform: {"chrome": str(chrome), "msedge": str(edge)}})
+    monkeypatch.setattr(core_config, "CHANNEL_PATHS", {sys.platform: {"chrome": str(chrome), "msedge": str(edge)}})
     assert find_channel() is None
     chrome.write_text("")
     chrome.chmod(0o755)

@@ -13,24 +13,19 @@ without a profile, and anon, get an isolated context per lease from its saved st
 
 import asyncio
 import contextlib
-import json
 import os
 import re
-import secrets
 import stat
-import sys
-import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
-from urllib.parse import urljoin, urlsplit
+from typing import Any, cast
+from urllib.parse import urlsplit
 
 import msgspec
 from playwright.async_api import (
     Browser,
     BrowserContext,
-    Cookie,
     Error,
     Page,
     Playwright,
@@ -41,51 +36,21 @@ from playwright.async_api import (
     async_playwright,
 )
 
-from argus.core.config import ANON, AuthConfig, GuardPolicy
-from argus.integrations.netlayer import (
-    API_RESOURCE_TYPES,
-    Block,
-    Blocked,
-    Net,
-    NetConfig,
-    Sink,
-    install,
-    is_auth_call,
-    origin_of,
-)
+from argus.core.config import ANON, CHANNELS, SYSTEM_CLOCK, Channel, Clock, find_channel
+from argus.integrations.netlayer import Net, NetConfig, Sink, install
 from argus.integrations.recorder import Recorder
 
-Channel = Literal["chrome", "msedge"]
-CHANNELS: tuple[Channel, ...] = ("chrome", "msedge")
-# Where Playwright looks for each channel (its own registry, inspected in 1.65); argus runs on Linux or WSL2.
-CHANNEL_PATHS: dict[str, dict[Channel, str]] = {
-    "linux": {"chrome": "/opt/google/chrome/chrome", "msedge": "/opt/microsoft/msedge/msedge"},
-    "darwin": {
-        "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "msedge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    },
-}
-SaveState = Callable[[str, StorageState], None]  # (persona, state): hands the state to the vault
-WaitForHuman = Callable[[Page], Awaitable[None]]  # returns once the person (or a test) has signed in on the page
 RouteHandler = Callable[[Route, Request], Awaitable[None]]
+NetConfigSource = NetConfig | Callable[[], NetConfig]
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # one folder name, as a vault entry's
-POLL_S = 1.0  # how often sign-in reads the cookies while the person signs in
-CANDIDATES = 5  # GETs seen during sign-in that suggest_check tries as a check, at most
-SIGNED_IN, SIGNED_OUT, CHECK_FAILED = "signed in", "signed out", "check failed"
 
 
 class ProfileError(Exception):
     """A persona profile folder argus will not use."""
 
 
-def find_channel(preferred: Channel = "chrome") -> Channel | None:
-    """The installed system channel, the preferred one first; None when neither is installed."""
-    paths = CHANNEL_PATHS.get(sys.platform, {})
-    for channel in (preferred, *[c for c in CHANNELS if c != preferred]):
-        path = paths.get(channel)
-        if path and os.access(path, os.X_OK):
-            return channel
-    return None
+class ChannelUnavailable(Exception):
+    """No installed system Chrome or Edge channel could be found."""
 
 
 def launch_args(isolate_origins: Sequence[str] = ()) -> list[str]:
@@ -234,23 +199,59 @@ class Lease:
 
 
 class Pool:
-    def __init__(self, net_cfg: NetConfig, sink: Sink | None = None, *, profiles: Path | None = None) -> None:
+    def __init__(
+        self,
+        net_cfg: NetConfigSource,
+        sink: Sink | None = None,
+        *,
+        profiles: Path | None = None,
+        browsers_dir: Path | None = None,
+        channel: Callable[[], Channel] | None = None,
+        clock: Clock = SYSTEM_CLOCK,
+    ) -> None:
         """`profiles`: the folder of persona profiles; None: no persona has one, every lease gets its own context."""
-        self.net_cfg, self.sink, self.profiles = net_cfg, sink, profiles
-        self.used: dict[str, float] = {}  # persona -> time.monotonic() of its last lease or release
+        self._net_src: Callable[[], NetConfig] | None = net_cfg if callable(net_cfg) else None
+        self.net_cfg: NetConfig = net_cfg() if callable(net_cfg) else net_cfg
+        self.sink, self.profiles = sink, profiles
+        self._browsers_dir, self._channel_fn, self._clock = browsers_dir, channel, clock
+        self.used: dict[str, float] = {}  # persona -> clock.monotonic() of its last lease or release
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._launch: tuple[Channel, list[str]] = ("chrome", [])
         self._leases: dict[str, Lease] = {}
         self._warm: dict[str, Warm] = {}
         self._opening: dict[str, asyncio.Lock] = {}
+        self._starting = asyncio.Lock()
         self._signing: set[str] = set()  # personas whose profile a sign-in holds open
+
+    @property
+    def started(self) -> bool:
+        return self._browser is not None
 
     @property
     def browser(self) -> Browser:
         if self._browser is None:
             raise RuntimeError("the browser pool is not started")
         return self._browser
+
+    def refresh_net_cfg(self) -> NetConfig:
+        """Single chokepoint: re-read dynamic NetConfig if configured and push changes to open leases/profiles."""
+        if self._net_src is not None:
+            self.update_net_cfg(self._net_src())
+        return self.net_cfg
+
+    async def ensure_started(self) -> None:
+        """Lazily start the system browser if configured with `browsers_dir` + `channel`, and refresh NetConfig."""
+        async with self._starting:
+            if self._browser is None:
+                if self._browsers_dir is None or self._channel_fn is None:
+                    raise RuntimeError("the browser pool is not started")
+                self.refresh_net_cfg()
+                if (ch := find_channel(self._channel_fn())) is None:
+                    raise ChannelUnavailable("no system Chrome or Edge is installed")
+                await self.start(ch, self._browsers_dir)
+            else:
+                self.refresh_net_cfg()
 
     async def start(
         self, channel: Channel, browsers_dir: Path, *, headless: bool = True, isolate_origins: Sequence[str] = ()
@@ -389,8 +390,34 @@ class Pool:
             ctx, net = await self.context(state, signing_in=signing_in, sink=sink)
         lease = Lease(lease_id, persona, ctx, net, Recorder(net.cfg).attach(ctx))
         self._leases[lease_id] = lease
-        self.used[persona] = time.monotonic()
+        self.used[persona] = self._clock.monotonic()
         return lease
+
+    @contextlib.asynccontextmanager
+    async def sign_in_context(
+        self, persona: str, *, headless: bool = True
+    ) -> AsyncIterator[tuple[BrowserContext, Net]]:
+        """Close any Warm profile for `persona`, reserve it from shared leases, open a signing-in context
+        (persistent profile when `profiles` is set, else isolated), and guarantee cleanup on exit."""
+        if self._browser is None and self._browsers_dir is not None:
+            await self.ensure_started()
+        else:
+            self.refresh_net_cfg()
+        await self.close_profile(persona)  # its browser holds the profile's lock
+        self._signing.add(persona)
+        ctx: BrowserContext | None = None
+        try:
+            if self.profiles is not None:
+                ctx = await self.launch_profile(persona, headless=headless)
+                net = await install(ctx, self._cfg(True), self.sink)
+            else:
+                ctx, net = await self.context(signing_in=True)
+            yield ctx, net
+        finally:
+            if ctx is not None:
+                with contextlib.suppress(Error):
+                    await ctx.close()
+            self._signing.discard(persona)
 
     def get(self, lease_id: str) -> Lease:
         try:
@@ -408,7 +435,7 @@ class Pool:
         if lease is not None:
             await lease.context.close()
             await lease.network.flush()
-            self.used[lease.persona] = time.monotonic()
+            self.used[lease.persona] = self._clock.monotonic()
 
     async def keep_alive(self, persona: str, origins: Sequence[str]) -> StorageState:
         """One keep-alive tick: reload each origin in the persona's keep-alive pages, one per origin, so a silent
@@ -437,233 +464,3 @@ class Pool:
         if self._pw is not None:
             await self._pw.stop()
             self._pw = None
-
-
-ANCHOR = (
-    "<!doctype html><title>argus sign-in</title><p>argus: sign in in the other window, then close that window when"
-    " the app has loaded. This one closes by itself.</p>"
-)
-
-
-async def _human(
-    ctx: BrowserContext,
-    net: Net,
-    origins: Sequence[str],
-    wait: WaitForHuman,
-    *,
-    blocked: list[Block] | None,
-    seen: list[str] | None,
-) -> StorageState:
-    """Open the first origin in a page of its own, wait while the person signs in, and return the state. The
-    context's other page (a profile's first; ANCHOR in its window) stays open, as Chrome drops a profile's session
-    cookies with its last page. The cookies are also read every POLL_S and on each load meanwhile, so a browser that
-    quits as its window closes still leaves them (without local storage). `seen` receives each GET to an origin
-    that answered 2xx meanwhile, as origin and path (no query, no body; no sign-in call), fetch and XHR first. The
-    context is closed on the way out."""
-    jar: list[list[Cookie]] = []
-    nudge, done = asyncio.Event(), asyncio.Event()
-    wanted, found = {origin_of(o) for o in origins}, dict[str, str]()  # URL -> resource type
-
-    def heard(resp: Response) -> None:
-        req, parts = resp.request, urlsplit(resp.url)
-        ours = req.method == "GET" and 200 <= resp.status < 300 and origin_of(resp.url) in wanted
-        if ours and not is_auth_call(net.cfg.policy, resp.url):
-            found.setdefault(f"{parts.scheme}://{parts.netloc}{parts.path or '/'}", req.resource_type)
-
-    async def poll() -> None:
-        while not done.is_set():
-            with contextlib.suppress(Error):
-                jar[:] = [await ctx.cookies()]
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(nudge.wait(), POLL_S)
-            nudge.clear()
-
-    poller = asyncio.create_task(poll())
-    try:
-        if ctx.pages:
-            await ctx.pages[0].set_content(ANCHOR)
-        page = await ctx.new_page()
-        page.on("load", lambda _: nudge.set())
-        ctx.on("response", heard)
-        await page.goto(origins[0])
-        await wait(page)
-        try:
-            return await ctx.storage_state()
-        except Error:  # the browser quit with its window: the cookies read last
-            if not jar:
-                raise
-            return cast(StorageState, {"cookies": jar[0], "origins": []})
-    finally:
-        done.set()
-        nudge.set()
-        await poller
-        if blocked is not None:
-            blocked.extend(net.blocks)
-        if seen is not None:
-            seen.extend(sorted(found, key=lambda url: found[url] not in API_RESOURCE_TYPES))
-        with contextlib.suppress(Error):
-            await ctx.close()
-
-
-async def sign_in(
-    pool: Pool,
-    persona: str,
-    origins: Sequence[str],
-    wait_for_human: WaitForHuman,
-    save: SaveState | None = None,
-    *,
-    headless: bool = True,
-    blocked: list[Block] | None = None,
-    seen: list[str] | None = None,
-) -> StorageState:
-    """The person signs in on the first origin: in a window on the persona's profile when the pool keeps profiles
-    (headed unless `headless`), else in a fresh context. Then every origin is visited headless, in a signing-in
-    lease of the persona (its profile reopened in the pool, and kept warm), so that each origin keeps its own
-    session; the state is exported, handed to `save` (the vault) and returned. `blocked` receives the requests the
-    network layer refused meanwhile, `seen` the GETs the app answered 2xx while the person signed in (_human).
-    Tests pass a sign-in callback for the person."""
-    if not origins:
-        raise ValueError("sign_in needs at least one origin (auth.origins)")
-    if persona == ANON:
-        raise ValueError(f"{ANON!r} is built in and never signs in")
-    profiled = pool.profiles is not None
-    await pool.close_profile(persona)  # its browser holds the profile's lock
-    pool._signing.add(persona)
-    try:
-        if profiled:
-            ctx = await pool.launch_profile(persona, headless=headless)
-            try:
-                net = await install(ctx, pool._cfg(True), pool.sink)
-            except BaseException:
-                await ctx.close()
-                raise
-        else:
-            ctx, net = await pool.context(signing_in=True)
-        state = await _human(ctx, net, origins, wait_for_human, blocked=blocked, seen=seen)
-    finally:
-        pool._signing.discard(persona)
-    lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, persona=persona, signing_in=True)
-    try:
-        page = await lease.page()
-        for origin in origins:
-            await page.goto(origin)
-        state = await lease.context.storage_state()
-    finally:
-        if blocked is not None:
-            blocked.extend(lease.network.blocks)
-        await pool.release(lease.lease_id)
-    if save is not None:
-        save(persona, state)
-    return state
-
-
-# ---------------------------------------------------------------- what a sign-in holds, and whether it still works
-
-
-class SessionSummary(msgspec.Struct, frozen=True, kw_only=True):
-    """What a sign-in state holds, never a value or a name: per cookie domain its cookie count and earliest expiry
-    (Unix time; None when all are session cookies, which end with the browser), and per origin its localStorage
-    key count. sessionStorage and page memory are never in a state."""
-
-    cookies: dict[str, tuple[int, float | None]]
-    local_storage: dict[str, int]
-
-
-def summarize(state: StorageState) -> SessionSummary:
-    jar: dict[str, tuple[int, float | None]] = {}
-    for c in state.get("cookies", []):
-        domain, ends = c.get("domain", ""), c.get("expires", -1)
-        n, first = jar.get(domain, (0, None))
-        jar[domain] = (n + 1, first if ends <= 0 else min(ends, first or ends))
-    stored = {o.get("origin", ""): len(o.get("localStorage", [])) for o in state.get("origins", [])}
-    return SessionSummary(cookies=jar, local_storage=stored)
-
-
-class AuthCheck(msgspec.Struct, frozen=True, kw_only=True):
-    origin: str
-    status: int | None  # None when no reply came: the network layer refused the check, or it failed
-    verdict: str  # SIGNED_IN, SIGNED_OUT or CHECK_FAILED
-    detail: str
-
-
-def _holds(body: bytes, expect: str) -> bool:
-    """A JSON object body holds `expect` as a dotted key with a value (not null); any other body as text."""
-    text = body.decode(errors="replace")
-    try:
-        doc: object = json.loads(text)
-    except ValueError:
-        return expect in text
-    if not isinstance(doc, dict):
-        return expect in text
-    for key in expect.split("."):
-        doc = doc.get(key) if isinstance(doc, dict) else None
-    return doc is not None
-
-
-def verdict(
-    policy: GuardPolicy, auth: AuthConfig, origin: str, status: int, location: str, body: bytes
-) -> tuple[str, str]:
-    """How `auth status` reads one check's reply, as (verdict, detail): a 2xx (holding auth.check_expect, when set)
-    is signed in; a redirect to a sign-in URL (a sign-in host, or a sign-in path: is_auth_call, as the pre-pass
-    reads a page) is signed out; anything else is a failed check, never signed in."""
-    if 200 <= status < 300:
-        if not auth.check_expect or _holds(body, auth.check_expect):
-            return SIGNED_IN, f"HTTP {status}"
-        return CHECK_FAILED, f"{status} without {auth.check_expect!r}"
-    if 300 <= status < 400 and location and is_auth_call(policy, urljoin(origin.rstrip("/") + "/", location)):
-        return SIGNED_OUT, f"HTTP {status} to sign-in"
-    return CHECK_FAILED, str(status)
-
-
-async def check_sign_in(lease: Lease, auth: AuthConfig) -> list[AuthCheck]:
-    """`auth status`'s check of each origin, made through the lease's network layer (staging-only writes, the deny
-    list): auth.check_method on auth.check_path, with auth.check_body, redirects not followed."""
-    body = auth.check_body.encode() or None
-    kind = "application/json" if auth.check_body.lstrip()[:1] in ("{", "[") else "text/plain; charset=utf-8"
-    out = []
-    for origin in auth.origins:
-        url = origin.rstrip("/") + auth.check_path
-        try:
-            resp = await lease.network.request(
-                auth.check_method, url, body=body, headers={"content-type": kind} if body else None, max_redirects=0
-            )
-        except (Blocked, Error) as e:
-            why = (str(e).strip().splitlines() or [type(e).__name__])[0]
-            out.append(AuthCheck(origin=origin, status=None, verdict=CHECK_FAILED, detail=why))
-            continue
-        try:
-            got = await resp.body() if auth.check_expect and 200 <= resp.status < 300 else b""
-            v, why = verdict(lease.network.cfg.policy, auth, origin, resp.status, resp.headers.get("location", ""), got)
-        finally:
-            await resp.dispose()
-        out.append(AuthCheck(origin=origin, status=resp.status, verdict=v, detail=why))
-    return out
-
-
-async def _answer(lease: Lease, url: str) -> tuple[int, str] | None:
-    """A GET's status and Location through the lease's network layer, redirects not followed; None for no reply."""
-    try:
-        resp = await lease.network.request("GET", url, max_redirects=0)
-    except (Blocked, Error):
-        return None
-    try:
-        return resp.status, resp.headers.get("location", "")
-    finally:
-        await resp.dispose()
-
-
-async def suggest_check(signed: Lease, bare: Lease, urls: Sequence[str]) -> str | None:
-    """A check_path for [auth]: the path of the first of up to CANDIDATES URLs (GETs seen during sign-in) that
-    answers 2xx with the session (`signed`) and, without one (`bare`, a context with no cookies), 401, 403 or a
-    redirect to a sign-in URL. None when none does."""
-    policy = signed.network.cfg.policy
-    for url in urls[:CANDIDATES]:
-        mine, theirs = await _answer(signed, url), await _answer(bare, url)
-        if mine is None or theirs is None or not 200 <= mine[0] < 300:
-            continue
-        status, location = theirs
-        if status in (401, 403) or (
-            300 <= status < 400 and bool(location) and is_auth_call(policy, urljoin(url, location))
-        ):
-            return urlsplit(url).path or "/"
-    return None

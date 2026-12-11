@@ -1,9 +1,13 @@
 """Workspace configuration, parsed from the text of `.argus/config.toml`, and the network sections of
 `guard_policy.json` (spec section 11.3). Reading either file is the caller's job."""
 
+import os
 import re
+import shutil
+import sys
+import time
 import tomllib
-from typing import Literal
+from typing import Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
 import msgspec
@@ -373,3 +377,56 @@ def parse_policy(text: str) -> GuardPolicy:
         return msgspec.json.decode(text, type=GuardPolicy)
     except msgspec.DecodeError as e:  # ValidationError included
         raise ValueError(f"guard_policy.json: {e}") from None
+
+
+# ---------------------------------------------------------------- system browser channels & shared Protocols
+
+Channel = Literal["chrome", "msedge"]
+CHANNELS: tuple[Channel, ...] = ("chrome", "msedge")
+CHANNEL_PATHS: dict[str, dict[Channel, str]] = {
+    "linux": {"chrome": "/opt/google/chrome/chrome", "msedge": "/opt/microsoft/msedge/msedge"},
+    "darwin": {
+        "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "msedge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    },
+}
+_CHANNEL_BINS: dict[Channel, tuple[str, ...]] = {
+    "chrome": ("/opt/google/chrome/chrome", "google-chrome"),
+    "msedge": ("/opt/microsoft/msedge/msedge", "microsoft-edge"),
+}
+
+
+def find_channel(preferred: Channel = "chrome") -> Channel | None:
+    """The installed system channel, the preferred one first; None when neither is installed."""
+    paths = CHANNEL_PATHS.get(sys.platform, {})
+    for channel in (preferred, *[c for c in CHANNELS if c != preferred]):
+        path = paths.get(channel)
+        if path and os.access(path, os.X_OK):
+            return channel
+    return None
+
+
+def channel_installed(channel: Channel) -> bool:
+    """Whether `channel` is installed (path check or PATH lookup, for `admin doctor`)."""
+    path = CHANNEL_PATHS.get(sys.platform, {}).get(channel)
+    return bool((path and os.access(path, os.X_OK)) or any(map(shutil.which, _CHANNEL_BINS[channel])))
+
+
+class Clock(Protocol):
+    def monotonic(self) -> float: ...
+    def wall(self) -> float: ...
+
+
+class SystemClock:
+    def monotonic(self) -> float: return time.monotonic()
+    def wall(self) -> float: return time.time()
+
+
+SYSTEM_CLOCK = SystemClock()
+
+
+class WorkspaceSettings(Protocol):
+    @property
+    def config(self) -> WorkspaceConfig: ...
+    @property
+    def policy(self) -> GuardPolicy: ...

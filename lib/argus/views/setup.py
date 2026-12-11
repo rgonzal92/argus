@@ -2,13 +2,25 @@
 table (spec section 12.4) and CLEAN_DIAG.json. Pure: callers build policy and run checks."""
 
 import json
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
-import msgspec
-
+from argus.core.auth import (
+    CHECK_FAILED,
+    SIGNED_IN,
+    CookieReport,
+    LoginResult,
+    PersonaAuthStatus,
+    RefusedSummary,
+    expiry_text,
+    session_text,
+)
 from argus.core.models import DoctorCheck, GrafanaSource
+from argus.core.policy import FIELD_EXPORT
 
 # Spec 12.4: (path, roadmap budget, wall-clock ceiling tests/test_latency_budgets.py asserts, measurement key).
 BENCH_ROWS = (
@@ -55,6 +67,76 @@ def setup_report(
     )
 
 
+class CheckKind(StrEnum):
+    """Typed doctor check kinds: mypy rejects typos and doctor_report prints every check it receives."""
+
+    PYTHON = "python"
+    SQLITE = "sqlite"
+    WHEELS = "wheels"
+    WORKSPACE = "workspace"
+    CONFIG = "config"
+    POLICY = "policy"
+    DENY_LIST = "deny list"
+    BROWSER_DIR = "browser dir"
+    MS_PLAYWRIGHT = "ms-playwright"
+    BROWSER_CHANNEL = "browser channel"
+    ACLI = "acli"
+    JIRA_FIELDS = "jira fields"
+    VAULT_KEY = "vault key"
+    PERSONA_SIGN_INS = "persona sign-ins"
+    SOCKET_DIR = "socket dir"
+    DAEMON = "daemon"
+    PYTHON3_FOR_HOOKS = "python3 for hooks"
+    PERMISSION_MODE = "permission mode"
+    GIT_IGNORE = "git ignore"
+    GUARD_SCRIPT = "guard script"
+    GUARD_SELF_TEST = "guard self-test"
+    PLUGIN_COPY = "plugin copy"
+
+
+_CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
+    CheckKind.PYTHON: ("FAIL", "3.12 or newer is needed"),
+    CheckKind.SQLITE: ("FAIL", "SQLite 3.38+ with the FTS5 trigram tokenizer is needed"),
+    CheckKind.WHEELS: ("FAIL", "missing: run uv sync --frozen"),
+    CheckKind.WORKSPACE: ("FAIL", "a Windows drive (DrvFS): move the workspace into the Linux filesystem"),
+    CheckKind.CONFIG: ("FAIL", "fix it, or run argus admin setup"),
+    CheckKind.POLICY: ("WARN", "guard_policy.json is stale: run argus admin setup"),
+    CheckKind.DENY_LIST: ("WARN", "check [deny] in config.toml, then argus admin setup --deny-reviewed"),
+    CheckKind.BROWSER_DIR: ("FAIL", "must be empty: only the system browser channel is used"),
+    CheckKind.MS_PLAYWRIGHT: ("PASS", "exists: Playwright's browser cache is never used, and left alone"),
+    CheckKind.BROWSER_CHANNEL: ("FAIL", "not installed: install it, or set [browser] channel"),
+    CheckKind.ACLI: ("WARN", "not on PATH: Jira reads fail"),
+    CheckKind.JIRA_FIELDS: (
+        "WARN",
+        f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}",
+    ),
+    CheckKind.VAULT_KEY: ("FAIL", "must be mode 0600 and yours"),
+    CheckKind.PERSONA_SIGN_INS: (
+        "WARN",
+        "argus auth login <persona>, sign in, then close the window when the app has loaded",
+    ),
+    CheckKind.SOCKET_DIR: ("FAIL", "must be mode 0700 and yours"),
+    CheckKind.DAEMON: ("WARN", "any argus command starts it"),
+    CheckKind.PYTHON3_FOR_HOOKS: ("FAIL", "not on PATH: the guard cannot run"),
+    CheckKind.PERMISSION_MODE: ("WARN", "defaultMode bypassPermissions: the mint prompt may be skipped"),
+    CheckKind.GIT_IGNORE: ("WARN", "run argus admin setup, which adds it to .git/info/exclude"),
+    CheckKind.GUARD_SCRIPT: ("WARN", "not found: the guard self-test is skipped"),
+    CheckKind.GUARD_SELF_TEST: ("FAIL", "the guard let an explorer run a coordinator command (agent.scope)"),
+    CheckKind.PLUGIN_COPY: (
+        "WARN",
+        "differs from this checkout: claude plugin marketplace update argus && claude plugin update argus@argus,"
+        " then /reload-plugins (or restart Claude Code)",
+    ),
+}
+
+
+def doctor_check(kind: CheckKind, ok: bool, detail: str, *, name: str = "") -> DoctorCheck:
+    """Build one typed `admin doctor` outcome from its `CheckKind` rule."""
+    fail_status, hint = _CHECK_RULES[kind]
+    shown = detail if ok else f"{detail}: {hint}"
+    return DoctorCheck(name=name or kind.value, status="PASS" if ok else fail_status, detail=shown)
+
+
 def doctor_report(checks: Sequence[DoctorCheck], *, version: str = "") -> tuple[str, bool]:
     """('doctor: N PASS, ...', the argus version, and one line per check, whether any check FAILed)."""
     tally = ", ".join(f"{sum(c.status == s for c in checks)} {s}" for s in ("PASS", "WARN", "FAIL"))
@@ -80,142 +162,136 @@ def clean_diag_text(counts: Mapping[str, int]) -> str:
 
 # ---------------------------------------------------------------- sign-in (`auth login`, `auth status`)
 
-SIGNED_IN, CHECK_FAILED = "signed in", "check failed"  # browser_pool's verdicts (views cannot import it)
 IN_PROGRESS = "sign-in in progress: close the browser window to finish"
+NO_SUGGESTION = (
+    "no check to suggest: no GET the app made while you signed in answered differently without a session. Pick an"
+    " authenticated GET that answers 2xx only signed in (a current-user endpoint); for a GraphQL-only app, a POST"
+    " check: check_method, check_body and check_expect (see [auth] in config.example.toml)"
+)
+__all__ = [
+    "BENCH_ROWS",
+    "IN_PROGRESS",
+    "NO_SUGGESTION",
+    "CheckKind",
+    "auth_status",
+    "bench_table",
+    "clean_diag_text",
+    "cookie_hosts_text",
+    "doctor_check",
+    "doctor_report",
+    "expiry_text",
+    "first_auth_problem",
+    "grafana_stored",
+    "login_next",
+    "refused_hosts_text",
+    "session_text",
+    "setup_report",
+    "signed_in",
+]
 
 
 def login_next(persona: str) -> str:
     return f"argus auth login {persona}, sign in in its window, then close the window when the app has loaded"
 
 
-class SignIn(msgspec.Struct, frozen=True, kw_only=True):
-    """One persona's sign-in: its checks as (origin, verdict, detail), or `state` when it has none."""
-
-    name: str
-    checks: tuple[tuple[str, str, str], ...] = ()
-    cookies: str = ""  # cookie_hosts
-    warm_until: str = ""  # until when argus keeps its browser profile warm, when it does
-    state: str = ""  # IN_PROGRESS, or 'not signed in'
-
-
-def expiry_text(cookies: Mapping[str, tuple[int, float | None]], now: float) -> str:
-    """The earliest expiry of a sign-in's cookies (domain -> (count, earliest expiry or None)), local time."""
-    ends = [e for _, e in cookies.values() if e is not None]
-    if not ends:
-        return "session cookie (it ends when the browser closes)" if cookies else "no cookies"
-    left = min(ends) - now
-    when = datetime.fromtimestamp(min(ends)).astimezone().strftime("%Y-%m-%d %H:%M %Z")
-    return f"{when} ({'expired' if left <= 0 else f'in {left // 3600:.0f} h {left % 3600 // 60:.0f} min'})"
-
-
-NONCE_S = 120  # a cookie ending this soon is a sign-in nonce, not the session
-
-
-def cookie_hosts(jar: Sequence[tuple[str, float]], hosts: Sequence[str], now: float) -> str:
-    """Per host of the app's origins and [app] auth_hosts, the earliest expiry of the cookies sent to it (jar: each
-    cookie's domain and expiry, -1 for a session cookie), local time. Cookies ending within NONCE_S are counted,
-    not shown; other hosts' cookies (telemetry, analytics) are left out."""
-
-    def sent(domain: str, host: str) -> bool:
-        d = domain.lstrip(".").lower()
-        return host == d or host.endswith(f".{d}")
+def cookie_hosts_text(report: CookieReport, now: float) -> str:
+    """Format a CookieReport per host, local time, with the skipped-nonce count."""
 
     def when(t: float) -> str:
         day = datetime.fromtimestamp(t).date() != datetime.fromtimestamp(now).date()
         return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M" if day else "%H:%M")
 
-    parts, nonces = [], set[int]()
-    for host in dict.fromkeys(h.lower() for h in hosts):
-        mine = [(i, e) for i, (d, e) in enumerate(jar) if sent(d, host)]
-        nonces |= {i for i, e in mine if 0 < e < now + NONCE_S}
-        ends = [e for i, e in mine if i not in nonces and e > 0]
-        kept = any(i not in nonces for i, _ in mine)
-        parts.append(f"{host} {f'earliest {when(min(ends))}' if ends else 'session only' if kept else 'none'}")
-    skipped = f" ({len(nonces)} cookies ending within 2 min skipped)"  # sign-in nonces; 0 says it was checked
-    return f"cookies: {'; '.join(parts)}{skipped}"
+    parts = []
+    for h in report.hosts:
+        exp = h.earliest_expiry
+        val = f"earliest {when(exp)}" if exp else "session only" if h.has_cookies else "none"
+        parts.append(f"{h.host} {val}")
+    return f"cookies: {'; '.join(parts)} ({report.skipped_nonces} cookies ending within 2 min skipped)"
 
 
-def session_text(cookies: Mapping[str, tuple[int, float | None]], storage: Mapping[str, int], now: float) -> str:
-    """The masked summary of a sign-in argus logs: per cookie domain its count and earliest expiry, the origins with
-    localStorage and their key counts. Never a value or a name."""
-    jar = [
-        f"{domain} {n} ({'session' if e is None else expiry_text({domain: (n, e)}, now)})"
-        for domain, (n, e) in sorted(cookies.items())
-    ]
-    kept = [f"{origin} {n} keys" for origin, n in sorted(storage.items())]
-    return (
-        f"cookies: {'; '.join(jar) or 'none'}; localStorage: {'; '.join(kept) or 'none'}; "
-        f"earliest cookie expiry: {expiry_text(cookies, now)}"
-    )
-
-
-def refused_hosts(blocked: Sequence[tuple[str, str, str, bool]]) -> list[str]:
-    """What sign-in's network layer refused, as (rule, host, method, whether it was a navigation, a form submission
-    or a sign-in call): one line per host, the host only. Such a write refused for not being on a staging host is
-    a sign-in host missing from [app] auth_hosts (every host of a single sign-on chain must be listed); the other
-    writes refused so (telemetry beacons and the like) are counted on one line."""
-    quiet = [h for r, h, _, nav in blocked if r == "staging_hosts" and not nav]
-    loud = [(r, h, m) for r, h, m, nav in blocked if r != "staging_hosts" or nav]
-    lines = []
-    for host in dict.fromkeys(h for _, h, _ in loud):
-        rules = {r for r, h, _ in loud if h == host}
-        methods = ", ".join(sorted({m for _, h, m in loud if h == host}))
-        if "staging_hosts" in rules:
-            lines.append(f"{methods} to {host} refused: add {host} to [app] auth_hosts")
+def refused_hosts_text(summary: RefusedSummary) -> list[str]:
+    """Format a RefusedSummary into actionable host hints and one ignored-telemetry line."""
+    lines: list[str] = []
+    for h in summary.hosts:
+        methods = ", ".join(h.methods)
+        if h.suggest_auth_host:
+            lines.append(f"{methods} to {h.host} refused: add {h.host} to [app] auth_hosts")
         else:
-            lines.append(f"{methods} to {host} refused by {', '.join(sorted(rules))}")
-    if quiet:
-        to = ", ".join(dict.fromkeys(quiet))
-        lines.append(f"ignored: {len(quiet)} background writes to {to} (telemetry and the like are never sent)")
+            lines.append(f"{methods} to {h.host} refused by {', '.join(h.rules)}")
+    if summary.background_count:
+        to = ", ".join(summary.background_hosts)
+        n = summary.background_count
+        lines.append(f"ignored: {n} background writes to {to} (telemetry and the like are never sent)")
     return lines
 
 
-NO_SUGGESTION = (
-    "no check to suggest: no GET the app made while you signed in answered differently without a session. Pick an"
-    " authenticated GET that answers 2xx only signed in (a current-user endpoint); for a GraphQL-only app, a POST"
-    " check: check_method, check_body and check_expect (see [auth] in config.example.toml)"
-)
+def _warm_clock(ts: float | None) -> str:
+    return time.strftime("%H:%M", time.localtime(ts)) if ts is not None else ""
 
 
-def _checks(p: SignIn) -> list[str]:
-    return [f"{p.name} {o}: {v} ({d})" if v != CHECK_FAILED else f"{p.name} {o}: {v}: {d}" for o, v, d in p.checks]
+def _checks(p: PersonaAuthStatus) -> list[str]:
+    return [
+        f"{p.name} {c.origin}: {c.verdict}: {c.detail}"
+        if c.verdict == CHECK_FAILED
+        else f"{p.name} {c.origin}: {c.verdict} ({c.detail})"
+        for c in p.checks
+    ]
 
 
-def signed_in(p: SignIn, refused: Sequence[str], suggested: str | None) -> str:
-    """`auth login`'s reply, once the window is closed and every origin visited: the [auth] check's real verdict per
-    origin and, when it is not signed in, a check_path that answers differently with and without the session."""
-    if all(v == SIGNED_IN for _, v, _ in p.checks):
+def first_auth_problem(p: PersonaAuthStatus | None, fallback: str = "no reply") -> str:
+    """One-line reason a persona failed `auth status`, for `admin doctor`."""
+    if p is None:
+        return fallback
+    if p.state == "in progress":
+        return IN_PROGRESS
+    if p.state != "checked":
+        return p.state
+    for line, c in zip(_checks(p), p.checks, strict=True):
+        if c.verdict != SIGNED_IN:
+            return line
+    return fallback
+
+
+def signed_in(result: LoginResult) -> str:
+    """`auth login`'s reply: per-origin check results, cookies, Warm profile deadline, refused hosts and check hint."""
+    p = result.status
+    if result.ok:
         hint, step = [], f"argus auth status {p.name}"
     else:
         hint = ["the [auth] check did not say signed in: check_path or check_method may not fit this app"]
-        hint += [f'suggested: [auth] check_path = "{suggested}"'] if suggested else [NO_SUGGESTION]
+        sugg = result.suggested_check_path
+        hint += [f'suggested: [auth] check_path = "{sugg}"'] if sugg else [NO_SUGGESTION]
         step = f"set [auth] check_path in .argus/config.toml, then argus auth status {p.name}"
+    cookies = cookie_hosts_text(p.cookies, p.checked_at) if p.cookies is not None else ""
+    warm = _warm_clock(p.warm_until)
     return "\n".join(
         [
             "window closed; visiting the app's origins in the background (no new window)",
             f"saved {p.name}'s sign-in: the state is in the vault, the browser profile in argus's data folder",
             *_checks(p),
-            p.cookies,
-            *([f"argus keeps the profile warm until {p.warm_until}"] if p.warm_until else []),
-            *refused,
+            cookies,
+            *([f"argus keeps the profile warm until {warm}"] if warm else []),
+            *refused_hosts_text(result.refused),
             *hint,
             f"next: {step}",
         ]
     )
 
 
-def auth_status(rows: Sequence[SignIn]) -> tuple[str, bool]:
-    """`auth status`: per persona, each origin's check, its cookies per host and until when argus keeps its profile
-    warm, or why it has no check; and whether every persona is signed in on every origin."""
+def auth_status(rows: Sequence[PersonaAuthStatus]) -> tuple[str, bool]:
+    """`auth status`: per persona, origin checks, cookies per host and Warm profile deadline; whether all ok."""
     lines, ok = [], True
     for p in rows:
-        if p.state:
-            lines += [f"{p.name}: {p.state}"] + ([] if p.state == IN_PROGRESS else [f"next: {login_next(p.name)}"])
+        if p.state != "checked":
+            shown = IN_PROGRESS if p.state == "in progress" else p.state
+            lines += [f"{p.name}: {shown}"] + ([] if p.state == "in progress" else [f"next: {login_next(p.name)}"])
             ok = False
             continue
-        warm = f"; argus keeps the profile warm until {p.warm_until}" if p.warm_until else ""
-        lines += [*_checks(p), f"{p.name}: {p.cookies}{warm}"]
-        if any(v != SIGNED_IN for _, v, _ in p.checks):
+        warm = _warm_clock(p.warm_until)
+        warm_s = f"; argus keeps the profile warm until {warm}" if warm else ""
+        cookies = cookie_hosts_text(p.cookies, p.checked_at) if p.cookies is not None else ""
+        lines += [*_checks(p), f"{p.name}: {cookies}{warm_s}"]
+        if not p.signed_in:
             ok = False
             lines.append(f"next: {login_next(p.name)}, or check [auth] check_path and check_method if it is signed in")
     return "\n".join(lines or ["no personas: add [[auth.personas]] to .argus/config.toml"]) + "\n", ok

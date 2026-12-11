@@ -8,43 +8,35 @@ error class (OVERNIGHT-QUESTIONS 62)."""
 
 import asyncio
 import contextlib
-import json
 import re
 import secrets
 import sys
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from sqlite3 import Connection
 from typing import cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
-from playwright.async_api import Error, Page, StorageState, ViewportSize
+from playwright.async_api import Error, StorageState, ViewportSize
 
 from argus.codemap import impact
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON, EnvConfig, GuardPolicy, Persona, SeedRecipe
+from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, Persona, SeedRecipe
 from argus.core.enums import FixtureStatus, MacroOp, PrepassResult, SignalKind
-from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, ProbeResult
+from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, ProbeResult, encode_json
 from argus.core.sanitize import MASK, mask
 from argus.engine import fsm, hydrator, leases, prepass, triage
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, EnvReport, PageCheck, PageOutcome, PageTask
 from argus.integrations import audits, env_seed, jira, locators, macros, monitors, probes
-from argus.integrations.browser_pool import (
-    SIGNED_IN,
-    AuthCheck,
-    Lease,
-    Pool,
-    ProfileError,
-    WaitForHuman,
-    check_sign_in,
-    find_channel,
-    sign_in,
-    suggest_check,
-    summarize,
+from argus.integrations.auth import (
+    Auth,
+    AuthInProgress,
+    AuthRefused,
+    PersonaNotSignedIn,
+    SignInWaiter,
 )
-from argus.integrations.netlayer import Block, Blocked, NetConfig, StoreSink, is_auth_call, net_config
+from argus.integrations.browser_pool import ChannelUnavailable, Lease, Pool
+from argus.integrations.netlayer import Blocked, NetConfig, StoreSink, is_auth_call, net_config
 from argus.integrations.session import Session, SessionError
-from argus.integrations.vault import VaultError
 from argus.store import bugs, db, events, fixtures, navigation, pages, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -58,9 +50,6 @@ COMMAND_S = 120.0  # one browser command's time limit, under the lease's 180 s T
 STEP_OPS = frozenset(op.value for op in MacroOp)
 AUTHORIZE = "Authorize"  # the code map's guard for a C# [Authorize] attribute: 'Authorize' or 'Authorize:<roles>'
 PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
-LOGIN_HEADLESS = False  # `auth login` shows the browser to the person; tests sign in headless through a callback
-LOGIN_TIMEOUT_S = 600.0  # how long `auth login` waits for the person to sign in and close the window
-KEEP_ALIVE_S = 600.0  # how often a warm persona's origins are reloaded and its state exported to the vault
 States = Mapping[str, StorageState | None]  # persona -> sign-in state
 
 
@@ -181,91 +170,55 @@ def page_check(
 
 
 class BrowserHub:
-    def __init__(self, ctx: Ctx) -> None:
+    def __init__(self, ctx: Ctx, *, waiter: SignInWaiter | None = None, clock: Clock = SYSTEM_CLOCK) -> None:
         self.ctx = ctx
         self.sessions: dict[str, Session] = {}
         self.fails: dict[str, int] = {}  # browser commands failed in a row, by lease
         self._locks: dict[str, asyncio.Lock] = {}
-        self._pool: Pool | None = None
-        self._starting = asyncio.Lock()
+        self._probes_wired = False
         self.stopping = False  # the daemon is stopping: no session opens any more
-        self.signing_in: set[str] = set()  # personas whose `auth login` waits for the window to close
-        self.signed: dict[str, float] = {}  # persona -> time.monotonic() of its last sign-in
-        self.kept: dict[str, float] = {}  # persona -> time.monotonic() of its last keep-alive (or sign-in)
+        self._pool = Pool(
+            self._net_cfg,
+            StoreSink(ctx.db(), cas=ctx.cas),
+            profiles=ctx.data_dir / "profiles",
+            browsers_dir=ctx.data_dir / "browsers",
+            channel=lambda: ctx.config.browser.channel,
+            clock=clock,
+        )
+        self.auth = Auth(self._pool, ctx.vault, ctx, waiter=waiter, clock=clock, log=log)
 
     def _net_cfg(self) -> NetConfig:
-        cfg = net_config(self.ctx.config, self.ctx.policy, frozenset(pages.mutation_names(self.ctx.db())))
-        if self._pool is not None:
-            self._pool.update_net_cfg(cfg)
-        return cfg
+        return net_config(self.ctx.config, self.ctx.policy, frozenset(pages.mutation_names(self.ctx.db())))
 
-    async def start_pool(self) -> Pool:
-        """A new headless pool on the configured system channel, or the other one, keeping persona profiles in
-        `<data dir>/profiles`; the caller stops it."""
-        cfg, conn = self.ctx.config, self.ctx.db()
-        if (channel := find_channel(cfg.browser.channel)) is None:
-            raise Unavailable("no system Chrome or Edge is installed", next_step="argus admin doctor")
-        sink, profiles = StoreSink(conn, cas=self.ctx.cas), self.ctx.data_dir / "profiles"
-        pool = Pool(self._net_cfg(), sink, profiles=profiles)
-        await pool.start(channel, self.ctx.data_dir / "browsers")
-        return pool
+    def warm(self, now: float | None = None) -> list[str]:
+        return self.auth.warm(now)
 
-    def warm_until(self, persona: str) -> float:
-        """When the persona's browser cools down (time.monotonic()): keep_warm_hours after its last sign-in or use."""
-        used = self._pool.used.get(persona, 0.0) if self._pool else 0.0
-        return max(self.signed.get(persona, 0.0), used) + self.ctx.config.auth.keep_warm_hours * 3600
-
-    def warm(self, now: float) -> list[str]:
-        """The personas whose browser is open and kept warm at `now`: signed in or used within keep_warm_hours, or
-        leased. While one is, the daemon does not exit idle."""
-        if (pool := self._pool) is None:
-            return []
-        leased = {pool.get(lease_id).persona for lease_id in pool.leases()}
-        return [p for p in pool.warm() if p in leased or now < self.warm_until(p)]
-
-    async def keep_warm(self, now: float) -> None:
-        """The watchdog's chore: close each persona's browser that cooled down, and every KEEP_ALIVE_S reload a warm
-        one's origins (a silent sign-on or token refresh runs) and export its state to the vault."""
-        if (pool := self._pool) is None:
-            return
-        self._net_cfg()
-        warm = self.warm(now)
-        for p in pool.warm():
-            if p not in warm:
-                await pool.close_profile(p)
-                log(f"argusd: session {p}: cooled down; its profile is closed until its next use")
-            elif now - self.kept.get(p, 0.0) >= KEEP_ALIVE_S:
-                self.kept[p] = now  # a failing keep-alive waits for the next interval too
-                state = await pool.keep_alive(p, self.ctx.config.auth.origins)
-                self.ctx.vault.put(p, json.dumps(state).encode())
-                log(f"argusd: session {p}: kept alive; {session_text(state)}")
-
-    def _signed_personas(self) -> tuple[str, ...]:
-        saved = self.ctx.vault.names()
-        return (ANON, *(p.name for p in self.ctx.config.auth.personas if p.name in saved))
+    async def keep_warm(self, now: float | None = None) -> None:
+        await self.auth.keep_warm(now)
 
     async def pool(self) -> Pool:
-        async with self._starting:
-            if self._pool is None:
-                self._pool = await self.start_pool()
-                env = probes.ProbeEnv(
-                    recipes=lambda: self.ctx.config.seed.recipes,
-                    oracles=lambda page_id: oracles(self.ctx.db(), page_id, self.ctx.config.auth.personas),
-                    constraints=lambda page_id: impact.constraints(self.ctx.db(), page_id),
-                    personas=self._signed_personas,
-                    lease_for=self.lease_for,
-                    release=self.release,
-                )
-                probes.register(env)
-            else:
-                self._net_cfg()
-            return self._pool
+        try:
+            await self._pool.ensure_started()
+        except ChannelUnavailable as e:
+            raise Unavailable(str(e), next_step="argus admin doctor") from None
+        if not self._probes_wired:
+            self._probes_wired = True
+            env = probes.ProbeEnv(
+                recipes=lambda: self.ctx.config.seed.recipes,
+                oracles=lambda page_id: oracles(self.ctx.db(), page_id, self.ctx.config.auth.personas),
+                constraints=lambda page_id: impact.constraints(self.ctx.db(), page_id),
+                personas=self.auth.signed_personas,
+                lease_for=self.lease_for,
+                release=self.release,
+            )
+            probes.register(env)
+        return self._pool
 
     def state(self, persona: str) -> StorageState | None:
         try:
-            return None if persona == ANON else cast(StorageState, json.loads(self.ctx.vault.get(persona)))
-        except VaultError:
-            raise Unavailable(f"persona {persona} is not signed in", next_step=f"argus auth login {persona}") from None
+            return self.auth.state(persona)
+        except PersonaNotSignedIn as e:
+            raise Unavailable(str(e), next_step=f"argus auth login {persona}") from None
 
     async def lease_for(self, persona: str) -> Lease:
         """A context of the persona's own, outside any explorer lease; give it back with release()."""
@@ -285,14 +238,14 @@ class BrowserHub:
 
     async def page_check(self, task: PageTask) -> PageOutcome:
         """engine.ports.PageCheck for `run prepass`, as every signed-in persona and anon."""
-        cfg, states = self.ctx.config, {p: self.state(p) for p in self._signed_personas()}
+        cfg, states = self.ctx.config, {p: self.state(p) for p in self.auth.signed_personas()}
         pool, conn, base = await self.pool(), self.ctx.db(), cfg.app.base_url
         return await page_check(pool, states, base, conn, self.ctx.cas, cfg.seed.recipes, cfg.auth.personas)(task)
 
     async def session(self, lease_id: str) -> Session:
         """The lease's session, opened on its first command as the Run's persona, monitors attached."""
         if (s := self.sessions.get(lease_id)) is not None:
-            self._net_cfg()
+            self._pool.refresh_net_cfg()
             return s
         if self.stopping:
             raise Refused("the argus daemon is stopping; run the command again")
@@ -395,7 +348,7 @@ class BrowserHub:
         if s is not None and s.settle is not None:
             with contextlib.suppress(Exception):
                 await s.settle()
-        if self._pool is not None:
+        if self._pool.started:
             await self._pool.release(lease_id)
 
     async def drop_dead(self, now: int) -> list[str]:
@@ -415,21 +368,21 @@ class BrowserHub:
             await self.drop(lease_id)
 
     async def close(self) -> None:
-        self.signed.clear()
+        self.auth.reset_warm()
         for lease_id in list(self.sessions):
             await self.drop(lease_id)
-        if (pool := self._pool) is not None:
-            self._pool = None
-            await pool.stop()
+        if self._pool.started:
+            await self._pool.stop()
 
 
 _HUB: BrowserHub | None = None
 
 
-def hub_for(ctx: Ctx) -> BrowserHub:
+def hub_for(ctx: Ctx, *, waiter: SignInWaiter | None = None, clock: Clock = SYSTEM_CLOCK) -> BrowserHub:
     """The daemon's hub, made on first use. One workspace per daemon: shutdown() before serving another."""
     global _HUB
-    _HUB = _HUB or BrowserHub(ctx)
+    if _HUB is None or waiter is not None or clock is not SYSTEM_CLOCK:
+        _HUB = BrowserHub(ctx, waiter=waiter, clock=clock)
     return _HUB
 
 
@@ -623,130 +576,36 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     return view.reverified(conn, run_id, bug_id, status, again)
 
 
-def human_signs_in(policy: GuardPolicy) -> WaitForHuman:
-    """Returns once the person closes the sign-in window (or the browser quits with it), within LOGIN_TIMEOUT_S;
-    sign_in then takes the cookies it left. Refused when the window was closed still on a sign-in URL, a blank page
-    or an error page: the person gave up. No sign-in host need be visited: a single sign-on may need none."""
-
-    async def wait(page: Page) -> None:
-        closed = asyncio.Event()
-        page.on("close", lambda _: closed.set())
-        page.context.on("close", lambda _: closed.set())
-        if page.is_closed():
-            closed.set()
-        try:
-            async with asyncio.timeout(LOGIN_TIMEOUT_S):
-                await closed.wait()
-        except TimeoutError:
-            raise Refused(f"the sign-in window was not closed within {LOGIN_TIMEOUT_S:g} s") from None
-        shown = page.url  # the last URL it showed; a refused sign-in leaves Chrome's error page
-        if urlsplit(shown).scheme not in ("http", "https") or is_auth_call(policy, shown):
-            raise Refused("the sign-in window was closed before signing in")
-
-    return wait
-
-
 def log(line: str) -> None:
     """A line for .argus/daemon.log (the daemon's stderr), masked."""
     print(mask(line), file=sys.stderr)
 
 
-def session_text(state: StorageState) -> str:
-    """What a sign-in holds, masked: cookie domains, counts and expiries, localStorage key counts, no values."""
-    found = summarize(state)
-    return setup.session_text(found.cookies, found.local_storage, time.time())
-
-
-def _clock(monotonic: float) -> str:
-    return time.strftime("%H:%M", time.localtime(time.time() + monotonic - time.monotonic()))
-
-
-def _refused(blocked: Sequence[Block], policy: GuardPolicy) -> list[str]:
-    """The hosts sign-in's network layer refused, the host and method only, and whether each refusal was a
-    navigation (a form submission is one) or a sign-in call: only those may name a host to add (setup.refused_hosts)."""
-    return setup.refused_hosts(
-        [
-            (b.rule, urlsplit(b.url).netloc, b.method, b.resource == "document" or is_auth_call(policy, b.url))
-            for b in blocked
-        ]
-    )
-
-
-def _sign_in_row(ctx: Ctx, persona: str, checks: Sequence[AuthCheck], state: StorageState, warm: str) -> setup.SignIn:
-    """A persona's checks, and its cookies on the app's origins and sign-in hosts only (setup.cookie_hosts)."""
-    app = ctx.config.app
-    urls = [*ctx.config.auth.origins, app.base_url, *(f"//{h}" for h in app.auth_hosts)]
-    hosts = [h for h in (urlsplit(u).hostname for u in urls) if h]
-    jar = [(c.get("domain", ""), c.get("expires", -1)) for c in state.get("cookies", [])]
-    return setup.SignIn(
-        name=persona,
-        checks=tuple((c.origin, c.verdict, c.detail) for c in checks),
-        cookies=setup.cookie_hosts(jar, hosts, time.time()),
-        warm_until=warm,
-    )
-
-
 async def auth_login(ctx: Ctx, args: Args) -> Reply:
-    """`auth login <persona>`: the person signs in, in a window on the persona's browser profile; argus visits every
-    origin in the background, keeps the profile open (warm) in the daemon and puts the state in the vault. Then the
-    [auth] check runs as `auth status` makes it; when it does not say signed in, suggest_check tries the GETs the
-    app answered 2xx during sign-in with the session and without. Exits 1 unless every origin's check passes."""
+    """`auth login <persona>`: interactive sign-in on the persona's profile, multi-origin visit and check."""
     (persona,) = args.finish(1, 1)
-    hub = hub_for(ctx)
-    if persona in hub.signing_in:
-        raise Failure(f"auth login {persona}: a sign-in is already in progress", next_step="close its browser window")
-
-    def save(name: str, state: StorageState) -> None:
-        ctx.vault.put(name, json.dumps(state).encode())
-
-    hub.signing_in.add(persona)
-    blocked: list[Block] = []
-    seen: list[str] = []
     try:
-        pool = await hub.pool()
-        log(f"argusd: session {persona}: sign-in window open")
-        state = await sign_in(
-            pool,
-            persona,
-            ctx.config.auth.origins,
-            human_signs_in(ctx.policy),
-            save,
-            headless=LOGIN_HEADLESS,
-            blocked=blocked,
-            seen=seen,
-        )
-    except (Refused, ValueError, Error, ProfileError) as e:
-        why = e.reason if isinstance(e, Refused) else f"auth login {persona}: {macros.first_line(e)}"
-        raise Refused("\n".join([why, *_refused(blocked, ctx.policy)])) from None
-    finally:
-        hub.signing_in.discard(persona)
-    hub.signed[persona] = hub.kept[persona] = time.monotonic()
-    log(f"argusd: session {persona}: signed in; {session_text(state)}")
-    suggested = None
-    async with hub.fresh(persona) as lease:
-        checks = await check_sign_in(lease, ctx.config.auth)
-        if not (ok := all(c.verdict == SIGNED_IN for c in checks)):
-            async with hub.fresh(ANON) as bare:  # a context with no cookies
-                suggested = await suggest_check(lease, bare, seen)
-    row = _sign_in_row(ctx, persona, checks, state, _clock(hub.warm_until(persona)))
-    text = setup.signed_in(row, _refused(blocked, ctx.policy), suggested)
-    return Reply(out=text + "\n", exit=0 if ok else EXIT_FAILED)
+        result = await hub_for(ctx).auth.login(persona)
+    except ChannelUnavailable as e:
+        raise Unavailable(str(e), next_step="argus admin doctor") from None
+    except AuthInProgress as e:
+        raise Failure(str(e), next_step="close its browser window") from None
+    except AuthRefused as e:
+        raise Refused("\n".join([e.reason, *setup.refused_hosts_text(e.refused)])) from None
+    return Reply(out=setup.signed_in(result) + "\n", exit=0 if result.ok else EXIT_FAILED)
 
 
 async def auth_status(ctx: Ctx, args: Args) -> Reply:
-    """`auth status [persona...]`: each origin's check per signed-in persona (auth.check_method on auth.check_path),
-    its cookies on the app's hosts and until when argus keeps it warm. Exits 1 unless every persona is signed in
-    everywhere."""
-    hub, saved, rows = hub_for(ctx), ctx.vault.names(), []
-    for p in args.finish() or [p.name for p in ctx.config.auth.personas]:
-        if p in hub.signing_in or p not in saved:
-            rows.append(setup.SignIn(name=p, state=setup.IN_PROGRESS if p in hub.signing_in else "not signed in"))
-            continue
-        async with hub.fresh(p) as lease:
-            checks = await check_sign_in(lease, ctx.config.auth)
-            state = await lease.context.storage_state()
-        log(f"argusd: session {p}: checked; {session_text(state)}")
-        warm = _clock(hub.warm_until(p)) if p in (await hub.pool()).warm() else ""
-        rows.append(_sign_in_row(ctx, p, checks, state, warm))
+    """`auth status [--json] [persona...]`: live origin checks, cookies per host and Warm profile deadline."""
+    as_json = args.flag("--json")
+    try:
+        rows = await hub_for(ctx).auth.status(args.finish())
+    except ChannelUnavailable as e:
+        raise Unavailable(str(e), next_step="argus admin doctor") from None
+    except PersonaNotSignedIn as e:
+        raise Unavailable(str(e), next_step=f"argus auth login {e.persona}") from None
+    if as_json:
+        ok = all(r.signed_in for r in rows)
+        return Reply(out=encode_json(rows).decode() + "\n", exit=0 if ok else EXIT_FAILED)
     text, ok = setup.auth_status(rows)
     return Reply(out=text, exit=0 if ok else EXIT_FAILED)

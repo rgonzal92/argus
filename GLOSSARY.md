@@ -89,6 +89,10 @@ _Avoid_: lock
 A signed-in identity argus tests as, defined by its role.
 _Avoid_: user, account, role (alone)
 
+**Warm profile**:
+A persona's persistent browser profile kept open and refreshed between Runs so its sign-in stays active.
+_Avoid_: browser session, warm context
+
 ### The app under test
 
 **Page**:

@@ -3,12 +3,11 @@ selection and Jira field export validation (spec section 11.3). Pure: callers re
 
 import json
 from collections.abc import Mapping, Sequence
-from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from argus.core.config import DenyConfig, GuardPolicy, WorkspaceConfig
-from argus.core.models import DoctorCheck, GrafanaSource
+from argus.core.models import GrafanaSource
 
 APPROVAL_TTL_MS = 300_000
 MAX_GRAFANA_LIMIT = 50
@@ -19,15 +18,8 @@ FIELD_EXPORT = "jira_fields.json"  # Jira's field list saved in .argus/: doctor 
 MASK_PATTERNS = ("(?i)(authorization|cookie|set-cookie|x-api-key)\\s*[:=]\\s*\\S+", "(?i)bearer\\s+[a-z0-9._-]+")
 # The only `acli jira` commands the guard lets run raw: leaf reads, so no word after one is a subcommand.
 _ACLI_READS = [
-    "workitem view",
-    "workitem search",
-    "workitem list-watchers",
-    "workitem comment list",
-    "workitem link list",
-    "workitem attachment list",
-    "project list",
-    "project view",
-    "auth status",
+    "workitem view", "workitem search", "workitem list-watchers", "workitem comment list", "workitem link list",
+    "workitem attachment list", "project list", "project view", "auth status",
     "workitem create --generate-json",  # prints a template; ends in an option: those words only
 ]
 JIRA: dict[str, list[str]] = {
@@ -49,8 +41,7 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
         "staging_hosts": list(cfg.app.staging_hosts),
         "auth_hosts": list(cfg.app.auth_hosts),
         "deny": {
-            "reviewed_ms": reviewed_ms,
-            "routes": list(deny.routes),
+            "reviewed_ms": reviewed_ms, "routes": list(deny.routes),
             "graphql_operations": list(deny.graphql_operations),
             "http": [{"method": h.method, "path": h.path} for h in deny.http],
         },
@@ -59,10 +50,8 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
             "mcp_tool_patterns": [f"mcp__*{cfg.grafana.server}*"],
             "read_tools": [tools.list_datasources, tools.query_loki],
             "bounded_tools": [tools.query_loki],
-            "limit_key": tools.limit,
-            "max_limit": MAX_GRAFANA_LIMIT,
-            "range_keys": [tools.start, tools.end],
-            "max_range_s": MAX_GRAFANA_RANGE_S,
+            "limit_key": tools.limit, "max_limit": MAX_GRAFANA_LIMIT,
+            "range_keys": [tools.start, tools.end], "max_range_s": MAX_GRAFANA_RANGE_S,
         },
         "secrets": {
             "deny_paths": [".argus/vault/", ".argus/approvals/", f"{data_dir}/"],
@@ -91,8 +80,7 @@ def policy_matches(existing_text: str, cfg: WorkspaceConfig, data_dir: Path) -> 
         return False
     if not isinstance(current, dict):
         return False
-    deny = current.get("deny")
-    stamp = deny.get("reviewed_ms") if isinstance(deny, dict) else None
+    stamp = current["deny"].get("reviewed_ms") if isinstance(current.get("deny"), dict) else None
     reviewed = stamp if isinstance(stamp, int) and not isinstance(stamp, bool) else 0
     return current == build_policy_doc(cfg, data_dir, reviewed_ms=reviewed)
 
@@ -152,73 +140,3 @@ def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:
     if missing := [f"{r} = {f}" for r, f in mapped.items() if f not in names]:
         return False, f"not in Jira's field list: {', '.join(missing)}"
     return True, ", ".join(f"{r} = {f} ({names[f]})" for r, f in mapped.items())
-
-
-class CheckKind(StrEnum):
-    """Typed doctor check kinds: mypy rejects typos and doctor_report prints every check it receives."""
-
-    PYTHON = "python"
-    SQLITE = "sqlite"
-    WHEELS = "wheels"
-    WORKSPACE = "workspace"
-    CONFIG = "config"
-    POLICY = "policy"
-    DENY_LIST = "deny list"
-    BROWSER_DIR = "browser dir"
-    MS_PLAYWRIGHT = "ms-playwright"
-    BROWSER_CHANNEL = "browser channel"
-    ACLI = "acli"
-    JIRA_FIELDS = "jira fields"
-    VAULT_KEY = "vault key"
-    PERSONA_SIGN_INS = "persona sign-ins"
-    SOCKET_DIR = "socket dir"
-    DAEMON = "daemon"
-    PYTHON3_FOR_HOOKS = "python3 for hooks"
-    PERMISSION_MODE = "permission mode"
-    GIT_IGNORE = "git ignore"
-    GUARD_SCRIPT = "guard script"
-    GUARD_SELF_TEST = "guard self-test"
-    PLUGIN_COPY = "plugin copy"
-
-
-_CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
-    CheckKind.PYTHON: ("FAIL", "3.12 or newer is needed"),
-    CheckKind.SQLITE: ("FAIL", "SQLite 3.38+ with the FTS5 trigram tokenizer is needed"),
-    CheckKind.WHEELS: ("FAIL", "missing: run uv sync --frozen"),
-    CheckKind.WORKSPACE: ("FAIL", "a Windows drive (DrvFS): move the workspace into the Linux filesystem"),
-    CheckKind.CONFIG: ("FAIL", "fix it, or run argus admin setup"),
-    CheckKind.POLICY: ("WARN", "guard_policy.json is stale: run argus admin setup"),
-    CheckKind.DENY_LIST: ("WARN", "check [deny] in config.toml, then argus admin setup --deny-reviewed"),
-    CheckKind.BROWSER_DIR: ("FAIL", "must be empty: only the system browser channel is used"),
-    CheckKind.MS_PLAYWRIGHT: ("PASS", "exists: Playwright's browser cache is never used, and left alone"),
-    CheckKind.BROWSER_CHANNEL: ("FAIL", "not installed: install it, or set [browser] channel"),
-    CheckKind.ACLI: ("WARN", "not on PATH: Jira reads fail"),
-    CheckKind.JIRA_FIELDS: (
-        "WARN",
-        f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}",
-    ),
-    CheckKind.VAULT_KEY: ("FAIL", "must be mode 0600 and yours"),
-    CheckKind.PERSONA_SIGN_INS: (
-        "WARN",
-        "argus auth login <persona>, sign in, then close the window when the app has loaded",
-    ),
-    CheckKind.SOCKET_DIR: ("FAIL", "must be mode 0700 and yours"),
-    CheckKind.DAEMON: ("WARN", "any argus command starts it"),
-    CheckKind.PYTHON3_FOR_HOOKS: ("FAIL", "not on PATH: the guard cannot run"),
-    CheckKind.PERMISSION_MODE: ("WARN", "defaultMode bypassPermissions: the mint prompt may be skipped"),
-    CheckKind.GIT_IGNORE: ("WARN", "run argus admin setup, which adds it to .git/info/exclude"),
-    CheckKind.GUARD_SCRIPT: ("WARN", "not found: the guard self-test is skipped"),
-    CheckKind.GUARD_SELF_TEST: ("FAIL", "the guard let an explorer run a coordinator command (agent.scope)"),
-    CheckKind.PLUGIN_COPY: (
-        "WARN",
-        "differs from this checkout: claude plugin marketplace update argus && claude plugin update argus@argus,"
-        " then /reload-plugins (or restart Claude Code)",
-    ),
-}
-
-
-def doctor_check(kind: CheckKind, ok: bool, detail: str, *, name: str = "") -> DoctorCheck:
-    """Build one typed `admin doctor` outcome from its `CheckKind` rule."""
-    fail_status, hint = _CHECK_RULES[kind]
-    shown = detail if ok else f"{detail}: {hint}"
-    return DoctorCheck(name=name or kind.value, status="PASS" if ok else fail_status, detail=shown)

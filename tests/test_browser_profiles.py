@@ -13,16 +13,10 @@ import msgspec
 import pytest
 from playwright.async_api import Page
 
+from argus.core.auth import CHECK_FAILED, SIGNED_IN, SIGNED_OUT
 from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
-from argus.integrations.browser_pool import (
-    CHECK_FAILED,
-    SIGNED_IN,
-    SIGNED_OUT,
-    Lease,
-    Pool,
-    check_sign_in,
-    sign_in,
-)
+from argus.integrations.auth import check_sign_in, sign_in
+from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.netlayer import Block, NetConfig
 from synthetic_twin.app.server import Twin
 from twin_browser import *  # noqa: F403

@@ -12,16 +12,22 @@ from playwright.async_api import StorageState
 import test_admin
 import test_guard
 from argus.core import policy as pol
-from argus.core.config import AuthConfig, GuardPolicy, parse_config
-from argus.integrations.browser_pool import (
+from argus.core.auth import (
     CHECK_FAILED,
     SIGNED_IN,
     SIGNED_OUT,
-    ProfileError,
-    profile_dir,
-    summarize,
-    verdict,
+    AuthCheck,
+    CookieHostSummary,
+    CookieReport,
+    LoginResult,
+    PersonaAuthStatus,
+    classify_refused,
+    summarize_cookies,
 )
+from argus.core.config import AuthConfig, GuardPolicy, parse_config
+from argus.core.models import encode_json
+from argus.integrations.auth import summarize, verdict
+from argus.integrations.browser_pool import ProfileError, profile_dir
 from argus.surface import cli
 from argus.surface.context import Ctx
 from argus.views import setup
@@ -125,7 +131,7 @@ def test_the_summary_names_domains_storage_and_expiry_but_no_value() -> None:
     count, first = s.cookies[".login.example.com"]
     assert count == 2 and first is not None and abs(first - (time.time() + 3600)) < 5
     assert s.local_storage == {APP: 1}
-    text = setup.session_text(s.cookies, s.local_storage, time.time())
+    text = setup.session_text(s, time.time())
     assert "app.staging.example.com" in text and ".login.example.com" in text and "localStorage" in text
     assert "s3cr3t" not in text and "oidc.user" not in text and "app_sid" not in text
 
@@ -145,7 +151,7 @@ def test_refused_hosts_name_each_host_once_and_what_to_add() -> None:
         ("staging_hosts", "sso.example.com", "PUT", True),
         ("deny.graphql_operations", "app.staging.example.com", "POST", False),
     ]
-    assert setup.refused_hosts(blocked) == [
+    assert setup.refused_hosts_text(classify_refused(blocked)) == [
         "POST, PUT to sso.example.com refused: add sso.example.com to [app] auth_hosts",
         "POST to app.staging.example.com refused by deny.graphql_operations",
     ]
@@ -160,12 +166,12 @@ def test_refused_background_writes_are_counted_on_one_line_never_suggested() -> 
         ("staging_hosts", "analytics.example.com", "POST", False),
         ("staging_hosts", "telemetry.example.com", "POST", False),
     ]
-    assert setup.refused_hosts(blocked) == [
+    assert setup.refused_hosts_text(classify_refused(blocked)) == [
         "POST to sso.example.com refused: add sso.example.com to [app] auth_hosts",
         "ignored: 3 background writes to telemetry.example.com, analytics.example.com"
         " (telemetry and the like are never sent)",
     ]
-    assert not [x for x in setup.refused_hosts(blocked[:1]) if "auth_hosts" in x]
+    assert not [x for x in setup.refused_hosts_text(classify_refused(blocked[:1])) if "auth_hosts" in x]
 
 
 def test_cookies_show_only_the_apps_and_sign_in_hosts_and_skip_nonces() -> None:
@@ -180,47 +186,73 @@ def test_cookies_show_only_the_apps_and_sign_in_hosts_and_skip_nonces() -> None:
         ("login.example.com", now + 30),  # a nonce
         ("telemetry.example.com", now + 5),  # not the app's: never shown
     ]
-    text = setup.cookie_hosts(jar, ["app.staging.example.com", "login.example.com"], now)
+    text = setup.cookie_hosts_text(summarize_cookies(jar, ["app.staging.example.com", "login.example.com"], now), now)
     assert text == (
         "cookies: app.staging.example.com earliest 22:10; login.example.com session only"
         " (2 cookies ending within 2 min skipped)"
     )
-    later = setup.cookie_hosts([("app.staging.example.com", now + 36 * 3600)], ["app.staging.example.com"], now)
+    later = setup.cookie_hosts_text(
+        summarize_cookies([("app.staging.example.com", now + 36 * 3600)], ["app.staging.example.com"], now), now
+    )
     assert later == "cookies: app.staging.example.com earliest 2026-12-12 00:20 (0 cookies ending within 2 min skipped)"
     assert (
-        setup.cookie_hosts([], ["app.staging.example.com"], now)
+        setup.cookie_hosts_text(summarize_cookies([], ["app.staging.example.com"], now), now)
         == "cookies: app.staging.example.com none (0 cookies ending within 2 min skipped)"
     )
 
 
 def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() -> None:
-    good = setup.SignIn(name="admin", checks=((APP, "signed in", "HTTP 200"),), cookies="cookies: none")
+    now = time.mktime((2026, 12, 10, 18, 0, 0, 0, 0, -1))
+    empty = CookieReport(hosts=(CookieHostSummary(host="app.staging.example.com"),), skipped_nonces=0)
+    good = PersonaAuthStatus(
+        name="admin",
+        checks=(AuthCheck(origin=APP, status=200, verdict=SIGNED_IN, detail="HTTP 200"),),
+        cookies=empty,
+        checked_at=now,
+    )
     text, ok = setup.auth_status([good])
-    assert ok and text == f"admin {APP}: signed in (HTTP 200)\nadmin: cookies: none\n"
-    failed = setup.SignIn(name="ops", checks=((APP, "check failed", "404"),), cookies="cookies: x", warm_until="18:00")
+    assert ok and f"admin {APP}: signed in (HTTP 200)\nadmin: cookies: app.staging.example.com none" in text
+    failed = PersonaAuthStatus(
+        name="ops",
+        checks=(AuthCheck(origin=APP, status=404, verdict=CHECK_FAILED, detail="404"),),
+        cookies=empty,
+        warm_until=now,
+        checked_at=now,
+    )
     text, ok = setup.auth_status([good, failed])
     assert not ok and f"ops {APP}: check failed: 404" in text
-    assert "ops: cookies: x; argus keeps the profile warm until 18:00" in text and "kept warm" not in text
+    assert "; argus keeps the profile warm until 18:00" in text and "kept warm" not in text
     assert "next: argus auth login ops," in text
     assert setup.auth_status([]) == ("no personas: add [[auth.personas]] to .argus/config.toml\n", True)
 
 
 def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_verdict() -> None:
-    good = setup.SignIn(
-        name="admin", checks=((APP, "signed in", "HTTP 200"),), cookies="cookies: c", warm_until="22:21"
+    now = time.mktime((2026, 12, 10, 22, 21, 0, 0, 0, -1))
+    cookies = CookieReport(hosts=(CookieHostSummary(host="app.staging.example.com", has_cookies=True),))
+    good = PersonaAuthStatus(
+        name="admin",
+        checks=(AuthCheck(origin=APP, status=200, verdict=SIGNED_IN, detail="HTTP 200"),),
+        cookies=cookies,
+        warm_until=now,
+        checked_at=now,
     )
-    text = setup.signed_in(good, [], None)
+    text = setup.signed_in(LoginResult(status=good))
     lines = text.splitlines()
     assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
-    assert f"admin {APP}: signed in (HTTP 200)" in lines and "cookies: c" in lines
+    assert f"admin {APP}: signed in (HTTP 200)" in lines
     assert "argus keeps the profile warm until 22:21" in lines and lines[-1] == "next: argus auth status admin"
     assert "headless" not in text
-    bad = setup.SignIn(name="admin", checks=((APP, "check failed", "404"),), cookies="cookies: c")
-    text = setup.signed_in(bad, [], "/api/me")
+    bad = PersonaAuthStatus(
+        name="admin",
+        checks=(AuthCheck(origin=APP, status=404, verdict=CHECK_FAILED, detail="404"),),
+        cookies=cookies,
+        checked_at=now,
+    )
+    text = setup.signed_in(LoginResult(status=bad, suggested_check_path="/api/me"))
     assert f"admin {APP}: check failed: 404" in text and "signed in as" not in text
     assert 'suggested: [auth] check_path = "/api/me"' in text
     assert text.splitlines()[-1].startswith("next: set [auth] check_path")
-    assert "POST check" in setup.signed_in(bad, [], None)  # nothing to suggest: how to pick one by hand
+    assert "POST check" in setup.signed_in(LoginResult(status=bad))  # nothing to suggest: how to pick one by hand
 
 
 # ---------------------------------------------------------------- the profile folder
@@ -279,8 +311,8 @@ def _say(replies: dict[str, tuple[str, str, int]]) -> object:
         req = json.loads(request)
         if req["op"] == "ping":
             return "pong\n", "", 0
-        assert req["op"] == "auth status" and req["v"] == cli.version()
-        return replies[req["argv"][0]]
+        assert req["op"] == "auth status" and req["v"] == cli.version() and req["argv"][0] == "--json"
+        return replies[req["argv"][1]]
 
     return ask
 
@@ -292,8 +324,17 @@ def test_doctor_checks_each_persona_live_through_the_daemon(ctx: Ctx, monkeypatc
     call(ctx)
     for p in ("admin", "ops"):
         ctx.vault.put(p, b"{}")
-    out = "ops http://127.0.0.1:8123: signed out (HTTP 302 to sign-in)\nops: cookies: none\n"
-    replies = {"admin": ("admin http://127.0.0.1:8123: signed in (HTTP 200)\n", "", 0), "ops": (out, "", 1)}
+    origin = "http://127.0.0.1:8123"
+    admin_row = PersonaAuthStatus(
+        name="admin", checks=(AuthCheck(origin=origin, status=200, verdict=SIGNED_IN, detail="HTTP 200"),)
+    )
+    ops_row = PersonaAuthStatus(
+        name="ops", checks=(AuthCheck(origin=origin, status=302, verdict=SIGNED_OUT, detail="HTTP 302 to sign-in"),)
+    )
+    replies = {
+        "admin": (encode_json([admin_row]).decode() + "\n", "", 0),
+        "ops": (encode_json([ops_row]).decode() + "\n", "", 1),
+    }
     monkeypatch.setattr(cli, "ask", _say(replies))
     r = call(ctx, doctor=True)
     assert line(r.out, "persona admin").startswith("PASS") and "checked live" in line(r.out, "persona admin")

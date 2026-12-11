@@ -15,24 +15,23 @@ from contextlib import closing
 from importlib.util import find_spec
 from pathlib import Path
 
+import msgspec
+
 from argus.codemap.impact import MapFacts
 from argus.core import policy as pol
-from argus.core.config import parse_policy
+from argus.core.auth import PersonaAuthStatus
+from argus.core.config import channel_installed, parse_policy
 from argus.core.models import DoctorCheck
-from argus.core.policy import CheckKind as K
-from argus.core.policy import doctor_check as chk
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, grafana, navigation, pages
 from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Failure, Refused, Reply, Usage, write_file
 from argus.views import setup
+from argus.views.setup import CheckKind as K
+from argus.views.setup import doctor_check as chk
 
 WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore")
 LOCAL_SETTINGS = Path(".claude", "settings.json").with_suffix(".local.json")  # spelled so as not to read as a host
-CHANNELS = {
-    "chrome": ("/opt/google/chrome/chrome", "google-chrome"),
-    "msedge": ("/opt/microsoft/msedge/msedge", "microsoft-edge"),
-}
 CHECKOUT = Path(cli.PKG).parents[1]  # this checkout: its hooks/ are the plugin's when it is installed from here
 _PROBE = "argus run plan --answer 999999 probe"  # a coordinator-only command; the guard denies it to an explorer
 _DENIED = "an explorer's coordinator command is denied"
@@ -156,13 +155,20 @@ def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
         elif not daemon:
             ok, detail = True, "stored, not checked (no argus daemon to check it)"
         else:
-            ask = {"v": cli.version(), "op": "auth status", "argv": [p], "cwd": str(ctx.workspace), "stdin": None}
-            out, err, code = cli.ask(cli.socket_path(str(ctx.workspace)), json.dumps(ask).encode()) or ("", "", 3)
-            bad = [line for line in out.splitlines() if ": signed in (" not in line]
-            said = (bad or err.removeprefix("argus: ").splitlines() or ["no reply"])[0]
-            ok = code in (0, context.EXIT_UNAVAILABLE)
-            unavail = code == context.EXIT_UNAVAILABLE
-            detail = f"stored, not checked: {said}" if unavail else "signed in, checked live" if ok else said
+            req = {"v": cli.version(), "op": "auth status", "argv": ["--json", p], "cwd": str(ctx.workspace)}
+            payload = json.dumps(req | {"stdin": None}).encode()
+            out, err, code = cli.ask(cli.socket_path(str(ctx.workspace)), payload) or ("", "", 3)
+            fallback = (err.removeprefix("argus: ").splitlines() or ["no reply"])[0]
+            if code == context.EXIT_UNAVAILABLE:
+                ok, detail = True, f"stored, not checked: {fallback}"
+            else:
+                try:
+                    rows_json = msgspec.json.decode(out, type=list[PersonaAuthStatus])
+                    row = rows_json[0] if rows_json else None
+                except msgspec.DecodeError:
+                    row = None
+                ok = row is not None and row.signed_in
+                detail = "signed in, checked live" if ok else setup.first_auth_problem(row, fallback)
         rows.append(chk(K.PERSONA_SIGN_INS, ok, detail, name=f"persona {p}"))
     return rows
 
@@ -257,7 +263,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         *cfg_rows,
         chk(K.BROWSER_DIR, not any(browsers.glob("*")), str(browsers)),
         chk(K.MS_PLAYWRIGHT, not cache.exists(), str(cache)),
-        *([chk(K.BROWSER_CHANNEL, any(map(shutil.which, CHANNELS[ch])), ch)] if ch else []),
+        *([chk(K.BROWSER_CHANNEL, channel_installed(ch), ch)] if ch else []),
         chk(K.ACLI, bool(shutil.which("acli")), "on PATH"),
         *([_jira_fields(ctx, cfg.jira.fields.mapped())] if cfg else []),
         chk(K.VAULT_KEY, _private(ctx.data_dir / "vault.key", 0o600), str(ctx.data_dir / "vault.key")),

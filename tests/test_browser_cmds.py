@@ -13,7 +13,7 @@ import asyncio
 import json
 import shutil
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import msgspec
@@ -24,6 +24,7 @@ from playwright.async_api import Page, StorageState
 import test_engine_e2e as e2e
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
+from argus.core.auth import PersonaAuthStatus
 from argus.core.config import ANON, EnvConfig, GuardPolicy, JiraFields, Persona, SeedCall, SeedConfig, WorkspaceConfig
 from argus.core.enums import BugStatus, FixtureStatus, MacroOp, PrepassResult, RunStatus, SignalKind
 from argus.core.models import MacroStep, NavMacro
@@ -32,7 +33,7 @@ from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, env_seed, jira, monitors, probes
-from argus.integrations.browser_pool import WaitForHuman
+from argus.integrations.auth import KEEP_ALIVE_S, ScriptedSignIn
 from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
@@ -469,10 +470,9 @@ async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_s
 
 @BROWSER
 async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ctx: Ctx, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", lambda _policy: click_sign_in("readonly"))
+    browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     ctx.vault.delete("readonly")
     before = await _call(browser.auth_status, ctx, "readonly")
     assert before.exit == EXIT_FAILED and "readonly: not signed in" in before.out
@@ -488,6 +488,9 @@ async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
     skipped = "(0 cookies ending within 2 min skipped)"
     assert f"readonly: cookies: 127.0.0.1 session only {skipped}; argus keeps the profile warm until " in out
+    raw_json = await _ok(browser.auth_status, ctx, "--json", "readonly")
+    (parsed,) = msgspec.json.decode(raw_json, type=list[PersonaAuthStatus])
+    assert parsed.name == "readonly" and parsed.signed_in and len(parsed.checks) == 2
     log = capsys.readouterr().err  # the daemon's stderr is .argus/daemon.log
     assert "argusd: session readonly:" in log and "127.0.0.1" in log
     state = json.loads(ctx.vault.get("readonly"))
@@ -504,19 +507,17 @@ async def test_auth_status_exits_non_zero_for_a_signed_out_persona(ctx: Ctx) -> 
 
 
 @BROWSER
-async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx) -> None:
     go = asyncio.Event()
 
     async def slow_person(page: Page) -> None:
         await go.wait()
         await _signs_in_and_closes(page)
 
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", _person(slow_person))
+    hub = browser.hub_for(ctx, waiter=ScriptedSignIn(slow_person, wait_close=True))
     login = asyncio.ensure_future(_call(browser.auth_login, ctx, "readonly"))
-    hub = browser.hub_for(ctx)
     for _ in range(200):
-        if "readonly" in hub.signing_in:
+        if hub.auth.is_signing_in("readonly"):
             break
         await asyncio.sleep(0.02)
     during = await _call(browser.auth_status, ctx, "readonly")
@@ -531,7 +532,7 @@ async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx, monkeypatch: 
 
 @BROWSER
 async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, twin_ws: WorkspaceConfig
+    ctx: Ctx, twin_ws: WorkspaceConfig
 ) -> None:
     """A work PC's SSO app: `auth login` said "signed in" without checking. Its check now runs; when it does not
     say signed in, a GET the app made during sign-in that answers 2xx with the session and a redirect to sign-in
@@ -539,8 +540,7 @@ async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
     auth = msgspec.structs.replace(twin_ws.auth, check_path="/no-such-path")  # the twin answers it 404
     (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(ctx.config, auth=auth)))
     before = (ctx.argus_dir / "config.toml").read_bytes()
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", lambda _policy: click_sign_in("readonly"))
+    browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and f"readonly {auth.origins[0]}: check failed: 404" in r.out
     assert 'suggested: [auth] check_path = "/catalog"' in r.out  # the shell: 200 signed in, 302 to sign-in without
@@ -552,7 +552,7 @@ async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(
 
 @BROWSER
 async def test_auth_login_names_the_hosts_it_refused_writes_to(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, twin: Twin, twin_policy: GuardPolicy
+    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
 ) -> None:
     """The sign-in host missing from auth_hosts: the person's sign-in POST is refused, they give up and close the
     window on the sign-in page, and auth login says which host to add."""
@@ -566,8 +566,7 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(
         await page.wait_for_timeout(300)
         await page.close()
 
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", _person(gives_up))
+    browser.hub_for(ctx, waiter=ScriptedSignIn(gives_up, wait_close=True))
     r = await _call(browser.auth_login, ctx, "readonly")
     login = f"127.0.0.1:{twin.ports['login']}"
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
@@ -578,18 +577,15 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(
 
 
 @BROWSER
-async def test_the_hub_keeps_a_signed_in_persona_warm_then_lets_it_cool(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", lambda _policy: click_sign_in("readonly"))
+async def test_the_hub_keeps_a_signed_in_persona_warm_then_lets_it_cool(ctx: Ctx) -> None:
+    hub = browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     await _ok(browser.auth_login, ctx, "readonly")
-    hub, now = browser.hub_for(ctx), time.monotonic()
+    now = time.monotonic()
     assert hub.warm(now) == ["readonly"]
     ctx.vault.put("readonly", b"{}")  # the keep-alive must write the state over this
     await hub.keep_warm(now + 1)  # too soon for a keep-alive
     assert ctx.vault.get("readonly") == b"{}"
-    await hub.keep_warm(now + browser.KEEP_ALIVE_S + 2)
+    await hub.keep_warm(now + KEEP_ALIVE_S + 2)
     state = json.loads(ctx.vault.get("readonly"))
     assert {"idp_sid", "app_sid"} <= {c["name"] for c in state["cookies"]}
     later = now + ctx.config.auth.keep_warm_hours * 3600 + 1  # no sign-in or use since: it cools down
@@ -678,26 +674,6 @@ async def test_a_page_check_passes_a_criterion_by_its_id_when_its_macro_replays(
     assert outcome.ac_passed == (f"AC-{2}",), outcome
 
 
-REAL_HUMAN_SIGNS_IN = browser.human_signs_in
-Act = Callable[[Page], Awaitable[object]]
-
-
-def _person(act: Act) -> Callable[[GuardPolicy], WaitForHuman]:
-    """`auth login`'s real wait, with a stand-in person doing `act` in the window meanwhile (headless)."""
-
-    def waiter(policy: GuardPolicy) -> WaitForHuman:
-        async def wait(page: Page) -> None:
-            acting: asyncio.Future[object] = asyncio.ensure_future(act(page))
-            try:
-                await REAL_HUMAN_SIGNS_IN(policy)(page)
-            finally:
-                await acting
-
-        return wait
-
-    return waiter
-
-
 async def _signs_in_and_closes(page: Page) -> None:
     await click_sign_in("readonly")(page)
     await page.close()
@@ -710,11 +686,8 @@ async def _closes_on(page: Page, url: str | None) -> None:
 
 
 @BROWSER
-async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", _person(_signs_in_and_closes))
+async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(ctx: Ctx) -> None:
+    browser.hub_for(ctx, waiter=ScriptedSignIn(_signs_in_and_closes, wait_close=True))
     ctx.vault.delete("readonly")
     await _ok(browser.auth_login, ctx, "readonly")
     out = await _ok(browser.auth_status, ctx, "readonly")  # both the app and the members origin
@@ -723,11 +696,8 @@ async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(
 
 @BROWSER
 @pytest.mark.parametrize("url", [None, "about:blank"])  # closed on the sign-in screen, or on a blank page
-async def test_auth_login_refuses_a_window_closed_before_signing_in(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, url: str | None
-) -> None:
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "human_signs_in", _person(lambda page: _closes_on(page, url)))
+async def test_auth_login_refuses_a_window_closed_before_signing_in(ctx: Ctx, url: str | None) -> None:
+    browser.hub_for(ctx, waiter=ScriptedSignIn(lambda page: _closes_on(page, url), wait_close=True))
     ctx.vault.delete("readonly")
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
@@ -735,10 +705,8 @@ async def test_auth_login_refuses_a_window_closed_before_signing_in(
 
 
 @BROWSER
-async def test_auth_login_gives_up_when_the_window_stays_open(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(browser, "LOGIN_HEADLESS", True)
-    monkeypatch.setattr(browser, "LOGIN_TIMEOUT_S", 0.5)
-    monkeypatch.setattr(browser, "human_signs_in", _person(click_sign_in("readonly")))  # signs in, never closes
+async def test_auth_login_gives_up_when_the_window_stays_open(ctx: Ctx) -> None:
+    browser.hub_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly"), wait_close=True, timeout_s=0.5))
     ctx.vault.delete("readonly")
     r = await _call(browser.auth_login, ctx, "readonly")
     assert r.exit == EXIT_FAILED and "not closed within 0.5 s" in r.err

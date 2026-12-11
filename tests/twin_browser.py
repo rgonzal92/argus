@@ -50,6 +50,7 @@ from argus.codemap import sync
 from argus.core.config import (
     AppConfig,
     AuthConfig,
+    Channel,
     DenyPolicy,
     GuardPolicy,
     HttpDeny,
@@ -57,9 +58,11 @@ from argus.core.config import (
     SeedCall,
     SeedRecipe,
     WorkspaceConfig,
+    find_channel,
     parse_config,
 )
-from argus.integrations.browser_pool import Channel, Lease, Pool, WaitForHuman, find_channel, sign_in
+from argus.integrations.auth import WaitForHuman, sign_in
+from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.netlayer import NetConfig, StoreSink, net_config
 from argus.store import db
 from argus.store.cas import CAS
