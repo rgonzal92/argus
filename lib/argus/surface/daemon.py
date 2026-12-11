@@ -7,6 +7,7 @@ import inspect
 import os
 import signal
 import socket
+import sqlite3
 import struct
 import sys
 import threading
@@ -18,8 +19,11 @@ from typing import cast
 
 import msgspec
 
-from argus.core.sanitize import mask
+from argus.core.enums import TokenKind
+from argus.core.sanitize import est_tokens, mask
+from argus.store import events
 from argus.store.db import now_ms
+from argus.store.write_queue import awrite
 from argus.surface import cli, context
 from argus.surface.context import Args, Ctx, Reply
 
@@ -161,9 +165,18 @@ class Daemon:
         cwd = Path(req.cwd)  # the client's folder: relative path arguments are read from it
         if inspect.iscoroutinefunction(fn):
             reply = await context.ainvoke(cast(context.AsyncHandler, fn), self.ctx, req.argv, stdin=stdin, cwd=cwd)
+            if context.books_tokens(self.ctx, req.op, reply):  # book_cli_tokens, waiting for the lock off the loop
+                with suppress(sqlite3.Error, context.Failure):
+                    async with awrite(conn := self.ctx.db()):
+                        events.record_tokens(conn, TokenKind.CLI_OUTPUT, est_tokens(reply.out))
         else:
             handler = cast(context.Handler, fn)
-            reply = await asyncio.to_thread(context.invoke, handler, self.ctx, req.argv, stdin=stdin, cwd=cwd)
+
+            def booked() -> context.Reply:  # in the worker thread: its own store connection books the tokens
+                r = context.invoke(handler, self.ctx, req.argv, stdin=stdin, cwd=cwd)
+                return context.book_cli_tokens(self.ctx, req.op, r)
+
+            reply = await asyncio.to_thread(booked)
         if reply.meta.get("stop"):
             self.stop()
         if isinstance(lease := reply.meta.get("lease"), str) and (rt := self.ctx.browser) is not None:

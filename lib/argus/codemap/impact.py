@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import subprocess
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 
 import msgspec
@@ -32,33 +32,40 @@ _ENDPOINT = re.compile(r"^\s*(?:([A-Za-z]+)\s+)?(/\S*)(?:\s+(\w+))?")  # 'POST /
 _FRAME_HEAD = re.compile(r"(?:at\s+)?(?:async\s+)?(?:([\w$.<>]+)\s*[@(]\s*)?")  # Chrome and Firefox, before the file
 _ENTRY_STEMS = frozenset({"", "index", "main"})  # a bundle's entry file names no source file
 
-_BACKWARD = f"""
-WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
-  SELECT value, value, 0, '' FROM json_each(:seeds)
-  UNION
-  SELECT e.src, r.seed, r.depth + 1, CASE WHEN r.depth = 0 THEN e.variant ELSE r.variant END
-    FROM code_edges e JOIN reach r ON e.dst = r.node_id WHERE r.depth < {MAX_DEPTH}
+# (node, next node, variant) of the edges at the given nodes: backwards for impact, either way for a walk
+_BACK = "SELECT dst, src, variant FROM code_edges WHERE dst IN (SELECT value FROM json_each(?))"
+_DOWN = (
+    "SELECT DISTINCT src, dst, '' FROM code_edges WHERE src IN (SELECT value FROM json_each(?)) AND kind != 'covers'"
 )
-SELECT r.seed, pn.page_id, p.route_pattern, min(r.depth), r.variant, p.risk
-  FROM reach r JOIN page_nodes pn ON pn.node_id = r.node_id JOIN pages p ON p.page_id = pn.page_id
- GROUP BY r.seed, pn.page_id, r.variant
-"""
-_WALK = """
-WITH RECURSIVE reach(node_id, depth) AS (
-  SELECT node_id, 0 FROM page_nodes WHERE page_id IN (SELECT value FROM json_each(:pages))
-  UNION
-  SELECT value, 0 FROM json_each(:seeds)
-  UNION
-  SELECT e.{to}, r.depth + 1 FROM code_edges e JOIN reach r ON e.{frm} = r.node_id
-   WHERE r.depth < {depth} AND e.kind != 'covers'
-)
-SELECT n.node_id, n.kind, n.name, n.repo_id, n.rel_path, coalesce(n.line, 0), min(r.depth)
-  FROM reach r JOIN code_nodes n USING (node_id) GROUP BY n.node_id
-"""
+_UP = "SELECT DISTINCT dst, src, '' FROM code_edges WHERE dst IN (SELECT value FROM json_each(?)) AND kind != 'covers'"
+Adjacency = dict[int, list[tuple[int, str]]]
+Hit = tuple[int, str, int, str, float]  # page_id, route, depth, variant, risk
 
 
 def _json(values: Collection[object]) -> str:
     return msgspec.json.encode(list(values)).decode()
+
+
+def _load(conn: sqlite3.Connection, adj: Adjacency, nodes: Collection[int], sql: str) -> None:
+    """Add the edges of the nodes not yet in `adj`, by one indexed query."""
+    todo = [n for n in nodes if n not in adj]
+    for n in todo:
+        adj[n] = []
+    for node, nxt, variant in conn.execute(sql, (_json(todo),)) if todo else ():
+        adj[node].append((nxt, variant))
+
+
+def _bfs(conn: sqlite3.Connection, start: Iterable[int], sql: str, adj: Adjacency) -> dict[int, int]:
+    """Node -> fewest edges from `start`, up to MAX_DEPTH, loading edges into `adj` one level at a time."""
+    depth = dict.fromkeys(start, 0)
+    frontier = list(depth)
+    for d in range(1, MAX_DEPTH + 1):
+        _load(conn, adj, frontier, sql)
+        nxt = {m for n in frontier for m, _ in adj[n]} - depth.keys()
+        depth.update(dict.fromkeys(nxt, d))
+        if not (frontier := list(nxt)):
+            break
+    return depth
 
 
 class Node(msgspec.Struct, frozen=True):
@@ -106,9 +113,16 @@ def walk_nodes(
     conn: sqlite3.Connection, seeds: Collection[int] = (), page_ids: Collection[int] = (), *, up: bool = False
 ) -> dict[int, Node]:
     """Code nodes reached from seeds/pages (down), or leading to them (up), excluding e2e 'covers' edges."""
-    sql = _WALK.format(to="src" if up else "dst", frm="dst" if up else "src", depth=MAX_DEPTH)
-    rows = conn.execute(sql, {"pages": _json(page_ids), "seeds": _json(seeds)})
-    return {r[0]: Node(*r) for r in rows}
+    sql = "SELECT node_id FROM page_nodes WHERE page_id IN (SELECT value FROM json_each(?))"
+    depth = _bfs(conn, [*(r[0] for r in conn.execute(sql, (_json(page_ids),))), *seeds], _UP if up else _DOWN, {})
+    sql = (
+        "SELECT node_id, kind, name, repo_id, rel_path, coalesce(line, 0) FROM code_nodes"
+        " WHERE node_id IN (SELECT value FROM json_each(?)) ORDER BY node_id"
+    )
+    return {
+        n: Node(n, kind, name, repo, rel, line, depth[n])
+        for n, kind, name, repo, rel, line in conn.execute(sql, (_json(depth),))
+    }
 
 
 def _ere_escape(text: str) -> str:
@@ -155,13 +169,8 @@ def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) ->
     if not seeds:
         return []
     total = conn.execute("SELECT count(*) FROM page_nodes").fetchone()[0] or 1
-    per_seed: dict[int, list[tuple[int, str, int, str, float]]] = {}
-    for seed, page_id, route, depth, variant, risk in conn.execute(
-        _BACKWARD, {"seeds": msgspec.json.encode(seeds).decode()}
-    ):
-        per_seed.setdefault(seed, []).append((page_id, route, depth, variant, risk))
     best: dict[int, ImpactHit] = {}
-    for hits in per_seed.values():
+    for hits in _reach(conn, seeds).values():
         pages = {h[0] for h in hits}
         irf = math.log(1 + total / len(pages))
         if cover and len(pages) > COVER_ABOVE:
@@ -171,6 +180,69 @@ def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) ->
             if page_id not in best or hit.score > best[page_id].score:
                 best[page_id] = hit
     return sorted(best.values(), key=lambda h: (-h.score, h.route))
+
+
+def _reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[Hit]]:
+    """Per seed, ascending: the fewest edges (walks, up to MAX_DEPTH) back to each page per variant, by (page_id,
+    variant). The variant is the first edge's; the seed's own page has '', at depth 0.
+
+    Two stages instead of a walk per seed. `near` is every node within MAX_DEPTH edges back of any seed. Then all
+    pages walk forwards inside `near` at once, a node holding a bitmask of the pages that reach it (bit i: the i-th
+    page by id): a page first reaching the source of an edge (source -> seed, v) after d edges reaches the seed
+    with variant v after d + 1, and `done` keeps only the first, fewest, per (seed, variant, page). Exact, as every
+    node on such a walk is within MAX_DEPTH edges back of the seed, so in `near`, and has its edges in `adj`."""
+    adj: Adjacency = {}
+    near = _bfs(conn, seeds, _BACK, adj)
+    ahead: dict[int, list[int]] = {n: [] for n in near}  # the edges inside `near`, forwards
+    for dst, sources in adj.items():
+        for src, _ in sources:
+            if src in near:
+                ahead[src].append(dst)
+    into: dict[int, set[tuple[int, str]]] = {}  # source -> the (seed, variant) of its edges into seeds
+    for s in set(seeds):
+        for src, v in adj[s]:
+            into.setdefault(src, set()).add((s, v))
+    pages: dict[int, tuple[str, float]] = {}
+    routes: list[tuple[int, int]] = []
+    sql = "SELECT pn.node_id, p.page_id, p.route_pattern, p.risk FROM page_nodes pn JOIN pages p USING (page_id)"
+    for node, page_id, route, risk in conn.execute(sql):
+        pages[page_id] = (route, risk)
+        if node in near:
+            routes.append((node, page_id))
+    order = sorted({p for _, p in routes})
+    bit = {p: 1 << i for i, p in enumerate(order)}
+    level: dict[int, int] = {}  # node -> the pages first reaching it at this depth
+    for node, page_id in routes:
+        level[node] = level.get(node, 0) | bit[page_id]
+    seen = dict(level)
+    found: dict[int, list[tuple[int, str, int]]] = {}  # seed -> (page_id, variant, depth)
+
+    def emit(seed: int, variant: str, depth: int, bits: int) -> None:
+        rows = found.setdefault(seed, [])
+        while bits:
+            low = bits & -bits
+            rows.append((order[low.bit_length() - 1], variant, depth))
+            bits ^= low
+
+    done = {(s, ""): level[s] for s in level.keys() & set(seeds)}  # (seed, variant) -> pages already reached
+    for (s, _), bits in done.items():
+        emit(s, "", 0, bits)
+    for d in range(1, MAX_DEPTH + 1):
+        for src, bits in level.items():
+            for key in into.get(src, ()):
+                if new := bits & ~done.get(key, 0):
+                    done[key] = done.get(key, 0) | new
+                    emit(*key, d, new)
+        reached: dict[int, int] = {}
+        for n, bits in level.items() if d < MAX_DEPTH else ():
+            for m in ahead[n]:
+                reached[m] = reached.get(m, 0) | bits
+        level = {m: new for m, bits in reached.items() if (new := bits & ~seen.get(m, 0))}
+        for m, new in level.items():
+            seen[m] = seen.get(m, 0) | new
+        if not level:
+            break
+    return {s: [(p, pages[p][0], d, v, pages[p][1]) for p, v, d in sorted(found[s])] for s in sorted(found)}
 
 
 def _covering_set(hits: list[tuple[int, str, int, str, float]]) -> list[tuple[int, str, int, str, float]]:

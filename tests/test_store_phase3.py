@@ -1,5 +1,6 @@
 """Phase 3 store additions: signals, API call shapes, visual baselines, Jira drafts, path-to-page matching."""
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -12,7 +13,7 @@ from argus.core.enums import DraftAction, DraftStatus, Severity, SignalKind
 from argus.core.models import ApiCall, BugObservation, JsonValue
 from argus.store import approvals, bugs, db, drafts, signals
 from argus.store.pages import ensure_page, mutation_names, page_for_path, resolve_page
-from argus.store.write_queue import WriteQueue
+from argus.store.write_queue import RETRY_S, WriteQueue, awrite
 
 # ---------------------------------------------------------------- signals
 
@@ -102,6 +103,53 @@ async def test_a_queued_write_that_fails_is_dropped_alone(conn: sqlite3.Connecti
     await queue.flush()
     assert {r[0] for r in conn.execute("SELECT sig_key FROM signals")} == {"a", "b"}
     assert queue.error == "ValueError: bad row"
+
+
+def _busy(code: int) -> sqlite3.OperationalError:
+    e = sqlite3.OperationalError("database is locked")
+    e.sqlite_errorcode = code
+    return e
+
+
+@pytest.mark.parametrize("code", [5, 6, 517, 262])  # BUSY, LOCKED, BUSY_SNAPSHOT, LOCKED_SHAREDCACHE
+def test_an_extended_busy_code_is_retried_not_dropped(conn: sqlite3.Connection, code: int) -> None:
+    def taken(c: sqlite3.Connection) -> None:
+        raise _busy(code)
+
+    queue = WriteQueue(conn)
+    assert queue._apply([taken]) is None and queue.error == ""
+    assert queue._apply([lambda c: (_ for _ in ()).throw(_busy(1))]) is False  # SQLITE_ERROR: dropped
+
+
+@pytest.mark.asyncio
+async def test_awrite_waits_for_the_lock_without_blocking_the_loop(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    other = db.connect(tmp_path / "argus.db")
+    other.execute("BEGIN IMMEDIATE")  # another connection holds the write lock
+
+    async def later() -> int:
+        async with awrite(conn) as c:
+            return ensure_page(c, "/later")
+
+    task = asyncio.create_task(later())
+    ticks = 0
+    while ticks < 5:
+        await asyncio.sleep(RETRY_S)  # the loop keeps running meanwhile
+        ticks += 1
+    assert not task.done()
+    other.execute("COMMIT")
+    assert await asyncio.wait_for(task, 2) == page_for_path(conn, "/later")
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError):
+        async with awrite(conn, timeout_s=0.2) as c:
+            ensure_page(c, "/never")
+    other.execute("ROLLBACK")
+    other.close()
+    assert page_for_path(conn, "/never") is None and not conn.in_transaction
+    with pytest.raises(ValueError, match="boom"):
+        async with awrite(conn) as c:
+            ensure_page(c, "/rolled-back")
+            raise ValueError("boom")
+    assert page_for_path(conn, "/rolled-back") is None and not conn.in_transaction
 
 
 def test_visual_baselines(conn: sqlite3.Connection) -> None:

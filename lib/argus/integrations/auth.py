@@ -28,7 +28,7 @@ from argus.core.auth import (
 )
 from argus.core.config import ANON, SYSTEM_CLOCK, AuthConfig, Clock, GuardPolicy, WorkspaceSettings
 from argus.core.sanitize import mask
-from argus.integrations.browser_pool import Lease, Pool, ProfileError
+from argus.integrations.browser_pool import Lease, Pool, ProfileError, Stored, split_state
 from argus.integrations.netlayer import API_RESOURCE_TYPES, Block, Blocked, Net, is_auth_call, origin_of
 from argus.integrations.vault import Vault, VaultError
 
@@ -160,13 +160,17 @@ def verdict(
 
 async def check_sign_in(lease: Lease, auth: AuthConfig) -> list[AuthCheck]:
     """Run [auth] check_method on check_path for each origin through the lease's network layer."""
+    return await _checks(lease.network, auth)
+
+
+async def _checks(net: Net, auth: AuthConfig) -> list[AuthCheck]:
     body = auth.check_body.encode() or None
     kind = "application/json" if auth.check_body.lstrip()[:1] in ("{", "[") else "text/plain; charset=utf-8"
     out: list[AuthCheck] = []
     for origin in auth.origins:
         url = origin.rstrip("/") + auth.check_path
         try:
-            resp = await lease.network.request(
+            resp = await net.request(
                 auth.check_method, url, body=body, headers={"content-type": kind} if body else None, max_redirects=0
             )
         except (Blocked, Error) as e:
@@ -174,7 +178,7 @@ async def check_sign_in(lease: Lease, auth: AuthConfig) -> list[AuthCheck]:
             continue
         try:
             got = await resp.body() if auth.check_expect and 200 <= resp.status < 300 else b""
-            v, why = verdict(lease.network.cfg.policy, auth, origin, resp.status, resp.headers.get("location", ""), got)
+            v, why = verdict(net.cfg.policy, auth, origin, resp.status, resp.headers.get("location", ""), got)
         finally:
             await resp.dispose()
         out.append(AuthCheck(origin=origin, status=resp.status, verdict=v, detail=why))
@@ -289,11 +293,15 @@ async def sign_in(
 
             state = await _human(ctx, net, origins, _wait, blocked=blocked, seen=seen)
     lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, persona=persona, signing_in=True)
+    stored: Stored = {}
     try:
         page = await lease.page()
         for origin in origins:
             await page.goto(origin)
-        state = await lease.context.storage_state()
+            await lease.network.idle(quiet_ms=300, timeout_ms=5_000)  # an app sets its token after it loads
+            stored |= await _session_storage(page)
+        kept = {"sessionStorage": stored, "bearer": dict(lease.network.bearer)}  # what a storage state leaves out
+        state = cast(StorageState, {**await lease.context.storage_state(), **kept})
     finally:
         if blocked is not None:
             blocked.extend(lease.network.blocks)
@@ -301,6 +309,19 @@ async def sign_in(
     if save is not None:
         save(persona, state)
     return state
+
+
+async def _session_storage(page: Page) -> Stored:
+    """Each origin's sessionStorage in the page and its frames (a frame that cannot be read is skipped)."""
+    out: Stored = {}
+    for frame in page.frames:
+        with contextlib.suppress(Error):
+            origin, items = await frame.evaluate(
+                "() => [location.origin, Object.fromEntries(Object.entries(sessionStorage))]"
+            )
+            if items and origin != "null":
+                out[str(origin)] = {str(k): str(v) for k, v in items.items()}
+    return out
 
 
 class Auth:
@@ -373,9 +394,28 @@ class Auth:
                 self._emit(f"argusd: session {p}: cooled down; its profile is closed until its next use")
             elif t - self._kept.get(p, 0.0) >= self._keep_alive_s:
                 self._kept[p] = t
-                state = await self._pool.keep_alive(p, self._settings.config.auth.origins)
-                self._vault.put(p, json.dumps(state).encode())
-                self._emit(f"argusd: session {p}: kept alive; {session_text(summarize(state), self._clock.wall())}")
+                await self._keep_alive(p)
+
+    async def _keep_alive(self, p: str) -> None:
+        """One persona's tick. A failure is logged and left for the next tick, never raised into the watchdog. A
+        server that says the session ended (its cookies may still be unexpired) closes the profile and keeps the vault
+        as it was. The check runs on the keep-alive pages' own network layer, which is not a use of the persona."""
+        auth = self._settings.config.auth
+        try:
+            saved = json.loads(self._vault.get(p))
+            state, net = await self._pool.keep_alive(p, auth.origins, state=saved)
+            checks = await _checks(net, auth)
+        except (Error, ProfileError, VaultError, ValueError) as e:
+            self._emit(f"argusd: session {p}: keep-alive failed ({_first_line(e)}); the next tick tries again")
+            return
+        if any(c.verdict == SIGNED_OUT for c in checks):
+            await self._pool.close_profile(p)
+            self._emit(f"argusd: session {p}: the server ended its session; run `argus auth login {p}`")
+            return
+        _, stored, bearer = split_state(saved)
+        kept = {**state, "sessionStorage": stored, "bearer": {**bearer, **net.bearer}}
+        self._vault.put(p, json.dumps(kept).encode())
+        self._emit(f"argusd: session {p}: kept alive; {session_text(summarize(state), self._clock.wall())}")
 
     def reset_warm(self) -> None:
         self._signed.clear()

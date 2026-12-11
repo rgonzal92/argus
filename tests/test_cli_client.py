@@ -47,6 +47,13 @@ def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: Path) -> Path:
     return tmp_path / "ws"
 
 
+def test_a_symlinked_workspace_names_the_same_daemon(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    assert cli.socket_path(str(tmp_path / "link")) == cli.socket_path(str(tmp_path / "real"))
+    assert cli.socket_path(str(tmp_path / "real" / "..")) == cli.socket_path(str(tmp_path))
+
+
 def test_no_daemon_runs_the_handler_in_process(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["test", "echo", "--no-daemon", "hi", "--loud"]) == 0
     assert capsys.readouterr().out == "HI from ws\n"

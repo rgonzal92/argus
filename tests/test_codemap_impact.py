@@ -2,6 +2,7 @@
 resolution, impact ranking and its in-process budget, dark features and constraints."""
 
 import json
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -208,6 +209,138 @@ def test_covering_set_keeps_the_riskiest_page_per_variant() -> None:
     hits.append((98, "/p98", 2, "variant=d", 0.05))
     kept = impact._covering_set(hits)
     assert [h[1] for h in kept] == ["/p10", "/p9", "/p98"]
+
+
+# ---------------------------------------------------------------- graph walks against the recursive SQL they replaced
+
+_OLD_BACKWARD = """
+WITH RECURSIVE reach(node_id, seed, depth, variant) AS (
+  SELECT value, value, 0, '' FROM json_each(:seeds)
+  UNION
+  SELECT e.src, r.seed, r.depth + 1, CASE WHEN r.depth = 0 THEN e.variant ELSE r.variant END
+    FROM code_edges e JOIN reach r ON e.dst = r.node_id WHERE r.depth < 12
+)
+SELECT r.seed, pn.page_id, p.route_pattern, min(r.depth), r.variant, p.risk
+  FROM reach r JOIN page_nodes pn ON pn.node_id = r.node_id JOIN pages p ON p.page_id = pn.page_id
+ GROUP BY r.seed, pn.page_id, r.variant
+"""
+_OLD_WALK = """
+WITH RECURSIVE reach(node_id, depth) AS (
+  SELECT node_id, 0 FROM page_nodes WHERE page_id IN (SELECT value FROM json_each(:pages))
+  UNION
+  SELECT value, 0 FROM json_each(:seeds)
+  UNION
+  SELECT e.{to}, r.depth + 1 FROM code_edges e JOIN reach r ON e.{frm} = r.node_id
+   WHERE r.depth < 12 AND e.kind != 'covers'
+)
+SELECT n.node_id, n.kind, n.name, n.repo_id, n.rel_path, coalesce(n.line, 0), min(r.depth)
+  FROM reach r JOIN code_nodes n USING (node_id) GROUP BY n.node_id
+"""
+_VARIANTS = ["", "", "", "variant=a", "variant=b"]
+_EDGE_KINDS = ["renders", "imports", "calls_operation", "invokes"]
+
+
+def _old_reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[tuple[int, str, int, str, float]]]:
+    per_seed: dict[int, list[tuple[int, str, int, str, float]]] = {}
+    for seed, page_id, route, depth, variant, risk in conn.execute(_OLD_BACKWARD, {"seeds": json.dumps(seeds)}):
+        per_seed.setdefault(seed, []).append((page_id, route, depth, variant, risk))
+    return per_seed
+
+
+def _old_walk(conn: sqlite3.Connection, seeds: list[int], page_ids: list[int], up: bool) -> dict[int, impact.Node]:
+    sql = _OLD_WALK.format(to="src" if up else "dst", frm="dst" if up else "src")
+    rows = conn.execute(sql, {"pages": json.dumps(page_ids), "seeds": json.dumps(seeds)})
+    return {r[0]: impact.Node(*r) for r in rows}
+
+
+def _graph(path: Path, rng: random.Random, nodes: int, edges: int, pages: int, levels: int = 9) -> sqlite3.Connection:
+    """A code map of `nodes` nodes in `levels` levels, routes on level 0: each edge leaves a node of a random level,
+    half the time a Zipf-popular one (hubs), and points one or two levels down to a Zipf-popular node (shared
+    primitives, so diamonds); a few point back up (cycles) or at themselves, some repeat a pair with another
+    variant or kind, and e2e tests 'cover' routes."""
+    conn = db.connect(path)
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO repos(repo_id, root, role) VALUES ('web', '/web', 'frontend')")
+    conn.execute(
+        "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms)"
+        " VALUES ('web', 'a.ts', '', 'ts', 0)"
+    )
+    level = [0] * pages + [1 + i * (levels - 1) // (nodes - pages) for i in range(nodes - pages)]
+    by_level = [[n for n in range(nodes) if level[n] == lv] for lv in range(levels)]
+    tests = set(rng.sample(by_level[-1], max(1, len(by_level[-1]) // 20)))
+    conn.executemany(
+        "INSERT INTO code_nodes(node_id, repo_id, rel_path, kind, name, terms, line)"
+        " VALUES (?, 'web', 'a.ts', ?, ?, '', ?)",
+        [
+            (n, "route" if level[n] == 0 else "e2e_test" if n in tests else "component", f"n{n}", rng.choice([None, n]))
+            for n in range(nodes)
+        ],
+    )
+
+    def popular(members: list[int]) -> int:
+        return members[min(len(members) - 1, int(rng.paretovariate(1.2)) - 1)]
+
+    rows: set[tuple[int, int, str, str]] = set()
+    while len(rows) < edges:
+        src = rng.randrange(nodes) if rng.random() < 0.5 else popular(by_level[rng.randrange(levels)])
+        roll = rng.random()
+        if src in tests:
+            dst, kind = rng.randrange(pages), "covers"
+        elif roll < 0.03:
+            dst, kind = src, rng.choice(_EDGE_KINDS)
+        elif roll < 0.10:
+            dst, kind = rng.choice(by_level[max(0, level[src] - rng.randint(1, 3))]), rng.choice(_EDGE_KINDS)
+        else:
+            below = by_level[min(levels - 1, level[src] + rng.choice([1, 1, 2]))]
+            dst, kind = popular(below), rng.choice(_EDGE_KINDS)
+        rows.add((src, dst, kind, rng.choice(_VARIANTS)))
+        if rng.random() < 0.05:
+            rows.add((src, dst, rng.choice(_EDGE_KINDS), rng.choice(_VARIANTS)))
+    conn.executemany("INSERT INTO code_edges(src, dst, kind, variant) VALUES (?, ?, ?, ?)", sorted(rows))
+    conn.executemany(
+        "INSERT INTO pages(page_id, route_pattern, risk) VALUES (?, ?, ?)",
+        [(p + 1, f"/p{p}", round(rng.random(), 2)) for p in range(pages)],
+    )
+    page_nodes = {(p + 1, p) for p in range(pages)} | {(rng.randint(1, pages), rng.randrange(nodes)) for _ in range(5)}
+    conn.executemany("INSERT INTO page_nodes(page_id, node_id) VALUES (?, ?)", sorted(page_nodes))
+    conn.execute("COMMIT")
+    return conn
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_impact_and_walks_match_the_recursive_sql(seed: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = random.Random(seed)  # noqa: S311 - a reproducible test graph, not a secret
+    conn = _graph(tmp_path / "s.db", rng, nodes=rng.randint(30, 120), edges=rng.randint(40, 200), pages=8)
+    nodes = [r[0] for r in conn.execute("SELECT node_id FROM code_nodes")]
+    for _ in range(8):
+        seeds = [*rng.sample(nodes, rng.randint(1, 12)), 0, 10**6]  # a page node and a node the map lacks
+        seeds += seeds[:2]  # duplicates
+        pages = rng.sample(range(1, 9), rng.randint(0, 3))
+        assert list(impact._reach(conn, seeds).items()) == list(_old_reach(conn, seeds).items())
+        for up in (False, True):
+            assert impact.walk_nodes(conn, seeds, pages, up=up) == _old_walk(conn, seeds, pages, up)
+            assert impact.walk_nodes(conn, (), pages, up=up) == _old_walk(conn, [], pages, up)
+        new = [impact.impact(conn, seeds), impact.impact(conn, seeds, cover=False)]
+        with monkeypatch.context() as m:
+            m.setattr(impact, "_reach", _old_reach)
+            assert new == [impact.impact(conn, seeds), impact.impact(conn, seeds, cover=False)]
+    conn.close()
+
+
+def test_impact_of_a_page_on_a_large_shared_graph_stays_fast(tmp_path: Path) -> None:
+    """4,000 nodes and 5,000 edges, full of diamonds and cycles; best of 5 so parallel tests do not make it flaky."""
+    rng = random.Random(7)  # noqa: S311 - a reproducible test graph, not a secret
+    conn = _graph(tmp_path / "s.db", rng, nodes=4000, edges=5000, pages=100)
+    page = max(range(1, 101), key=lambda p: len(impact.dependencies(conn, p)))
+    assert len(impact.dependencies(conn, page)) >= 200
+    facts = impact.MapFacts(conn)
+    runs = []
+    for _ in range(5):
+        t = time.perf_counter()
+        facts.impact_of_pages([page])
+        runs.append(time.perf_counter() - t)
+    assert min(runs) < 0.05
+    conn.close()
 
 
 # ---------------------------------------------------------------- incremental sync

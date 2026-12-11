@@ -13,13 +13,14 @@ import zlib
 
 DAEMON_ONLY = 1  # needs the daemon's browser: refused, exit 3, when no daemon can serve it
 READS_STDIN = 2  # can read standard input (the `-` value of --results, --resolve, --paste, --grafana, or the body)
-_VERBS = "goto snapshot click fill select press wait eval screenshot"
+_VERBS = "goto snapshot click fill select press wait eval screenshot batch"
 _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.<module>:a_b_c
     ("cmd_run", 0, "env check,run start,run plan,run claim-page,run record-page,run status,run report"),
     ("cmd_run", 0, "run compile-spec,inbox"),
     ("cmd_run", READS_STDIN, "plan hydrate,run close"),
     ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify"),
-    ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split())),
+    ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split()[:-1])),
+    ("browser", DAEMON_ONLY | READS_STDIN, "browser batch"),
     ("cmd_misc", 0, "map impact,map dossier,map explain,bug search,bug update,bug publish"),
     ("cmd_misc", 0, "nav stats,feedback analyze,ping"),
     ("cmd_misc", 0, "admin quota,admin gc,admin migrate-v1,admin clean-diag"),
@@ -80,6 +81,10 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "browser wait": ("<text|idle> --lease <lease>", "wait for text, or for the network to settle"),
     "browser eval": ("<expression> --lease <lease>", "evaluate a JavaScript expression in the page"),
     "browser screenshot": ("--lease <lease> [--scope <ref>]", "a screenshot of the page or one element"),
+    "browser batch": (
+        "- --lease <lease>",
+        "up to 20 goto/click/fill/select/press/wait steps (JSON on stdin), one output",
+    ),
     "map impact": ("[<ticket>] [--top <n>]", "the pages a ticket's change reaches, or the riskiest pages"),
     "map dossier": ("[--route <route>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
     "map explain": ("<target> [--jira] [--tenant <t>]", "explain a ticket, a page or a code symbol"),
@@ -147,6 +152,8 @@ def resolve(op: str, *, daemon: bool = False) -> object:
 
 
 def socket_path(workspace: str) -> str:
+    """One socket per workspace however it is reached: a symlinked path names the same daemon."""
+    workspace = os.path.realpath(workspace)
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     folder = os.path.join(runtime, "argus") if runtime else f"/tmp/argus-{os.getuid()}"  # noqa: S108 (see private)
     return os.path.join(folder, f"argusd-{zlib.crc32(workspace.encode()):08x}.sock")
@@ -261,7 +268,8 @@ def main(argv: list[str] | None = None) -> int:
     elif reply is None:  # in this process; the handler's module is imported only now
         context = importlib.import_module("argus.surface.context")
         try:
-            r = context.invoke(resolve(op), context.Ctx.find(context.Path.cwd()), rest, stdin=stdin)
+            ctx = context.Ctx.find(context.Path.cwd())
+            r = context.book_cli_tokens(ctx, op, context.invoke(resolve(op), ctx, rest, stdin=stdin))
         except context.Failure as e:
             r = context.reply_for(e)
         reply = r.out, r.err, r.exit

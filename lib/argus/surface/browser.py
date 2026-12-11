@@ -18,8 +18,19 @@ from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, PersonaNo
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused, sample_path
+from argus.integrations.session import batch_steps
 from argus.store import events, pages, runs
-from argus.surface.context import EXIT_FAILED, Args, AsyncHandler, Ctx, Failure, Refused, Reply, Unavailable
+from argus.surface.context import (
+    EXIT_FAILED,
+    Args,
+    AsyncHandler,
+    Ctx,
+    Failure,
+    Refused,
+    Reply,
+    Unavailable,
+    Usage,
+)
 from argus.surface.envcheck import checked_base
 from argus.views import run as view
 from argus.views import setup
@@ -118,6 +129,21 @@ browser_press = _verb("press", 1)
 browser_wait = _verb("wait", 1)
 browser_eval = _verb("eval", 1)
 browser_screenshot = _verb("screenshot", 0)
+
+
+async def browser_batch(ctx: Ctx, args: Args) -> str:
+    """`browser batch - --lease L` (or the lease first): the steps, a JSON list, on standard input."""
+    lease = args.opt("--lease")
+    rest = args.finish(2 - (lease is not None), 2 - (lease is not None))
+    lease_id = lease or rest.pop(0)
+    if rest != ["-"]:
+        raise Usage("browser batch reads its steps from standard input: pass '-'")
+    try:
+        steps = batch_steps(args.stdin())
+    except ValueError as e:
+        raise Usage(str(e)) from None
+    with _errors():
+        return await runtime_for(ctx).batch(lease_id, steps)
 
 
 async def probe(ctx: Ctx, args: Args) -> str:

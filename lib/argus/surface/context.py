@@ -1,6 +1,7 @@
 """What every command handler gets: the workspace (Ctx), its arguments (Args), and the failures that become exit
 codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on the daemon; `invoke` runs it."""
 
+import contextlib
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
@@ -12,15 +13,19 @@ from typing import Protocol, cast
 import msgspec
 
 from argus.core.config import GuardPolicy, WorkspaceConfig, parse_config, parse_policy
+from argus.core.enums import TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue
-from argus.core.sanitize import mask
+from argus.core.sanitize import est_tokens, mask
 from argus.integrations.vault import Vault
-from argus.store import db
+from argus.store import db, events
 from argus.store.cas import CAS, atomic_write
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
 STORE_FILE = "argus.db"
+# Ops whose output is not booked as cli_output: no store work, a browser's own booking (snapshot.render, as
+# browser_output), or a booking of their own (map explain).
+UNBOOKED = ("ping", "admin ", "browser ", "probe", "run claim-page", "map explain")
 
 
 class Failure(Exception):
@@ -227,6 +232,20 @@ AsyncHandler = Callable[[Ctx, Args], Awaitable[Reply | str]]
 def reply_for(e: Failure) -> Reply:
     err = f"argus: {e.reason}\n" + (f"next: {e.next_step}\n" if e.next_step else "")
     return Reply(err=mask(err), exit=e.exit)
+
+
+def books_tokens(ctx: Ctx, op: str, r: Reply) -> bool:
+    """Whether the reply gets a cli_output token_ledger row: a successful output, from a booked op, in a workspace
+    that has a store (a booking never creates one)."""
+    return r.exit == EXIT_OK and bool(r.out) and not op.startswith(UNBOOKED) and (ctx.argus_dir / STORE_FILE).exists()
+
+
+def book_cli_tokens(ctx: Ctx, op: str, r: Reply) -> Reply:
+    """The cli_output row for what the reply shows the model. A failed booking never changes the reply."""
+    if books_tokens(ctx, op, r):
+        with contextlib.suppress(sqlite3.Error, Failure), db.write(conn := ctx.db()):
+            events.record_tokens(conn, TokenKind.CLI_OUTPUT, est_tokens(r.out))
+    return r
 
 
 def _done(result: Reply | str) -> Reply:

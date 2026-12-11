@@ -11,13 +11,15 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
+import msgspec
 import pytest
+from playwright.async_api import APIResponse, BrowserContext, Page, Request, Route, StorageState
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Page, Request, StorageState
 
-from argus.core.config import DenyPolicy, GuardPolicy, HttpDeny
+from argus.core.config import AppConfig, DenyPolicy, GuardPolicy, HttpDeny
 from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import MASK
 from argus.integrations import netlayer
@@ -33,6 +35,7 @@ from argus.integrations.netlayer import (
     graphql_ops,
     install,
     is_auth_call,
+    is_noise,
     origin_of,
 )
 from argus.integrations.recorder import Recorder
@@ -313,6 +316,60 @@ def test_check_is_case_insensitive_on_method(method: str) -> None:
     assert block is not None and block.method == "POST"
 
 
+# ---------------------------------------------------------------- noise
+
+
+NOISY = msgspec.structs.replace(CFG, ignore_noise=("GET /api/health", "/collect/*", "* /poll/*"))
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "noise"),
+    [
+        ("HEAD", f"{APP}/api/items", True),  # a connectivity poll
+        ("POST", f"{API}/v1/traces", True),  # an OpenTelemetry export
+        ("POST", f"{API}/otel/v1/traces/", True),
+        ("get", f"{APP}/api/health", True),
+        ("POST", f"{APP}/api/health", False),  # the entry names GET only
+        ("PUT", f"{APP}/collect/a/b?x=1", True),
+        ("DELETE", f"{APP}/poll/x", True),
+        ("GET", f"{APP}/api/items", False),
+        ("POST", f"{APP}/v1/traces-of-loans", False),
+    ],
+)
+def test_noise_is_a_head_a_trace_export_or_a_configured_call(method: str, url: str, noise: bool) -> None:
+    assert is_noise(NOISY, method, url) is noise
+    assert is_noise(CFG, method, url) is (noise and (method == "HEAD" or "/v1/traces" in url))
+
+
+@pytest.mark.parametrize("entry", ["", "api/health", "GET api/health", "GET /a\n"])
+def test_ignore_noise_entries_are_paths(entry: str) -> None:
+    with pytest.raises(ValueError, match="ignore_noise"):
+        AppConfig(staging_hosts=("app.staging.example.com",), ignore_noise=(entry.replace("\\n", "\n"),))
+    assert AppConfig(staging_hosts=("a.example.com",), ignore_noise=("GET /x/*", "/y")).ignore_noise == (
+        "GET /x/*",
+        "/y",
+    )
+
+
+class _Req:
+    def __init__(self, method: str, url: str) -> None:
+        self.method, self.url, self.post_data_buffer, self.failure = method, url, None, None
+        self.frame = SimpleNamespace(page=SimpleNamespace(is_closed=lambda: False))
+
+
+@pytest.mark.asyncio
+async def test_noise_and_blocked_requests_never_hold_up_idle() -> None:
+    net = Net(cast(BrowserContext, None), NOISY, None)
+    for req in (_Req("HEAD", f"{APP}/ping"), _Req("POST", f"{API}/v1/traces"), _Req("POST", f"{APP}/admin/wipe")):
+        net._on_request(cast(Request, req))
+    assert not net._inflight and await net.idle(quiet_ms=10, timeout_ms=1_000)
+    real = _Req("GET", f"{APP}/api/items")
+    net._on_request(cast(Request, real))
+    assert not await net.idle(quiet_ms=10, timeout_ms=100), "a real call in flight holds idle() up"
+    net._on_done(cast(Request, real))
+    assert await net.idle(quiet_ms=10, timeout_ms=1_000)
+
+
 # ---------------------------------------------------------------- in the browser, against the twin
 
 
@@ -400,6 +457,28 @@ async def test_traceparent_is_added_on_rest_and_never_replaced_on_graphql(admin:
     assert gql and not gql[-1].injected and gql[-1].trace_id
     lines = [str(r["line"]) for r in twin.logs]
     assert f"INFO graphql CatalogItems persona=admin trace_id={gql[-1].trace_id}" in lines  # the page's own id
+
+
+@BROWSER
+async def test_every_fetched_response_is_disposed(admin: Lease, twin: Twin, monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched, disposed = list[str](), list[str]()
+    real_fetch, real_dispose = Route.fetch, APIResponse.dispose
+
+    async def fetch(self: Route, **kw: object) -> APIResponse:
+        fetched.append(self.request.url)
+        return await real_fetch(self, **kw)  # type: ignore[arg-type]
+
+    async def dispose(self: APIResponse) -> None:
+        disposed.append(self.url)
+        await real_dispose(self)
+
+    monkeypatch.setattr(Route, "fetch", fetch)
+    monkeypatch.setattr(APIResponse, "dispose", dispose)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/members"))
+    await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+    await _settle(admin.network)
+    assert fetched and sorted(disposed) == sorted(fetched), "a fulfilled response is disposed too"
 
 
 @BROWSER
@@ -705,6 +784,37 @@ async def test_a_get_redirect_onto_a_denied_route_is_aborted(pool: Pool, origins
             await page.goto(staging.url(f"/r302?to={staging.url('/settings/danger/wipe')}"))
         assert not [h for h in staging.hits if h.path == "/settings/danger/wipe"]
         assert [(b.rule, b.method) for b in net.drain_blocks()] == [("deny.routes", "GET")]
+        url = staging.url("/r302?to=/settings/danger/wipe")
+        stream = await ctx.new_page()
+        await stream.evaluate(f"fetch({url!r}, {{headers: {{accept: 'text/event-stream'}}}}).catch(() => 0)")
+        assert not [h for h in staging.hits if h.path == "/settings/danger/wipe"], "a stream is no way past the fence"
+        assert [b.rule for b in net.drain_blocks()] == ["deny.routes"]
+    finally:
+        await ctx.close()
+
+
+@BROWSER
+async def test_a_stream_is_passed_on_never_fetched_whole(
+    pool: Pool, origins: tuple[Server, Server], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging, _ = origins
+    host = staging.origin.removeprefix("http://")
+    cfg = NetConfig(policy=GuardPolicy(version=1, staging_hosts=(host,)), api_origins=frozenset({staging.origin}))
+    fetched, real_fetch = list[str](), Route.fetch
+
+    async def fetch(self: Route, **kw: object) -> APIResponse:
+        fetched.append(self.request.url)
+        return await real_fetch(self, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Route, "fetch", fetch)
+    ctx = await pool.browser.new_context(service_workers="block")
+    try:
+        await install(ctx, cfg)
+        page = await ctx.new_page()
+        for path, accept in (("/plain", "text/plain"), ("/events", "text/event-stream")):
+            await page.evaluate(f"fetch({staging.url(path)!r}, {{headers: {{accept: {accept!r}}}}}).catch(() => 0)")
+        assert fetched == [staging.url("/plain")], "traceparent goes on by fetch(); a stream by continue_()"
+        assert [h.path for h in staging.hits][-2:] == ["/plain", "/events"]
     finally:
         await ctx.close()
 

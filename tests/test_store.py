@@ -67,6 +67,37 @@ def test_connect_is_idempotent_and_refuses_newer_schema(tmp_path: Path) -> None:
         db.connect(path)
 
 
+V2_INDEXES = {
+    "run_events_type",
+    "bug_sightings_run",
+    "signals_status",
+    "unresolved_edges_src",
+    "page_nodes_node",
+    "nav_macros_page",
+}
+
+
+def _indexes(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+
+
+def test_a_new_store_has_the_v2_indexes_and_a_v1_store_gains_them(tmp_path: Path) -> None:
+    c = db.connect(tmp_path / "new.db")
+    assert _indexes(c) >= V2_INDEXES
+    c.close()
+    old = sqlite3.connect(tmp_path / "v1.db", autocommit=True)
+    for statement in db._statements(db.MIGRATIONS[0]):
+        old.execute(statement)
+    old.execute("INSERT INTO pages(route_pattern) VALUES ('/kept')")
+    assert old.execute("PRAGMA user_version").fetchone()[0] == 1 and not V2_INDEXES & _indexes(old)
+    old.close()
+    c = db.connect(tmp_path / "v1.db")
+    assert c.execute("PRAGMA user_version").fetchone()[0] == 2 and _indexes(c) >= V2_INDEXES
+    assert db.schema_drift(c) == ([], []) and c.execute("SELECT 1 FROM pages WHERE route_pattern = '/kept'").fetchone()
+    plan = " ".join(str(r[3]) for r in c.execute("EXPLAIN QUERY PLAN SELECT * FROM page_nodes WHERE node_id = 1"))
+    assert "page_nodes_node" in plan
+
+
 def test_write_rolls_back_on_error(conn: sqlite3.Connection) -> None:
     with pytest.raises(ZeroDivisionError), db.write(conn):
         conn.execute("INSERT INTO meta VALUES ('k', 'v')")

@@ -64,6 +64,8 @@ def test_map_sync_upgrades_an_old_store_in_place_after_a_backup(ws: Path, schema
     assert conn.execute("SELECT count(*) FROM indexed_files WHERE module IS NOT NULL").fetchone()[0] > 0
     assert conn.execute("SELECT 1 FROM pages WHERE route_pattern = '/kept'").fetchone()  # state is untouched
     assert conn.execute("SELECT value FROM meta WHERE key = 'current_build'").fetchone()[0] == "b7"
+    indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert {"page_nodes_node", "unresolved_edges_src", "run_events_type"} <= indexes  # rebuilt with the code map
     old = sqlite3.connect(backups[0])  # the backup is the store as it was
     assert old.execute("SELECT value FROM meta WHERE key = 'rules:web'").fetchone()[0] == "old"
     assert "'e2e_test'" not in old.execute("SELECT sql FROM sqlite_master WHERE name = 'code_nodes'").fetchone()[0]

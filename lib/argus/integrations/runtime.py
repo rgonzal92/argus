@@ -32,9 +32,10 @@ from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
-from argus.store import bugs, db, events, fixtures, navigation, pages, run_pages, runs
+from argus.store import bugs, events, fixtures, navigation, pages, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
+from argus.store.write_queue import awrite
 
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
 COMMAND_S = 120.0  # one browser command's time limit, under the lease's 180 s TTL that its heartbeat renews
@@ -326,9 +327,9 @@ class BrowserRuntime:
             raise
         return self.sessions.setdefault(lease_id, s)
 
-    def _heartbeat(self, lease_id: str) -> bool:
+    async def _heartbeat(self, lease_id: str) -> bool:
         now = now_ms()
-        with db.write(self.conn):
+        async with awrite(self.conn):
             return run_pages.live_lease(self.conn, lease_id, now) is not None and run_pages.heartbeat(
                 self.conn, lease_id, now=now, ttl_ms=run_pages.LEASE_TTL_MS
             )
@@ -337,28 +338,32 @@ class BrowserRuntime:
         if self.fails.get(lease_id, 0) >= self.breaker:
             why = f"{self.breaker} browser commands in a row failed on lease {lease_id}"
             raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
-        if not self._heartbeat(lease_id):
+        if not await self._heartbeat(lease_id):
             raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
             s = await self.session(lease_id)
             limit = asyncio.timeout(self.command_s)
+            failed: Exception | None = None
             try:
                 async with limit:
                     out = await call(s)
             except (SessionError, Error, TimeoutError) as e:
+                failed = e
+            if s.last_steps:  # the steps taken, also by a command that failed after them
+                async with awrite(self.conn):
+                    for step in s.last_steps:
+                        body: dict[str, JsonValue] = {
+                            "lease_id": lease_id,
+                            "op": step.op.value,
+                            "target": step.target,
+                            "value": step.value,
+                        }
+                        events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=s.page_id)
+            if failed is not None:
                 self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
-                why = f"did not finish within {self.command_s:g} s" if limit.expired() else macros.first_line(e)
-                raise LeaseRefused(f"{op}: {why}", next_step=f"argus browser snapshot {lease_id}") from None
+                why = f"did not finish within {self.command_s:g} s" if limit.expired() else macros.first_line(failed)
+                raise LeaseRefused(f"{op}: {why}", next_step=f"argus browser snapshot {lease_id}")
             self.fails[lease_id] = 0
-            if (step := s.last_step) is not None:
-                body: dict[str, JsonValue] = {
-                    "lease_id": lease_id,
-                    "op": step.op.value,
-                    "target": step.target,
-                    "value": step.value,
-                }
-                with db.write(self.conn):
-                    events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=s.page_id)
         return out
 
     async def command(
@@ -387,6 +392,9 @@ class BrowserRuntime:
             raise LeaseRefused(f"unknown browser op: {op}")
 
         return await self._exec(lease_id, op, call)
+
+    async def batch(self, lease_id: str, steps: list[tuple[str, str, str]]) -> str:
+        return await self._exec(lease_id, "batch", lambda s: s.batch(steps))
 
     async def probe(self, lease_id: str, name: str, form: str | None = None) -> str:
         return await self._exec(lease_id, "probe", lambda s: s.probe(name, form))

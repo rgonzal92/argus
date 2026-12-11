@@ -12,6 +12,7 @@ call went out since, are kept for `harvest`; goto never replays a macro that wri
 Probes are run through the `run_probe` callback passed to `Session`; with none given, `probe` says so."""
 
 import contextlib
+import json
 import sqlite3
 from collections.abc import Awaitable, Callable
 from urllib.parse import urljoin, urlsplit
@@ -25,13 +26,13 @@ from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
-from argus.integrations.netlayer import check, classify, origin_of
+from argus.integrations.netlayer import check, classify, is_noise, origin_of
 from argus.integrations.snapshot import MAX_TOKENS, diff, render, snapshot
-from argus.store import db
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page, save_locator
 from argus.store.pages import resolve_page
+from argus.store.write_queue import awrite
 
 Drain = Callable[[], list[MonitorHit]]  # the monitor hits since the last call
 Settle = Callable[[], Awaitable[None]]  # finish pending monitor flushes before draining or closing
@@ -42,7 +43,40 @@ SETTLE_QUIET_MS = 100  # an action counts as settled after this long without a r
 ACTION_TIMEOUT_MS = 5_000
 CHANGE_TOKENS = 400
 MAX_NOTE_LINES = 12
+MAX_BATCH = 20
+BATCH_OPS = {  # op: (takes a target, takes a value), as a BROWSER_STEP records them
+    "goto": (True, False),
+    "click": (True, False),
+    "fill": (True, True),
+    "select": (True, True),
+    "press": (False, True),
+    "wait": (False, True),
+}
 _MASKED_INPUT_JS = "el => el.type === 'password' || (el.autocomplete || '').includes('password')"
+
+
+def batch_steps(raw: bytes) -> list[tuple[str, str, str]]:
+    """A `browser batch`'s steps: a JSON list of 1 to MAX_BATCH {"op", "target", "value"} objects, where each op of
+    BATCH_OPS has the fields it takes. Raises ValueError, naming the first bad step, before any step runs."""
+    try:
+        items = json.loads(raw or b"null")
+    except ValueError:
+        raise ValueError("browser batch: standard input is not JSON") from None
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH:
+        raise ValueError(f'browser batch: give a JSON list of 1 to {MAX_BATCH} {{"op", "target", "value"}} steps')
+    steps = []
+    for i, item in enumerate(items, 1):
+        op = item.get("op") if isinstance(item, dict) else None
+        if op not in BATCH_OPS:
+            raise ValueError(f"browser batch: step {i}: op is one of {', '.join(BATCH_OPS)}")
+        fields = [f for f, takes in zip(("target", "value"), BATCH_OPS[op], strict=True) if takes]
+        blank_ok = {"value"} if op == "fill" else set()  # a fill may clear its field
+        if set(item) != {"op", *fields} or not all(
+            isinstance(item[f], str) and (item[f] or f in blank_ok) for f in fields
+        ):
+            raise ValueError(f"browser batch: step {i} ({op}) takes {' and '.join(fields)}, each a non-empty string")
+        steps.append((op, item.get("target", ""), item.get("value", "")))
+    return steps
 
 
 class SessionError(Exception):
@@ -71,7 +105,8 @@ class Session:
         self.drain, self.settle, self.scan = drain, settle, scan
         self.run_probe, self.timeout_ms = run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
-        self.last_step: MacroStep | None = None  # step recorded by the latest command (secrets masked); None if none
+        self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
+        self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
         self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
@@ -80,13 +115,14 @@ class Session:
 
     def _on_request(self, req: Request) -> None:
         cfg, call = self.lease.network.cfg, (req.method, req.url, req.post_data_buffer)
-        # a request the network layer refuses never leaves the browser, so it wrote nothing
-        self._wrote |= classify(cfg, *call).is_write and check(cfg.policy, *call, signing_in=cfg.signing_in) is None
+        # a request the network layer refuses never leaves the browser, so it wrote nothing; noise is no write
+        allowed = check(cfg.policy, *call, signing_in=cfg.signing_in) is None and not is_noise(cfg, *call[:2])
+        self._wrote |= classify(cfg, *call).is_write and allowed
 
     # ---------------------------------------------------------------- commands
     async def goto(self, target: str) -> str:
         """Open a route (replaying the page's verified macro when one leads there and never writes) or a URL."""
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         url = urljoin(self.base_url, target)
         started, notes, self._wrote = now_ms(), [], False
@@ -106,16 +142,18 @@ class Session:
             else:
                 await page.goto(url, timeout=self.timeout_ms)
         except Error as e:
+            if self._quiet is not None:  # in a batch: a failed goto stops it, before a step acts on the old page
+                raise SessionError(f"goto {target}: {first_line(e)}") from None
             notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
-        self.last_step = MacroStep(op=MacroOp.GOTO, target=target)
+        self.last_steps = [MacroStep(op=MacroOp.GOTO, target=target)]
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
-        return await self._output(page, await self._full(page), notes)
+        return await self._output(page, await self._snap(page), notes)
 
     async def snapshot(self, scope: str | None = None, depth: int | None = None) -> str:
         """The page, or the subtree of one element (ref or intent), with refs. A scoped or shallow snapshot
         replaces the refs of the frames it covers."""
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         if scope is None and depth is None:
             return await self._output(page, await self._full(page), [])
@@ -136,7 +174,7 @@ class Session:
         return await self._act(MacroOp.SELECT, element, option)
 
     async def press(self, key: str) -> str:
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         before, started = self._shown or await self._full(page), now_ms()
         try:
@@ -145,12 +183,12 @@ class Session:
             raise SessionError(f"press {key}: {first_line(e)}") from None
         step = MacroStep(op=MacroOp.PRESS, value=key)
         self.steps.append(Taken(step, started))
-        self.last_step = step
+        self.last_steps = [step]
         return await self._changes(page, before, [])
 
     async def wait(self, what: str) -> str:
         """Wait for visible text in any frame, or for the network to settle ('idle'); then a snapshot."""
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         started, notes = now_ms(), []
         if what == "idle":
@@ -163,12 +201,38 @@ class Session:
                 raise SessionError(str(e)) from None
         step = MacroStep(op=MacroOp.WAIT, value=what)
         self.steps.append(Taken(step, started))
-        self.last_step = step
-        return await self._output(page, await self._full(page), notes)
+        self.last_steps = [step]
+        return await self._output(page, await self._snap(page), notes)
+
+    async def batch(self, steps: list[tuple[str, str, str]]) -> str:
+        """Run (op, target, value) steps of BATCH_OPS in order, with one output at the end instead of one per step: a
+        snapshot after a goto or wait, else what changed. It stops at the first step that fails and says which; the
+        steps before it count as taken."""
+        page = await self.lease.page()
+        before, taken, notes = self._shown or await self._full(page), list[MacroStep](), list[str]()
+        done, self._quiet = 0, notes
+        try:
+            for op, target, value in steps:
+                args = [a for a, takes in zip((target, value), BATCH_OPS[op], strict=True) if takes]
+                try:
+                    await getattr(self, op)(*args)  # goto, click, fill, select, press or wait
+                except (SessionError, Error) as e:
+                    notes.append(f"batch stopped at step {done + 1} of {len(steps)} ({op}): {first_line(e)}")
+                    break
+                taken += self.last_steps
+                done += 1
+        finally:  # a batch cut short (its time limit) still records the steps it took
+            self._quiet, self.last_steps = None, taken
+        notes.insert(0, f"batch: {done} of {len(steps)} steps ran")
+        page = await self.lease.page()
+        await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
+        if done < len(steps) or any(op in ("goto", "wait") for op, _, _ in steps[:done]):
+            return await self._output(page, await self._full(page), notes)
+        return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
     async def eval(self, expression: str) -> str:
         """Evaluate a JavaScript expression in the page; its JSON value, capped."""
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         try:
             value = await page.evaluate(expression)
@@ -182,7 +246,7 @@ class Session:
 
     async def screenshot(self, scope: str | None = None) -> str:
         """Store a screenshot of the page, or of one element, in the CAS; the output names its hash."""
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
@@ -192,7 +256,7 @@ class Session:
         return await self._output(page, f"evidence {self.cas.put(data)}", [])
 
     async def probe(self, name: str, form: str | None = None) -> str:
-        self.last_step = None
+        self.last_steps = []
         if self.run_probe is None:
             raise SessionError(f"unknown probe {name!r}; registered: none")
         body = await self.run_probe(self, name, form)
@@ -222,6 +286,10 @@ class Session:
             return url
         parts = urlsplit(url)
         return parts.path + (f"?{parts.query}" if parts.query else "")
+
+    async def _snap(self, page: Page) -> str:
+        """The full snapshot, or none in a batch: only its last output shows the page."""
+        return "" if self._quiet is not None else await self._full(page)
 
     async def _full(self, page: Page) -> str:
         try:
@@ -256,7 +324,7 @@ class Session:
         return found_intent.target, found_intent, None
 
     async def _act(self, op: MacroOp, element: str, value: str = "") -> str:
-        self.last_step = None
+        self.last_steps = []
         page = await self.lease.page()
         before = self._shown or await self._full(page)
         target, found, offered = await self._target(page, element)
@@ -273,7 +341,7 @@ class Session:
             raise SessionError(f"{op} {element}: {first_line(e)}") from None
         notes: list[str] = []
         intent: str | None = element
-        with db.write(self.conn):
+        async with awrite(self.conn):
             if found is not None:  # the intent worked: confirm its locator on this build
                 save_locator(self.conn, found.stored, self.build)
                 if found.healed:
@@ -290,15 +358,20 @@ class Session:
         if intent is not None:
             self.steps.append(Taken(MacroStep(op=op, target=intent, value=value), started, secret))
         shown = MASK if op is MacroOp.FILL and (intent is None or secret) else value
-        self.last_step = MacroStep(op=op, target=intent or element, value=shown)
+        self.last_steps = [MacroStep(op=op, target=intent or element, value=shown)]
         return await self._changes(page, before, notes)
 
     async def _changes(self, page: Page, before: str, notes: list[str]) -> str:
         """What changed since `before`; snapshot() has masked every password value."""
         await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
+        if self._quiet is not None:  # in a batch: no snapshot until its end
+            return await self._output(page, "", notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
     async def _output(self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS) -> str:
+        if self._quiet is not None:  # in a batch: the notes wait for its one output
+            self._quiet += notes
+            return ""
         if self.scan is not None:
             with contextlib.suppress(Error):  # the page closed meanwhile: the command still gets its output
                 await self.scan(page)

@@ -14,6 +14,10 @@ staging_hosts = ["app.staging.example.com", "api.staging.example.com"]  # the on
 auth_hosts = ["login.example.com"]
 api_origins = ["https://api.staging.example.com"]  # first-party APIs: trace ids and fault injection apply here only
 base_url = "https://app.staging.example.com"       # where routes are opened; must be on a staging host
+# Background calls no page waits on, left out of "the page is idle" and of the call log: '/path-glob' or
+# 'METHOD /path-glob' ('*' matches anything). HEAD polls and OpenTelemetry /v1/traces exports are left out anyway;
+# the guard's deny rules still apply to every one of them.
+# ignore_noise = ["GET /api/health", "POST /collect/*"]
 
 # Source checkouts the code map reads (read-only). Add one block per repo.
 [[source_repos]]

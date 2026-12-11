@@ -85,12 +85,25 @@ class NetConfig(msgspec.Struct, frozen=True, kw_only=True):
     api_origins: frozenset[str] = frozenset()  # normalized with origin_of
     mutations: frozenset[str] = frozenset()  # GraphQL mutation names from the code map (store.pages.mutation_names)
     signing_in: bool = False
+    ignore_noise: tuple[str, ...] = ()  # [app] ignore_noise
 
 
 def net_config(ws: WorkspaceConfig, policy: GuardPolicy, mutations: frozenset[str] = frozenset()) -> NetConfig:
-    return NetConfig(
-        policy=policy, api_origins=frozenset(origin_of(o) for o in ws.app.api_origins), mutations=mutations
-    )
+    origins = frozenset(origin_of(o) for o in ws.app.api_origins)
+    return NetConfig(policy=policy, api_origins=origins, mutations=mutations, ignore_noise=ws.app.ignore_noise)
+
+
+def is_noise(cfg: NetConfig, method: str, url: str) -> bool:
+    """A call no page waits on: a HEAD (a connectivity poll), an OpenTelemetry trace export, or an [app] ignore_noise
+    entry. It is still checked and blocked like any other; it only does not hold up idle() or enter the call log."""
+    path, method = urlsplit(url).path, method.upper()
+    if method == "HEAD" or path.rstrip("/").endswith("/v1/traces"):
+        return True
+    for entry in cfg.ignore_noise:
+        verb, _, glob = entry.rpartition(" ")
+        if verb.upper() in ("", "*", method) and _glob(glob).fullmatch(path):
+            return True
+    return False
 
 
 def origin_of(url: str) -> str:
@@ -344,7 +357,7 @@ class Net:
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
         self.calls: deque[CallRecord] = deque(maxlen=500)
-        self._bearer: dict[str, str] = {}  # origin -> last Authorization header; memory only
+        self.bearer: dict[str, str] = {}  # origin -> last Authorization header; kept only in the vault
         self._faults: list[Fault] = []
         self._inflight: set[Request] = set()
         self._pending: dict[Request, _Pending] = {}
@@ -377,7 +390,7 @@ class Net:
         if origin in self.cfg.api_origins and request.resource_type in API_RESOURCE_TYPES:
             shape = classify(self.cfg, method, url, body)
             if auth := request.headers.get("authorization"):
-                self._bearer[origin] = auth
+                self.bearer[origin] = auth
             own = request.headers.get("traceparent")
             tp = traceparent.parse(own) if own is not None else traceparent.new()
             sample = (
@@ -394,7 +407,8 @@ class Net:
             pending = _Pending(
                 time.monotonic(), shape, tp.trace_id if tp else None, own is None, _page_url(request), sample
             )
-            self._pending[request] = pending
+            if not is_noise(self.cfg, method, url):  # a poll or a trace export: kept out of the call log
+                self._pending[request] = pending
             fault = next((f for f in self._faults if f.hits < f.times and f.matches(shape, urlsplit(url).path)), None)
             if fault is not None:
                 fault.hits += 1
@@ -418,21 +432,28 @@ class Net:
         if headers is None and method in READ_METHODS and not check_redirect:
             await route.continue_()
             return
+        stream = "text/event-stream" in request.headers.get("accept", "").lower()
+        if method in READ_METHODS and stream and not check_redirect:  # a redirect's target must be checked first
+            await route.continue_()  # a stream: route.fetch() would wait for a body that never ends
+            return
         # Sent from here, without following redirects: the browser would send headers set by continue_() on to any
         # redirect target, and only the first URL of a request reaches this handler. The browser follows the
         # redirect itself, so its target is checked first, with the method and body it would carry.
         resp = await route.fetch(headers=headers, max_redirects=0, timeout=0)
-        location = resp.headers.get("location")
-        if 300 <= resp.status < 400 and location:
-            to_get = (resp.status == 303 and method != "HEAD") or (resp.status in (301, 302) and method == "POST")
-            target, how = urljoin(url, location), "GET" if to_get else method
-            block = check(self.cfg.policy, how, target, None if to_get else body, signing_in=self.cfg.signing_in)
-            if block is not None:
-                self._record_block(block, request)
+        try:
+            location = resp.headers.get("location")
+            if 300 <= resp.status < 400 and location:
+                to_get = (resp.status == 303 and method != "HEAD") or (resp.status in (301, 302) and method == "POST")
+                target, how = urljoin(url, location), "GET" if to_get else method
+                block = check(self.cfg.policy, how, target, None if to_get else body, signing_in=self.cfg.signing_in)
+                if block is not None:
+                    self._record_block(block, request)
+                    await route.abort("blockedbyclient")
+                    return
+            await route.fulfill(response=resp)
+        finally:  # the browser holds the body until it is disposed
+            with contextlib.suppress(Error):
                 await resp.dispose()
-                await route.abort("blockedbyclient")
-                return
-        await route.fulfill(response=resp)
 
     def _record_block(self, block: Block, request: Request | None) -> None:
         if request is not None:
@@ -451,12 +472,19 @@ class Net:
 
     # -------------------------------------------------- events
     def _on_request(self, request: Request) -> None:
+        """A request idle() waits for: not noise, and not one the route handler is about to block."""
+        method, url, cfg = request.method, request.url, self.cfg
+        if is_noise(cfg, method, url) or check(
+            cfg.policy, method, url, request.post_data_buffer, signing_in=cfg.signing_in
+        ):
+            return
         self._inflight.add(request)
         self._last_activity = time.monotonic()
 
     def _on_done(self, request: Request) -> None:
-        self._inflight.discard(request)
-        self._last_activity = time.monotonic()
+        if request in self._inflight:
+            self._inflight.discard(request)
+            self._last_activity = time.monotonic()
         pending = self._pending.pop(request, None)
         if pending is not None and request.failure is not None:
             self._finish(pending, request.url, None, {}, request.failure)
@@ -557,8 +585,8 @@ class Net:
             if "traceparent" not in hdrs:
                 tp = traceparent.new()
                 hdrs["traceparent"] = tp.header()
-            if "authorization" not in hdrs and origin in self._bearer:
-                hdrs["authorization"] = self._bearer[origin]
+            if "authorization" not in hdrs and origin in self.bearer:
+                hdrs["authorization"] = self.bearer[origin]
         own = traceparent.parse(hdrs["traceparent"]) if "traceparent" in hdrs and tp is None else None
         start = time.monotonic()
         if shape.method not in READ_METHODS:

@@ -17,7 +17,7 @@ from argus.core.sanitize import est_tokens
 from argus.integrations import session as session_module
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import replay
-from argus.integrations.session import ProbeRunner, Session, SessionError
+from argus.integrations.session import MAX_BATCH, ProbeRunner, Session, SessionError, batch_steps
 from argus.integrations.snapshot import MAX_TOKENS
 from argus.store import db
 from argus.store.events import token_totals
@@ -37,6 +37,30 @@ def _session(
     return Session(
         lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=store.run_id, drain=drain, run_probe=run_probe
     )
+
+
+def test_batch_steps_are_checked_before_any_runs() -> None:
+    raw = b'[{"op": "goto", "target": "/a"}, {"op": "fill", "target": "e1", "value": "x"}, '
+    raw += b'{"op": "wait", "value": "idle"}]'
+    assert batch_steps(raw) == [("goto", "/a", ""), ("fill", "e1", "x"), ("wait", "", "idle")]
+    assert batch_steps(b'[{"op": "fill", "target": "e1", "value": ""}]') == [("fill", "e1", "")]  # clears the field
+    bad = [
+        b"",
+        b"not json",
+        b"{}",
+        b"[]",
+        ("[" + ",".join(['{"op": "press", "value": "a"}'] * (MAX_BATCH + 1)) + "]").encode(),
+        b'[{"op": "eval", "value": "1"}]',
+        b'[{"op": "click"}]',
+        b'[{"op": "click", "target": ""}]',
+        b'[{"op": "select", "target": "e1", "value": ""}]',
+        b'[{"op": "press", "value": "Tab", "target": "e1"}]',
+        b'[{"op": "fill", "target": "e1", "value": 7}]',
+        b'["goto"]',
+    ]
+    for raw in bad:
+        with pytest.raises(ValueError, match="browser batch"):
+            batch_steps(raw)
 
 
 def _ref(text: str, pattern: str) -> str:
@@ -374,5 +398,7 @@ async def test_a_blocked_write_is_not_counted_as_a_write(admin: Lease, twin: Twi
     out = await s.eval(post.format(DENY_HTTP.path.replace("*", "purge")))
     assert '"refused"' in out and "blocked by deny.http" in out
     assert not s._wrote, "the request never left the browser"
+    await s.eval(post.format("/v1/traces"))  # a trace export from the page's own telemetry
+    assert not s._wrote, "noise is no write"
     await s.eval(post.format("/api/not-denied"))
     assert s._wrote

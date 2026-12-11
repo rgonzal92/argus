@@ -271,5 +271,11 @@ def test_store_ops_run_without_a_daemon(tmp_path: Path, mapped: tw.Mapped, acli:
     for command, text in ws.outputs:
         if command.startswith(RUN_OPS):
             next_step(text)
+    with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:
+        count = "SELECT count(*) FROM token_ledger WHERE kind = 'cli_output'"
+        booked = conn.execute(count).fetchone()[0]
+        assert booked >= 5  # map sync, run start, plan hydrate, run plan, run status; never the refused report
+        ws.out("--no-daemon", "ping")
+        assert conn.execute(count).fetchone()[0] == booked
     assert not daemons(ws.root) and not os.path.exists(cli.socket_path(str(ws.root)))
     assert ws.jira_writes() == []

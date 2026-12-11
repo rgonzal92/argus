@@ -26,8 +26,9 @@ DAEMON_ONLY = {
     "auth login",
     "auth status",
     "admin daemon-stop",
+    "browser batch",
 }
-READS_STDIN = {"plan hydrate", "run close", "map sync", "bug attach-logs", "ci triage", "admin setup"}
+READS_STDIN = {"plan hydrate", "run close", "map sync", "bug attach-logs", "ci triage", "admin setup", "browser batch"}
 EVERY_OP = DAEMON_ONLY | {
     "env check",
     "plan hydrate",

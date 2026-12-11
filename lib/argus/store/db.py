@@ -19,7 +19,17 @@ PRAGMAS = (
 MIN_SQLITE = (3, 38, 0)
 
 # Index i holds the SQL that takes the schema from version i to version i + 1. Only ever append.
-MIGRATIONS: tuple[str, ...] = ((files("argus.store") / "schema.sql").read_text(encoding="utf-8"),)
+MIGRATIONS: tuple[str, ...] = (
+    (files("argus.store") / "schema.sql").read_text(encoding="utf-8"),
+    """
+CREATE INDEX IF NOT EXISTS run_events_type ON run_events(event_type, seq);
+CREATE INDEX IF NOT EXISTS bug_sightings_run ON bug_sightings(run_id);
+CREATE INDEX IF NOT EXISTS signals_status ON signals(status, page_id);
+CREATE INDEX IF NOT EXISTS unresolved_edges_src ON unresolved_edges(src);
+CREATE INDEX IF NOT EXISTS page_nodes_node ON page_nodes(node_id);
+CREATE INDEX IF NOT EXISTS nav_macros_page ON nav_macros(target_page_id);
+""",
+)
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
 # Listed children first: the order they are dropped in.
@@ -167,11 +177,14 @@ def _statements(script: str) -> Iterator[str]:
 
 
 @contextmanager
-def write(conn: sqlite3.Connection, *, wait: bool = True) -> Iterator[sqlite3.Connection]:
+def write(conn: sqlite3.Connection, *, wait: bool = True, begun: bool = False) -> Iterator[sqlite3.Connection]:
     """BEGIN IMMEDIATE ... COMMIT, or ROLLBACK on any error. Every state change and the run_events row
     describing it go through one of these. With wait=False a write lock held by another connection raises
-    sqlite3.OperationalError ('database is locked') at once, instead of after the busy timeout."""
-    if wait:
+    sqlite3.OperationalError ('database is locked') at once, instead of after the busy timeout. `begun`: the
+    caller already ran BEGIN IMMEDIATE (write_queue.awrite, which waits for the lock without blocking)."""
+    if begun:
+        pass
+    elif wait:
         conn.execute("BEGIN IMMEDIATE")
     else:
         conn.execute("PRAGMA busy_timeout=0")

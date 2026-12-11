@@ -25,6 +25,7 @@ from argus.integrations.locators import LocatorMiss, resolve
 from argus.store import db, events
 from argus.store.navigation import record_replay, save_macro
 from argus.store.pages import page_for_path
+from argus.store.write_queue import awrite
 
 REPLAY_QUIET_MS = 50  # a replay step counts as settled after this long without a request in flight
 STEP_TIMEOUT_MS = 5_000
@@ -145,7 +146,7 @@ async def replay(
     except (LocatorMiss, Error, TimeoutError) as e:
         error = mask(first_line(e))
     ok = done == len(macro.steps)
-    with db.write(conn):
+    async with awrite(conn):
         record_replay(conn, macro.name, ok, build)
         if run_id is not None:
             payload: dict[str, JsonValue] = {"name": macro.name, "ok": ok, "steps_done": done, "error": error}

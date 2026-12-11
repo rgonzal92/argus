@@ -8,18 +8,19 @@ import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, cast
 
 import msgspec
 import pytest
 from playwright.async_api import Page
 
-from argus.core.auth import CHECK_FAILED, SIGNED_IN, SIGNED_OUT
+from argus.core.auth import CHECK_FAILED, SIGNED_IN, SIGNED_OUT, session_text
 from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
-from argus.integrations.auth import check_sign_in, sign_in
-from argus.integrations.browser_pool import Lease, Pool
+from argus.integrations.auth import check_sign_in, sign_in, summarize
+from argus.integrations.browser_pool import Lease, Pool, ProfileError
 from argus.integrations.netlayer import Block, NetConfig
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, require_channel
+from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, members_frame, require_channel
 
 GQL = '{"operationName": "CatalogItems", "query": "query CatalogItems { items { id } }", "variables": {}}'
 
@@ -113,6 +114,70 @@ async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_
         assert pa.is_closed() and not pb.is_closed() and pool.warm() == ["admin"]
 
 
+async def _token_in(page: Page, origin: str) -> str | None:
+    frame = next(f for f in page.frames if f.url.startswith(origin))
+    token: str | None = await frame.evaluate("() => sessionStorage.getItem('members.token')")
+    return token
+
+
+@BROWSER
+async def test_a_sign_in_keeps_the_apps_session_storage_and_bearer_and_new_tabs_get_them_back(
+    shared: Pool, twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    members = twin.origin("members")
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        state = await sign_in(pool, "admin", [*twin_ws.auth.origins, app_url(twin, "/members")], click_sign_in("admin"))
+        saved = cast(dict[str, Any], state)
+        token = saved["sessionStorage"][members]["members.token"]
+        assert twin.tokens[token] == "admin" and saved["bearer"][members] == f"Bearer {token}"
+        shown = session_text(summarize(state), 0) + repr(summarize(state))
+        assert token not in shown, "the session summary argusd logs names no token"
+        ctx, _ = await pool.context(state)  # an isolated context: a storage state alone has no sessionStorage
+        try:
+            page = await ctx.new_page()
+            minted = len(twin.tokens)
+            await page.goto(app_url(twin, "/members"))
+            await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+            assert await _token_in(page, members) == token and len(twin.tokens) == minted  # no new token asked for
+            frame = next(f for f in page.frames if f.url.startswith(members))
+            await frame.evaluate("() => sessionStorage.setItem('members.token', 'live')")
+            await page.reload()  # the app now sends 'live' and lists nothing: only the value matters here
+            await members_frame(page).locator("body").wait_for(state="attached")
+            assert await _token_in(page, members) == "live", "a tab's own value is never overwritten"
+        finally:
+            await ctx.close()
+        lease = await pool.lease("tab", state, persona="admin")  # a new tab of the profile
+        page = await lease.page()
+        await page.goto(app_url(twin, "/members"))
+        await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+        assert await _token_in(page, members) == token
+        fresh = await pool.lease("bare", state, persona="admin")  # no page has called the API yet
+        resp = await fresh.network.request("GET", members + "/api/members")
+        assert resp.status == 200, "the saved bearer goes with a direct call"
+        await resp.dispose()
+
+
+@BROWSER
+async def test_a_keep_alive_never_reopens_a_profile_a_sign_in_or_a_stop_is_closing(
+    shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
+        await pool.keep_alive("admin", twin_ws.auth.origins)
+        real, seen = pool.close_profile, list[bool]()
+
+        async def closing(persona: str) -> None:
+            seen.append(pool._profiled(persona))  # what a keep-alive failing right now would see
+            await real(persona)
+
+        monkeypatch.setattr(pool, "close_profile", closing)
+        async with pool.sign_in_context("admin"):
+            with pytest.raises(ProfileError):
+                await pool.keep_alive("admin", twin_ws.auth.origins)
+        await pool.keep_alive("admin", twin_ws.auth.origins)  # the sign-in over, the profile opens again
+    assert seen == [False, False], "closed by a sign-in, then by stop(): never one to reopen"
+
+
 @BROWSER
 async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
     shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
@@ -120,9 +185,9 @@ async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
         used = pool.used["admin"]
-        state = await pool.keep_alive("admin", twin_ws.auth.origins)
+        state, _ = await pool.keep_alive("admin", twin_ws.auth.origins)
         assert {"idp_sid", "app_sid", "members_sid"} <= {c["name"] for c in state["cookies"]}
-        again = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
+        again, _ = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
         assert {c["name"] for c in again["cookies"]} == {c["name"] for c in state["cookies"]}
         assert pool.used["admin"] == used  # a keep-alive is not a use: the persona still cools down
         lease = await pool.lease("worker", None, persona="admin")

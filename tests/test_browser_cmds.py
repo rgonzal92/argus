@@ -20,6 +20,7 @@ from pathlib import Path
 import msgspec
 import pytest
 import pytest_asyncio
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page, StorageState
 
 import test_engine_e2e as e2e
@@ -28,7 +29,16 @@ from argus.codemap import impact
 from argus.codemap.impact import MapFacts
 from argus.core.auth import PersonaAuthStatus
 from argus.core.config import ANON, EnvConfig, GuardPolicy, JiraFields, Persona, SeedCall, SeedConfig, WorkspaceConfig
-from argus.core.enums import BugStatus, FixtureStatus, MacroOp, PrepassResult, RunStatus, Severity, SignalKind
+from argus.core.enums import (
+    BugStatus,
+    FixtureStatus,
+    MacroOp,
+    PrepassResult,
+    RunStatus,
+    Severity,
+    SignalKind,
+    TokenKind,
+)
 from argus.core.models import BugObservation, MacroStep, NavMacro
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
@@ -41,7 +51,7 @@ from argus.store import bugs, db, events, fixtures, navigation, pages, runs
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
 from argus.surface import browser, cli
-from argus.surface.context import EXIT_FAILED, AsyncHandler, Ctx, Reply, ainvoke
+from argus.surface.context import EXIT_FAILED, EXIT_USAGE, AsyncHandler, Ctx, Reply, ainvoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, DENY_HTTP, BorrowedPool, click_sign_in, seed_recipes
@@ -149,6 +159,52 @@ async def test_verbs_drive_a_live_lease_and_log_their_steps_with_secrets_masked(
         ("press", "", "Tab"),
     ]
     assert {e.payload["lease_id"] for e in steps} == {lease} and "hunter2" not in json.dumps([e.payload for e in steps])
+
+
+async def _batch(ctx: Ctx, lease: str, steps: object) -> Reply:
+    return await ainvoke(browser.browser_batch, ctx, ["-", "--lease", lease], stdin=json.dumps(steps).encode())
+
+
+@BROWSER
+async def test_a_batch_runs_its_steps_with_one_output_and_stops_at_the_first_failure(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id, claims = await _dispatched(ctx)
+    lease = claims["/catalog"].lease_id
+    form = "<label>Password <input type=password></label>"
+    await _ok(browser.browser_goto, ctx, lease, "/catalog/items/2/settings")
+    await _ok(browser.browser_eval, ctx, lease, f"document.body.insertAdjacentHTML('beforeend', '{form}')")
+    out = await _ok(browser.browser_snapshot, ctx, lease)
+    first = len(events.of_type(conn, BROWSER_STEP, run_id=run_id))
+    booked = {t.kind: t.entries for t in events.token_totals(conn)}[TokenKind.BROWSER_OUTPUT]
+    steps = [
+        {"op": "fill", "target": tw.ref(out, r'spinbutton "Max loans"'), "value": "7"},
+        {"op": "fill", "target": tw.ref(out, r'textbox "Password"'), "value": "hunter2-secret"},
+        {"op": "press", "value": "Tab"},
+    ]
+    r = await _batch(ctx, lease, steps)
+    assert r.exit == 0 and "batch: 3 of 3 steps ran" in r.out and "hunter2" not in r.out, r.err
+    assert {t.kind: t.entries for t in events.token_totals(conn)}[TokenKind.BROWSER_OUTPUT] == booked + 1
+    value = "(document.querySelector('#module')?.contentDocument ?? document).querySelector('#maxLoans').value"
+    assert '"7"' in await _ok(browser.browser_eval, ctx, lease, value)
+
+    r = await _batch(ctx, lease, [steps[0], {"op": "click", "target": "e9999"}, {"op": "press", "value": "Tab"}])
+    assert r.exit == 0 and "batch: 1 of 3 steps ran" in r.out and "batch stopped at step 2 of 3 (click)" in r.out
+    assert 'spinbutton "Max loans"' in r.out, "a stopped batch shows the live page"
+    logged = events.of_type(conn, BROWSER_STEP, run_id=run_id)[first:]
+    assert [(e.payload["op"], e.payload["target"], e.payload["value"]) for e in logged] == [
+        ("fill", "max loans spinbutton", "7"),
+        ("fill", "password textbox", MASK),
+        ("press", "", "Tab"),
+        ("fill", "max loans spinbutton", "7"),
+    ]
+
+    r = await _batch(ctx, lease, [{"op": "goto", "target": "/settings/danger/wipe"}, {"op": "press", "value": "Tab"}])
+    assert "batch: 0 of 2 steps ran" in r.out and "batch stopped at step 1 of 2 (goto)" in r.out, r.out
+
+    for bad in ([], [{"op": "eval", "value": "1"}], [{"op": "click"}], [{"op": "goto", "target": "/x"}] * 21):
+        r = await _batch(ctx, lease, bad)
+        assert r.exit == EXIT_USAGE and "browser batch" in r.err, r.err
+    assert len(events.of_type(conn, BROWSER_STEP, run_id=run_id)) == first + 4, "a refused batch runs no step"
 
 
 @BROWSER
@@ -650,6 +706,58 @@ async def test_the_hub_keeps_a_signed_in_persona_warm_then_lets_it_cool(ctx: Ctx
     assert rt.warm(later) == []
     await rt.keep_warm(later)
     assert (await rt.pool()).warm() == []
+
+
+@BROWSER
+async def test_a_keep_alive_reopens_a_profile_whose_browser_closed_and_never_raises(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
+    await _ok(browser.auth_login, ctx, "readonly")
+    pool, lines, now = await rt.pool(), list[str](), time.monotonic()
+    monkeypatch.setattr(rt.auth, "_log", lines.append)
+    real, calls = pool._keep, list[str]()
+
+    async def closes_first(persona: str, origins: object, state: object) -> object:
+        calls.append(persona)
+        if len(calls) == 1:  # the browser goes away mid-tick
+            await pool._warm[persona].context.close()
+            raise PlaywrightError("Target page, context or browser has been closed")
+        return await real(persona, origins, state)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pool, "_keep", closes_first)
+    ctx.vault.put("readonly", ctx.vault.get("readonly"))
+    await rt.keep_warm(now + KEEP_ALIVE_S + 2)
+    assert calls == ["readonly", "readonly"] and pool.warm() == ["readonly"]
+    assert any("kept alive" in line for line in lines), lines
+
+    async def fails(persona: str, origins: object, state: object) -> object:
+        raise PlaywrightError("Timeout 30000ms exceeded")
+
+    monkeypatch.setattr(pool, "_keep", fails)
+    before = ctx.vault.get("readonly")
+    await rt.keep_warm(now + 2 * KEEP_ALIVE_S + 4)  # an error stays in the log; the watchdog goes on
+    assert ctx.vault.get("readonly") == before and pool.warm() == ["readonly"]
+    assert "keep-alive failed (Timeout 30000ms exceeded)" in lines[-1]
+
+
+@BROWSER
+async def test_a_session_the_server_ended_cools_the_profile_and_keeps_the_vault(ctx: Ctx, twin: Twin) -> None:
+    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
+    others = set(twin.sessions), set(twin.idp_sessions)  # the shared twin's other sign-ins stay valid
+    await _ok(browser.auth_login, ctx, "readonly")
+    pool, lines, now = await rt.pool(), list[str](), time.monotonic()
+    rt.auth._log = lines.append
+    used = dict(pool.used)
+    before = ctx.vault.get("readonly")
+    for sid in set(twin.sessions) - others[0]:  # the server ends this sign-in; the browser's cookies live on
+        del twin.sessions[sid]
+    for sid in set(twin.idp_sessions) - others[1]:
+        del twin.idp_sessions[sid]
+    await rt.keep_warm(now + KEEP_ALIVE_S + 2)
+    assert ctx.vault.get("readonly") == before, "no signed-out state over the saved one"
+    assert pool.warm() == [] and pool.used == used, "the check is no use of the persona"
+    assert "the server ended its session; run `argus auth login readonly`" in lines[-1]
 
 
 @BROWSER

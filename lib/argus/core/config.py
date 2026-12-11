@@ -92,10 +92,14 @@ class AppConfig(_Cfg, frozen=True):
     auth_hosts: tuple[str, ...] = ()
     api_origins: tuple[str, ...] = ()  # first-party API origins: trace capture and fault injection apply here only
     base_url: str = ""  # where routes are opened, e.g. 'https://app.staging.example.com'
+    ignore_noise: tuple[str, ...] = ()  # '/path-glob' or 'METHOD /path-glob': background calls no page waits on
 
     def __post_init__(self) -> None:
         _check_hosts("app.staging_hosts", self.staging_hosts)
         _check_hosts("app.auth_hosts", self.auth_hosts)
+        for e in self.ignore_noise:
+            if _CONTROL.search(e) or not e.rpartition(" ")[2].startswith("/"):
+                raise ValueError(f"app.ignore_noise: {e!r} is not '/path-glob' or 'METHOD /path-glob'")
         if self.base_url:
             _check_url("app.base_url", self.base_url, self.staging_hosts)
 

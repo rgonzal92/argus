@@ -23,9 +23,10 @@ from playwright.async_api import Locator as Target
 
 from argus.core.enums import SignalKind
 from argus.core.models import FRAME_SEP, JsonValue, Locator
-from argus.store import db, events
+from argus.store import events
 from argus.store.navigation import get_locator, record_heal, record_hit
 from argus.store.signals import record_signal
+from argus.store.write_queue import awrite
 
 TEST_ID, ROLE, SELECTOR, COMPONENT = "test_id", "role", "stable_selector", "component_ref"
 SETTLE_MS = 1_000  # how long a miss waits for any anchor to render before healing
@@ -160,7 +161,7 @@ async def _heal(
         "old_test_id": loc.test_id,  # ci triage maps a failing getByTestId to the healed one
         "new_test_id": test_id,
     }
-    with db.write(conn):
+    async with awrite(conn):
         record_heal(conn, healed, build, a11y_regressed=regressed)
         if regressed:
             record_signal(

@@ -23,6 +23,7 @@ from argus.core.models import Fixture, JsonValue, encode_json
 from argus.integrations.browser_pool import Lease
 from argus.integrations.netlayer import Blocked, Net, classify
 from argus.store import db, events, fixtures
+from argus.store.write_queue import awrite
 
 GONE = frozenset({404, 410})  # the record is already gone: nothing left to remove
 JSON_HEADERS = {"content-type": "application/json"}
@@ -210,7 +211,7 @@ async def teardown(
     for fx in fixtures.live(conn, run_id):
         net = net_for(fx)
         status = FixtureStatus.TORN_DOWN if await _undo(net, fx) or await _undo(net, fx) else FixtureStatus.ORPHANED
-        with db.write(conn):
+        async with awrite(conn):
             fixtures.mark(conn, fx.fixture_id, status)
         out.append((fx, status))
     return out

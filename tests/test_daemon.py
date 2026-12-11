@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from argus.store import db
 from argus.surface import cli, daemon
 from argus.surface.context import Args, BrowserLifecycle, Ctx, Reply
 
@@ -220,6 +221,16 @@ def test_twenty_clients_are_served_concurrently(ws: Path) -> None:
     want = [f"{'async ' if i % 2 else ''}{i}\n" for i in range(20)]
     assert [r and r["out"] for r in replies] == want
     assert elapsed < 20 * 0.1  # slower than this only when served one at a time
+
+
+def test_each_reply_books_its_tokens_except_ping(ws: Path) -> None:
+    db.connect(ws / ".argus" / "argus.db").close()
+    with running(ws) as (d, _):
+        for op in ("test nap", "test anap", "ping"):  # a worker-thread op, an event-loop op, and an unbooked op
+            assert ask(d.path, request(op, "two"))
+    with closing(sqlite3.connect(ws / ".argus" / "argus.db")) as conn:
+        rows = conn.execute("SELECT est_tokens FROM token_ledger WHERE kind = 'cli_output'").fetchall()
+    assert len(rows) == 2 and all(n > 0 for (n,) in rows)
 
 
 def test_stdin_bytes_survive_the_frame(ws: Path) -> None:

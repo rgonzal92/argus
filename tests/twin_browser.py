@@ -244,9 +244,11 @@ class BorrowedPool(Pool):
         if any(browsers_dir.iterdir()):
             raise RuntimeError(f"{browsers_dir} must be empty: argus only uses the system {channel}")
         self._launch = channel, launch_args(isolate_origins)  # its own profiles launch as a Pool of its own would
+        self._stopping = False
         self._pw, self._browser = self._shared._pw, self._shared.browser
 
     async def stop(self) -> None:
+        self._stopping = True  # as Pool.stop: no profile opens again
         for lease_id in list(self._leases):
             await self.release(lease_id)
         for persona in list(self._warm):
