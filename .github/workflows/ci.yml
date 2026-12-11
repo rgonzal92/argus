@@ -36,6 +36,11 @@ jobs:
       - name: Mypy
         run: uv run mypy
 
+      - name: Audit dependencies for known vulnerabilities
+        run: |
+          uv export --frozen --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.txt"
+          uvx --from 'pip-audit==2.10.1' pip-audit -r "$RUNNER_TEMP/requirements.txt" --disable-pip --strict
+
       - name: Shellcheck
         run: shellcheck hooks/gate.sh scripts/wsl2_setup.sh
 
