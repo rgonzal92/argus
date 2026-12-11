@@ -58,7 +58,7 @@ jobs:
         env:
           ARGUS_REQUIRE_BROWSER: "1"
         run: >-
-          uv run pytest --cov --cov-report=xml:coverage.xml
+          uv run pytest -rfs --cov --cov-report=xml:coverage.xml
           --ignore=tests/test_latency_budgets.py
           -k "not test_search_latency
           and not test_a_guarded_context_is_created_in_under_25_ms
