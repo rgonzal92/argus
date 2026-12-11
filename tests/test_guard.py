@@ -399,6 +399,7 @@ def test_explorers_and_mappers_stay_in_their_lane(ws: Ws) -> None:
         assert ws.bash("argus --lease L1 admin gc", **who) == "deny"
         assert ws.bash("argus run record-page --lease L1 --done", **who) is None
         assert ws.bash("argus map dossier /items", **who) is None
+        assert ws.bash("argus bug show B1", **who) is None and ws.bash("argus run brief L1", **who) is None
     assert ws.bash("argus run start PROJ-1") is None
 
 

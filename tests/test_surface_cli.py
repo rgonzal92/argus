@@ -47,6 +47,7 @@ EVERY_OP = DAEMON_ONLY | {
     "map dossier",
     "map explain",
     "bug search",
+    "bug show",
     "bug attach-logs",
     "bug update",
     "bug publish",

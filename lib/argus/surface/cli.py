@@ -21,7 +21,7 @@ _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.
     ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify"),
     ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split()[:-1])),
     ("browser", DAEMON_ONLY | READS_STDIN, "browser batch"),
-    ("cmd_misc", 0, "map impact,map dossier,map explain,bug search,bug update,bug publish"),
+    ("cmd_misc", 0, "map impact,map dossier,map explain,bug search,bug show,bug update,bug publish"),
     ("cmd_misc", 0, "nav stats,feedback analyze,ping"),
     ("cmd_misc", 0, "admin quota,admin gc,admin migrate-v1,admin clean-diag"),
     ("cmd_misc", READS_STDIN, "map sync,bug attach-logs,ci triage"),
@@ -96,7 +96,11 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "map impact": ("[<ticket>] [--top <n>]", "the pages a ticket's change reaches, or the riskiest pages"),
     "map dossier": ("[--route <route>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
     "map explain": ("<target> [--jira] [--tenant <t>]", "explain a ticket, a page or a code symbol"),
-    "bug search": ("[<words>] [--status <status>] [--route <route>] [--signals] [--jira]", "find bugs or signals"),
+    "bug search": (
+        "[<words>|<bug>] [--run <run>] [--status <status>] [--route <route>] [--signals] [--jira]",
+        "find bugs or signals: by words, by bug id (shows it), of one Run, or by status",
+    ),
+    "bug show": ("<bug>", "one bug in full: title, symptom, the failed call, and each time it was seen"),
     "bug update": (
         "<bug> --status <status> | <bug> --stage | --ignore <signal>",
         "set a bug's status, stage its Jira draft, or ignore a signal",

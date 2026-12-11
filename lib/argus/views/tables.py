@@ -11,7 +11,7 @@ import msgspec
 from argus.codemap.impact import ImpactHit
 from argus.codemap.status import MapperRow, MapStatus
 from argus.codemap.sync import SyncReport
-from argus.core.models import Bug, BugHit, Draft, JsonValue, TicketSummary, TokenTotals, encode_json
+from argus.core.models import Bug, BugHit, Draft, JsonValue, Sighting, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine.ci_triage import CiFailure
 from argus.store import events, navigation, pages
@@ -125,6 +125,25 @@ def jira_hits(text: str, found: Sequence[TicketSummary]) -> str:
 def bug_list(conn: sqlite3.Connection, status: str, found: Sequence[Bug]) -> str:
     rows = [f"{b.bug_id} {b.severity} {pages.route(conn, b.page_id)}: {b.title}" for b in found]
     return _fenced(f"{_n(len(found), 'bug')} {status}", rows)
+
+
+def bug_detail(conn: sqlite3.Connection, b: Bug, seen: Sequence[Sighting]) -> str:
+    """One bug in full: what `run record-page --bug` stored, and each time it was seen."""
+    call = (("HTTP status", b.http_status), ("endpoint", b.endpoint), ("frame", b.top_frame), ("error", b.error_class))
+    rows = [
+        f"title: {b.title}",
+        f"symptom: {b.symptom}",
+        *(f"{name}: {value}" for name, value in call if value),
+        f"builds: first {b.first_build or '-'}, last {b.last_build or '-'}, fixed {b.fixed_build or '-'};"
+        f" regressed {b.regressed_count} times",
+        *(
+            f"seen in {s.run_id} (strike {s.strike}{', own change' if s.own_change else ''}): build {s.build or '-'},"
+            f" trace {s.trace_id or '-'}, evidence {s.evidence_cas or '-'}"
+            for s in seen
+        ),
+    ]
+    head = f"{b.bug_id} {b.status} {b.severity} on {pages.route(conn, b.page_id)}, Jira {b.jira_key or '-'}"
+    return _fenced(head, rows)
 
 
 def signal_rows(found: Sequence[Signal]) -> str:
