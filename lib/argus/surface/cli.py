@@ -109,7 +109,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "build or refresh the code map; --status: totals and the next batch of unresolved edges",
     ),
     "bug attach-logs": ("<bug> - [--run <run>]", "attach masked logs from standard input to a bug"),
-    "ci triage": ("- [--tests-root <dir>]", "triage a CI test log from standard input"),
+    "ci triage": ("<file|-> [--tests-root <dir>]", "triage a CI log, JUnit XML or Xray JSON, from a file or stdin"),
     "admin doctor": ("[--bench]", "check the install and the workspace; changes nothing"),
     "admin setup": (
         "--grafana - [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings [--sandbox]]",

@@ -89,17 +89,19 @@ A layer imports only from layers of a lower level, and surface also from views
 ### codemap (level 2)
 
 - `argus.codemap.csharp`: C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients (hand-written or NSwag-generated), mediator handlers, FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2).
-  - public: `RESOLVER_ATTRS`, `RESOLVER_SUFFIXES`, `HTTP_ATTRS`, `CLIENT_CALL`, `VERB`, `URL_BUILDER`, `SEND`, `RULE_FOR`, `RULE_CALL`, `extract`
+  - public: `RESOLVER_ATTRS`, `RESOLVER_SUFFIXES`, `HTTP_ATTRS`, `CLIENT_CALL`, `VERB`, `URL_BUILDER`, `SEND`, `MEDIATR`, `RULE_FOR`, `FLUENT_MODIFIERS`, `extract`
 - `argus.codemap.explain`: `map explain`'s packet (docs/EXPLAIN_SKILL_SPEC.md): what the code map and the store know about a ticket, a page or Section, or a code symbol, gathered in one pure read for the explain skill.
   - public: `MAX_PAGES`, `MAX_ROWS`, `MAX_PER_GROUP`, `MAX_TEXT`, `FETCH`, `SEARCH_NODES`, `GROUPS`, `GROUP_OF`, `COUNTED`, `RULE_RANK`, `PageInfo`, `Rule`, `E2eTest`, `BugInfo`, `ExplainPacket`, `mode_of`, `step_text`, `build`
 - `argus.codemap.facts`: What an extractor returns for one file.
-  - public: `Ref`, `Constraint`, `LIST_ATTRS`, `NodeFact`, `FileFacts`, `file_key`, `rest_key`, `graphql_field`, `route_join`
+  - public: `Ref`, `Constraint`, `LIST_ATTRS`, `NodeFact`, `FileFacts`, `file_key`, `rest_key`, `ver_wildcard`, `graphql_field`, `route_join`
 - `argus.codemap.graphql`: A small GraphQL reader (ast-grep has no GraphQL grammar): operations from documents, and input and enum types from SDL.
   - public: `Operation`, `InputType`, `GraphQLFile`, `parse`
 - `argus.codemap.impact`: map impact: which pages a change can reach, ranked, plus what a page depends on.
   - public: `AUTHORIZE`, `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `Adjacency`, `Hit`, `Node`, `ImpactHit`, `Constraint`, `seeds_for_files`, `seeds_for_file_keys`, `walk_nodes`, `files_for_ticket`, `impact`, `Deps`, `dependencies`, `dark_nodes_in_files`, `dark_features`, `constraints_for_nodes`, `constraints`, `oracles`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`
+- `argus.codemap.openapi`: The schema-openapi rule (spec 9.2): an OpenAPI 3.x or Swagger 2.0 document in JSON, read with the standard library.
+  - public: `VERBS`, `is_openapi`, `extract`
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
-  - public: `SPEC_SUFFIXES`, `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `Key`, `Ref`, `is_spec`, `extract`, `e2e_tests_for`
+  - public: `SPEC_SUFFIXES`, `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `Key`, `Ref`, `is_spec`, `pom_refs`, `extract`, `e2e_tests_for`
 - `argus.codemap.status`: Code map status, Mapper unresolved-edge queue, git-ignored codegen import check, and Mapper ResolvePair storage (spec section 9.4).
   - public: `MAPPER_BATCH`, `MapperRow`, `MapStatus`, `unresolved_rows`, `unresolved_by_repo_kind`, `generated_imports`, `map_status`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`, `pair_sources`, `rekey_pairs`, `reapply_pairs`
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
@@ -109,7 +111,7 @@ A layer imports only from layers of a lower level, and surface also from views
 
 ### engine (level 2)
 
-- `argus.engine.ci_triage`: `ci triage` (roadmap 3.F, protected): split a Playwright or pytest CI log into classified failures with masked, capped evidence.
+- `argus.engine.ci_triage`: `ci triage` (roadmap 3.F, protected): split a Playwright or pytest CI log, a JUnit XML report or an Xray JSON execution into classified failures with masked, capped evidence.
   - public: `EVIDENCE_TOKENS`, `MIN_OVERLAP`, `FailureKind`, `CiFailure`, `triage`, `suggest_patch`
 - `argus.engine.dispatcher`: The dispatch policy (spec 6.3, decision 21): the budget decides only which pages get an explorer.
   - public: `Q`, `C`, `BRIEF_CAP`, `HISTORY_RUNS`, `PageRow`, `decide`, `apply`, `brief`
@@ -214,9 +216,10 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.codemap.csharp` | `argus.codemap.facts` |
 | `argus.codemap.explain` | `argus.codemap.impact`, `argus.codemap.pwtest`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.bugs`, `argus.store.decisions`, `argus.store.navigation`, `argus.store.pages`, `argus.store.signals` |
 | `argus.codemap.impact` | `argus.codemap.facts`, `argus.core.config`, `argus.core.fingerprint`, `argus.core.models` |
+| `argus.codemap.openapi` | `argus.codemap.facts` |
 | `argus.codemap.pwtest` | `argus.codemap.facts`, `argus.codemap.typescript`, `argus.store.pages` |
 | `argus.codemap.status` | `argus.codemap.typescript`, `argus.core.config`, `argus.store.pages` |
-| `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.pwtest`, `argus.codemap.status`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
+| `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.status`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
 | `argus.core.auth` | `argus.core.models` |
 | `argus.core.config` | `argus.core.enums`, `argus.core.models` |

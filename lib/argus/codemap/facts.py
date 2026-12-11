@@ -30,6 +30,7 @@ class FileFacts(msgspec.Struct):
     imports: list[str] = []  # every import spec, resolved later against the files indexed then
     reexports: dict[str, list[str]] = {}  # exported name -> [spec, original name]; '*' -> [specs]
     counts: dict[str, int] = {}  # 'rule.<name>.matches' | 'rule.<name>.missed' -> times (sync.rule_counts)
+    pw_refs: dict[str, list[str]] = {}  # a tests repo's page object: 'routes' | 'test_ids' | 'operations' -> values
 
     def tally(self, rule: str, matched: bool = True, n: int = 1) -> None:
         """Count `n` matches, or misses, of a section 9.2 rule in this file."""
@@ -56,13 +57,21 @@ def file_key(repo_id: str, rel_path: str) -> str:
 
 
 _PARAM = re.compile(r"^(?::\w+|\{[^}]*\}|\$\{[^}]*\})$")
+_INLINE_PARAM = re.compile(r"\$?\{[^}]*\}")
 
 
 def rest_key(method: str, path: str) -> str:
-    """'DELETE /api/members/:p' for '/api/members/${id}', 'api/members/{id:int}' and the like."""
+    """'DELETE /api/members/:p' for '/api/members/${id}', 'api/members/{id:int}' and the like; a parameter inside a
+    segment too: 'api/v{version:apiVersion}/items' is '/api/v:p/items'."""
     p = re.sub(r"^\w+://[^/]+", "", path.strip()).split("?", 1)[0]
-    segs = [":p" if _PARAM.match(s) else s.lower() for s in p.strip("/").split("/") if s]
+    segs = [":p" if _PARAM.match(s) else _INLINE_PARAM.sub(":p", s).lower() for s in p.strip("/").split("/") if s]
     return f"{method.upper()} /{'/'.join(segs)}"
+
+
+def ver_wildcard(key: str) -> str:
+    """A REST key with its version segments as parameters: 'GET /api/v1/items' -> 'GET /api/v:p/items', the key of
+    a `[Route("api/v{version:apiVersion}/items")]` controller."""
+    return re.sub(r"/v\d+(?=/|$)", "/v:p", key)
 
 
 def graphql_field(method_name: str) -> str:

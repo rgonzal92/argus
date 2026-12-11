@@ -217,13 +217,20 @@ def bug_publish(ctx: Ctx, args: Args) -> str:
 
 def ci_triage(ctx: Ctx, args: Args) -> str:
     root = args.opt("--tests-root")
-    args.finish(1, 1)
-    log = args.stdin().decode("utf-8", errors="replace")
+    (source,) = args.finish(1, 1)
+    if source == "-":
+        raw = args.stdin()
+    elif (path := args.path(source)).is_file():
+        raw = path.read_bytes()
+    else:
+        raise Refused(f"no CI report at {path}")
+    log = raw.decode("utf-8", errors="replace")
     tests_root = args.path(root) if root else None
     if tests_root is None:
         with suppress(Failure):
             tests_root = next((ctx.workspace / r.root for r in ctx.config.source_repos if r.role == "tests"), None)
-    return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=tests_root))
+    with _refused():
+        return tables.ci_failures(ci.triage(log, conn=ctx.db(), tests_root=tests_root))
 
 
 def nav_stats(ctx: Ctx, args: Args) -> str:

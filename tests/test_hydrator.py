@@ -19,7 +19,7 @@ from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 
 KEY = "DEMO-7"
-AC1, AC2, AC3 = (f"AC-{n}" for n in (1, 2, 3))
+AC1, AC2, AC3, AC4 = (f"AC-{n}" for n in (1, 2, 3, 4))
 
 
 class FakeFacts:
@@ -115,6 +115,41 @@ def test_an_adf_description_is_flattened_to_text() -> None:
         AcceptanceCriterion(id=AC2, text="the badge hides at zero"),
     )
     assert not t.acs_inferred
+
+
+def _node(kind: str, *content: JsonValue, **attrs: JsonValue) -> JsonValue:
+    return {"type": kind, "content": list(content), **({"attrs": attrs} if attrs else {})}
+
+
+def test_cards_mentions_statuses_dates_tables_checklists_and_code_survive_flattening() -> None:
+    def text(t: str) -> JsonValue:
+        return {"type": "text", "text": t}
+
+    doc = _adf(
+        _node(
+            "paragraph",
+            text("See "),
+            _node("inlineCard", url="https://app.example.com/x?a=1"),
+            text(" by "),
+            _node("mention", text="@Ana"),
+            text(" "),
+            _node("status", text="BLOCKED"),
+            text(" due "),
+            _node("date", timestamp="1765411200000"),
+        ),
+        _node("table", _node("tableRow", _node("tableHeader", _para("A")), _node("tableCell", _para("B")))),
+        _node("orderedList", _node("listItem", _para("one")), _node("listItem", _para("two"))),
+        _node("codeBlock", text("x = 1")),
+        _para("Acceptance criteria:"),
+        _node("taskList", _node("taskItem", text("the badge shows")), _node("taskItem", text("it hides at zero"))),
+    )
+    flat = hydrator.flatten_adf(doc)
+    assert "See https://app.example.com/x?a=1 by @Ana [BLOCKED] due 2025-12-11" in flat
+    assert "A | B\n" in flat and "1. one\n2. two\n" in flat and "```\nx = 1\n```\n" in flat
+    t = hydrator.ticket_from_json({"key": KEY, "fields": {"summary": "S", "description": doc}})
+    assert [ac.text for ac in t.acs] == ["the badge shows", "it hides at zero"]
+    for odd in ("9" * 20, "9" * 400):  # out of range for a date: kept as written, never a hydration crash
+        assert hydrator.flatten_adf(_adf(_node("paragraph", _node("date", timestamp=odd)))).strip() == odd
 
 
 def test_a_plain_text_description_and_a_missing_one_are_read() -> None:
@@ -268,6 +303,16 @@ def test_an_unsettled_criterion_is_a_blocking_ambiguity() -> None:
     assert AC3 in vague[0].question
     assert "quickly" in vague[0].question
     assert vague[0].assumption
+
+
+def test_a_question_mark_in_a_url_settles_nothing_but_a_real_question_does() -> None:
+    t = hydrator.ticket_from_paste(
+        "Sort\nAC1: open /catalog?sort=name\nAC2: link https://app.example.com/x?a=1&b=2\n"
+        "AC3: does /catalog?sort=name work?\nAC4: the limit is TBD",
+        KEY,
+    )
+    blocking = [a.question for a in hydrator.ambiguities(t, ["admin"]) if a.blocking]
+    assert [q.split(":")[0] for q in blocking] == [f"{KEY} {AC3} is not settled", f"{KEY} {AC4} is not settled"]
 
 
 def test_a_role_without_a_persona_is_a_non_blocking_ambiguity() -> None:

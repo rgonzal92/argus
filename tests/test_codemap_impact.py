@@ -212,6 +212,18 @@ def test_covering_set_keeps_the_riskiest_page_per_variant() -> None:
     assert [h[1] for h in kept] == ["/p10", "/p9", "/p98"]
 
 
+def test_covering_set_groups_call_sites_that_differ_only_by_identity_props() -> None:
+    hits = [
+        (1, "/a", 2, "testId=a,variant=primary", 0.9),
+        (2, "/b", 2, "testId=b,variant=primary", 0.8),
+        (3, "/c", 2, "aria-label=Save, then close,variant=primary", 0.7),
+        (4, "/d", 2, "variant=ghost", 0.1),
+        (5, "/e", 2, "key=k1,onClick", 0.5),
+        (6, "/f", 2, "onClick", 0.4),
+    ]
+    assert [h[1] for h in impact._covering_set(hits)] == ["/a", "/e", "/d"]
+
+
 # ---------------------------------------------------------------- graph walks against the recursive SQL they replaced
 
 _OLD_BACKWARD = """
@@ -972,6 +984,90 @@ def test_a_hand_written_http_client_wrapper_in_the_callers_repo(tmp_path: Path) 
     assert (counts["rule.cs-rest-client.matches"], counts["rule.cs-rest-client.missed"]) == (4, 1)  # GetAsync(path)
 
 
+_BODY = {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}}
+
+
+def _openapi_doc(paths: dict[str, dict[str, object]], schemas: dict[str, object] | None = None) -> str:
+    doc = {"openapi": "3.0.1", "servers": [{"url": "https://api.example.com"}], "paths": paths}
+    return json.dumps(doc | ({"components": {"schemas": schemas}} if schemas else {}))
+
+
+def test_versioned_routes_extra_verbs_and_the_openapi_fallback(tmp_path: Path) -> None:
+    conn = _sync_repos(
+        tmp_path,
+        {
+            "client": {
+                "Client/ShopClient.cs": "public class ShopClient {\n"
+                '  public Task<Item> GetItemAsync(int id) => _http.GetFromJsonAsync<Item>($"api/v1/items/{id}");\n'
+                '  public Task FlagAsync(int id) => _http.PatchAsync($"api/v2/items/{id}/flag", null);\n'
+                '  public Task<Item> GetOrderAsync(int id) => _http.GetFromJsonAsync<Item>($"api/v1/orders/{id}");\n'
+                '  public Task<Item> ListAsync() => _http.GetFromJsonAsync<Item>("api/v1/items");\n}\n',
+            },
+            "shop": {
+                "Controllers/ItemsController.cs": '[Route("api/v{version:apiVersion}/items")]\n'
+                "public class ItemsController : ControllerBase {\n"
+                '  [HttpGet("{id}")] public IActionResult Get(int id) => Ok();\n'
+                '  [HttpPut("{id}/flag")] [HttpPatch("{id}/flag")] public IActionResult Flag(int id) => Ok();\n'
+                "  [HttpGet] public IActionResult List() => Ok();\n}\n",
+                "docs/openapi.json": _openapi_doc(
+                    {
+                        "/api/v1/items": {"get": {"operationId": "ListItems"}},
+                        "/api/v1/orders/{id}": {"get": {"operationId": "GetOrder"}, "delete": {}},
+                    }
+                ),
+                "tsconfig.json": "{}",
+                "package.json": '{"name": "openapi-tools"}',
+            },
+        },
+    )
+    assert _edge(conn, "GET /api/v1/items/:p", "ItemsController.Get", "served_by")  # v1 fits v{version}
+    assert _edge(conn, "PATCH /api/v2/items/:p/flag", "ItemsController.Flag", "served_by")  # the second verb
+    assert _edge(conn, "GET /api/v1/orders/:p", "openapi:GetOrder", "served_by")  # no controller: the contract
+    assert _edge(conn, "GET /api/v1/items", "ItemsController.List", "served_by")
+    assert not _edge(conn, "GET /api/v1/items", "openapi:ListItems", "served_by")  # the controller comes first
+    assert not _unresolved(conn)
+    assert [r[0] for r in conn.execute("SELECT rel_path FROM indexed_files WHERE lang = 'json'")] == [
+        "docs/openapi.json"
+    ]
+    assert _indexed(conn).isdisjoint({"tsconfig.json", "package.json"})
+    controller, contract = "shop:Controllers/ItemsController.cs", "shop:docs/openapi.json"
+    assert controller in impact._endpoint_files(conn, "GET /api/v9/items/:id", [])  # a runtime version
+    assert impact._endpoint_files(conn, "PATCH /api/v7/items/:id/flag", []) == {controller}  # rest_extra, no client
+    assert impact._endpoint_files(conn, "DELETE /api/v1/orders/:id", []) == {contract}  # only in the contract
+
+
+def test_a_rest_dto_and_a_graphql_input_of_one_name_keep_their_own_edges(tmp_path: Path) -> None:
+    order = {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+    conn = _sync_repos(
+        tmp_path,
+        {
+            "gateway": {
+                "Schema/schema.graphql": "input Order { name: String! }\n",
+                "Schema/ops.graphql": "mutation SaveOrder($o: Order!) { saveOrder(o: $o) }\n",
+            },
+            "shop": {
+                "swagger.json": _openapi_doc(
+                    {"/api/orders": {"post": {"requestBody": _BODY, "operationId": "SaveOrder"}}}, {"Order": order}
+                ),
+                "Validators/OrderValidator.cs": "public class OrderValidator : AbstractValidator<Order> {\n"
+                "  public OrderValidator() { RuleFor(x => x.Address).SetValidator(new AddrValidator()); }\n}\n"
+                "public class AddrValidator : AbstractValidator<Addr> {\n"
+                "  public AddrValidator() { RuleFor(x => x.Zip).NotEmpty(); }\n}\n",
+            },
+        },
+    )
+    rows = conn.execute(
+        "SELECT s.name, d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src"
+        " JOIN code_nodes d ON d.node_id = e.dst WHERE e.kind = 'validates'"
+    ).fetchall()
+    assert {tuple(r) for r in rows} == {
+        ("SaveOrder", "Order"),  # the GraphQL operation, to the SDL input
+        ("openapi:SaveOrder", "openapi:Order"),  # the REST operation, to its schema
+        ("OrderValidator", "AddrValidator"),  # SetValidator(new AddrValidator())
+    }
+    assert not _unresolved(conn)
+
+
 def test_a_default_export_through_an_export_clause_is_rendered(tmp_path: Path) -> None:
     conn = _sync_files(
         tmp_path,
@@ -1210,6 +1306,23 @@ def test_graphql_reader() -> None:
     assert (q.name, q.variables, q.root_fields) == ("Q", {"a": "[ID!]!", "b": "In"}, ("real", "other"))
     assert doc.inputs[0].fields == {"a": "Int!", "b": "E"} and doc.enums == {"E": ("ONE", "TWO")}
     assert doc.operations[1].name == "" and len(doc.operations) == 2
+
+
+def test_graphql_reader_skips_directives_defaults_and_inline_fragments() -> None:
+    doc = graphql.parse(
+        'query Q($a: Int @dir(if: $c), $b: In = { x: [1, 2], y: { z: "}" } }, $d: [Int] = [1, [2]]) @live {\n'
+        "  a @include(if: $a)\n  b @skip(if: true) { c }\n  ... on Query { real @dir }\n"
+        "  ... @include(if: $x) { more { nested } }\n  ...Frag\n}\n"
+        "input F { a: Int = 5 @deprecated, b: [Int] = [1, 2], c: G = { x: 1, y: [{ z: 2 }] }, d: String! }\n"
+        "input H { e: Int! }\n"
+    )
+    (q,) = doc.operations
+    assert q.variables == {"a": "Int", "b": "In", "d": "[Int]"}
+    assert q.root_fields == ("a", "b", "real", "more")
+    assert [(i.name, i.fields) for i in doc.inputs] == [
+        ("F", {"a": "Int", "b": "[Int]", "c": "G", "d": "String!"}),
+        ("H", {"e": "Int!"}),
+    ]
 
 
 # ---------------------------------------------------------------- MapFacts, the mapper's pairs, node search

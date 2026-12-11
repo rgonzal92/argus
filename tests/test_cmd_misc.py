@@ -481,6 +481,22 @@ def test_ci_triage_reads_a_log_from_stdin(ctx: Ctx) -> None:
     assert call(ctx, cmd_misc.ci_triage, "-", stdin=b"all green\n").out.startswith("0 failures")
 
 
+def test_ci_triage_reads_a_report_file_and_refuses_a_missing_or_malformed_one(ctx: Ctx, tmp_path: Path) -> None:
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        '<testsuites><testsuite name="tests/a.spec.ts"><testcase classname="tests/a.spec.ts" name="saves">'
+        '<failure message="Error: expect(received).toBe(expected)">tests/a.spec.ts:9:5</failure>'
+        "</testcase></testsuite></testsuites>"
+    )
+    r = call(ctx, cmd_misc.ci_triage, str(report))
+    assert r.exit == 0 and r.out.startswith("1 failure") and "saves" in r.out and "assertion" in r.out, r.err
+    r = call(ctx, cmd_misc.ci_triage, str(tmp_path / "gone.xml"))
+    assert r.exit != 0 and "no CI report at" in r.err
+    report.write_text("<testsuites><testsuite>")
+    r = call(ctx, cmd_misc.ci_triage, str(report))
+    assert r.exit != 0 and "not a well-formed JUnit XML report" in r.err and "internal error" not in r.err
+
+
 def test_ci_triage_reads_tests_root_from_the_callers_folder(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[Path | None] = []
 

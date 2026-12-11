@@ -15,6 +15,11 @@ more PascalCase words is a guessed operation ref, not listed in attrs, so a help
 ('DashboardStats') links as well. What resolves to
 nothing is dropped, not recorded as unresolved. A title that is not a static string is a miss: no node, and a
 nested test keeps the rest of its path.
+
+A spec's import specs are recorded too. The repo's other TypeScript files (page objects, helpers) are read as any
+TypeScript plus, by pom_refs, what their literals name; sync.resolve_all gives each test of a spec what the files the
+spec imports name: their routes and operations as `covers` refs, their test ids as `pom_test_ids`, which
+e2e_tests_for matches as it does `test_ids`.
 """
 
 import re
@@ -25,7 +30,7 @@ import msgspec
 from ast_grep_py import SgNode, SgRoot
 
 from argus.codemap.facts import FileFacts
-from argus.codemap.typescript import _args, _str
+from argus.codemap.typescript import _args, _imports, _str
 from argus.store.pages import best_route as best_route
 
 SPEC_SUFFIXES = (".spec.ts", ".test.ts")
@@ -91,10 +96,20 @@ def _refs(literal: SgNode) -> list[Ref]:
     return out
 
 
+def pom_refs(text: str) -> dict[str, list[str]]:
+    """What the literals of a tests repo's other TypeScript (page objects, helpers) name: 'routes', 'test_ids' and
+    'operations' (guessed ones too, as their refs are soft), for the specs that import it (sync.resolve_all)."""
+    root = SgRoot(text, "typescript").root()
+    refs = {r for lit in [*root.find_all(kind="string"), *root.find_all(kind="template_string")] for r in _refs(lit)}
+    found = {k: sorted({v for kind, v, _ in refs if kind == k}) for k in ("route", "test_id", "operation")}
+    return {f"{k}s": values for k, values in found.items() if values}
+
+
 def extract(text: str, rel_path: str) -> FileFacts:
-    """The suites and tests of one spec file, with what each names (module docstring)."""
+    """The suites and tests of one spec file, with what each names (module docstring), and its import specs."""
     facts = FileFacts(nodes=[], unresolved=[])
     root = SgRoot(text, "typescript").root()
+    _imports(root, facts)
     blocks: dict[Key, tuple[SgNode, str, str | None]] = {}
     for call in root.find_all(kind="call_expression"):
         if role := _role(call):
@@ -140,7 +155,9 @@ SELECT t.name, t.repo_id, t.rel_path, coalesce(t.line, 0) FROM code_nodes t
  WHERE t.kind = 'e2e_test' AND json_extract(t.attrs, '$.suite') IS NULL AND (
    EXISTS (SELECT 1 FROM code_edges e WHERE e.src = t.node_id AND e.kind = 'covers'
             AND (e.dst IN routes OR e.dst IN (SELECT value FROM json_each(:operations))))
-   OR EXISTS (SELECT 1 FROM json_each(t.attrs, '$.test_ids') j WHERE j.value IN (SELECT value FROM json_each(:ids))))
+   OR EXISTS (SELECT 1 FROM json_each(t.attrs, '$.test_ids') j WHERE j.value IN (SELECT value FROM json_each(:ids)))
+   OR EXISTS (SELECT 1 FROM json_each(t.attrs, '$.pom_test_ids') j
+               WHERE j.value IN (SELECT value FROM json_each(:ids))))
  ORDER BY t.repo_id, t.rel_path, t.line, t.name
 """
 

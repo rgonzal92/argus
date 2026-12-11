@@ -7,7 +7,14 @@ resolved afterwards against the files indexed then, so when an import target app
 away, or tsconfig paths change, no importer needs a re-parse; each sync also retries the imports that found no
 file, so git-ignored codegen output that appears is linked without `--full`. A full sync parses every file again,
 and so does a change of what the rules read a repo with: its role, `[codemap.names]` or RULES_VERSION (meta
-`rules:<repo>`).
+`rules:<repo>`). JSON files are indexed only when named like an OpenAPI document (openapi.is_openapi).
+
+Resolving: a REST call is served by the controller action with its key (any of the action's routes), else by the
+one whose route has `v{version}` where the call has `v1`, else, the same two ways, by an OpenAPI operation. In a
+tests repo, the other TypeScript files (page objects, helpers) are read as usual plus the routes, test ids and
+operations their literals name (pw_refs); each e2e test inherits those of the files its spec imports, up to 3
+imports deep: `covers` refs to the routes and operations, and the test ids as `pom_test_ids` in its attrs,
+recomputed at every resolve, so an edited page object needs no re-parse of its specs.
 
 Rule counts (spec 9.2, for `admin clean-diag`): each file's extraction counts, per rule, matches (each fact the
 rule records: a node, a ref, a constraint, an import spec) and misses (its syntactic trigger is there but a part it
@@ -21,9 +28,11 @@ gql-document, an anonymous operation or a `gql` call without a template; gql-hoo
 an identifier; rest-call, `fetch()` without a literal path from '/'; query-param and storage-key, a non-literal
 key; guard, a configured guard without a literal permission; cs-controller, a public action without an HTTP verb
 attribute; cs-rest-client, an HTTP call with a non-literal path or verb; cs-mediator, a `Send(` not followed (no
-`new X(...)`, or outside a controller or resolver); cs-fluent, a rule outside the catalog or a RuleFor lambda that
-is not a plain member; pw-test, a test or suite title that is not a static string. overlay, ts-type,
-guard-branch, cs-resolver and gql-input never miss; the four inactive rules never run. Counts are kept per file in
+`new X(...)`, or outside a controller or resolver) in a file that names MediatR, IMediator, Mediator or ISender,
+elsewhere only a `*mediator*.Send(` (another Send, as HttpClient's, is no trigger); cs-fluent, a rule outside the
+catalog or a RuleFor or RuleForEach lambda that is not a member (modifiers such as WithMessage or When are neither);
+pw-test, a test or suite title that is not a static string. overlay, ts-type, guard-branch, cs-resolver, gql-input
+and schema-openapi never miss; the three other inactive rules never run. Counts are kept per file in
 indexed_files.module and summed into meta `rule_counts:<repo>` at each sync that changes the map; rule_counts()
 adds the repos up.
 """
@@ -42,8 +51,8 @@ from typing import Any
 
 import msgspec
 
-from argus.codemap import csharp, graphql, pwtest, typescript
-from argus.codemap.facts import FileFacts, file_key
+from argus.codemap import csharp, graphql, openapi, pwtest, typescript
+from argus.codemap.facts import FileFacts, file_key, ver_wildcard
 from argus.codemap.impact import recompute_risk
 from argus.codemap.status import pair_sources, reapply_pairs, rekey_pairs
 from argus.core.allowlists import RULE_NAMES
@@ -60,10 +69,11 @@ LANGS = {
     ".cs": "csharp",
     ".graphql": "graphql",
     ".gql": "graphql",
+    ".json": "json",  # an OpenAPI document only (openapi.is_openapi)
 }
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
-RULES_VERSION = 2  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 3  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -102,10 +112,13 @@ def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts]:
         facts = csharp.extract(text, task.rel, file_key(task.repo_id, task.rel))
     elif lang == "graphql":
         facts = _graphql_facts(text)
+    elif lang == "json":
+        facts = openapi.extract(text)
     elif task.tests and pwtest.is_spec(task.rel):
         facts = pwtest.extract(text, task.rel)
     else:
         facts = typescript.extract(text, task.rel, task.ts)
+        facts.pw_refs = pwtest.pom_refs(text) if task.tests else {}  # a page object, for the specs importing it
     return task.repo_id, task.rel, content_hash(data), lang, facts
 
 
@@ -126,8 +139,9 @@ def _graphql_facts(text: str) -> FileFacts:
 
 
 def _wanted(rel: str) -> bool:
-    """An indexed language, outside dependency and build output folders at any depth."""
-    return os.path.splitext(rel)[1] in LANGS and SKIP_DIRS.isdisjoint(rel.split("/")[:-1])
+    """An indexed language (JSON: an OpenAPI document), outside dependency and build output folders at any depth."""
+    ext = os.path.splitext(rel)[1]
+    return ext in LANGS and (ext != ".json" or openapi.is_openapi(rel)) and SKIP_DIRS.isdisjoint(rel.split("/")[:-1])
 
 
 def _regular(root: Path, rel: str) -> bool:
@@ -310,7 +324,7 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
     repo_id, rel = file[:2]
     imports = list(dict.fromkeys(facts.imports))
     parts = (("imports", imports), ("reexports", facts.reexports), ("unresolved", facts.unresolved))
-    module = {k: v for k, v in (*parts, ("rules", facts.counts)) if v}
+    module = {k: v for k, v in (*parts, ("rules", facts.counts), ("pw_refs", facts.pw_refs)) if v}
     conn.execute(
         "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms, module) VALUES (?,?,?,?,?,?)",
         (*file, _encode(module).decode() if module else None),
@@ -365,6 +379,22 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
         doc = sym.removesuffix("Document")  # graphql-codegen names the document of operation X `XDocument`
         return by.get(("operation", doc), []) if tag == "opconst" and doc != sym else []
 
+    @cache
+    def page_objects(repo_id: str, rel: str) -> dict[str, list[str]]:
+        """What the files a spec imports name (their pw_refs), up to 3 imports deep, each file once. A barrel or a
+        helper without pw_refs is walked through like any other import."""
+        out: dict[str, set[str]] = {}
+        seen = frontier = {rel}
+        for _ in range(3):
+            specs = [(f, s) for f in frontier for s in modules.get((repo_id, f), {}).get("imports", [])]
+            frontier = {p for f, s in specs if (p := resolve(repo_id, f, s)[0])} - seen
+            seen = seen | frontier
+            for key, values in (
+                kv for f in frontier for kv in modules.get((repo_id, f), {}).get("pw_refs", {}).items()
+            ):
+                out.setdefault(key, set()).update(values)
+        return {k: sorted(v) for k, v in out.items()}
+
     nodes = []
     first: dict[tuple[str, str], int] = {}  # a file's import problems are recorded on its first node
     for node_id, repo_id, rel, kind, name, raw in rows:
@@ -382,6 +412,8 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             ("const", "opconst"),
             ("fn", "fn"),
             ("rest", "rest"),
+            ("rest_extra", "rest"),
+            ("openapi_rest", "openapi_rest"),
             ("graphql_field", "gqlfield"),
             ("cs_method", "csclient"),
             ("command", "cmd"),
@@ -395,8 +427,17 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
     splats = [(n[0], n[4]) for n in nodes if n[3] == "route" and n[4].endswith("/*")]
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
+    pom_ids: list[tuple[str, int]] = []  # (test ids, node) of each e2e test whose page objects' test ids changed
     for node_id, repo_id, rel, kind, name, a in nodes:
-        for edge_kind, target, variant in a.get("refs", []):
+        # shortcut: page objects count per spec file, not per test block, so a shared one makes every test of the
+        # spec cover its routes (more tests, never fewer); read the imports per test block if that selects too many.
+        pom = page_objects(repo_id, rel) if kind == "e2e_test" else {}
+        if kind == "e2e_test" and pom.get("test_ids", []) != a.get("pom_test_ids", []):
+            pom_ids.append((_encode(pom.get("test_ids", [])).decode(), node_id))  # stale ids are cleared too
+        refs = [("covers", f"?url:{v}", "") for v in pom.get("routes", [])] + [
+            ("covers", f"?op:{v}", "") for v in pom.get("operations", [])
+        ]
+        for edge_kind, target, variant in a.get("refs", []) + refs:
             soft = target.startswith("?")
             tag, _, rest = target.lstrip("?").partition(":")
             if tag == "node":  # node:<file>#<kind>#<name>
@@ -421,6 +462,9 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 dsts = by.get(({"op": "operation", "store": "store", "input": "validator"}[tag], rest), [])
             elif tag == "csclient" and (tag, rest) not in by and re.match(r"I[A-Z]", rest):
                 dsts = by.get((tag, rest[1:]), [])  # a field typed by the interface: ILendingClient
+            elif tag == "rest":  # an action's route, the same with `v1` as `v{version}`, then an OpenAPI operation's
+                keys = [(t, k) for t in ("rest", "openapi_rest") for k in (rest, ver_wildcard(rest))]
+                dsts = next((by[k] for k in keys if k in by), [])
             else:
                 dsts = by.get((tag, rest), [])
             dsts = [d for d in dsts if d != node_id]
@@ -439,6 +483,9 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
     conn.execute("DELETE FROM unresolved_edges")
     conn.executemany("INSERT OR IGNORE INTO code_edges(src, dst, kind, variant) VALUES (?,?,?,?)", sorted(edges))
     conn.executemany("INSERT INTO unresolved_edges(src, kind, target_text, reason) VALUES (?,?,?,?)", unresolved)
+    conn.executemany(  # attrs only, which the FTS tables do not index
+        "UPDATE code_nodes SET attrs = json_set(attrs, '$.pom_test_ids', json(?)) WHERE node_id = ?", pom_ids
+    )
     return len(edges), len(unresolved)
 
 

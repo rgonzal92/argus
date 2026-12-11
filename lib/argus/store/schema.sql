@@ -104,7 +104,8 @@ CREATE TRIGGER code_nodes_ad AFTER DELETE ON code_nodes BEGIN
   INSERT INTO code_fts_stem(code_fts_stem, rowid, terms) VALUES ('delete', old.node_id, old.terms);
   INSERT INTO code_fts_tri(code_fts_tri, rowid, name) VALUES ('delete', old.node_id, old.name);
 END;
--- code_nodes rows are never updated in place: a changed file's nodes are deleted and re-inserted.
+-- code_nodes rows are not updated in place (a changed file's nodes are deleted and re-inserted), except an
+-- e2e_test's attrs.pom_test_ids, which each resolve rewrites from the page objects its spec imports.
 
 -- ---------------------------------------------------------------- runs
 CREATE TABLE runs(

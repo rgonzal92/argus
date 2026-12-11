@@ -80,24 +80,56 @@ class _Reader:
                 break
         return text
 
+    def directives(self) -> None:
+        """Skip `@name` and `@name(args)`, any number."""
+        while self.peek() == "@":
+            self.i += 2
+            if self.peek() == "(":
+                self.skip_group("(", ")")
+
+    def default(self) -> None:
+        """Skip `= value`, a list or object value whole, and the directives after it."""
+        if self.peek() == "=":
+            self.take()
+            if self.peek() in ("[", "{"):
+                self.skip_group(self.peek(), "]" if self.peek() == "[" else "}")
+            else:
+                self.take()
+        self.directives()
+
+    def to_body(self) -> None:
+        """Skip a definition's header (implements, directives, arguments) up to its `{` or the next definition."""
+        while self.peek() not in ("{", "") and self.peek() not in _TOP_KEYWORDS:
+            if self.peek() == "(":
+                self.skip_group("(", ")")
+            else:
+                self.take()
+
 
 def _root_fields(r: _Reader) -> tuple[str, ...]:
-    """First-level field names of a selection set; aliases resolve to the real field."""
-    fields, depth = [], 0
+    """First-level field names of a selection set; aliases resolve to the real field, directives are skipped, and
+    the fields of an inline fragment (`... on Query { a }`, `... @include(if: $x) { a }`) are of its level."""
+    fields: list[str] = []
+    levels: list[bool] = []  # per open brace: whether it opens a field level (an inline fragment's does not)
+    inline = False
     while r.i < len(r.t):
+        r.directives()
         tok = r.take()
         if tok == "{":
-            depth += 1
+            levels.append(not inline)
+            inline = False
         elif tok == "}":
-            depth -= 1
-            if depth == 0:
+            levels = levels[:-1]
+            if not levels:
                 break
         elif tok == "(":
             r.i -= 1
             r.skip_group("(", ")")
         elif tok == "...":
-            r.take()
-        elif depth == 1 and re.fullmatch(r"[_A-Za-z]\w*", tok) and tok != "on":
+            typed = r.peek() == "on"
+            inline = typed or r.peek() in ("@", "{")
+            r.i += 2 if typed else 0 if inline else 1  # 'on Type', or a named fragment's name
+        elif sum(levels) == 1 and re.fullmatch(r"[_A-Za-z]\w*", tok):
             if r.peek() == ":":
                 r.take()
                 tok = r.take()
@@ -123,37 +155,23 @@ def parse(text: str, first_line: int = 1) -> GraphQLFile:
                         var = r.take()
                         r.take()  # ':'
                         variables[var] = r.type_text()
-                        if r.peek() == "=":
-                            r.take()
-                            r.take()
+                        r.default()
                 r.take()
-            while r.peek() == "@":
-                r.take()
-                r.take()
-                if r.peek() == "(":
-                    r.skip_group("(", ")")
+            r.directives()
             ops.append(Operation(kind=kind, name=name, line=line, variables=variables, root_fields=_root_fields(r)))
         elif tok == "input" or tok == "enum":
             r.take()
             name = r.take()
-            while r.peek() not in ("{", "") and r.peek() not in _TOP_KEYWORDS:
-                if r.peek() == "(":
-                    r.skip_group("(", ")")
-                else:
-                    r.take()
+            r.to_body()
             if r.peek() != "{":
                 continue
             r.take()
             if tok == "enum":
                 values = []
                 while r.peek() not in ("}", ""):
-                    v = r.take()
-                    if v == "@":
-                        r.take()
-                        if r.peek() == "(":
-                            r.skip_group("(", ")")
-                    elif re.fullmatch(r"[_A-Za-z]\w*", v):
+                    if re.fullmatch(r"[_A-Za-z]\w*", v := r.take()):
                         values.append(v)
+                    r.directives()
                 enums[name] = tuple(dict.fromkeys((*enums.get(name, ()), *values)))
                 r.take()
             else:
@@ -163,21 +181,14 @@ def parse(text: str, first_line: int = 1) -> GraphQLFile:
                     if r.peek() == ":":
                         r.take()
                         fields[field] = r.type_text()
-                    elif field == "@" and r.peek():
-                        r.take()
-                        if r.peek() == "(":
-                            r.skip_group("(", ")")
+                    r.default()
                 r.take()
                 inputs.append(InputType(name=name, line=line, fields=fields))
         elif tok in _SKIPPED_DEFS:  # type, interface, schema, fragment: bodies are not needed
             r.take()
             if tok != "schema" and r.peek():
                 r.take()
-            while r.peek() not in ("{", "") and r.peek() not in _TOP_KEYWORDS:
-                if r.peek() == "(":
-                    r.skip_group("(", ")")
-                else:
-                    r.take()
+            r.to_body()
             if r.peek() == "{":
                 r.skip_group("{", "}")
         elif tok == "(":

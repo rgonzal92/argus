@@ -1,6 +1,7 @@
 """engine/ci_triage.py: Playwright and pytest CI logs split into failures, each classified, with masked and capped
 evidence; a failing test id or role mapped to the current cached locator as a git-applicable patch."""
 
+import json
 import sqlite3
 import subprocess
 import time
@@ -237,3 +238,134 @@ def test_playwright_title_padding_is_stripped_and_long_lines_parse_fast() -> Non
     [f] = triage(log.replace("› app › pads", "› app › pads \t"))
     assert time.perf_counter() - start < 1
     assert f.test == "tests/app.spec.ts:5 › app › pads"
+
+
+# ---------------------------------------------------------------- JUnit XML and Xray JSON
+
+
+def _case(name: str, body: str = "", file: str = "tests/app.spec.ts") -> str:
+    return f'<testcase classname="{file}" name="{name}">{body}</testcase>'
+
+
+def _junit(*cases: str, file: str = "tests/app.spec.ts") -> str:
+    return f'<?xml version="1.0"?><testsuites><testsuite name="{file}">{"".join(cases)}</testsuite></testsuites>'
+
+
+LOCATOR_FAIL = (
+    '<failure message="Error: locator.click: Timeout 5000ms exceeded.">'
+    "  - waiting for getByTestId('cta-7')\n    at tests/app.spec.ts:7:3</failure>"
+)
+
+
+def test_junit_retries_are_one_failure_and_a_pass_after_a_failure_is_flaky() -> None:
+    found = triage(
+        _junit(
+            *[_case("fails every time", LOCATOR_FAIL)] * 4,  # retries: 3
+            _case("passes on retry", '<failure message="expect(received).toBe(1)"/>'),
+            _case("passes on retry"),
+            _case("always passes"),
+            _case("skipped", "<skipped/>"),
+        )
+    )
+    assert [(f.test, f.kind, f.line, f.locator) for f in found] == [
+        ("tests/app.spec.ts:7 › fails every time", K.LOCATOR, 7, "getByTestId('cta-7')"),
+        ("tests/app.spec.ts › passes on retry", K.FLAKY, None, None),
+    ]
+    assert {f.runner for f in found} == {"playwright"} and {f.file for f in found} == {"tests/app.spec.ts"}
+
+
+def test_each_browser_project_is_its_own_test() -> None:
+    def suite(host: str, body: str) -> str:
+        return f'<testsuite name="tests/app.spec.ts" hostname="{host}">{_case("saves", body)}</testsuite>'
+
+    fail = '<failure message="expect(received).toBe(1)"/>'
+    report = f"<testsuites>{suite('chromium', fail)}{suite('firefox', '')}</testsuites>"
+    assert [f.kind for f in triage(report)] == [K.ASSERTION]  # failed in one browser: not flaky
+    both = f"<testsuites>{suite('chromium', fail)}{suite('firefox', fail)}</testsuites>"
+    assert [f.kind for f in triage(both)] == [K.ASSERTION, K.ASSERTION]
+
+
+def test_surefire_style_retries_in_one_testcase() -> None:
+    flaky = _case("t1", '<flakyFailure message="Timeout 5000ms exceeded"/>')
+    still = _case("t2", '<failure message="AssertionError"/><rerunFailure message="AssertionError"/>')
+    assert [(f.test.rsplit(" › ")[-1], f.kind) for f in triage(_junit(flaky, still))] == [
+        ("t1", K.FLAKY),
+        ("t2", K.ASSERTION),
+    ]
+
+
+def test_pytest_junitxml_names_its_file_and_line_and_masks_secrets() -> None:
+    body = '<failure message="AssertionError: token=sekrit-value-123">tests/test_app.py:12: AssertionError</failure>'
+    report = _junit(_case("test_login", body, file="tests.test_app"), file="pytest")
+    [f] = triage(report)
+    assert (f.runner, f.test, f.file, f.line, f.kind) == (
+        "pytest",
+        "tests/test_app.py::test_login",
+        "tests/test_app.py",
+        12,
+        K.ASSERTION,
+    )
+    assert "sekrit" not in f.evidence
+
+
+def test_a_dtd_or_a_broken_report_is_refused_but_a_page_dump_inside_one_is_not() -> None:
+    bomb = '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><testsuites/>'
+    hidden = '<!-- <a> --><!DOCTYPE r [<!ENTITY e "x">]><testsuites/>'  # an element named in a comment first
+    for bad in (bomb, hidden, "<testsuites><testsuite>", "<!doctype x><testsuites/>"):
+        with pytest.raises(ValueError):
+            triage(bad)
+    dump = '<failure message="expect(page).toHaveTitle"><![CDATA[<!DOCTYPE html><html></html>]]></failure>'
+    assert [f.kind for f in triage("\ufeff" + _junit(_case("t", dump)))] == [K.ASSERTION]
+    assert triage(_junit(_case("t"))) == []
+
+
+def test_xray_json_failures_and_flaky_tests() -> None:
+    xray = {
+        "tests": [
+            {"testKey": "DEMO-1", "status": "PASSED"},
+            {
+                "testKey": "DEMO-2",
+                "status": "FAILED",
+                "comment": "Error: expect(received).toBe(1)\n at tests/a.spec.ts:4:9",
+            },
+            {"testKey": "DEMO-3", "status": "FLAKY", "testInfo": {"summary": "saves"}, "comment": "Timeout"},
+        ]
+    }
+    found = triage(json.dumps(xray))
+    assert [(f.test, f.kind, f.file, f.line) for f in found] == [
+        ("DEMO-2", K.ASSERTION, "tests/a.spec.ts", 4),
+        ("DEMO-3 saves", K.FLAKY, "", None),
+    ]
+    assert triage('{"config": {}, "suites": []}') == []  # other JSON: read as a log, which names no failure
+
+
+TWO_TESTS = """import { test } from '@playwright/test';
+
+test('first', async ({ page }) => {
+  await page.getByTestId("cta-7").click();
+});
+
+test.only('second', async ({ page }) => {
+  await page.goto('/items/1');
+  await page.getByTestId("cta-7").click();
+});
+"""
+
+
+@pytest.mark.parametrize("line", [7, 9])  # Playwright's test() line, and a stack frame's statement line
+def test_a_locator_the_file_repeats_is_patched_in_the_failing_test_only(
+    conn: sqlite3.Connection, tmp_path: Path, line: int
+) -> None:
+    root = _repo(tmp_path)
+    (root / "tests" / "app.spec.ts").write_text(TWO_TESTS)
+    _store(conn, healed=True)
+    [f] = triage(_playwright("second", CTA))
+    patch = suggest_patch(conn, msgspec.structs.replace(f, line=line), root)
+    assert patch is not None and patch.count('\n-  await page.getByTestId("cta-7")') == 1
+    assert "@@ -7," in patch or "@@ -6," in patch or "@@ -5," in patch  # the hunk sits in the second test
+    _apply_check(root, patch)
+    new = subprocess.run(["git", "apply", "--include=*", "-"], cwd=root, input=patch, text=True, check=True)
+    assert new.returncode == 0
+    text = (root / "tests" / "app.spec.ts").read_text()
+    assert text.index('getByTestId("cta-7")') < text.index("test.only")  # the first test keeps its call
+    assert text.count('getByTestId("save-button")') == 1

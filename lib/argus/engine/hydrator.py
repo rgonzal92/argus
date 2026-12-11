@@ -6,6 +6,7 @@ import re
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 import msgspec
@@ -32,6 +33,7 @@ _AC_DEF = re.compile(
 _AC_HEADING = re.compile(r"^\s*(?:#+\s*)?acceptance\s+criteri(?:a|on)s?\b\W*$", re.I)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(\S.*)$")
 _UNSETTLED = re.compile(r"\bTB[DC]\b|\?", re.I)
+_URL_QUERY = re.compile(r"(?:https?://|\B/)[^\s?]+\?[^\s?]+")  # a '?' in a URL or /path?query settles nothing
 _VAGUE = re.compile(
     r"\b(quickly|fast|slow(?:ly)?|appropriate(?:ly)?|properly|correctly|user[- ]friendly|intuitive|reasonabl[ey]"
     r"|as expected|etc|easy|easily|seamless(?:ly)?|nicer?|better|clean(?:ly)?)\b",
@@ -40,7 +42,8 @@ _VAGUE = re.compile(
 _ROLE = re.compile(r"\bas an? ([a-z][\w-]*)(?:\s+user)?,?\s+I\b", re.I)
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9]{2,}")
 _STOP = frozenset({"the", "and", "for", "with", "that", "this", "when", "then", "should", "page", "user", "from"})
-_ADF_BLOCKS = frozenset({"paragraph", "heading", "blockquote", "codeBlock", "rule", "panel", "tableRow", "mediaSingle"})
+_ADF_BLOCKS = frozenset({"paragraph", "heading", "blockquote", "rule", "panel", "mediaSingle"})
+_ADF_ATTR = {"inlineCard": "url", "mention": "text", "status": "text", "date": "timestamp"}  # inline nodes: no content
 
 
 class HydrateError(Exception):
@@ -90,17 +93,33 @@ def _norm(text: str) -> str:
 
 
 def flatten_adf(node: JsonValue) -> str:
-    """Atlassian Document Format to plain text: one line per block, '- ' before each list item."""
+    """Atlassian Document Format to plain text: one line per block, '- ' before each list or checklist item ('1. '
+    in an ordered list), ' | ' between table cells, code fenced; a card is its URL, a status '[TEXT]', a date ISO."""
     if isinstance(node, str | list):
         return node if isinstance(node, str) else "".join(flatten_adf(n) for n in node)
     if not isinstance(node, dict):
         return ""
-    kind = node.get("type")
+    kind, content = node.get("type"), node.get("content", [])
     if kind in ("text", "hardBreak"):
         return str(node.get("text", "")) if kind == "text" else "\n"
-    inner = flatten_adf(node.get("content", []))
-    if kind == "listItem":
+    if isinstance(kind, str) and kind in _ADF_ATTR:
+        attrs = node.get("attrs")
+        value = str(attrs.get(_ADF_ATTR[kind]) or "") if isinstance(attrs, dict) else ""
+        if kind == "date" and value.isdigit():  # epoch milliseconds; a date out of range stays as written
+            try:
+                return datetime.fromtimestamp(int(value) / 1000, UTC).date().isoformat()
+            except (ValueError, OverflowError, OSError):
+                return value
+        return f"[{value}]" if kind == "status" and value else value
+    if kind == "orderedList" and isinstance(content, list):
+        return "".join(f"{i}. {flatten_adf(c)[2:]}" for i, c in enumerate(content, 1))
+    if kind == "tableRow" and isinstance(content, list):
+        return " | ".join(" ".join(flatten_adf(c).split()) for c in content) + "\n"
+    inner = flatten_adf(content)
+    if kind in ("listItem", "taskItem"):
         return "- " + inner.strip() + "\n"
+    if kind == "codeBlock":
+        return f"```\n{inner.strip(chr(10))}\n```\n" if inner.strip() else ""
     return inner.rstrip("\n") + "\n" if kind in _ADF_BLOCKS else inner
 
 
@@ -200,7 +219,7 @@ def ambiguities(ticket: Ticket, personas: Sequence[str]) -> list[Ambiguity]:
     out = [none] if ticket.acs_inferred else []
     as_whom = f"Check as persona '{personas[0]}'" if personas else "Check as the Run's persona"
     for ac in ticket.acs:
-        if _UNSETTLED.search(ac.text):
+        if _UNSETTLED.search(_URL_QUERY.sub("", ac.text)):
             out.append(Ambiguity(f"{k} {ac.id} is not settled: {ac.text}", True, None))
         elif m := _VAGUE.search(ac.text):
             q = f"{k} {ac.id} says '{m[1]}', which is vague: {ac.text}"

@@ -7,7 +7,7 @@ argument-hint: "<path to CI log>"
 Triage: $ARGUMENTS
 
 1. Get the log as a file (ask for it if only a link was given; argus does not fetch CI).
-2. `argus ci triage - < <log file>`. It prints each failure: test, file and line, class, capped evidence, and, when a locator moved, a suggested patch as a unified diff. It writes nothing.
+2. `argus ci triage <file>`: a console log, a JUnit XML report or an Xray JSON execution (or `-` for standard input). It prints each failure: test, file and line, class, capped evidence, and, when a locator moved, a suggested patch as a unified diff. It writes nothing.
 3. Summarize by class, most actionable first:
    - environment or flaky: no code change; say what to rerun;
    - test bug with a suggested patch: show the diff and apply it only if the human says so;

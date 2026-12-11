@@ -13,7 +13,7 @@ from pathlib import Path
 
 import msgspec
 
-from argus.codemap.facts import file_key, rest_key
+from argus.codemap.facts import file_key, rest_key, ver_wildcard
 from argus.core.config import Persona
 from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation
@@ -31,6 +31,9 @@ _WORD = re.compile(r"\w+")
 _ENDPOINT = re.compile(r"^\s*(?:([A-Za-z]+)\s+)?(/\S*)(?:\s+(\w+))?")  # 'POST /graphql Op', 'DELETE /api/x/:id'
 _FRAME_HEAD = re.compile(r"(?:at\s+)?(?:async\s+)?(?:([\w$.<>]+)\s*[@(]\s*)?")  # Chrome and Firefox, before the file
 _ENTRY_STEMS = frozenset({"", "index", "main"})  # a bundle's entry file names no source file
+# an identity prop in an edge variant ('k=v,k2=v2', sorted): its value runs to the next ',<prop>' item, so a comma
+# inside an aria-label stays with it
+_ID_PROPS = re.compile(r"(?i)(?:^|,)(?:data-testid|testid|id|key|aria-label)=.*?(?=,[\w-]+(?:=|,|$)|$)")
 
 # (node, next node, variant) of the edges at the given nodes: backwards for impact, either way for a walk
 _BACK = "SELECT dst, src, variant FROM code_edges WHERE dst IN (SELECT value FROM json_each(?))"
@@ -246,9 +249,11 @@ def _reach(conn: sqlite3.Connection, seeds: list[int]) -> dict[int, list[Hit]]:
 
 
 def _covering_set(hits: list[tuple[int, str, int, str, float]]) -> list[tuple[int, str, int, str, float]]:
+    """The riskiest hit per call-site variant, the variant read without the props that only name the call site (a
+    test id, a key, an aria-label): two Buttons that differ by testId are one variant."""
     groups: dict[str, tuple[int, str, int, str, float]] = {}
     for h in sorted(hits, key=lambda h: (-h[4], h[2], h[1])):
-        groups.setdefault(h[3], h)
+        groups.setdefault(_ID_PROPS.sub("", h[3]).lstrip(","), h)
     return sorted(groups.values(), key=lambda h: (-h[4], h[2], h[1]))[:COVER_GROUPS]
 
 
@@ -262,8 +267,9 @@ def dependencies(conn: sqlite3.Connection, page_id: int | None, seeds: Collectio
 
 
 def _endpoint_files(conn: sqlite3.Connection, endpoint: str, deps: Deps) -> set[str]:
-    """The files of the endpoint's operation, or of its REST client and handler nodes, of everything they lead to,
-    and of the page's code (deps) that calls them."""
+    """The files of the endpoint's operation, or of its REST client and handler nodes (a controller action by any of
+    its routes, `v1` matching `v{version}`, or an OpenAPI operation), of everything they lead to, and of the page's
+    code (deps) that calls them."""
     if (m := _ENDPOINT.match(endpoint)) is None:
         return set()
     method, path, op = m.groups()
@@ -271,9 +277,11 @@ def _endpoint_files(conn: sqlite3.Connection, endpoint: str, deps: Deps) -> set[
     seeds = [
         r[0]
         for r in conn.execute(
-            "SELECT node_id FROM code_nodes WHERE (kind = 'operation' AND name = ?) OR (kind = 'api_client' AND"
-            " name = ?) OR (kind = 'handler' AND json_extract(attrs, '$.rest') = ?)",
-            (op or "", rest, rest),
+            "SELECT node_id FROM code_nodes WHERE (kind = 'operation' AND name = :op) OR (kind = 'api_client' AND"
+            " name = :rest) OR (kind = 'handler' AND (json_extract(attrs, '$.rest') IN (:rest, :wild)"
+            " OR json_extract(attrs, '$.openapi_rest') IN (:rest, :wild)"
+            " OR EXISTS (SELECT 1 FROM json_each(attrs, '$.rest_extra') WHERE value IN (:rest, :wild))))",
+            {"op": op or "", "rest": rest, "wild": ver_wildcard(rest)},
         )
     ]
     sql = "SELECT src FROM code_edges WHERE dst IN (SELECT value FROM json_each(?))"

@@ -24,7 +24,6 @@ from argus.store import approvals, db, drafts
 TIMEOUT_S = 60.0
 KEY_BATCH = 50  # FILED keys per `key in (...)` search: one failing batch spares the rest
 _KEY_RE = re.compile(r"[A-Z][A-Z0-9_]+-[0-9]+")
-_FOUND_KEY_RE = re.compile(r"\b[A-Z][A-Z0-9_]+-[0-9]+\b")
 VIEW_FIELDS = ("summary", "description")  # what the hydrator reads besides the mapped fields
 _NOT_FOUND = "issue does not exist or you do not have permission to see it"  # Jira's words, lower-cased
 
@@ -197,6 +196,8 @@ def publish(
             drafts.release(conn, draft_id)
         raise
     create = draft.action is DraftAction.CREATE_BUG
+    # a key of the draft's project only: never UTF-8, RFC-9110 or SHA-256 from acli's output
+    key_re = re.compile(rf"\b{re.escape(draft.target_key.split('-')[0])}-[1-9][0-9]*\b")
     fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json" if create else ".txt")  # 0600
     payload_file = Path(name)
     try:
@@ -204,7 +205,7 @@ def publish(
             f.write(msgspec.json.encode(draft.payload) if create else _body(draft.payload).encode())
         if create:
             out = _run(_create_argv(payload_file), timeout_s)
-            found = _FOUND_KEY_RE.search(out)
+            found = key_re.search(out)
             if not found:
                 raise JiraError(f"acli printed no ticket key: {_clip(out)}")
             key = found.group()
@@ -214,7 +215,7 @@ def publish(
     except JiraError as e:
         with db.write(conn):
             drafts.mark_failed(conn, draft_id)
-        named = sorted(set(_FOUND_KEY_RE.findall(e.output)) - {draft.target_key})  # e.g. created before a later error
+        named = sorted(set(key_re.findall(e.output)) - {draft.target_key})  # e.g. created before a later error
         seen = f"; acli printed {', '.join(named)}: check Jira for it by hand" if named else ""
         raise JiraError(f"{e}{seen}; the approval is spent, so stage a new draft to try again") from e
     finally:

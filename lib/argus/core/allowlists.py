@@ -11,7 +11,8 @@ def is_reserved_host(host: str) -> bool:
     )
 
 
-# The code-map rule catalog (spec section 9.2), in catalog order. The last four are inactive unless detected.
+# The code-map rule catalog (spec section 9.2), in catalog order. store-zustand, store-redux and schema-zod are
+# inactive unless detected.
 RULE_NAMES = (
     "route-jsx",
     "route-object",

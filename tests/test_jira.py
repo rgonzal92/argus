@@ -211,6 +211,19 @@ def test_the_payload_file_is_private(conn: sqlite3.Connection, tmp_path: Path, m
     assert out.read_text() == "0o600"
 
 
+def test_only_a_key_of_the_drafts_project_is_read_from_acli(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub(tmp_path, monkeypatch, "print('UTF-8 body, RFC-9110, SHA-256 ok; created DEMO-42')")
+    draft, directory, token_id = _staged(conn, tmp_path)
+    assert jira.publish(conn, directory, draft.draft_id, token_id) == "DEMO-42"
+    _stub(tmp_path, monkeypatch, "import sys; print('RFC-9457 on UTF-8 (ISO-8601)', file=sys.stderr); sys.exit(1)", "b")
+    draft, directory, token_id = _staged(conn, tmp_path, route="/settings")
+    with pytest.raises(JiraError) as e:
+        jira.publish(conn, directory, draft.draft_id, token_id)
+    assert "check Jira" not in str(e.value) and "RFC-9457" in str(e.value)
+
+
 def test_a_comment_is_published_to_its_ticket(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
     with db.write(conn):
         draft = drafts.stage(conn, DraftAction.COMMENT, "DEMO-7", {"body": "Verified on b2"})

@@ -11,25 +11,45 @@ RESOLVER_ATTRS = {"ExtendObjectType", "ObjectType", "QueryType", "MutationType",
 RESOLVER_SUFFIXES = ("Queries", "Mutations", "Subscriptions", "Resolver", "Resolvers")
 HTTP_ATTRS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpDelete": "DELETE", "HttpPatch": "PATCH"}
 CLIENT_CALL = re.compile(r"^(Get|Post|Put|Delete|Patch)(?:AsJson|FromJson|String|Stream|ByteArray)?Async$")
-VERB = re.compile(r'HttpMethod(?:\(\s*"(GET|POST|PUT|DELETE|PATCH)"\s*\)|\.(Get|Post|Put|Delete|Patch)\b)')
-URL_BUILDER = re.compile(r"\b(\w+)\s*=\s*new\s+(?:System\.Text\.)?StringBuilder\(")
+VERB = re.compile(r'HttpMethod(?:\(\s*"((?i:GET|POST|PUT|DELETE|PATCH))"\s*\)|\.(Get|Post|Put|Delete|Patch)\b)')
+URL_BUILDER = re.compile(r'\b(\w+)\s*=\s*new\s+(?:System\.Text\.)?StringBuilder\(\s*(?:@?"([^"]*)")?')
 SEND = re.compile(r"\bSend\(\s*new\s+(\w+(?:\.\w+)*)")  # Send(new GetLoan.Query(id)): a nested type
-RULE_FOR = re.compile(r"^RuleFor\(\s*\w+\s*=>\s*\w+\.(\w+)\s*\)")
-RULE_CALL = re.compile(r"\.(\w+)\(([^()]*)\)")
+MEDIATR = re.compile(r"\b(?:MediatR|I?Mediator|ISender)\b")  # a file that uses a mediator: its every Send( counts
+RULE_FOR = re.compile(r"^RuleFor(?:Each)?\(\s*\w+\s*=>\s*\w+\.([\w.]+)\s*\)")
+# FluentValidation calls that shape how a rule reports or when it runs, not what it checks: neither match nor miss
+FLUENT_MODIFIERS = frozenset(
+    {
+        "WithMessage",
+        "WithErrorCode",
+        "WithName",
+        "WithState",
+        "WithSeverity",
+        "When",
+        "Unless",
+        "WhenAsync",
+        "UnlessAsync",
+        "Cascade",
+        "OverridePropertyName",
+        "DependentRules",
+        "Configure",
+        "ApplyConditionTo",
+    }
+)
 _STRING = re.compile(r'^\$?@?"(.*)"$', re.S)
 
 
 def _attrs(node: SgNode) -> list[tuple[str, str]]:
-    """(name, first string argument) of each attribute directly on a declaration."""
+    """(name, first string argument) of each attribute directly on a declaration. The name is the last part of a
+    qualified one, without type arguments: 'ExtendObjectType' for [HotChocolate.Types.ExtendObjectType<Query>]."""
     out = []
     for lst in (c for c in node.children() if c.kind() == "attribute_list"):
         for a in (c for c in lst.children() if c.kind() == "attribute"):
-            name = a.find(kind="identifier")
+            name = a.field("name")
             lit = a.find(kind="string_literal")  # [HttpGet("")] has a literal with no content: '', not '""'
             content = lit.find(kind="string_literal_content") if lit else None
             args = a.find(kind="attribute_argument_list")
             arg = (content.text() if content else "") if lit else (args.text().strip("()") if args else "")
-            out.append((name.text() if name else "", arg))
+            out.append((re.sub(r"<.*", "", name.text()).rsplit(".", 1)[-1] if name else "", arg))
     return out
 
 
@@ -46,22 +66,27 @@ def _type_name(text: str) -> str:
     return text.rstrip("?").rsplit(".", 1)[-1]
 
 
-def _first_arg(call: SgNode) -> SgNode | None:
+def _first_arg(call: SgNode, literal: bool = False) -> SgNode | None:
+    """The call's first argument, or with `literal` its first string literal (AppendFormat(provider, "…", x))."""
     args = call.field("arguments")
-    return next((a for a in args.children() if a.kind() == "argument"), None) if args else None
+    kids = args.children() if args else []
+    return next((a for a in kids if a.kind() == "argument" and (not literal or re.match(r'[$@]*"', a.text()))), None)
 
 
-def _built_url(m: SgNode, builder: str) -> str | None:
-    """The path a method appends to its StringBuilder, as NSwag clients build it, in source order: a literal as is,
-    the base URL (`_baseUrl`, `BaseUrl`) not at all, anything else (an escaped parameter) as ':p'. None without a
-    literal. The query is cut later, by rest_key."""
+def _built_url(m: SgNode, builder: str, init: str | None = None) -> str | None:
+    """The path a method appends (Append, AppendFormat) to its StringBuilder, after the literal it was created with,
+    as NSwag clients build it, in source order: a literal as is, the base URL (`_baseUrl`, `BaseUrl`) not at all,
+    anything else (an escaped parameter) as ':p'. None without a literal. The query is cut later, by rest_key."""
     appends: list[tuple[int, SgNode | None]] = []
     for call in m.find_all(kind="invocation_expression"):
         fn = call.field("function")
         name = fn.field("name") if fn is not None and fn.kind() == "member_access_expression" else None
-        if name is not None and name.text() == "Append" and call.text().startswith(builder + "."):
-            appends.append((name.range().start.index, _first_arg(call)))  # a chain is found outermost first
-    parts: list[str | None] = []
+        # `b.Append(x)`, and a chain on several lines: `b\n    .Append(x)\n    .AppendFormat(y, z)`
+        if name is not None and name.text() in ("Append", "AppendFormat") and re.match(rf"{builder}\s*\.", call.text()):
+            appends.append(
+                (name.range().start.index, _first_arg(call, name.text() == "AppendFormat"))
+            )  # a chain is found outermost first
+    parts: list[str | None] = [] if init is None else [init]
     for _, arg in sorted(appends, key=lambda a: a[0]):
         text = arg.text() if arg else ""
         char = re.fullmatch(r"'(.)'", text)
@@ -84,7 +109,7 @@ def _request(m: SgNode) -> tuple[str, str | None] | None:
     text = m.text()
     verb = VERB.search(text)
     builder = URL_BUILDER.search(text)
-    path = _built_url(m, builder.group(1)) if builder else None
+    path = _built_url(m, builder.group(1), builder.group(2)) if builder else None
     for new in news:
         arg_list = new.field("arguments")
         args = [a for a in arg_list.children() if a.kind() == "argument"] if arg_list else []
@@ -127,13 +152,18 @@ def _sends(node: NodeFact, body: SgNode) -> None:
     node.refs += [("invokes", f"cmd:{m}", "") for m in SEND.findall(body.text())]
 
 
+def _typed_client(type_text: str) -> bool:
+    return (name := _type_name(type_text)).endswith("Client") and name != "HttpClient"
+
+
 def _client_vars(cls: SgNode) -> dict[str, str]:
     """Variable name -> type for fields and parameters (constructor, primary constructor, or method injection as in
-    `[Service] IItemsClient items`) whose type is a typed HTTP client, its namespace and `?` dropped."""
+    `[Service] IItemsClient items`) whose type is a typed HTTP client, its namespace and `?` dropped. HttpClient
+    itself is not one: what it calls is read where it is called, in a *Client class."""
     out = {}
     for decl in cls.find_all(kind="variable_declaration"):
         kids = [c for c in decl.children() if c.is_named()]
-        if kids and _type_name(kids[0].text()).endswith("Client"):
+        if kids and _typed_client(kids[0].text()):
             for d in (c for c in kids[1:] if c.kind() == "variable_declarator"):
                 ident = d.find(kind="identifier")
                 if ident:
@@ -141,9 +171,29 @@ def _client_vars(cls: SgNode) -> dict[str, str]:
     for p in cls.find_all(kind="parameter"):
         kinds = ("identifier", "generic_name", "qualified_name", "nullable_type")
         ids = [c for c in p.children() if c.kind() in kinds]
-        if len(ids) >= 2 and _type_name(ids[-2].text()).endswith("Client"):
+        if len(ids) >= 2 and _typed_client(ids[-2].text()):
             out[ids[-1].text()] = _type_name(ids[-2].text())
     return out
+
+
+def _client_calls(m: SgNode, clients: dict[str, str], h: NodeFact, soft: str = "") -> None:
+    """An `invokes` ref per call of a typed client's method in a resolver or controller action; `soft` ('?') for a
+    controller, whose `…Client` fields are as often SDK clients (blob, queue, mail) as typed HTTP clients."""
+    for call in m.find_all(kind="invocation_expression"):
+        fn = call.field("function")
+        if fn is not None and fn.kind() == "member_access_expression":
+            target = fn.field("expression")
+            method = fn.field("name")
+            var = target.text().removeprefix("this.") if target else ""
+            if method and var in clients:
+                h.refs.append(("invokes", f"{soft}csclient:{clients[var]}.{method.text().removesuffix('Async')}", ""))
+
+
+def _route(prefix: str, template: str, controller: str, action: str) -> str:
+    """An action's path: its template under the controller's, unless it starts at the root ('/', '~/'), with the
+    [controller] and [action] tokens, in any case, filled in."""
+    path = template.lstrip("~") if template.startswith(("/", "~")) else route_join(prefix.lstrip("~"), template)
+    return re.sub(r"(?i)\[action\]", action, re.sub(r"(?i)\[controller\]", controller, path))
 
 
 def _outer(cls: SgNode) -> tuple[str, set[str]]:
@@ -192,46 +242,34 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
             _authorize(facts, h, attrs, line, key)
         elif any(a == "Route" for a, _ in attrs) or cname.endswith("Controller"):
             prefix = next((arg for a, arg in attrs if a == "Route"), "")
-            prefix = prefix.replace("[controller]", cname.removesuffix("Controller").lower())
+            ctrl, clients = cname.removesuffix("Controller"), _client_vars(cls)
             for m, mname, public in _methods(cls):
                 mattrs = _attrs(m)
                 verbs = [(HTTP_ATTRS[a], arg) for a, arg in mattrs if a in HTTP_ATTRS]
                 facts.tally("cs-controller", bool(verbs), n=bool(verbs) or public)  # an action with no verb: missed
                 if not verbs:
                     continue
-                verb, template = verbs[0]
-                template = template or next((arg for a, arg in mattrs if a == "Route"), "")  # [HttpGet] [Route("{id}")]
-                h = facts.node(
-                    "handler",
-                    f"{cname}.{mname}",
-                    m.range().start.line + 1,
-                    rest=rest_key(verb, route_join(prefix, template).replace("[action]", mname)),
-                )
+                route = next((arg for a, arg in mattrs if a == "Route"), "")  # [HttpGet] [Route("{id}")]
+                keys = list(dict.fromkeys(rest_key(v, _route(prefix, t or route, ctrl, mname)) for v, t in verbs))
+                extra = {"rest_extra": keys[1:]} if keys[1:] else {}  # rest stays one string: impact matches it
+                h = facts.node("handler", f"{cname}.{mname}", m.range().start.line + 1, rest=keys[0], **extra)
+                _client_calls(m, clients, h, "?")
                 _sends(h, m)
                 _guard_branches(h, m)
                 _authorize(facts, h, attrs + mattrs, h.line, key)
         elif any(a in RESOLVER_ATTRS for a, _ in attrs) or cname.endswith(RESOLVER_SUFFIXES):
             clients = _client_vars(cls)
             for m, mname, public in _methods(cls):
-                if not public:
+                mattrs = _attrs(m)
+                if not public or any(a == "GraphQLIgnore" for a, _ in mattrs):
                     continue
-                h = facts.node(
-                    "handler", f"{cname}.{mname}", m.range().start.line + 1, graphql_field=graphql_field(mname)
-                )
+                field = next((arg for a, arg in mattrs if a == "GraphQLName" and arg), graphql_field(mname))
+                h = facts.node("handler", f"{cname}.{mname}", m.range().start.line + 1, graphql_field=field)
                 facts.tally("cs-resolver")
-                for call in m.find_all(kind="invocation_expression"):
-                    fn = call.field("function")
-                    if fn is not None and fn.kind() == "member_access_expression":
-                        target = fn.field("expression")
-                        method = fn.field("name")
-                        var = target.text().removeprefix("this.") if target else ""
-                        if method and var in clients:
-                            h.refs.append(
-                                ("invokes", f"csclient:{clients[var]}.{method.text().removesuffix('Async')}", "")
-                            )
+                _client_calls(m, clients, h)
                 _sends(h, m)
                 _guard_branches(h, m)
-                _authorize(facts, h, attrs + _attrs(m), h.line, key)
+                _authorize(facts, h, attrs + mattrs, h.line, key)
         elif cname.endswith("Client"):
             for m, mname, _ in _methods(cls):
                 sends = [(m, *req)] if (req := _request(m)) else []  # NSwag: SendAsync of a message it builds
@@ -256,7 +294,9 @@ def extract(text: str, rel_path: str, key: str) -> FileFacts:
                         node.refs.append(("served_by", f"rest:{rk}", ""))
     sent = sum(r[1].startswith("cmd:") for n in facts.nodes for r in n.refs)
     facts.tally("cs-mediator", n=sent)
-    facts.tally("cs-mediator", False, n=max(0, len(re.findall(r"\bSend\(", text)) - sent))  # Send(command): no type
+    # Send(command) has no type to follow; outside a mediator file only a `*mediator*.Send(` is one (not HttpClient's)
+    calls = re.findall(r"\bSend\(" if MEDIATR.search(text) else r"(?i)\b\w*mediator\w*\.Send\(", text)
+    facts.tally("cs-mediator", False, n=max(0, len(calls) - sent))
     facts.tally("guard-branch", n=sum(c[1] == "guard_branch" for n in facts.nodes for c in n.constraints))
     return facts
 
@@ -274,24 +314,42 @@ _RULES: dict[str, list[tuple[str, int | None]]] = {
     "Matches": [("regex", 0)],
 }
 _EXCLUSIVE = {"GreaterThan": ("min", ">"), "LessThan": ("max", "<"), "ExclusiveBetween": ("min", ">")}
+_FIXED = {"EmailAddress": ("type", "email"), "CreditCard": ("type", "credit_card")}
+
+
+def _chain(stmt: SgNode) -> list[tuple[str, list[str]]]:
+    """(method, argument texts) of each call chained on the statement's first call, in source order."""
+    calls = []
+    node = next((c for c in stmt.children() if c.is_named()), None)
+    while node is not None and (fn := node.field("function")) is not None and fn.kind() == "member_access_expression":
+        arg_list = node.field("arguments")  # node is a call: only an invocation_expression has a 'function'
+        args = [a.text().strip().strip('"') for a in arg_list.children() if a.kind() == "argument"] if arg_list else []
+        calls.append((name.text() if (name := fn.field("name")) is not None else "", args))
+        node = fn.field("expression")
+    return calls[::-1]
 
 
 def _rules(facts: FileFacts, v: NodeFact, cls: SgNode) -> None:
-    """RuleFor(x => x.Field).Rule(args)... chains, one constraint per rule. A rule the catalog does not know, or a
-    RuleFor whose lambda is not a plain member, is a miss."""
+    """RuleFor(x => x.Field) and RuleForEach chains, one constraint per rule; a nested member is 'Address.Zip'.
+    Modifiers (FLUENT_MODIFIERS) are skipped; SetValidator(new X()) is a match and a ref to validator X. A rule the
+    catalog does not know, or a RuleFor whose lambda is not a member, is a miss."""
     for stmt in cls.find_all(kind="expression_statement"):
         text = re.sub(r"\s+", " ", stmt.text().strip().rstrip(";"))
         m = RULE_FOR.match(text)
         if not m:
-            facts.tally("cs-fluent", False, n=text.startswith("RuleFor("))
+            facts.tally("cs-fluent", False, n=text.startswith(("RuleFor(", "RuleForEach(")))
             continue
-        for rule, raw in RULE_CALL.findall(text[m.end() :]):
-            facts.tally("cs-fluent", rule in _RULES or rule in _EXCLUSIVE)
-            args = [a.strip().strip('"') for a in raw.split(",")] if raw.strip() else []
+        field = m.group(1)
+        for rule, args in (c for c in _chain(stmt) if c[0] not in FLUENT_MODIFIERS):
+            if rule == "SetValidator" and (child := re.match(r"new\s+([\w.]+)", args[0] if args else "")):
+                v.refs.append(("validates", f"?validator:{child.group(1)}", ""))
+            facts.tally("cs-fluent", rule in _RULES or rule in _EXCLUSIVE or rule in _FIXED or rule == "SetValidator")
+            if rule in _FIXED:
+                v.constraints.append((field, *_FIXED[rule]))
             if rule in _EXCLUSIVE:
                 kind, sign = _EXCLUSIVE[rule]
-                v.constraints.append((m.group(1), kind, sign + (args[0] if args else "")))
+                v.constraints.append((field, kind, sign + (args[0] if args else "")))
                 if rule == "ExclusiveBetween" and len(args) > 1:
-                    v.constraints.append((m.group(1), "max", "<" + args[1]))
+                    v.constraints.append((field, "max", "<" + args[1]))
             for kind, idx in _RULES.get(rule, []):
-                v.constraints.append((m.group(1), kind, args[idx] if idx is not None and idx < len(args) else ""))
+                v.constraints.append((field, kind, args[idx] if idx is not None and idx < len(args) else ""))

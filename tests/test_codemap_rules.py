@@ -1,11 +1,13 @@
 """Per-rule match and miss counts of the code map (spec 9.2), for `admin clean-diag`: what each extractor counts,
 how `map sync` keeps the counts per repo in meta, and that only integers under the allowed keys come out."""
 
+import json
 import shutil
 import sqlite3
 from pathlib import Path
 
-from argus.codemap import csharp, sync, typescript
+from argus.codemap import csharp, openapi, sync, typescript
+from argus.codemap.facts import rest_key, ver_wildcard
 from argus.core.allowlists import CLEAN_DIAG_KEYS, RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig, parse_config
 from argus.store import db
@@ -152,6 +154,259 @@ public partial class ThingClient
         ("DELETE /:p/things", ("ThingClient.Purge",)),  # the base URL is no part of the path; a parameter is
     }
     assert _counts(facts.counts, "cs-rest-client") == (2, 2)  # Move: no literal path; Ping: HEAD is not read
+
+
+def test_rest_key_reads_a_parameter_inside_a_segment() -> None:
+    assert rest_key("get", "api/v{version:apiVersion}/Items/{id}") == "GET /api/v:p/items/:p"
+    assert rest_key("GET", "/api/v${v}/items") == "GET /api/v:p/items"
+    assert rest_key("GET", "/api/v1/items/:id?x=1") == "GET /api/v1/items/:p"
+    assert ver_wildcard("GET /api/v1/items/:p") == "GET /api/v:p/items/:p"
+    assert ver_wildcard("GET /api/v1") == "GET /api/v:p"
+    assert ver_wildcard("GET /api/v1x/items") == "GET /api/v1x/items"
+
+
+def test_nswag_builders_chained_across_lines_a_constructor_literal_and_append_format() -> None:
+    src = """
+public partial class ThingClient
+{
+    public async Task GetThingAsync(int id)
+    {
+        var urlBuilder_ = new System.Text.StringBuilder();
+        urlBuilder_
+            .Append("api/v1/things/")
+            .Append(System.Uri.EscapeDataString(id.ToString()));
+        using var request_ = new HttpRequestMessage { Method = new HttpMethod("get") };
+    }
+    public async Task ListAsync()
+    {
+        var b = new StringBuilder("api/things");
+        using var request_ = new HttpRequestMessage { Method = HttpMethod.Get };
+    }
+    public async Task MoveAsync(int id)
+    {
+        var urlBuilder_ = new StringBuilder();
+        urlBuilder_.AppendFormat(CultureInfo.InvariantCulture, "api/things/{0}/move", id);
+        using var request_ = new HttpRequestMessage { Method = new HttpMethod("Post") };
+    }
+}
+"""
+    got = {n.name for n in csharp.extract(src, "ThingClient.g.cs", "svc:ThingClient.g.cs").nodes}
+    assert got == {"GET /api/v1/things/:p", "GET /api/things", "POST /api/things/:p/move"}
+
+
+def test_controller_routes_overrides_extra_verbs_and_client_calls() -> None:
+    src = """
+[ApiController]
+[Route("api/v{version:apiVersion}/[Controller]")]
+public class ItemsController : ControllerBase
+{
+    private readonly IStockClient _stock;
+    private readonly HttpClient _http;
+    [HttpGet("{id}")] public IActionResult Get(int id) => Ok(_stock.GetLevel(id));
+    [HttpGet("~/api/raw")] public IActionResult Raw() => Ok(_http.GetAsync("x"));
+    [HttpGet("/api/root")] public IActionResult Root() => Ok();
+    [HttpPut("{id}")] [HttpPatch("{id}/[Action]")] public IActionResult Save(int id) => Ok();
+}
+[Route("~/api/legacy")]
+public class LegacyController : ControllerBase
+{
+    [HttpGet] public IActionResult List() => Ok();
+}
+"""
+    handlers = {n.name: n for n in csharp.extract(src, "Items.cs", "svc:Items.cs").nodes if n.kind == "handler"}
+    rests = {k: (n.attrs["rest"], n.attrs.get("rest_extra")) for k, n in handlers.items()}
+    assert rests == {
+        "ItemsController.Get": ("GET /api/v:p/items/:p", None),
+        "ItemsController.Raw": ("GET /api/raw", None),
+        "ItemsController.Root": ("GET /api/root", None),
+        "ItemsController.Save": ("PUT /api/v:p/items/:p", ["PATCH /api/v:p/items/:p/save"]),
+        "LegacyController.List": ("GET /api/legacy", None),
+    }
+    assert handlers["ItemsController.Get"].refs == [("invokes", "?csclient:IStockClient.GetLevel", "")]  # soft
+    assert handlers["ItemsController.Raw"].refs == []  # HttpClient itself is not a typed client
+
+
+def test_hot_chocolate_qualified_attributes_graphql_name_and_ignore() -> None:
+    src = """
+[HotChocolate.Types.ExtendObjectType("Query")]
+public class Catalog
+{
+    [GraphQLName("featured")] public Task<Item> GetTopItemAsync() => null;
+    [GraphQLIgnore] public Task<Item> GetHiddenAsync() => null;
+    public Task<Item> GetItemAsync() => null;
+}
+"""
+    facts = csharp.extract(src, "Catalog.cs", "gw:Catalog.cs")
+    fields = {n.name: n.attrs["graphql_field"] for n in facts.nodes if n.kind == "handler"}
+    assert fields == {"Catalog.GetTopItemAsync": "featured", "Catalog.GetItemAsync": "item"}
+    assert _counts(facts.counts, "cs-resolver") == (2, 0)
+
+
+def test_fluent_chains_read_through_modifiers_nesting_and_child_validators() -> None:
+    src = """
+public class OrderValidator : AbstractValidator<Order>
+{
+    public OrderValidator()
+    {
+        RuleFor(x => x.Email)
+            .Cascade(CascadeMode.Stop)
+            .NotEmpty().WithMessage(string.Format("{0} is required", "Email"))
+            .EmailAddress()
+            .When(x => x.Contact != null);
+        RuleFor(x => x.Address.Zip).Length(5, 10).WithErrorCode("zip");
+        RuleFor(x => x.Card).CreditCard().Unless(x => x.Free);
+        RuleForEach(x => x.Lines).NotNull();
+        RuleFor(x => x.Address).SetValidator(new AddrValidator());
+        RuleFor(x => x.Name).Must(Valid);
+        RuleForEach(x => Compute(x)).NotEmpty();
+    }
+}
+"""
+    facts = csharp.extract(src, "Order.cs", "svc:Order.cs")
+    (v,) = [n for n in facts.nodes if n.kind == "validator"]
+    assert set(v.constraints) == {
+        ("Email", "required", ""),
+        ("Email", "type", "email"),
+        ("Address.Zip", "min_length", "5"),
+        ("Address.Zip", "max_length", "10"),
+        ("Card", "type", "credit_card"),
+        ("Lines", "required", ""),
+    }
+    assert v.refs == [("validates", "?validator:AddrValidator", "")]
+    assert _counts(facts.counts, "cs-fluent") == (6, 2)  # Must(Valid); RuleForEach(x => Compute(x))
+
+
+def test_a_send_outside_mediatr_is_not_a_mediator_miss() -> None:
+    src = (
+        "public class Pinger { public Task Ping() => httpClient.Send(req); public void Go() => bus.Send(msg); }\n"
+        "public class ThingsController : ControllerBase {\n"
+        "  [HttpPost] public IActionResult Create(Cmd c) { mediator.Send(c); return Ok(); }\n}\n"
+    )
+    assert _counts(csharp.extract(src, "P.cs", "svc:P.cs").counts, "cs-mediator") == (0, 1)
+    with_mediatr = "using MediatR;\n" + src.replace("mediator.Send(c)", "_m.Send(c)")
+    assert _counts(csharp.extract(with_mediatr, "P.cs", "svc:P.cs").counts, "cs-mediator") == (0, 3)
+
+
+OPENAPI3 = {
+    "openapi": "3.0.1",
+    "servers": [{"url": "https://api.example.com"}],
+    "paths": {
+        "/api/v1/orders/{id}": {
+            "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer", "minimum": 1}}],
+            "get": {"operationId": "GetOrder"},
+            "put": {
+                "operationId": "UpdateOrder",
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Order"}}}},
+            },
+            "summary": "not an operation",
+        },
+        "/api/v1/orders": {
+            "get": {"parameters": [{"name": "status", "in": "query", "schema": {"enum": ["open", "closed"]}}]},
+        },
+    },
+    "components": {
+        "schemas": {
+            "Order": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 50, "pattern": "^[a-z]+$"},
+                    "qty": {"type": "integer", "minimum": 0, "maximum": 100, "exclusiveMaximum": True},
+                    "email": {"type": "string", "format": "email", "nullable": True},
+                    "rate": {"type": "number", "exclusiveMinimum": 0},
+                },
+            }
+        }
+    },
+}
+SWAGGER2 = {
+    "swagger": "2.0",
+    "host": "api.example.com",
+    "paths": {
+        "/api/items": {
+            "post": {
+                "operationId": "CreateItem",
+                "parameters": [
+                    {"name": "body", "in": "body", "schema": {"$ref": "#/definitions/ItemInput"}},
+                    {"name": "branch", "in": "query", "required": True, "type": "string", "maxLength": 8},
+                ],
+            }
+        }
+    },
+    "definitions": {"ItemInput": {"required": ["title"], "properties": {"title": {"maxLength": 80}}}},
+}
+
+
+def _openapi(doc: object) -> dict[str, tuple[str, set[tuple[str, str, str]], list[tuple[str, str, str]], object]]:
+    facts = openapi.extract(json.dumps(doc))
+    return {n.name: (n.kind, set(n.constraints), n.refs, n.attrs.get("openapi_rest")) for n in facts.nodes}
+
+
+def test_openapi_3_schemas_become_validators_and_operations_handlers() -> None:
+    nodes = _openapi(OPENAPI3)
+    assert nodes == {
+        "openapi:Order": (
+            "validator",
+            {
+                ("name", "required", ""),
+                ("name", "min_length", "1"),
+                ("name", "max_length", "50"),
+                ("name", "regex", "^[a-z]+$"),
+                ("qty", "min", "0"),
+                ("qty", "max", "<100"),
+                ("email", "type", "email"),
+                ("email", "nullable", ""),
+                ("rate", "min", ">0"),
+            },
+            [],
+            None,
+        ),
+        "openapi:GetOrder": ("handler", {("id", "required", ""), ("id", "min", "1")}, [], "GET /api/v1/orders/:p"),
+        "openapi:UpdateOrder": (
+            "handler",
+            {("id", "required", ""), ("id", "min", "1")},
+            [("validates", "?validator:openapi:Order", "")],
+            "PUT /api/v1/orders/:p",
+        ),
+        "openapi:GET /api/v1/orders": ("handler", {("status", "enum", "open|closed")}, [], "GET /api/v1/orders"),
+    }
+    counts = openapi.extract(json.dumps(OPENAPI3)).counts
+    assert _counts(counts, "schema-openapi") == (4, 0) and set(counts) <= CLEAN_DIAG_KEYS
+
+
+def test_swagger_2_body_parameters_and_definitions() -> None:
+    assert _openapi(SWAGGER2) == {
+        "openapi:ItemInput": ("validator", {("title", "required", ""), ("title", "max_length", "80")}, [], None),
+        "openapi:CreateItem": (
+            "handler",
+            {("branch", "required", ""), ("branch", "max_length", "8")},
+            [("validates", "?validator:openapi:ItemInput", "")],
+            "POST /api/items",
+        ),
+    }
+
+
+def test_a_bom_base_path_and_one_server_path_prefix_the_rest_key() -> None:
+    swagger = {**SWAGGER2, "basePath": "/svc"}
+    assert openapi.extract("\ufeff" + json.dumps(swagger)).nodes[1].attrs["openapi_rest"] == "POST /svc/api/items"
+    one = {**SWAGGER2, "swagger": None, "openapi": "3.0.0", "servers": [{"url": "https://h.example.com/svc/"}]}
+    assert openapi.extract(json.dumps(one)).nodes[1].attrs["openapi_rest"] == "POST /svc/api/items"
+    two = {**one, "servers": [{"url": "https://a.example.com/x"}, {"url": "https://b.example.com/y"}]}
+    assert openapi.extract(json.dumps(two)).nodes[1].attrs["openapi_rest"] == "POST /api/items"  # ambiguous: none
+
+
+def test_json_that_is_not_an_openapi_document_gives_nothing() -> None:
+    for text in ("{not json", "[]", '{"name": "x"}', '{"openapi": "3.0.0", "paths": []}', '"openapi"'):
+        assert openapi.extract(text).nodes == [], text
+    odd = {"openapi": "3.1.0", "paths": {"/x": {"get": "nope", "post": {"parameters": [7, {"in": "query"}]}}}}
+    assert [n.name for n in openapi.extract(json.dumps(odd)).nodes] == ["openapi:POST /x"]
+
+
+def test_only_openapi_and_swagger_json_files_are_read() -> None:
+    for rel in ("docs/openapi.json", "api/swagger.v1.json", "Api/Swagger.JSON", "spec/orders.openapi.json"):
+        assert openapi.is_openapi(rel), rel
+    for rel in ("tsconfig.json", "package.json", "openapi-lock.json", "openapi.yaml", "openapi/types.ts"):
+        assert not openapi.is_openapi(rel), rel
 
 
 def test_graphql_files_count_documents_and_inputs() -> None:

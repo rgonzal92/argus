@@ -234,6 +234,75 @@ def test_code_search_leaves_e2e_tests_out(tmp_path: Path) -> None:
     assert found and "e2e_test" not in kinds
 
 
+# ---------------------------------------------------------------- page objects a spec imports
+
+POM_FILES = {
+    "web/src/App.tsx": "export const routes = [\n  { path: '/catalog', element: <Catalog /> },\n"
+    "  { path: '/dashboard', element: <Catalog /> },\n];\nfunction Catalog() { return <p />; }\n"
+    "const D = gql`query DashboardStats { a }`;\n",
+    "e2e/tests/shop.spec.ts": "import { test } from '@playwright/test';\nimport { CatalogPage } from '../pom';\n\n"
+    "test('opens the catalog', async ({ page }) => {\n  await new CatalogPage(page).open();\n});\n"
+    "test('another test in the file', async () => {});\n",
+    "e2e/pom/index.ts": "export * from './CatalogPage';\n",  # a barrel: one hop
+    "e2e/pom/CatalogPage.ts": "import { nav } from './helpers/nav';\n"
+    "export class CatalogPage {\n  constructor(private page: Page) {}\n"
+    "  async open() { await this.page.goto('/catalog'); await this.page.getByTestId('catalog-grid').click(); }\n"
+    "  async reserve() { await fetch('/api/reserve'); }\n}\n",
+    "e2e/pom/helpers/nav.ts": "import { CatalogPage } from '../CatalogPage';\nimport { far } from './far';\n"
+    "export const nav = { home: '/dashboard', stats: 'query DashboardStats { a }' };\n"
+    "export const menu = '[data-testid=\"nav-menu\"]';\n",
+    "e2e/pom/helpers/far.ts": "export const far = '[data-testid=\"far-id\"]';\n",  # a fourth hop: too far
+}
+
+
+def _sync_poms(tmp_path: Path, files: dict[str, str]) -> sqlite3.Connection:
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    conn = db.connect(tmp_path / "argus.db")
+    repos = [RepoConfig(id="web", root="web", role="frontend"), RepoConfig(id="e2e", root="e2e", role="tests")]
+    sync.sync(conn, repos, tmp_path, CodemapNames())
+    return conn
+
+
+def _titles(conn: sqlite3.Connection, **kw: Any) -> list[str]:
+    return [t[0] for t in pwtest.e2e_tests_for(conn, **kw)]
+
+
+def test_a_spec_inherits_what_the_page_objects_it_imports_name(tmp_path: Path) -> None:
+    conn = _sync_poms(tmp_path, POM_FILES)
+    both = ["opens the catalog", "another test in the file"]  # page objects count per spec file
+    assert _titles(conn, test_ids=["catalog-grid"]) == both  # through the barrel
+    assert _titles(conn, test_ids=["nav-menu"]) == both  # three hops, past a cycle back to CatalogPage
+    assert _titles(conn, test_ids=["far-id"]) == []
+    covers = _covers(conn)
+    assert {("opens the catalog", "/catalog"), ("opens the catalog", "/dashboard")} <= covers
+    assert ("opens the catalog", "DashboardStats") in covers
+    catalog = conn.execute("SELECT page_id FROM pages WHERE route_pattern = '/catalog'").fetchone()[0]
+    assert _titles(conn, page_ids=[catalog]) == both
+    clients = conn.execute("SELECT name, rel_path FROM code_nodes WHERE kind = 'api_client'").fetchall()
+    assert [tuple(r) for r in clients] == [("GET /api/reserve", "pom/CatalogPage.ts")]  # still read as TypeScript
+    assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
+
+
+def test_a_changed_page_object_updates_the_specs_that_import_it(tmp_path: Path) -> None:
+    conn = _sync_poms(tmp_path, POM_FILES)
+    page = tmp_path / "e2e/pom/CatalogPage.ts"
+    page.write_text(page.read_text().replace("catalog-grid", "catalog-tiles"))
+    repos = [RepoConfig(id="web", root="web", role="frontend"), RepoConfig(id="e2e", root="e2e", role="tests")]
+    assert sync.sync(conn, repos, tmp_path, CodemapNames()).parsed == 1  # the spec is not parsed again
+    assert _titles(conn, test_ids=["catalog-grid"]) == []
+    assert len(_titles(conn, test_ids=["catalog-tiles"])) == 2
+    (tmp_path / "e2e/pom/index.ts").write_text("export const nothing = 1;\n")  # the spec reaches no page object
+    sync.sync(conn, repos, tmp_path, CodemapNames())
+    assert _titles(conn, test_ids=["catalog-tiles", "nav-menu"]) == []
+    stored = [
+        json.loads(r[0]).get("pom_test_ids")
+        for r in conn.execute("SELECT attrs FROM code_nodes WHERE kind = 'e2e_test'")
+    ]
+    assert stored and all(not ids for ids in stored)
+
+
 # ---------------------------------------------------------------- the twin's e2e repo
 
 
