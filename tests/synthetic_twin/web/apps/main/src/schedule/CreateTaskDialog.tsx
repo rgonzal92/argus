@@ -35,7 +35,7 @@ const schema = z
     target: z.string().min(1, 'Pick a target'),
     nextRunAt: z.string().min(1, 'Pick a start date and time'),
     durationMinutes: z
-      .number({ invalid_type_error: 'Enter minutes from 1 to 1440' })
+      .number({ error: 'Enter minutes from 1 to 1440' })
       .int('Whole minutes only')
       .min(1, 'At least 1 minute')
       .max(1440, 'At most 1440 minutes'),

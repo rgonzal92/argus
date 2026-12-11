@@ -16,7 +16,7 @@ const schema = z.object({
   defaultMode: z.enum(['Auto', 'Manual', 'Off']),
   firmwareChannel: z.enum(['stable', 'preview']),
   heartbeatSeconds: z
-    .number({ invalid_type_error: 'Enter seconds from 10 to 600' })
+    .number({ error: 'Enter seconds from 10 to 600' })
     .int('Whole seconds only')
     .min(10, 'At least 10 seconds')
     .max(600, 'At most 600 seconds'),
