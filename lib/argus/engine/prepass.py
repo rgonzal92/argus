@@ -23,6 +23,7 @@ import msgspec
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, ResolvedBy, RunStatus
 from argus.core.models import Decision, JsonValue, RunRecord
 from argus.engine import dispatcher, fsm, triage, unverified
+from argus.engine.hydrator import DRIFT_REF
 from argus.engine.ports import (
     ENV_WARNING,
     NET_TRACE,
@@ -169,6 +170,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
             for o in explored:  # the ticket is as unsettled on the new Build: a reopened criterion keeps its hint
                 if hint := unverified.hint_of(o.waiver_reason):
                     coverage.note(conn, o.obligation_id, hint)
+            coverage.delete_dropped(conn, run_id, K.DRIFT, keep=[DRIFT_REF])  # no result is from two Builds now
             _changed(conn, run, new, now)
         elif signed_out := _left_in_error(conn, run_id):
             run_pages.reset_prepass(conn, run_id, signed_out)
