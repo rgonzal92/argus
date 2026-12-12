@@ -1929,3 +1929,17 @@ def test_a_file_that_cannot_be_read_is_left_out_and_the_sync_goes_on(tmp_path: P
     assert [r[0] for r in conn.execute("SELECT rel_path FROM indexed_files")] == ["Open.tsx"]
     gone = sync._Task(repo_id="r", rel="Gone.tsx", path=str(tmp_path / "Gone.tsx"), ts=None, tests=False)  # type: ignore[arg-type]
     assert sync._parse(gone) is None
+
+
+def test_a_non_ascii_path_comes_back_from_git_as_written(tmp_path: Path) -> None:
+    """git quotes such a path ("\\303\\251...") unless asked for NUL-separated names."""
+    repo = tmp_path / "web"
+    repo.mkdir()
+    (repo / "Réglages.tsx").write_text("export const R = () => null;\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "DEMO-1 settings")
+    assert impact.files_for_ticket(repo, "DEMO-1") == {"Réglages.tsx"}
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, [RepoConfig(id="web", root=str(repo), role="frontend")], tmp_path, NAMES)
+    assert sync.churn(conn) == {("web", "Réglages.tsx"): 1}

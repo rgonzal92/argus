@@ -564,8 +564,10 @@ def churn(conn: Any, days: int = 30) -> dict[tuple[str, str], int]:
     """Commits touching each indexed file in the last `days` days."""
     out: dict[tuple[str, str], int] = {}
     for repo_id, root in conn.execute("SELECT repo_id, root FROM repos").fetchall():
-        log = _git(Path(root), "log", f"--since={days}.days.ago", "--name-only", "--format=", "--relative", "--", ".")
-        for line in (log or "").splitlines():
+        log = _git(
+            Path(root), "log", f"--since={days}.days.ago", "--name-only", "--format=", "--relative", "-z", "--", "."
+        )
+        for line in (f.strip("\n") for f in (log or "").split("\0")):  # -z: a non-ASCII name as written
             if line:
                 out[(repo_id, line)] = out.get((repo_id, line), 0) + 1
     return out
