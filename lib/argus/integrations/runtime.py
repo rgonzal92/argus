@@ -4,7 +4,6 @@ page checks, Bug reverification replay, session-backed `env check`, and Fixture 
 import asyncio
 import contextlib
 import contextvars
-import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from sqlite3 import Connection
@@ -427,7 +426,7 @@ class BrowserRuntime:
                 failed = e
             taken = [(st.op.value, st.target, st.value) for st in s.last_steps]
             taken += [("eval", "", "")] if op == "eval" and failed is None else []  # an assertion: no macro step
-            kept = re.findall(r"\bevidence ([0-9a-f]{64})\b", out) if failed is None else []
+            kept, s.evidence = list(dict.fromkeys(s.evidence)), []  # also a failed command's: its blobs exist
             if taken or kept:  # the steps taken, also by a command that failed after them
                 async with awrite(self.conn):
                     if kept:  # named in an event, so gc keeps the blob as long as the Run's other evidence
@@ -477,13 +476,17 @@ class BrowserRuntime:
     async def probe(self, lease_id: str, name: str, form: str | None = None) -> str:
         return await self._exec(lease_id, "probe", lambda s: s.probe(name, form))
 
-    async def reproduce(self, plan: ReproPlan) -> tuple[bool | None, str]:
+    async def reproduce(self, plan: ReproPlan) -> tuple[bool | None, str, str | None]:
         """Replay the plan in a fresh context: whether the recorded failure showed again, or None and why no
-        verdict could be reached."""
+        verdict could be reached; and the Evidence of the Monitor hit that matched, for the second Sighting."""
         if not plan.steps:
-            return None, plan.skip_reason
+            return None, plan.skip_reason, None
         if not (plan.expect_texts or plan.match_keys):
-            return None, "nothing was recorded to look for (no --expect-text, no failed call's status or endpoint)"
+            return (
+                None,
+                "nothing was recorded to look for (no --expect-text, no failed call's status or endpoint)",
+                None,
+            )
         async with self.fresh(plan.persona) as lease:
             mon = monitors.attach(
                 lease, self.conn, self.cas, run_id=plan.run_id, build=plan.build, contract=self._contract
@@ -503,7 +506,7 @@ class BrowserRuntime:
                         await lease.network.idle(quiet_ms=300)
                 except (locators.LocatorMiss, Error, TimeoutError) as e:
                     did = " ".join(x for x in (step.op.value, step.target, step.value) if x)
-                    return None, f"the step `{did}` failed: {macros.first_line(e)}"
+                    return None, f"the step `{did}` failed: {macros.first_line(e)}", None
                 page = await lease.page()
                 try:
                     for text in plan.expect_texts:
@@ -511,13 +514,16 @@ class BrowserRuntime:
                     shown = True
                 except TimeoutError:
                     shown = False
-                hit = bool(plan.match_keys) and any(
-                    all(k in f"{h.sig_key} {h.message}" for k in plan.match_keys) for h in await mon.collect(page)
-                )
+                matched = [
+                    h
+                    for h in await mon.collect(page)
+                    if plan.match_keys and all(k in f"{h.sig_key} {h.message}" for k in plan.match_keys)
+                ]
             finally:  # a step that failed still waits for the hits being recorded
                 with contextlib.suppress(Exception):
                     await mon.settle()
-        return (bool(plan.expect_texts) and shown) or hit, ""
+        blob = next((c for h in matched for c in h.evidence_cas), None)
+        return (bool(plan.expect_texts) and shown) or bool(matched), "", blob
 
     def reached(self, lease_id: str) -> tuple[int | None, str] | None:
         """Where the lease's browser is now: (the stored page, None on a page the store lacks; its URL path). None

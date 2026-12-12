@@ -241,8 +241,8 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     if (plan := triage.repro_plan(conn, bug_id, route_params=ctx.config.app.route_params)) is None:
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
     with _errors():
-        again, why = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason)
-    status = triage.record_reverify(conn, plan.run_id, bug_id, again)  # also with no verdict: the close Gate moves on
+        again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
+    status = triage.record_reverify(conn, plan.run_id, bug_id, again, evidence_cas=blob)  # no verdict: Gate moves on
     return view.reverified(conn, plan.run_id, bug_id, status, again, why)
 
 

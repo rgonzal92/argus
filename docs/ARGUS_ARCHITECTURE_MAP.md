@@ -138,7 +138,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.planner`: T3: turn the Ticket dossier into run pages and coverage obligations; T15: re-plan after drift.
   - public: `K`, `OBLIGATION_DELETED`, `BACKEND_REF`, `COMMENT_CAP`, `Hint`, `GATES`, `PlanError`, `Plan`, `build`, `plan`, `replan`
 - `argus.engine.ports`: What the engine is handed instead of importing it.
-  - public: `BROWSER_STEP`, `BUG_REVERIFIED`, `ENV_WARNING`, `EXPECT_OP`, `NET_TRACE`, `PREPASS_PAGE`, `SWEEP_RECORDED`, `CodeFacts`, `EnvReport`, `Hit`, `PageCheck`, `PageOutcome`, `PageTask`, `ac_macro_name`, `ac_macro_prefix`
+  - public: `BROWSER_EVIDENCE`, `BROWSER_STEP`, `BUG_REVERIFIED`, `ENV_WARNING`, `EXPECT_OP`, `NET_TRACE`, `PREPASS_PAGE`, `SWEEP_RECORDED`, `CodeFacts`, `EnvReport`, `Hit`, `PageCheck`, `PageOutcome`, `PageTask`, `ac_macro_name`, `ac_macro_prefix`
 - `argus.engine.prepass`: The pre-pass (spec 6.2, 6.7): zero tokens.
   - public: `ACTOR`, `PAGE_CHECK_S`, `S`, `K`, `OB`, `PrepassError`, `apply_env`, `pending`, `record`, `finish`, `run`
 - `argus.engine.spec_compiler`: `run compile-spec` (roadmap 3.F), 0 tokens: navigation macros become a Playwright `.spec.ts` and a pytest file on Playwright's async API; the API calls seen on the macros' pages become cURL commands and a HAR 1.2 log.

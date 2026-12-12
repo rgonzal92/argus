@@ -109,6 +109,7 @@ class Session:
         self.monitor, self.run_probe, self.timeout_ms = monitor, run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
+        self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
         self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self.path = ""  # and its URL path: a page the store does not know is still somewhere
@@ -262,7 +263,8 @@ class Session:
             data = await (target.screenshot(timeout=self.timeout_ms) if target else page.screenshot())
         except Error as e:
             raise SessionError(f"screenshot: {first_line(e)}") from None
-        return await self._output(page, f"evidence {self.cas.put(data)}", [], cut_note=False)
+        self.evidence.append(blob := self.cas.put(data))
+        return await self._output(page, f"evidence {blob}", [], cut_note=False)
 
     async def probe(self, name: str, form: str | None = None) -> str:
         self.last_steps = []
@@ -385,6 +387,7 @@ class Session:
             self._quiet += notes
             return ""
         hits = await self.monitor.collect(page) if self.monitor is not None else ()
+        self.evidence += [c for h in hits for c in h.evidence_cas]
         self.page_id, self.path = page_id_of(self.conn, page), path_of(page)
         await learn(self.conn, page, self.lease.network.cfg, persona=self.lease.persona)  # route values (6.6)
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]

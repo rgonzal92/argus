@@ -417,6 +417,8 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
     assert out.startswith(f"bug {bug_id}: CONFIRMED, reproduced\n")
     seen = [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)]
     assert seen == [False, True]
+    (again,) = [s for s in bugs.run_sightings(conn, run_id) if s.strike == 2]
+    assert again.evidence_cas is not None and ctx.cas.get(again.evidence_cas)  # the replay's Monitor hit
 
 
 @BROWSER
@@ -465,6 +467,8 @@ async def test_bug_reverify_confirms_a_bug_whose_expected_text_recurs(ctx: Ctx) 
     finding = leases.Finding(e2e.NAN, own_change=True, expect_text="NaN")  # `run record-page --expect-text NaN`
     bug_id = leases.record_page(conn, dash.lease_id, outcome="done", resolutions={}, finding=finding).bug_id
     assert bug_id is not None
+    (first,) = bugs.run_sightings(conn, run_id)  # the goto's Monitor hit (the visible NaN), logged for the lease
+    assert first.evidence_cas is not None and ctx.cas.get(first.evidence_cas)
 
     out = await _ok(browser.bug_reverify, ctx, bug_id)
     bug = bugs.get(conn, bug_id)
@@ -1409,7 +1413,7 @@ async def test_a_page_check_or_reproduce_that_stops_early_still_settles_its_moni
         ),
         expect_texts=("NaN",),
     )
-    again, why = await browser.runtime_for(ctx).reproduce(plan)
+    again, why, _ = await browser.runtime_for(ctx).reproduce(plan)
     assert again is None and why.startswith("the step `click no such intent` failed: no locator for intent")
     assert settled == [0, 0]
     bare = msgspec.structs.replace(plan, expect_texts=())

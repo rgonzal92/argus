@@ -16,7 +16,7 @@ from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQ
 from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
 from argus.engine import dispatcher, fsm, hydrator, obligations, triage
-from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PAGE_RECORDED, CodeFacts, ac_macro_name
+from argus.engine.ports import BROWSER_EVIDENCE, BROWSER_STEP, EXPECT_OP, PAGE_RECORDED, CodeFacts, ac_macro_name
 from argus.store import db, events, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
@@ -243,6 +243,14 @@ def _need_data(
             )
 
 
+def _last_evidence(conn: sqlite3.Connection, run_id: str, lease_id: str) -> str | None:
+    """The lease's most recent Evidence (a screenshot, a Monitor hit's flush): the one hash its Sighting holds."""
+    for e in reversed(events.of_type(conn, BROWSER_EVIDENCE, run_id=run_id)):
+        if e.payload.get("lease_id") == lease_id and isinstance(kept := e.payload.get("cas"), list) and kept:
+            return str(kept[-1])
+    return None
+
+
 def record_page(
     conn: sqlite3.Connection,
     lease_id: str,
@@ -304,6 +312,7 @@ def record_page(
                 via=via,
                 page_id=page.page_id,
                 trace_id=finding.trace_id,
+                evidence_cas=_last_evidence(conn, page.run_id, lease_id),
                 actor=actor,
             )
         tries_left = outcome == "done" and page.attempts < MAX_ATTEMPTS  # a doubted VERIFIED: the step queued again

@@ -39,7 +39,15 @@ from argus.core.enums import (
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery, bind_loki
 from argus.engine import dispatcher, fsm, prepass, triage, unverified
-from argus.engine.ports import BROWSER_STEP, ENV_WARNING, EnvReport, PageOutcome, PageTask, ac_macro_name
+from argus.engine.ports import (
+    BROWSER_EVIDENCE,
+    BROWSER_STEP,
+    ENV_WARNING,
+    EnvReport,
+    PageOutcome,
+    PageTask,
+    ac_macro_name,
+)
 from argus.integrations import jira
 from argus.store import (
     bugs,
@@ -56,8 +64,8 @@ from argus.store import (
     signals,
 )
 from argus.store.grafana import GrafanaSource
-from argus.surface import admin, cmd_run
-from argus.surface.context import Ctx, Handler, Reply, invoke
+from argus.surface import admin, browser, cmd_run
+from argus.surface.context import Ctx, Handler, Reply, ainvoke, invoke
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 from argus.views import tables
@@ -692,6 +700,33 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
         and [(s.op, s.value) for s in plan.steps] == [(MacroOp.GOTO, "")]
         and plan.expect_texts == ("NaN",)
     )
+
+
+def test_each_sighting_holds_the_evidence_its_browser_last_captured(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strike 1 takes its lease's most recent Evidence (another lease's, or an empty entry, is not its); strike 2
+    takes the Evidence of the replay's Monitor hit."""
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, page_id = claim(ctx, run_id)
+    shot, flush, theirs, replay = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
+    with db.write(conn):
+        step: dict[str, JsonValue] = {"lease_id": lease, "op": "goto", "target": "", "value": ""}
+        events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
+        for who, cas in ((lease, [shot, flush]), ("L-other", [theirs]), (lease, [])):
+            kept: dict[str, JsonValue] = {"lease_id": who, "cas": list[JsonValue](cas)}
+            events.append(conn, run_id, f"explorer:{who}", BROWSER_EVIDENCE, kept, page_id=page_id)
+    said = ("--bug", "Badge NaN", "--symptom", "The badge renders NaN", "--severity", "high", "--expect-text", "NaN")
+    ok(ctx, cmd_run.run_record_page, lease, "--blocked", *said)
+    (first,) = bugs.run_sightings(conn, run_id)
+    assert first.evidence_cas == flush
+
+    class Replay:
+        async def reproduce(self, plan: object) -> tuple[bool, str, str]:
+            return True, "", replay
+
+    monkeypatch.setattr(browser, "runtime_for", lambda _: Replay())
+    r = asyncio.run(ainvoke(browser.bug_reverify, ctx, [first.bug_id]))
+    assert r.exit == 0, r.err
+    assert [(s.strike, s.evidence_cas) for s in bugs.run_sightings(conn, run_id)] == [(1, flush), (2, replay)]
 
 
 def test_record_page_keeps_a_failed_calls_status_endpoint_frame_class_and_trace(ctx: Ctx) -> None:

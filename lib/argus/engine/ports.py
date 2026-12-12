@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Protocol
 
 from argus.core.models import (
+    BROWSER_EVIDENCE,
     BROWSER_STEP,
     ENV_WARNING,
     EXPECT_OP,
@@ -28,6 +29,7 @@ PREPASS_PAGE = "prepass.page"  # one page's pre-pass outcome: result, evidence, 
 
 
 __all__ = [
+    "BROWSER_EVIDENCE",
     "BROWSER_STEP",
     "BUG_REVERIFIED",
     "ENV_WARNING",
