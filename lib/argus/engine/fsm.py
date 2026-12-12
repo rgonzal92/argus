@@ -8,14 +8,15 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 from argus.core import sanitize
-from argus.core.enums import BudgetMode, BugStatus, DraftAction, QAStatus, ResolvedBy, RunMode
+from argus.core.enums import BudgetMode, BugStatus, DraftAction, QAStatus, RunMode
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
+from argus.engine import obligations
 from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
-from argus.engine.unverified import NO_LOG_CHECK, NOT_RESOLVED, build_moved
+from argus.engine.unverified import NO_LOG_CHECK
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.decisions import Gate
@@ -275,15 +276,8 @@ def _settled(conn: Conn, run: RunRecord) -> RunRecord:
     """At the close Gate of a Run without --review: each obligation still OPEN on a page (no explorer resolved
     it) becomes UNVERIFIED with that reason, so nobody is asked to waive or re-queue it and the Run ends BLOCKED.
     Never the sweep and never drift: those still hold the Gate."""
-    for o in [] if run.review else _open(conn, run.run_id):
-        if o.page_id is not None and o.kind is not K.DRIFT:
-            coverage.resolve(  # a hinted criterion keeps its hint
-                conn,
-                o.obligation_id,
-                O.UNVERIFIED,
-                ResolvedBy.COORDINATOR,
-                waiver_reason=o.waiver_reason or NOT_RESOLVED,
-            )
+    if not run.review:
+        obligations.closing(conn, run.run_id)
     return run
 
 
@@ -347,8 +341,7 @@ def approve(conn: Conn, run_id: str, actor: str) -> RunRecord:
         if _get(conn, run_id).status is S.PLANNED:
             transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=AUTO)
         events.append(conn, run_id, actor, APPROVED_EVENT, {"gate": "plan"})
-        for o in _open(conn, run_id, K.DRIFT):
-            coverage.resolve(conn, o.obligation_id, O.WAIVED, ResolvedBy.HUMAN, waiver_reason=f"{actor} approved")
+        obligations.approved(conn, run_id, actor)
         transition(conn, run_id, S.PREPASS_RUNNING, actor=actor)
         return advance(conn, run_id)
 
@@ -398,10 +391,9 @@ def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) 
     """A human waives one of the Run's OPEN obligations with a reason, then advance."""
     with db.write(conn):
         _get(conn, run_id, live=True)
-        if obligation_id not in {o.obligation_id for o in _open(conn, run_id)}:
-            raise FsmError(f"{obligation_id} is not an OPEN obligation of {run_id}")
         reason = reason.strip()
-        coverage.resolve(conn, obligation_id, O.WAIVED, ResolvedBy.HUMAN, waiver_reason=reason)
+        if not obligations.waive(conn, run_id, obligation_id, reason):
+            raise FsmError(f"{obligation_id} is not an OPEN obligation of {run_id}")
         events.append(conn, run_id, actor, WAIVED_EVENT, {"obligation_id": obligation_id, "reason": reason})
         return advance(conn, run_id)
 
@@ -500,9 +492,7 @@ def build_seen(conn: Conn, run: RunRecord, new: str, now: int) -> None:
     """Another Build than the Run's after its pre-pass, inside the caller's write: logged, plus a drift row left
     UNVERIFIED (one per Build), so the Run goes on but cannot pass on results from two Builds."""
     events.append(conn, run.run_id, "env", BUILD_CHANGED, {"from": run.build, "to": new, "continued": False}, ts_ms=now)
-    moved = coverage.add(conn, run.run_id, K.DRIFT, f"build {new}", f"the Build stays {run.build}")
-    reason = build_moved(str(run.build), new)  # seen before: resolve leaves it as it is
-    coverage.resolve(conn, moved, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=reason)
+    obligations.builds_mixed(conn, run.run_id, str(run.build), new)
 
 
 def _build_refused(conn: Conn, run: RunRecord) -> bool:

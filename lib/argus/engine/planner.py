@@ -14,10 +14,10 @@ from typing import NamedTuple
 
 import msgspec
 
-from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageReason, ResolvedBy, RunMode, RunStatus
+from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageReason, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
 from argus.core.sanitize import clean, mask
-from argus.engine import fsm, hydrator, unverified
+from argus.engine import fsm, hydrator, obligations, unverified
 from argus.engine.hydrator import ACTOR, UNSETTLED, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
 from argus.store import coverage, db, decisions, events, pages, run_pages, runs
@@ -151,20 +151,13 @@ def build(
     return Plan(pages=plan_pages, obligations=obligations, steps=steps, unsettled=unsettled)
 
 
-def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
+def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = False) -> list[str]:
+    """The plan's pages, steps and obligations; on a re-plan, the refs of the criteria that left the ticket."""
     for page_id, (reason, priority) in plan.pages.items():
         run_pages.add(conn, run_id, page_id, reason, priority)
     for ref, page_id in plan.steps:  # each criterion its own step, at its page's (the ticket's) priority
         run_pages.add(conn, run_id, page_id, PageReason.TICKET, plan.pages[page_id][1], step=ref)
-    for kind, ref, text, on_page in plan.obligations:
-        added = coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
-        if kind is K.ACCEPTANCE_CRITERION and ref in plan.unsettled:
-            if any(step == ref for step, _ in plan.steps):  # a hint to check: explored, capped when recorded
-                coverage.note(conn, added, plan.unsettled[ref])
-            else:
-                coverage.resolve(
-                    conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=plan.unsettled[ref]
-                )
+    return obligations.planned(conn, run_id, plan.obligations, plan.unsettled, plan.steps, replan=replan)
 
 
 def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
@@ -224,13 +217,10 @@ def replan(
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": hydrator.ticket_hash(ticket)})
         hydrator.ask(conn, ticket.key, amb)
-        for ref in coverage.delete_dropped(conn, run_id, K.ACCEPTANCE_CRITERION, keep=[a.id for a in ticket.acs]):
+        for ref in _apply(conn, run_id, p, replan=True):
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})
-        _apply(conn, run_id, p)
         run_pages.drop_steps(conn, run_id, keep=p.steps)
         if not run.review:  # nobody re-queues at the close Gate: a criterion left OPEN here is explored again
             owed = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.ACCEPTANCE_CRITERION)
             run_pages.requeue(conn, run_id, [(o.page_id, o.ref) for o in owed if o.page_id is not None])
-        for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.DRIFT):
-            coverage.resolve(conn, o.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
         return fsm.advance(conn, run_id)

@@ -1,6 +1,7 @@
 """Coverage obligations: what a Run must show before it may close. One per (run, kind, ref); only an OPEN
 obligation is resolved, and a VERIFIED one goes back to OPEN only when its text changes, the Build does, or the
-pre-pass verified a page that then ended BLOCKED."""
+pre-pass verified a page that then ended BLOCKED. Which event moves which obligation is engine/obligations.py's
+to say: it is the only caller of the write functions here."""
 
 import sqlite3
 from collections.abc import Collection

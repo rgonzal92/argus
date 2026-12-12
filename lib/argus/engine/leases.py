@@ -12,12 +12,12 @@ from typing import Literal
 import msgspec
 
 from argus.core.config import GrafanaConfig
-from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
+from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, RunStatus
 from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
-from argus.engine import dispatcher, fsm, hydrator, triage, unverified
+from argus.engine import dispatcher, fsm, hydrator, obligations, triage
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PAGE_RECORDED, CodeFacts, ac_macro_name
-from argus.store import coverage, db, events, pages, route_values, run_pages, runs
+from argus.store import db, events, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
 LEASE_TTL_MS = run_pages.LEASE_TTL_MS
@@ -32,8 +32,7 @@ CHECK_OPS = frozenset({"click", "fill", "select", "press", "wait", "eval", EXPEC
 EVIDENCE_CHARS = 300
 # where the lease's browser session is: (the stored page or None off the map, its URL path)
 Reached = tuple[int | None, str]
-# obligation id -> (VERIFIED | FAILED, bug id, evidence CAS hash)
-Resolutions = Mapping[int, tuple[ObligationStatus, str | None, str | None]]
+Resolutions = obligations.Said  # obligation id -> (VERIFIED | FAILED, bug id, evidence CAS hash)
 
 
 class Claim(Struct, frozen=True):
@@ -78,7 +77,7 @@ def _block(conn: sqlite3.Connection, p: RunPage, now: int) -> None:
     """A step out of attempts is BLOCKED; a page step's clean pre-pass load no longer stands for the page."""
     run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED}, step=p.step)
     if not p.step:
-        coverage.reopen_page_check(conn, p.run_id, p.page_id, ts_ms=now)
+        obligations.page_blocked(conn, p.run_id, p.page_id, now=now)
 
 
 def _expire(conn: sqlite3.Connection, now: int) -> None:
@@ -219,12 +218,11 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: Reac
     return "" if checked.strip() else "no check recorded (--checked)"
 
 
-def _acs(owed: Iterable[Obligation], refs: Iterable[str]) -> dict[str, int]:
-    """The step's criteria by AC id; ValueError for an id the step does not owe."""
-    acs = {o.ref: o.obligation_id for o in owed if o.kind is ObligationKind.ACCEPTANCE_CRITERION}
+def _acs(owed: Iterable[Obligation], refs: Iterable[str]) -> None:
+    """ValueError for an AC id that is not a criterion of the step."""
+    acs = [o.ref for o in owed if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
     if bad := sorted(set(refs) - set(acs)):
         raise ValueError(f"{bad[0]} is not a criterion of this step; it owes {', '.join(acs) or 'none'}")
-    return acs
 
 
 def _need_data(
@@ -288,26 +286,8 @@ def record_page(
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)
         doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
-        acs = _acs(mine.values(), [*no_match, *data, *no_preconditions])
+        _acs(mine.values(), [*no_match, *data, *no_preconditions])
         _need_data(mine, resolutions, data, no_preconditions)
-        doubted = {i: doubt for i, r in resolutions.items() if r[0] is ObligationStatus.VERIFIED and doubt}
-        # with tries left, a doubted VERIFIED is a slip: left OPEN, the step is queued again
-        retried, downgraded = ({**doubted}, {}) if outcome == "done" and page.attempts < MAX_ATTEMPTS else ({}, doubted)
-        downgraded |= {acs[ref]: "no matching item" for ref in no_match}
-        # a criterion the ticket left unsettled, explored for its hint: what was found is reported, never a verdict
-        said = downgraded | {i: r[0].value for i, r in resolutions.items()}  # what it recorded, else why none stands
-        downgraded |= {
-            i: unverified.recorded(hint, found)
-            for i, found in said.items()
-            if mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION
-            and (hint := mine[i].waiver_reason)
-            and i not in retried
-        }
-        resolutions = {
-            i: (ObligationStatus.UNVERIFIED, None, r[2]) if i in downgraded else r
-            for i, r in {**dict.fromkeys(downgraded, (ObligationStatus.UNVERIFIED, None, None)), **resolutions}.items()
-            if i not in retried
-        }
         for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
             path = item if item.startswith(("/", "http")) else re.sub(r":\w+", item, page.route, count=1)
             route_values.learn(conn, [path] if ":" not in path else [], "discovered", detail=f"{ref}: {how}", now=now)
@@ -326,23 +306,20 @@ def record_page(
                 trace_id=finding.trace_id,
                 actor=actor,
             )
-        resolved = []
-        for oid, (status, bug_id, evidence_cas) in resolutions.items():
-            bug_id = bug_id or (found if status is ObligationStatus.FAILED else None)
-            if coverage.resolve(
-                conn,
-                oid,
-                status,
-                ResolvedBy.EXPLORER,
-                bug_id=bug_id,
-                evidence_cas=evidence_cas,
-                waiver_reason=downgraded.get(oid),  # the Unverified reason, stored with it
-                ts_ms=now,
-            ):
-                resolved.append(oid)
+        tries_left = outcome == "done" and page.attempts < MAX_ATTEMPTS  # a doubted VERIFIED: the step queued again
+        said = obligations.explored(
+            conn,
+            mine.values(),
+            resolutions,
+            unsound=doubt,
+            tries_left=tries_left,
+            no_match=no_match,
+            bug_id=found,
+            now=now,
+        )
         done = (
             run_pages.release(conn, lease_id)
-            if retried
+            if said.retry
             else run_pages.finish(
                 conn, lease_id, BLOCKED if outcome == "blocked" else PageQueueStatus.DONE, result_cas=result_cas
             )
@@ -350,31 +327,27 @@ def record_page(
         if done is None:
             raise StaleLease(f"lease {lease_id} is not held")
         if outcome == "blocked":  # the clean pre-pass load does not stand for a page its explorer could not test
-            coverage.reopen_page_check(conn, page.run_id, page.page_id, ts_ms=now)
+            obligations.page_blocked(conn, page.run_id, page.page_id, now=now)
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
             "step": page.step,
             "outcome": outcome,
-            "resolved": resolved,
+            "resolved": list(said.resolved),
             "result_cas": result_cas,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
-            "unverified": {str(i): why for i, why in downgraded.items()},
-            "retry": {str(i): why for i, why in retried.items()},
+            "unverified": {str(i): why for i, why in said.unverified.items()},
+            "retry": {str(i): why for i, why in said.retry.items()},
             "data": {
                 r: {"item": mask(i[:EVIDENCE_CHARS]), "found_by": mask(h[:EVIDENCE_CHARS])}
                 for r, (i, h) in data.items()
             },
             "no_preconditions": sorted(no_preconditions),
-            "checked": {
-                str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS]
-                for i in resolved
-                if resolutions[i][0] is ObligationStatus.VERIFIED
-            },
+            "checked": {str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS] for i in said.verified},
         }
         events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
         fsm.advance(conn, page.run_id)
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         key = run.ticket_key if run else None
-        verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
+        verified = [mine[i] for i in said.verified if mine[i].kind is ac]
         macros = tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key)
-        return Recorded(done, found, macros, own_change=own, downgraded=downgraded, retried=retried)
+        return Recorded(done, found, macros, own_change=own, downgraded=said.unverified, retried=said.retry)

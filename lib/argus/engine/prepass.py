@@ -20,10 +20,9 @@ import sqlite3
 
 import msgspec
 
-from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, ResolvedBy, RunStatus
+from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
 from argus.core.models import Decision, JsonValue, RunRecord
-from argus.engine import dispatcher, fsm, triage, unverified
-from argus.engine.hydrator import DRIFT_REF
+from argus.engine import dispatcher, fsm, obligations, triage
 from argus.engine.ports import (
     ENV_WARNING,
     NET_TRACE,
@@ -164,13 +163,8 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
                 return False
             if asked and not fsm.affirmative(asked.answer or ""):
                 raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
-            explored = coverage.for_run(conn, run_id, status=OB.UNVERIFIED, kind=K.ACCEPTANCE_CRITERION)
             run_pages.reset_prepass(conn, run_id)
-            coverage.reopen_for_build(conn, run_id, ts_ms=now)
-            for o in explored:  # the ticket is as unsettled on the new Build: a reopened criterion keeps its hint
-                if hint := unverified.hint_of(o.waiver_reason):
-                    coverage.note(conn, o.obligation_id, hint)
-            coverage.delete_dropped(conn, run_id, K.DRIFT, keep=[DRIFT_REF])  # no result is from two Builds now
+            obligations.build_changed(conn, run_id, now=now)
             _changed(conn, run, new, now)
         elif signed_out := _left_in_error(conn, run_id):
             run_pages.reset_prepass(conn, run_id, signed_out)
@@ -224,10 +218,10 @@ def record(
         if not any(p.page_id == page_id and p.prepass is None and not p.step for p in run_pages.for_run(conn, run_id)):
             return False
         run_pages.set_prepass(conn, run_id, page_id, result)
-        for o in coverage.for_run(conn, run_id, status=OB.OPEN):
-            clean_page = result is PrepassResult.CLEAN and o.kind is K.IMPACTED_PAGE and o.page_id == page_id
-            if clean_page or (o.kind is K.ACCEPTANCE_CRITERION and o.ref in outcome.ac_passed):
-                coverage.resolve(conn, o.obligation_id, OB.VERIFIED, ResolvedBy.PREPASS, evidence_cas=cas, ts_ms=now)
+        clean = result is PrepassResult.CLEAN
+        obligations.prepass_checked(
+            conn, run_id, page_id, clean=clean, passed=outcome.ac_passed, evidence_cas=cas, now=now
+        )
         trace = next(iter(traces), None)
         found = [
             triage.observe(

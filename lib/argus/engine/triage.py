@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from argus.core import observability, sanitize
-from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationKind, ObligationStatus, ResolvedBy, Severity
+from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationStatus, Severity
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import (
     EXPECT_OP,
@@ -32,12 +32,12 @@ from argus.core.models import (
     sample_path,
 )
 from argus.core.observability import LogQuery
-from argus.engine import fsm, unverified
+from argus.engine import fsm, obligations, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
-from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, pages, route_values, run_pages, runs
+from argus.store import bugs, db, decisions, drafts, events, fixtures, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
 EXPLORER_ACTOR = "explorer:"
@@ -156,12 +156,7 @@ def observe(
         question = f"The code map cannot place bug {bug_id}: is it the ticket's own change?"
         decisions.ask(conn, question, page_id=page_id, blocking=True, run_id=run_id, gate="close", bug_id=bug_id)
     elif own_change is None:  # nobody is asked: the bug is not counted as the ticket's, and the Run cannot pass
-        ob = coverage.add(
-            conn, run_id, ObligationKind.ANOMALY, f"bug {bug_id}", unverified.UNPLACED_TEXT, page_id=page_id
-        )
-        coverage.resolve(
-            conn, ob, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=unverified.UNPLACED
-        )
+        obligations.bug_unplaced(conn, run_id, bug_id, page_id)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
     payload["via"] = via
@@ -403,10 +398,7 @@ def record_sweep(
                 if planned == 0 and not lines
                 else None
             )
-            for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):
-                coverage.resolve(
-                    conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id, waiver_reason=why
-                )
+            obligations.swept(conn, run_id, outcome, why=why, bug_id=bug_id)
         payload: dict[str, JsonValue] = {
             "outcome": outcome.value,
             "queries": len(results or ()),
