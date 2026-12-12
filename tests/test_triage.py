@@ -18,13 +18,14 @@ from argus.core.enums import (
     ObligationKind,
     ObligationStatus,
     PageReason,
+    QAStatus,
     ResolvedBy,
     RunMode,
     Severity,
 )
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import triage
+from argus.engine import fsm, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
@@ -76,9 +77,10 @@ class Facts:
 NOT_OWN = Facts(placed={"web:src/shared/Badge.tsx"}, touched={"web:src/dashboard/DashboardPage.tsx"})
 
 
-def _run(conn: sqlite3.Connection, mode: RunMode = RunMode.VERIFY) -> RunRecord:
+def _run(conn: sqlite3.Connection, mode: RunMode = RunMode.VERIFY, review: bool = False) -> RunRecord:
     with db.write(conn):
-        run = runs.create(conn, mode=mode, persona="admin", ticket_key=KEY if mode is RunMode.VERIFY else None)
+        key = KEY if mode is RunMode.VERIFY else None
+        run = runs.create(conn, mode=mode, persona="admin", ticket_key=key, review=review)
         runs.set_fields(conn, run.run_id, {"build": "b1", "prepass_started_ms": 1_000})
         run_pages.add(conn, run.run_id, ensure_page(conn, "/dashboard"), PageReason.TICKET, 1.0)
         run_pages.add(conn, run.run_id, ensure_page(conn, "/items/:id"), PageReason.IMPACT, 0.5)
@@ -248,8 +250,18 @@ def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
     assert decisions.open_blocking(conn, KEY, run.run_id) == []
 
 
-def test_an_unplaceable_bug_asks_a_blocking_run_question(conn: sqlite3.Connection) -> None:
+def test_without_review_an_unplaceable_bug_blocks_the_run_and_asks_nobody(conn: sqlite3.Connection) -> None:
     run = _run(conn)
+    bug_id = _observe(conn, run.run_id, facts=Facts(placed=None, touched={"web:x.tsx"}))
+    assert decisions.open_blocking(conn, None, run.run_id, gate="close") == []
+    (ob,) = coverage.for_run(conn, run.run_id, kind=ObligationKind.ANOMALY)
+    assert (ob.ref, ob.status, ob.waiver_reason) == (f"bug {bug_id}", ObligationStatus.UNVERIFIED, triage.UNPLACED)
+    assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]  # never FAILED on a guess
+    assert fsm.qa_status(conn, run) is QAStatus.BLOCKED  # and never PASSED
+
+
+def test_with_review_an_unplaceable_bug_asks_a_blocking_run_question(conn: sqlite3.Connection) -> None:
+    run = _run(conn, review=True)
     bug_id = _observe(conn, run.run_id, facts=Facts(placed=None, touched={"web:x.tsx"}))
     [d] = decisions.open_blocking(conn, None, run.run_id, gate="close")
     assert d.blocking and (d.run_id, d.gate, d.bug_id, d.ticket_key) == (run.run_id, "close", bug_id, None)

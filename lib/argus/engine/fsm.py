@@ -35,6 +35,9 @@ PLAN_GATE: Gate = "plan"
 CLOSE_GATE: Gate = "close"
 
 
+NOT_RESOLVED = "still open when the Run closed: no explorer verified or failed it"
+
+
 def affirmative(text: str) -> bool:
     """A human's answer read as a yes: its first word is yes, y, own, ok, continue or proceed."""
     words = re.findall(r"[a-z]+", text.lower())
@@ -269,6 +272,16 @@ def qa_status(conn: Conn, run: RunRecord) -> QAStatus | None:
     return QAStatus.BLOCKED if any(o.status is not O.VERIFIED for o in obligations) else QAStatus.PASSED
 
 
+def _settled(conn: Conn, run: RunRecord) -> RunRecord:
+    """At the close Gate of a Run without --review: each obligation still OPEN on a page (no explorer resolved
+    it) becomes UNVERIFIED with that reason, so nobody is asked to waive or re-queue it and the Run ends BLOCKED.
+    Never the sweep and never drift: those still hold the Gate."""
+    for o in [] if run.review else _open(conn, run.run_id):
+        if o.page_id is not None and o.kind is not K.DRIFT:
+            coverage.resolve(conn, o.obligation_id, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=NOT_RESOLVED)
+    return run
+
+
 def _close(conn: Conn, run: RunRecord, actor: str) -> RunRecord:
     if (status := qa_status(conn, run)) is not None:  # fixed at T11, in the same write
         runs.set_fields(conn, run.run_id, {"qa_status": status.value})
@@ -288,7 +301,7 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
             transition(conn, run_id, S.PREPASS_RUNNING, actor=AUTO)
         elif (s is S.DISPATCHED and not _busy(conn, run)) or (s is S.EXPLORING and not _explored(conn, run)):
             transition(conn, run_id, S.AWAITING_CLOSE_DECISION, actor=AUTO)
-        elif s is S.AWAITING_CLOSE_DECISION and not close_gate(conn, run):
+        elif s is S.AWAITING_CLOSE_DECISION and not close_gate(conn, _settled(conn, run)):
             events.append(conn, run_id, AUTO, AUTO_PASS_EVENT, {"gate": "close"})
             _close(conn, run, AUTO)
         else:

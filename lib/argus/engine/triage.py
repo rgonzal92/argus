@@ -55,6 +55,10 @@ _RECORD = frozenset({"level", "msg", "message"})  # a structured log record's fi
 _FIELDS = ("severity", "endpoint", "http_status", "error_class", "top_frame", "first_build", "last_build", "bug_id")
 
 
+UNPLACED_TEXT = "Whether this bug is the ticket's own change"
+UNPLACED = "the code map cannot place the bug, so nothing says whether the ticket's change caused it"
+
+
 def _in_write(conn: sqlite3.Connection, what: str) -> None:
     if not conn.in_transaction:
         raise RuntimeError(f"{what} runs inside the caller's write transaction")
@@ -132,7 +136,9 @@ def observe(
     page's: its fingerprint takes the page's route, not the one the finding names. Tier 1: the exact fingerprint.
     Tier 2: a near match on an imported 'v1:' bug on the page, which takes the fingerprint. Else a new SUSPECTED bug.
     A FIXED bug is REGRESSED. The sighting (strike = the bug's strikes) is the ticket's own when `own_change` (asked
-    before the write) says so; None, an unplaceable bug, asks a blocking run question that holds the close Gate."""
+    before the write) says so. None, an unplaceable bug: with --review it asks a blocking run question that holds
+    the close Gate; without, it adds an UNVERIFIED `anomaly` obligation naming the bug, so the Run ends BLOCKED,
+    never PASSED and never FAILED on a guess."""
     _in_write(conn, "observe")
     run, route = _run(conn, run_id), pages.route(conn, page_id)
     if route is None:
@@ -148,9 +154,12 @@ def observe(
     else:
         bugs.mark_regressed(conn, bug_id, build=run.build)  # changes nothing unless the bug is FIXED
     _sight(conn, run, bug_id, _bug(conn, bug_id).strikes, bool(own_change), trace_id, evidence_cas)
-    if own_change is None:
+    if own_change is None and run.review:
         question = f"The code map cannot place bug {bug_id}: is it the ticket's own change?"
         decisions.ask(conn, question, page_id=page_id, blocking=True, run_id=run_id, gate="close", bug_id=bug_id)
+    elif own_change is None:  # nobody is asked: the bug is not counted as the ticket's, and the Run cannot pass
+        ob = coverage.add(conn, run_id, ObligationKind.ANOMALY, f"bug {bug_id}", UNPLACED_TEXT, page_id=page_id)
+        coverage.resolve(conn, ob, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=UNPLACED)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
