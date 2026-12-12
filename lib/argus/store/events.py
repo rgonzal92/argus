@@ -62,9 +62,10 @@ def of_type(
     after_seq: int = 0,
 ) -> list[Event]:
     """Events of one type in ledger order, in one Run or all, optionally on one page, from `since_ms` on."""
+    one_run = " AND run_id = :run" if run_id is not None else ""  # a plain = lets SQLite use run_events_run
     rows = conn.execute(
         f"SELECT {_EVENT_COLS} FROM run_events WHERE event_type = :type AND seq > :after AND ts_ms >= :since"
-        " AND (:run IS NULL OR run_id = :run) AND (:page IS NULL OR page_id = :page) ORDER BY seq",
+        f"{one_run} AND (:page IS NULL OR page_id = :page) ORDER BY seq",
         {"type": event_type, "after": after_seq, "since": since_ms, "run": run_id, "page": page_id},
     )
     return [_event(r) for r in rows]
