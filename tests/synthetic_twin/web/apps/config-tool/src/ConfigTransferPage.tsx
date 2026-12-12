@@ -23,7 +23,7 @@ import DeleteOutline from '@mui/icons-material/DeleteOutline';
 import type { ConfigTransfer } from './api';
 import { bridge } from './bridge';
 import { presetStore } from './stores/PresetStore';
-import { transferStore as store } from './stores/TransferStore';
+import { transferStore } from './stores/TransferStore';
 import { formatInZone, PageTitle, ReadonlyTooltip } from './ui';
 
 function DeleteTransferDialog({ transfer, onClose }: { transfer: ConfigTransfer | null; onClose: () => void }) {
@@ -34,7 +34,7 @@ function DeleteTransferDialog({ transfer, onClose }: { transfer: ConfigTransfer 
     if (!transfer) return;
     setBusy(true);
     try {
-      await store.remove(transfer.id);
+      await transferStore.remove(transfer.id);
       onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -85,7 +85,7 @@ const CreateTransferDialog = observer(function CreateTransferDialog({ open, onCl
     e.preventDefault();
     if (!name.trim() || !preset || !bridge.organizationId) return;
     try {
-      await store.create({ organizationId: bridge.organizationId, name: name.trim(), presetId: preset });
+      await transferStore.create({ organizationId: bridge.organizationId, name: name.trim(), presetId: preset });
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -140,10 +140,10 @@ export const ConfigTransferPage = observer(function ConfigTransferPage() {
   const [deleting, setDeleting] = useState<ConfigTransfer | null>(null);
   const [creating, setCreating] = useState(false);
   useEffect(() => {
-    void store.load();
+    void transferStore.load();
   }, []);
   const readonly = !bridge.isAdmin;
-  const rows = store.forOrganization(bridge.organizationId);
+  const rows = transferStore.forOrganization(bridge.organizationId);
   return (
     <Box sx={{ p: 2 }}>
       <PageTitle>Config transfers</PageTitle>
@@ -154,9 +154,9 @@ export const ConfigTransferPage = observer(function ConfigTransferPage() {
           </Button>
         </ReadonlyTooltip>
       </Stack>
-      {store.error && (
+      {transferStore.error && (
         <Alert severity="error" sx={{ mb: 2 }}>
-          {store.error}
+          {transferStore.error}
         </Alert>
       )}
       <TableContainer sx={{ overflowX: 'auto' }}>
@@ -195,7 +195,7 @@ export const ConfigTransferPage = observer(function ConfigTransferPage() {
                 </TableCell>
               </TableRow>
             ))}
-            {!store.loading && rows.length === 0 && (
+            {!transferStore.loading && rows.length === 0 && (
               <TableRow>
                 <TableCell colSpan={6}>No config transfers for this organization.</TableCell>
               </TableRow>

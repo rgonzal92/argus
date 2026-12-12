@@ -1,5 +1,6 @@
 import { makeAutoObservable, reaction, runInAction } from 'mobx';
-import { listPresets, type ConfigPreset } from '../api';
+import type { ConfigPreset } from '../api';
+import { http } from '../http';
 import { bridge } from '../bridge';
 
 type Draft = { name: string; description: string };
@@ -33,7 +34,7 @@ export class PresetStore {
 
   async load(): Promise<void> {
     try {
-      const presets = await listPresets();
+      const presets = (await http.get('/api/config-presets')) as ConfigPreset[];
       runInAction(() => {
         this.presets = presets;
         this.error = null;

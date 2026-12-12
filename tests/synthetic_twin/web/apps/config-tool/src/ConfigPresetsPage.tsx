@@ -2,39 +2,39 @@ import { useEffect, type FormEvent } from 'react';
 import { observer } from 'mobx-react-lite';
 import { Alert, Box, Button, Card, CardActionArea, CardContent, Stack, TextField, Typography } from '@mui/material';
 import { bridge } from './bridge';
-import { presetStore as store } from './stores/PresetStore';
+import { presetStore } from './stores/PresetStore';
 import { PageTitle, ReadonlyTooltip } from './ui';
 
 export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
   useEffect(() => {
-    void store.load();
+    void presetStore.load();
   }, []);
   const readonly = !bridge.isAdmin;
-  const { selected, draft } = store;
+  const { selected, draft } = presetStore;
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    store.save();
+    presetStore.save();
   };
   return (
     <Box sx={{ p: 2 }}>
       <PageTitle>Presets</PageTitle>
-      {store.error && (
+      {presetStore.error && (
         <Alert severity="error" sx={{ mb: 2 }}>
-          {store.error}
+          {presetStore.error}
         </Alert>
       )}
       <Box
         data-testid="ConfigPresets-grid-container"
         sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 220px), 1fr))', gap: 1.5, mb: 3 }}
       >
-        {store.presets.map((p) => (
-          <Card key={p.id} variant="outlined" sx={{ borderColor: p.id === store.selectedId ? 'primary.main' : undefined }}>
+        {presetStore.presets.map((p) => (
+          <Card key={p.id} variant="outlined" sx={{ borderColor: p.id === presetStore.selectedId ? 'primary.main' : undefined }}>
             <CardActionArea
               data-testid="ConfigPresets-preset-button"
               data-itemid={p.id}
-              aria-pressed={p.id === store.selectedId}
-              disabled={store.dirty && p.id !== store.selectedId}
-              onClick={() => store.select(p.id)}
+              aria-pressed={p.id === presetStore.selectedId}
+              disabled={presetStore.dirty && p.id !== presetStore.selectedId}
+              onClick={() => presetStore.select(p.id)}
             >
               <CardContent>
                 <Typography sx={{ fontWeight: 600 }}>{p.name}</Typography>
@@ -60,7 +60,7 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
                 label="Name"
                 value={draft.name}
                 disabled={readonly}
-                onChange={(e) => store.edit('name', e.target.value)}
+                onChange={(e) => presetStore.edit('name', e.target.value)}
                 slotProps={{ htmlInput: { 'data-testid': 'PresetForm-name-input' } }}
                 fullWidth
               />
@@ -70,7 +70,7 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
                 label="Description"
                 value={draft.description}
                 disabled={readonly}
-                onChange={(e) => store.edit('description', e.target.value)}
+                onChange={(e) => presetStore.edit('description', e.target.value)}
                 slotProps={{ htmlInput: { 'data-testid': 'PresetForm-description-input' } }}
                 multiline
                 minRows={2}
@@ -79,11 +79,11 @@ export const ConfigPresetsPage = observer(function ConfigPresetsPage() {
             </ReadonlyTooltip>
             <Stack direction="row" spacing={1}>
               <ReadonlyTooltip readonly={readonly}>
-                <Button type="submit" variant="contained" disabled={readonly || !store.dirty} data-testid="PresetForm-save-button">
+                <Button type="submit" variant="contained" disabled={readonly || !presetStore.dirty} data-testid="PresetForm-save-button">
                   Save
                 </Button>
               </ReadonlyTooltip>
-              <Button data-testid="PresetForm-cancel-button" onClick={() => store.cancel()}>
+              <Button data-testid="PresetForm-cancel-button" onClick={() => presetStore.cancel()}>
                 Cancel
               </Button>
             </Stack>
