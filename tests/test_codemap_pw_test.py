@@ -410,7 +410,9 @@ def test_sync_parses_tests_repo_page_object_once(tmp_path: Path, monkeypatch: py
         ts=typescript.TsContext(repo_id="e2e", root=str(tmp_path)),
         tests=True,
     )
-    _, _, _, _, facts = sync._parse(task)
+    parsed = sync._parse(task)
+    assert parsed is not None
+    facts = parsed[4]
     assert calls == 1 and facts.pw_refs == {"routes": ["/catalog"]}
 
 
