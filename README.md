@@ -24,22 +24,23 @@ cd ~/argus
 # 2. Install: uv sync --frozen with native TLS, no browser download, links ~/.local/bin/argus
 ./scripts/wsl2_setup.sh
 
-# 3. Create a workspace for your app and describe it: base_url, a persona and your source checkouts are enough;
+# 3. Create a workspace for your app and describe it: base_url and a persona are enough;
 #    every other key in the example is an optional override
 mkdir -p ~/qa/myapp/.argus && cd ~/qa/myapp
 cp ~/argus/config.example.toml .argus/config.toml
 $EDITOR .argus/config.toml
 
-# 4. Write the guard policy and review it (add --write-settings to merge the Claude Code permission rules it prints);
-#    in a git work tree it also adds .argus/ to .git/info/exclude, so argus's files stay out of commits
-argus admin setup
-argus admin setup --deny-reviewed      # after you have read the [deny] list
+# 4. Let argus read your source checkouts (the folders in the workspace, or the git repos next to it). It writes
+#    .argus/discovered.json (repos, [codemap.names], [deny] candidates, seed recipes from the tests repo), builds the
+#    code map, writes the guard policy and prints the diff. Add --write-settings to merge the Claude Code permission
+#    rules it prints. In a git work tree it also adds .argus/ to .git/info/exclude.
+argus admin setup --discover
+argus admin setup --deny-reviewed      # after you have read the diff: the [deny] list and the seed recipes
 
 # 5. Check everything
 argus admin doctor
 
-# 6. Build the code map and sign in once per persona (a browser window opens; sign in, then close it)
-argus map sync
+# 6. Sign in once per persona (a browser window opens; sign in, then close it)
 argus auth login admin
 argus auth status admin
 ```

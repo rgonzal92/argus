@@ -1,6 +1,11 @@
 # argus workspace config: copy to <your workspace>/.argus/config.toml and edit.
 # Every host here is an RFC 2606 example. Replace them with your own staging hosts.
 # Unknown keys are rejected, so a typo fails `argus admin doctor` instead of being ignored.
+#
+# `argus admin setup --discover` reads your source checkouts and writes what it finds to .argus/discovered.json:
+# [[source_repos]] (when none is set here), [codemap.names], [deny] candidates and seed recipes from the tests repo.
+# A key set in this file always wins over a discovered one. Read the diff it prints, then run
+# `argus admin setup --deny-reviewed`: no discovered seed recipe runs before that.
 
 budget = "standard"   # default dispatch budget per Run: lean | standard | deep
 retention_days = 14   # how long `admin gc` keeps evidence
@@ -97,7 +102,8 @@ inbox_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY update
 
 # Optional: the Jira fields where your team keeps these, by field ID, never by name. Names are not unique
 # (one site can have two fields called "Severity"), so a name is refused. Find the IDs in Jira's field list:
-# open <your Jira site>/rest/api/3/field while signed in and save the JSON as .argus/jira_fields.json, and
+# argus saves the fields of the first ticket it reads as .argus/jira_fields.json (or open
+# <your Jira site>/rest/api/3/field while signed in and save that JSON there yourself), and
 # `argus admin doctor` checks each ID below against it. A system field uses its own ID, e.g. "environment".
 # [jira.fields]
 # acceptance_criteria = "customfield_10001"   # its criteria come first, then those in the description

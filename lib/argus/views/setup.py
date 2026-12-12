@@ -122,7 +122,7 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
     CheckKind.ACLI: ("WARN", "not on PATH: Jira reads fail"),
     CheckKind.JIRA_FIELDS: (
         "WARN",
-        f"save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}",
+        f"hydrate one ticket, or save Jira's field list (<site>/rest/api/3/field, signed in) as .argus/{FIELD_EXPORT}",
     ),
     CheckKind.VAULT_KEY: ("FAIL", "must be mode 0600 and yours"),
     CheckKind.VAULT_DIR: ("FAIL", "must be a real folder of yours that only you can open (0700)"),
