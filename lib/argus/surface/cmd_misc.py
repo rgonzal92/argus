@@ -220,11 +220,11 @@ def bug_update(ctx: Ctx, args: Args) -> str:
 def bug_publish(ctx: Ctx, args: Args) -> str:
     """Spec section 7: --preview, then --mint (the human's approval, a permission prompt), then the publish."""
     preview, mint = args.flag("--preview"), args.flag("--mint")
-    token = args.opt("--approve-token")
+    token, sha = args.opt("--approve-token"), args.opt("--sha")
     (draft_id,) = args.finish(1, 1)
     conn = ctx.db()
-    if preview + mint + (token is not None) != 1:
-        raise Usage("give exactly one of --preview, --mint or --approve-token TOKEN")
+    if preview + mint + (token is not None) != 1 or mint != (sha is not None):
+        raise Usage("give exactly one of --preview, --mint --sha HASH (the previewed hash) or --approve-token TOKEN")
     if token is not None:
         with _refused(next_step=f"argus bug publish --preview {draft_id}"):
             return f"published {draft_id}: {jira.publish(conn, ctx.approvals_dir, draft_id, token)}"
@@ -232,7 +232,9 @@ def bug_publish(ctx: Ctx, args: Args) -> str:
         raise Refused(f"no STAGED draft {draft_id}")
     if preview:
         return tables.preview(draft)
-    t = approvals.mint(ctx.approvals_dir, draft_id, draft.action, draft.target_key, draft.payload_sha256)
+    if sha != drafts.payload_sha256(draft.payload) or sha != draft.payload_sha256:  # recomputed: the store is no secret
+        raise Refused(f"draft {draft_id} is not the payload with hash {sha}: preview it again and show the human")
+    t = approvals.mint(ctx.approvals_dir, draft_id, draft.action, draft.target_key, sha)
     return tables.minted(draft_id, ctx.approvals_dir / f"{t.token_id}.json", t.token_id)
 
 

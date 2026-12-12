@@ -269,8 +269,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
 
     preview = ws.out("bug", "publish", "--preview", draft)
     assert "payload sha256 " in preview and "QA Status: FAILED" in preview
-    assert next_step(preview).endswith(f"argus bug publish --mint {draft}")
-    publish = next_step(ws.out("bug", "publish", "--mint", draft))
+    assert f"argus bug publish --mint {draft} --sha " in next_step(preview)
+    publish = next_step(ws.out(*next_step(preview).split("only on their go: ")[1].split()[1:]))
     assert publish.startswith(f"argus bug publish {draft} --approve-token ")
     assert ws.jira_writes() == [], "argus wrote to Jira before the publish"
     out = ws.out(*publish.split()[1:])
