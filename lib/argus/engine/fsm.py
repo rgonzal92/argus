@@ -495,6 +495,19 @@ def _replanned(conn: Conn, run_id: str) -> bool:
     return any(e.payload.get("transition") == "T15" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id))
 
 
+def _build_refused(conn: Conn, run: RunRecord) -> bool:
+    """The Run's last hold asked about another Build than the Run's, and a human said no to it."""
+    holds = [
+        e.payload
+        for e in events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id)
+        if e.payload.get("transition") == "T7"
+    ]
+    last = holds[-1] if holds else {}
+    asked = decisions.get(conn, d) if isinstance(d := last.get("decision"), int) else None
+    changed = last.get("env") is None and last.get("build") not in (None, run.build)  # an env hold also names one
+    return bool(changed and asked and asked.answer and not affirmative(asked.answer))
+
+
 def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) -> str:
     """The one command that moves the Run forward now (6.7). A claim that cannot succeed (max_explorers leases
     live across all Runs, or a lean Run holding one) is not offered: recording a live lease, the Run's own
@@ -527,6 +540,8 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
         return f"argus run close --sweep {r}"
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
+    if s is S.PREPASS_RUNNING and _build_refused(conn, run):  # the pre-pass refuses to go on: only abort is left
+        return f"argus run close --abort {r} <reason>"
     if s is S.CLOSED and fixtures.live(conn, r):  # T13 refuses the report while a fixture is LIVE
         return f"argus seed teardown {r}"
     go = {S.CREATED: "plan hydrate", S.HYDRATED: "run plan", S.PREPASS_RUNNING: "run prepass", S.CLOSED: "run report"}
