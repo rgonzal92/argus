@@ -55,7 +55,7 @@ def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: i
     why = f"{said}: {env.detail or 'unhealthy'}. Answer `yes` to go on anyway (argus will not hold again on this"
     why += " failure for this build), or fix it and answer anything else to check again."
     asks = f"env check failed on build {env.build or 'unknown'}: {why}"
-    fsm.pause(conn, run.run_id, asks, env.build, now, env.detail or "unhealthy")
+    fsm.pause(conn, run.run_id, "env", asks, env.build, now, env.detail or "unhealthy")
 
 
 def _waved_on(conn: sqlite3.Connection, run: RunRecord, env: EnvReport) -> bool:
@@ -78,7 +78,7 @@ def _warn(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) ->
 def _signed_out(conn: sqlite3.Connection, run: RunRecord, now: int) -> None:
     p = run.persona
     say = f"persona '{p}' was signed out during the pre-pass. Run `argus auth login {p}`, then answer yes to re-check"
-    fsm.pause(conn, run.run_id, f"sign-in expired: {say} the pages it left in error.", run.build, now)
+    fsm.pause(conn, run.run_id, "sign-in", f"sign-in expired: {say} the pages it left in error.", run.build, now)
 
 
 def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:

@@ -18,8 +18,9 @@ from argus.core.enums import (
     ResolvedBy,
     RunStatus,
 )
+from argus.core.models import JsonValue
 from argus.engine import build_change, fsm, leases, prepass, triage, unverified
-from argus.engine.ports import EnvReport
+from argus.engine.ports import EnvReport, PageOutcome
 from argus.store import coverage, db, decisions, events, run_pages
 
 S, K, OB, Q = RunStatus, ObligationKind, ObligationStatus, PageQueueStatus
@@ -78,7 +79,7 @@ def test_without_review_the_first_build_change_starts_over_by_itself_and_the_sec
     (asked,) = decisions.open_blocking(conn, None, run_id)
     assert pre._get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL and "from b to c" in asked.question
     assert fsm.next_step(conn, run_id) == f"argus run plan {run_id} --answer {asked.decision_id} <answer>"
-    (paused,) = fsm.pauses(conn, pre._get(conn, run_id))
+    (paused,) = fsm.pauses(conn, pre._get(conn, run_id))  # the event says what it is: no reader guesses
     assert (paused["pause"], paused["build"], paused["decision"]) == ("build", "c", asked.decision_id)
     fsm.answer(conn, run_id, asked.decision_id, "yes")  # no --review: the Gate passes on the answer
     assert _seen(conn, run_id, "c") and pre._get(conn, run_id).build == "c"
@@ -159,6 +160,32 @@ def test_a_refused_build_change_changes_nothing_and_leaves_only_an_abort(conn: s
         _seen(conn, run_id, "b")
     assert (pre._get(conn, run_id).build, pre._log(conn, run_id)) == ("a", before)
     assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
+
+
+def test_a_sign_in_pause_before_a_build_change_does_not_read_as_a_refused_build(conn: sqlite3.Connection) -> None:
+    """The human answered the sign-in Ambiguity without a yes-word, then the pre-pass started over on another
+    Build. Told apart by its shape, that pause read as a Build a human had refused, and `next:` named an abort."""
+    run_id, ids = pre._run(conn, {"/dashboard": 1.0}, build="a")
+    signed_out = PageOutcome(PrepassResult.ERROR, error="signed out", auth_expired=True)
+    prepass.record(conn, run_id, ids["/dashboard"], signed_out, facts=pre.FACTS)
+    (asked,) = decisions.open_blocking(conn, KEY, run_id)
+    fsm.answer(conn, run_id, asked.decision_id, "signed in again")
+    assert _seen(conn, run_id, "b")
+    assert [p["pause"] for p in fsm.pauses(conn, pre._get(conn, run_id))] == ["sign-in"]
+    assert fsm.next_step(conn, run_id) == f"argus run prepass {run_id}"
+
+
+def test_a_yes_to_a_build_pause_written_before_the_pause_field_still_starts_over(conn: sqlite3.Connection) -> None:
+    """A Run in flight when argus was upgraded: its T7 event names no `pause`, so it is read by its shape."""
+    run_id, _ = pre._run(conn, {"/dashboard": 1.0}, build="a", review=True)
+    with db.write(conn):
+        asked = decisions.ask(conn, build_change.question(run_id, "a", "b"), run_id=run_id, gate="plan", blocking=True)
+        old: dict[str, JsonValue] = {"build": "b", "decision": asked, "env": None}
+        fsm.transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=fsm.PREPASS, payload=old)
+    fsm.answer(conn, run_id, asked, "yes")
+    fsm.approve(conn, run_id, "human")
+    assert _seen(conn, run_id, "b")  # not asked again
+    assert pre._get(conn, run_id).build == "b" and pre._log(conn, run_id).count("T7") == 1
 
 
 def test_starting_over_owes_again_an_unsettled_criterion_with_its_hint(conn: sqlite3.Connection) -> None:

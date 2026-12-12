@@ -1041,10 +1041,10 @@ def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connec
     assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=found, left_out=5) is OB.FAILED
 
 
-def test_a_pause_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
+def test_a_pause_says_why_the_run_waits_and_an_older_one_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.PREPASS_RUNNING)
     conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
-    older: list[tuple[dict[str, JsonValue], str]] = [
+    older: list[tuple[dict[str, JsonValue], str]] = [  # T7 as it was written before the `pause` field
         ({"build": "a", "decision": 1, "env": "health: HTTP 500"}, "env"),
         ({"build": "b", "decision": 2, "env": None}, "build"),  # another Build than the Run's
         ({"build": "a", "decision": 3, "env": None}, "sign-in"),
@@ -1055,10 +1055,10 @@ def test_a_pause_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
             events.append(conn, run_id, fsm.PREPASS, fsm.TRANSITION_EVENT, {**body, "transition": "T7"})
     run = _run(conn, run_id)
     assert [p["pause"] for p in fsm.pauses(conn, run)] == [why for _, why in older]
-    with db.write(conn):
-        fsm.pause(conn, run_id, "sign-in expired: sign in again", "a", 7)
+    with db.write(conn):  # written now: the field says it, whatever the shape
+        fsm.pause(conn, run_id, "sign-in", "sign-in expired: sign in again", "b", 7)
     last = fsm.pauses(conn, run)[-1]
-    assert (last["pause"], last["build"], last["env"], last["transition"]) == ("sign-in", "a", None, "T7")
+    assert (last["pause"], last["build"], last["env"], last["transition"]) == ("sign-in", "b", None, "T7")
     assert events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)[-1].actor == fsm.PREPASS
     assert _status(conn, run_id) is S.AWAITING_PLAN_APPROVAL and decisions.get(conn, int(str(last["decision"])))
     assert [p["decision"] for p in fsm.pauses(conn, run, after_seq=2)] == [3, 4, last["decision"]]

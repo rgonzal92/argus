@@ -490,27 +490,29 @@ def _replanned(conn: Conn, run_id: str) -> bool:
     return any(e.payload.get("transition") == "T15" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id))
 
 
-def pause(conn: Conn, run_id: str, question: str, build: str | None, now: int, failure: str | None = None) -> None:
+def pause(
+    conn: Conn, run_id: str, why: Pause, question: str, build: str | None, now: int, failure: str | None = None
+) -> None:
     """T7 in the caller's write: the Run waits at the plan Gate on a new blocking Ambiguity of its own. The event
-    names the Build, the Decision and, for an unhealthy app, the failure."""
+    says why (`pause`) and names the Build, the Decision and, for an unhealthy app, the failure."""
     asked = decisions.ask(conn, question, run_id=run_id, gate=PLAN_GATE, blocking=True, ts_ms=now)
-    body: dict[str, JsonValue] = {"build": build, "decision": asked, "env": failure}
+    body: dict[str, JsonValue] = {"pause": why, "build": build, "decision": asked, "env": failure}
     transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=PREPASS, payload=body, ts_ms=now)
 
 
 def _shape(body: Payload, build: str | None) -> Pause:
-    """Why a T7 event made the Run wait, read from what it names.
+    """Why a T7 event written before its `pause` field made the Run wait, read from what it names.
     shortcut: 'build' is another Build than the Run's now, so a sign-in pause from before the Run switched Builds
-    reads as 'build'. Have the event say why instead."""
+    reads as 'build'. Drop this once no store holds a Run that old."""
     if body.get("env") is not None:
         return "env"
     return "sign-in" if body.get("build") in (None, build) else "build"
 
 
 def pauses(conn: Conn, run: RunRecord, *, after_seq: int = 0) -> list[Payload]:
-    """The Run's T7 events, oldest first, each with its `pause`: why the Run waited, read from its shape."""
+    """The Run's T7 events, oldest first, each with its `pause`: as written, else read from its shape."""
     found = events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id, after_seq=after_seq)
-    return [{**e.payload, "pause": _shape(e.payload, run.build)} for e in found if e.payload.get("transition") == "T7"]
+    return [{"pause": _shape(e.payload, run.build), **e.payload} for e in found if e.payload.get("transition") == "T7"]
 
 
 def _build_refused(conn: Conn, run: RunRecord) -> bool:
