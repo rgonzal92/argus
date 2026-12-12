@@ -612,7 +612,7 @@ async def test_credential_fields_are_masked_in_the_request_sample_and_the_record
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
     secrets = {"currentPassword": "cur-pw-1", "newPassword": "new-pw-2", "clientSecret": "cs-3"}
-    secrets |= {"sessionToken": "st-4", "otp": "123456", "pin": "9876"}
+    secrets |= {"sessionToken": "st-4", "otp": "otp-sentinel-123456", "pin": "pin-sentinel-9876"}
     page = await admin.page()
     await page.goto(app_url(twin, UNITS))
     await _settle(admin.network)
@@ -628,8 +628,15 @@ async def test_credential_fields_are_masked_in_the_request_sample_and_the_record
         f" WHERE p.route_pattern = '{UNITS}' AND a.operation = 'UpdateUnitSettings'"
     ).fetchone()
     sample = twin_store.cas.get(cas_hash).decode()
-    recorded = json.dumps(admin.recorder.entries())
-    assert '"unitId' in sample and "UpdateUnitSettings" in recorded
+    entries = admin.recorder.entries()
+    recorded = json.dumps({"ts_ms": 1700000098760, "entries": entries})
+    bodies = [json.loads(sample)["body"]]
+    bodies += [e["body"] for e in entries if e["kind"] == "request" and "UpdateUnitSettings" in str(e.get("body"))]
+    assert len(bodies) >= 2
+    for body in bodies:
+        fields = json.loads(body)["variables"]
+        assert fields["unitId"] == LIVE_UNIT
+        assert {key: fields[key] for key in secrets} == dict.fromkeys(secrets, MASK)
     for value in secrets.values():
         assert value not in sample and value not in recorded, value
 

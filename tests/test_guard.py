@@ -2001,3 +2001,19 @@ def test_only_a_direct_command(ws: Ws, who: dict[str, str]) -> None:
     ):
         assert ws.bash(line, **who) == "deny", line
     assert ws.bash("argus map dossier '/a?b=1&c=2'", **who) is None
+
+
+@pytest.mark.parametrize("agent", sorted(AGENT_MAY))
+def test_generated_agent_permissions(ws: Ws, agent: str) -> None:
+    guard = _guard()
+    for op in cli.OPS:
+        for prefix in ("argus", "argus --no-daemon", "env argus"):
+            for suffix in ("", " --status", " | cat"):
+                line = f"{prefix} {op}{suffix}"
+                ev = {"tool_name": "Bash", "agent_type": agent, "agent_id": "A", "tool_input": {"command": line}}
+                hits = guard.Call(ev, str(ws.root), guard.Policy(POLICY)).hits()
+                allowed = op in AGENT_MAY[agent] or (
+                    agent == "argus-mapper" and op == "map sync" and suffix == " --status"
+                )
+                expected = allowed and prefix != "env argus" and suffix != " | cat"
+                assert (not any(h[0] == "deny" for h in hits)) == expected, line

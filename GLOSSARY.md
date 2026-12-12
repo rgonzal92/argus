@@ -253,7 +253,7 @@ A single-use, short-lived permission for one draft, minted only after the human 
 _Avoid_: confirm hash, approval (alone)
 
 **Publish**:
-Sending one approved draft to Jira.
+Sending one approved draft to Jira. If Jira accepts the write but local recording fails, the draft stays claimed. Check Jira before staging another draft.
 _Avoid_: submit, file
 
 ### Building argus

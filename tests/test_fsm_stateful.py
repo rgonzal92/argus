@@ -420,3 +420,21 @@ RunMachine.TestCase.settings = settings(
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
 )
 TestRunMachine = RunMachine.TestCase
+
+
+def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    cas = CAS(tmp_path / "cas")
+    with db.write(conn):
+        facts = Facts({route: ensure_page(conn, route) for route in ROUTES})
+    run = fsm.start(conn, mode=RunMode.VERIFY, persona="admin", signed_in=True, ticket_key=KEY, budget=BudgetMode.LEAN)
+    r = run.run_id
+    hydrator.hydrate(conn, cas, r, facts=facts, ticket=hydrator.ticket_from_paste(TICKET, KEY), personas=["admin"])
+    assert planner.plan(conn, cas, r, facts).status is S.PREPASS_RUNNING
+
+    async def clean(task: PageTask) -> PageOutcome:
+        return PageOutcome(result=PrepassResult.CLEAN, ac_passed=(f"AC-{1}", f"AC-{2}"))
+
+    asyncio.run(prepass.run(conn, r, EnvReport(build="a", healthy=True), clean, facts=facts))
+    triage.record_sweep(conn, r, [])
+    reported, _ = fsm.report(conn, r, "human")
+    assert (reported.status, reported.qa_status) == (S.REPORTED, QAStatus.PASSED)

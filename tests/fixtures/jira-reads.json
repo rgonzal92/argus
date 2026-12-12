@@ -1,0 +1,8 @@
+{
+  "all": {"key":"DEMO-1","names":{"customfield_101":"Acceptance criteria"},"fields":{"customfield_101":"AC1: red"}},
+  "mapped": {"key":"DEMO-1","fields":{"summary":"Badge","description":null,"customfield_101":"AC1: red","comment":{"comments":[{"body":{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Look here"}]}]}}]}}},
+  "empty": {"key":"DEMO-1","fields":{"summary":"Badge","description":null,"comment":{"comments":[],"total":0}}},
+  "missing": {"key":"DEMO-1"},
+  "page": {"total":2,"issues":[{"key":"DEMO-1"}]},
+  "complete": {"total":2,"issues":[{"key":"DEMO-1"},{"key":"DEMO-2"}]}
+}

@@ -11,9 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from argus.core.config import JiraConfig
+from argus.core.config import JiraConfig, JiraFields
 from argus.core.enums import DraftAction, DraftStatus, Severity
 from argus.core.models import BugObservation, Draft, JsonValue
+from argus.engine import hydrator
 from argus.integrations import jira
 from argus.integrations.jira import JiraError
 from argus.store import approvals, bugs, db, drafts
@@ -470,3 +471,56 @@ def test_search_text_keeps_line_breaks_out_of_the_jql(monkeypatch: pytest.Monkey
 def test_a_negative_batch_size_is_an_error(size: int) -> None:
     with pytest.raises(ValueError, match="batch"):
         jira.lookup_keys(["DEMO-1"], batch_size=size)
+
+
+def test_crash_after_jira_write_keeps_claim(
+    conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft, directory, token = _staged(conn, tmp_path)
+    retry = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)
+
+    def fail(*args: object) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(drafts, "mark_published", fail)
+        with pytest.raises(JiraError, match="DEMO-100 was written"):
+            jira.publish(conn, directory, draft.draft_id, token)
+    with pytest.raises(approvals.ApprovalError, match="cut short"):
+        jira.publish(conn, directory, draft.draft_id, retry.token_id)
+    assert len(_writes(fake_dir)) == 1
+
+
+def test_error_on_stderr_with_zero_exit(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub(tmp_path, monkeypatch, "import sys; print('DEMO-123'); print('Error: incomplete',file=sys.stderr)")
+    draft, directory, token = _staged(conn, tmp_path)
+    with pytest.raises(JiraError, match="incomplete"):
+        jira.publish(conn, directory, draft.draft_id, token)
+    assert _draft(conn, draft.draft_id).status is DraftStatus.FAILED
+
+
+def test_fictional_jira_replies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cases = json.loads((Path(__file__).parent / "fixtures" / "jira-reads.json").read_text())
+
+    def reply(case: str) -> None:
+        _stub(tmp_path, monkeypatch, f"print({json.dumps(cases[case])!r})", case)
+
+    reply("all")
+    assert ("customfield_101", "Acceptance criteria", "AC1: red") in jira.field_list("DEMO-1")
+    reply("mapped")
+    ticket = hydrator.ticket_from_json(
+        jira.view_for("DEMO-1", JiraConfig(fields=JiraFields(acceptance_criteria="customfield_101")))
+    )
+    assert ticket.acs[0].text == "red" and ticket.comments == ("Look here",)
+    reply("empty")
+    assert not hydrator.ticket_from_json(jira.view_for("DEMO-1", JiraConfig())).comments
+    reply("missing")
+    with pytest.raises(JiraError, match="field list"):
+        jira.field_list("DEMO-1")
+    reply("page")
+    with pytest.raises(JiraError, match="pagination"):
+        jira.search_tickets("project = DEMO")
+    reply("complete")
+    assert [t.key for t in jira.search_tickets("project = DEMO")] == ["DEMO-1", "DEMO-2"]

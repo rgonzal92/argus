@@ -259,7 +259,7 @@ async def test_sign_in_records_the_same_origin_gets_that_answered_2xx_path_only(
 ) -> None:
     seen: list[str] = []
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"), seen=seen)
+        await sign_in(pool, "admin", twin_ws.auth.origins[:1], click_sign_in("admin"), seen=seen)
     app = twin_ws.auth.origins[0]
     # the shell's own API call first (fetch and xhr come first: the better check), then the page the person landed on
     assert seen[:2] == [f"{app}/me", f"{app}/"], seen

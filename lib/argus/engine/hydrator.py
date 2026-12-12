@@ -198,7 +198,7 @@ def ticket_from_json(raw: JsonValue | RawTicket, fields: Mapping[str, str] | Non
         raw = raw.raw
     got = raw.get("fields") if isinstance(raw, dict) else None
     if not isinstance(raw, dict) or not isinstance(got, dict) or not isinstance(raw.get("key"), str):
-        raise HydrateError(f"not a Jira issue: {str(raw)[:120]!r}")
+        raise HydrateError("not a Jira issue: expected a key and fields")
     summary, text = got.get("summary"), {r: field_text(got.get(f)) for r, f in (fields or {}).items()}
     criteria, description = text.pop("acceptance_criteria", ""), flatten_adf(got.get("description"))
     details = tuple((r, t) for r, t in text.items() if t)
