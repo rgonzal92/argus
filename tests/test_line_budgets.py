@@ -19,6 +19,7 @@ from conftest import ROOT
 # runtime work (same ceilings): core, store, codemap, integrations; and on 2026-12-12 for the unattended-run work
 # (same ceilings): every layer. Lowered 2026-12-12 to the measured use after the engine refactor: engine, views;
 # raised 2026-12-12 to the measured use of the audit fixes (within the same signed-off ceilings): every layer
+# Raised 2026-12-12 past its ceiling (user decision): surface 1568, so close says when it read no Build
 BUDGETS = {
     "core": 1172,
     "store": 1032,
@@ -26,9 +27,9 @@ BUDGETS = {
     "integrations": 3601,
     "engine": 1900,
     "views": 600,
-    "surface": 1566,
+    "surface": 1568,
 }
-LIB_TOTAL = 12_187
+LIB_TOTAL = 12_189
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

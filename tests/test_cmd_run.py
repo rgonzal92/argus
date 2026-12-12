@@ -914,6 +914,19 @@ def test_close_checks_the_build_and_a_new_one_keeps_the_run_from_passing(
     assert (moved.status, moved.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.build_moved("a", "b"))
 
 
+def test_close_says_when_it_could_not_read_the_build(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    with db.write(conn):
+        conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
+    monkeypatch.setattr(cmd_run, "checked_base", lambda ctx: "http://127.0.0.1:1")
+    no_build = EnvReport(build=None, healthy=True, warning="build unknown (sign-in page)")
+    monkeypatch.setattr(cmd_run, "env_report", lambda base, env: no_build)
+    opened = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)[0]
+    out = ok(ctx, cmd_run.run_close, run_id, "--waive", str(opened.obligation_id), "by", "hand")
+    assert "Build not re-checked at close: build unknown (sign-in page)" in out
+    assert not coverage.for_run(conn, run_id, kind=ObligationKind.DRIFT)
+
+
 def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx) -> None:
     """T1 to T13 through the commands: a page nobody could test and a Grafana server with no Loki source. Every
     `next:` on the way is a command the Coordinator may run on its own."""
