@@ -57,7 +57,7 @@ A human's recorded choice to close a Run with an obligation unverified.
 _Avoid_: exclusion, skip
 
 **Gate**:
-A point where a Run waits for a human: plan approval or the close decision. A gate passes on its own when there is nothing to decide.
+A point where a Run waits for a human: plan approval or the close decision. A gate passes on its own when there is nothing to decide. Without `--review` the engine also passes what it cannot settle, recording it UNVERIFIED with its reason (ADR 0005).
 _Avoid_: amber gate, hold
 
 **QA Status**:
