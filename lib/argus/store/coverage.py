@@ -125,11 +125,12 @@ def reopen_page_check(conn: sqlite3.Connection, run_id: str, page_id: int, *, ts
     return cur.rowcount
 
 
-def delete_open(conn: sqlite3.Connection, run_id: str, kind: ObligationKind, *, keep: Collection[str]) -> list[str]:
-    """Delete the Run's OPEN obligations of this kind whose ref is not in `keep` (an acceptance criterion that
-    left the ticket). Returns the deleted refs, for the ledger."""
+def delete_dropped(conn: sqlite3.Connection, run_id: str, kind: ObligationKind, *, keep: Collection[str]) -> list[str]:
+    """Delete the Run's obligations of this kind whose ref is not in `keep` (an acceptance criterion that left the
+    ticket), whatever they ended as but VERIFIED, which stays as history: a criterion no longer on the ticket must
+    not fail or block the Run. Returns the deleted refs, for the ledger."""
     rows = conn.execute(
-        "DELETE FROM coverage_obligations WHERE run_id = ? AND kind = ? AND status = 'OPEN'"
+        "DELETE FROM coverage_obligations WHERE run_id = ? AND kind = ? AND status != 'VERIFIED'"
         " AND ref NOT IN (SELECT value FROM json_each(?)) RETURNING ref",
         (run_id, kind.value, msgspec.json.encode(sorted(keep)).decode()),
     )

@@ -300,7 +300,7 @@ def test_resolve_only_moves_open_obligations(conn: sqlite3.Connection, run_id: s
     assert (by_id[b].resolved_by, by_id[b].waiver_reason) == (ResolvedBy.HUMAN, "out of scope")
 
 
-def test_reopen_verified_and_delete_open(conn: sqlite3.Connection, run_id: str) -> None:
+def test_reopen_verified_and_delete_dropped(conn: sqlite3.Connection, run_id: str) -> None:
     kind = ObligationKind.ACCEPTANCE_CRITERION
     a, b, c = (coverage.add(conn, run_id, kind, f"AC-{n}", f"text {n}") for n in (1, 2, 3))
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
@@ -312,8 +312,8 @@ def test_reopen_verified_and_delete_open(conn: sqlite3.Connection, run_id: str) 
     assert (by_id[a].status, by_id[a].resolved_by) == (ObligationStatus.OPEN, None)
     assert by_id[b].status is ObligationStatus.FAILED
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
-    assert coverage.delete_open(conn, run_id, kind, keep={AC1}) == [f"AC-{3}"]  # a is VERIFIED, b FAILED
-    assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, b, drift}
+    assert coverage.delete_dropped(conn, run_id, kind, keep={AC1}) == ["AC-2", "AC-3"]  # a is VERIFIED: kept
+    assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, drift}
     assert c not in {o.obligation_id for o in coverage.for_run(conn, run_id)}
 
 
