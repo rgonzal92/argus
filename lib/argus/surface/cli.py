@@ -160,9 +160,11 @@ def _readable(path: str, ws: str) -> bytes:
     """A file named by '@<path>': a regular file of at most FILE_CAP bytes outside the workspace's .argus folder and
     argus's data folder (the vault, approval tokens, keyfile and guard policy live there). OSError says why not."""
     real = os.path.realpath(path)
-    data = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "argus")
-    home = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "share", "argus")  # not the caller's to move
-    if any(real == d or real.startswith(d + os.sep) for d in map(os.path.realpath, (f"{ws}/.argus", data, home))):
+    data, home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), pwd.getpwuid(os.getuid())
+    if any(
+        real == d or real.startswith(d + os.sep)
+        for d in map(os.path.realpath, (f"{ws}/.argus", f"{data}/argus", f"{home.pw_dir}/.local/share/argus"))
+    ):  # the real home's folder too: XDG_DATA_HOME is the caller's to move
         raise OSError("argus reads no file of its own folders")
     fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
