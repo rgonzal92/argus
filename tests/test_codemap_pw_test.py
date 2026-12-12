@@ -13,8 +13,8 @@ import pytest
 from argus.codemap import impact, pwtest, sync, typescript
 from argus.core.allowlists import CLEAN_DIAG_KEYS, RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig, parse_config
-from argus.core.models import FRAME_SEP
-from argus.store import db
+from argus.core.models import FRAME_SEP, Locator
+from argus.store import db, navigation, route_values
 from argus.store.pages import best_route, ensure_page
 from conftest import ROOT
 
@@ -433,3 +433,49 @@ def test_sync_parses_tests_repo_page_object_once(tmp_path: Path, monkeypatch: py
 )
 def test_parse_locator(expr: str, anchors: dict[str, str] | None) -> None:
     assert pwtest.parse_locator(expr) == anchors
+
+
+def test_harvest_reads_the_twins_page_object_and_spec() -> None:
+    pom = (TWIN / "e2e" / "pom" / "UnitsListPage.ts").read_text()
+    got = pwtest.harvest(typescript.parse(pom, "pom/UnitsListPage.ts"), pom)
+    assert got["opens"] == ["/devices/units"] and got["paths"] == ["/devices/units"]
+    assert {"frame_chain": "#module-main", "test_id": "SearchField-search-input"} in got["locators"]
+    assert all(loc["frame_chain"] == "#module-main" for loc in got["locators"]) and len(got["locators"]) == 3
+    spec = (TWIN / "e2e" / "tests" / "unit-settings.spec.ts").read_text()
+    got = pwtest.harvest(typescript.parse(spec, "tests/unit-settings.spec.ts"), spec)
+    assert got["opens"] == ["/devices/units/:p/settings"] and got["paths"] == ["/devices/units/TEST-UNIT-01/settings"]
+    named = {"frame_chain": "#module-main", "aria_role": "spinbutton", "aria_name": "Airflow limit"}
+    assert named in got["locators"] and not any(loc.get("aria_role") == "alert" for loc in got["locators"])
+
+
+def test_harvest_skips_what_is_no_anchor_alone() -> None:
+    text = (
+        "const row = page.getByTestId('row').nth(1);\n"
+        "page.getByLabel('Name'); page.getByText('Saved'); other.getByTestId('x');\n"
+        'page.locator(`[data-id="${id}"]`); page.goto(`/items/${id}`);\n'
+    )
+    assert pwtest.harvest(typescript.parse(text, "a.ts"), text) == {
+        "opens": ["/items/:p"],
+        "locators": [{"frame_chain": "", "stable_selector": "text=Saved"}],
+    }
+
+
+def test_sync_seeds_unconfirmed_locators_and_spec_route_values(tmp_path: Path) -> None:
+    conn = db.connect(tmp_path / "argus.db")
+    sync.sync(conn, CONFIG.source_repos, TWIN, CONFIG.codemap.names)
+    page = ensure_page(conn, "/devices/units")
+    locs = navigation.locators_for_page(conn, page)
+    assert "SearchField-search-input" in [loc.intent for loc in locs]
+    assert all(loc.frame_chain == "#module-main" for loc in locs) and not navigation.has_navigation(conn, page)
+    path, source, _ = route_values.learned(conn)["/devices/units/:unitId/:tabId"]
+    assert path.startswith("/devices/units/TEST-UNIT-01/") and source == "spec"
+    tab = ensure_page(conn, "/devices/units/:unitId/:tabId")
+    assert "spinbutton Airflow limit" in [loc.intent for loc in navigation.locators_for_page(conn, tab)]
+    with db.write(conn):  # a confirmed row is never replaced by a seed
+        navigation.save_locator(conn, Locator(page_id=page, intent="SearchField-search-input", test_id="mine"), "b1")
+        pwtest.seed(conn)
+    assert navigation.get_locator(conn, page, "SearchField-search-input") == Locator(
+        page_id=page, intent="SearchField-search-input", test_id="mine"
+    )
+    assert navigation.has_navigation(conn, page)
+    conn.close()

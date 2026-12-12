@@ -31,6 +31,7 @@ class FileFacts(msgspec.Struct):
     reexports: dict[str, list[str]] = {}  # exported name -> [spec, original name]; '*' -> [specs]
     counts: dict[str, int] = {}  # 'rule.<name>.matches' | 'rule.<name>.missed' -> times (sync.rule_counts)
     pw_refs: dict[str, list[str]] = {}  # a tests repo's page object: 'routes' | 'test_ids' | 'operations' -> values
+    pw_seed: dict[str, list[Any]] = {}  # a tests repo's file: 'opens' | 'paths' | 'locators' (pwtest.harvest)
 
     def tally(self, rule: str, matched: bool = True, n: int = 1) -> None:
         """Count `n` matches, or misses, of a section 9.2 rule in this file."""

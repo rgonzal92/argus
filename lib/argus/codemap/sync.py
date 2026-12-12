@@ -114,12 +114,14 @@ def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts]:
         facts = _graphql_facts(text)
     elif lang == "json":
         facts = openapi.extract(text)
-    elif task.tests and pwtest.is_spec(task.rel):
-        facts = pwtest.extract(text, task.rel)
     else:
         root = typescript.parse(text, task.rel) if task.tests else None
-        facts = typescript.extract(text, task.rel, task.ts, root=root)
-        facts.pw_refs = pwtest.pom_refs(root) if root is not None else {}  # a page object, for the specs importing it
+        if root is not None and pwtest.is_spec(task.rel):
+            facts = pwtest.extract(text, task.rel, root=root)
+        else:
+            facts = typescript.extract(text, task.rel, task.ts, root=root)
+            facts.pw_refs = pwtest.pom_refs(root) if root is not None else {}  # a page object, for specs importing it
+        facts.pw_seed = pwtest.harvest(root, text) if root is not None else {}
     return task.repo_id, task.rel, content_hash(data), lang, facts
 
 
@@ -283,6 +285,7 @@ def sync(
             resolve_all(conn, contexts)
             reapply_pairs(conn)  # the mapper's pairs outlive a re-resolve
             sync_pages(conn)
+            pwtest.seed(conn)
             stale_meta += [(f"rule_counts:{r.id}", _encode(_repo_counts(conn, r.id)).decode()) for r in repos]
         for repo in repos:
             conn.execute(
@@ -325,7 +328,9 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
     repo_id, rel = file[:2]
     imports = list(dict.fromkeys(facts.imports))
     parts = (("imports", imports), ("reexports", facts.reexports), ("unresolved", facts.unresolved))
-    module = {k: v for k, v in (*parts, ("rules", facts.counts), ("pw_refs", facts.pw_refs)) if v}
+    module = {
+        k: v for k, v in (*parts, ("rules", facts.counts), ("pw_refs", facts.pw_refs), ("pw_seed", facts.pw_seed)) if v
+    }
     conn.execute(
         "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms, module) VALUES (?,?,?,?,?,?)",
         (*file, _encode(module).decode() if module else None),

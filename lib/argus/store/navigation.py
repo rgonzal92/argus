@@ -23,6 +23,14 @@ def save_locator(conn: sqlite3.Connection, loc: Locator, build: str | None, *, t
     )
 
 
+def seed_locator(conn: sqlite3.Connection, loc: Locator) -> None:
+    """A locator read from the tests repo, not yet confirmed on any build; a row already there is kept."""
+    conn.execute(
+        f"INSERT OR IGNORE INTO locator_cache(page_id, intent, {', '.join(_ANCHORS)}) VALUES (?,?,?,?,?,?,?,?)",
+        (loc.page_id, loc.intent, *(getattr(loc, a) for a in _ANCHORS)),
+    )
+
+
 def get_locator(conn: sqlite3.Connection, page_id: int, intent: str) -> Locator | None:
     row = conn.execute(
         f"SELECT {', '.join(_ANCHORS)} FROM locator_cache WHERE page_id = ? AND intent = ?", (page_id, intent)
@@ -39,10 +47,11 @@ def locators_for_page(conn: sqlite3.Connection, page_id: int) -> list[Locator]:
 
 
 def key_locators(conn: sqlite3.Connection, page_ids: Collection[int], *, limit: int = 50) -> list[tuple[Locator, bool]]:
-    """The pages' cached locators with their a11y_regressed flag: the regressed ones first, then the most used."""
+    """The pages' confirmed locators with their a11y_regressed flag: the regressed ones first, then the most used.
+    One only seeded from the tests repo is left out until argus has confirmed it."""
     rows = conn.execute(
         f"SELECT page_id, intent, {', '.join(_ANCHORS)}, a11y_regressed FROM locator_cache"
-        " WHERE page_id IN (SELECT value FROM json_each(?))"
+        " WHERE page_id IN (SELECT value FROM json_each(?)) AND confirmed_ms IS NOT NULL"
         " ORDER BY a11y_regressed DESC, hit_count DESC, intent, page_id LIMIT ?",
         (msgspec.json.encode(list(page_ids)).decode(), limit),
     )
@@ -51,9 +60,10 @@ def key_locators(conn: sqlite3.Connection, page_ids: Collection[int], *, limit: 
 
 
 def has_navigation(conn: sqlite3.Connection, page_id: int) -> bool:
-    """True when the page has a cached locator or a macro: something an explorer would not have to rediscover."""
+    """True when the page has a confirmed locator or a macro: something an explorer would not have to rediscover.
+    A locator seeded from the tests repo does not count until argus has confirmed it."""
     row = conn.execute(
-        "SELECT EXISTS(SELECT 1 FROM locator_cache WHERE page_id = :p)"
+        "SELECT EXISTS(SELECT 1 FROM locator_cache WHERE page_id = :p AND confirmed_ms IS NOT NULL)"
         " OR EXISTS(SELECT 1 FROM nav_macros WHERE target_page_id = :p)",
         {"p": page_id},
     ).fetchone()
