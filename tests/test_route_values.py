@@ -75,3 +75,10 @@ def test_the_page_above_a_route_is_the_nearest_without_a_name_part(conn: sqlite3
     assert route_values.above(conn, "/members/:memberId") == "/members"
     assert route_values.above(conn, "/orgs/:org/items/:itemId") == "/"
     assert route_values.above(conn, "/catalog/archive") == "/catalog"
+
+
+def test_a_spec_or_api_value_never_outranks_one_seen_working(conn: sqlite3.Connection) -> None:
+    assert _learn(conn, ["/members/9"], "api") == 1 and _learn(conn, ["/members/8"], "spec") == 1
+    assert route_values.learned(conn)["/members/:memberId"][:2] == ("/members/8", "spec")
+    assert _learn(conn, ["/members/7"], "link") == 1
+    assert route_values.learned(conn)["/members/:memberId"][:2] == ("/members/7", "link")
