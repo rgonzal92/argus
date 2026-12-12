@@ -18,7 +18,7 @@ from test_daemon import running
 
 runtime = test_daemon.runtime  # a fixture: a short XDG_RUNTIME_DIR
 
-ALLOWED = {"socket", "struct", "json", "os", "sys", "zlib", "time", "importlib"}
+ALLOWED = {"socket", "struct", "json", "os", "pwd", "sys", "zlib", "time", "importlib"}  # pwd: the real home
 
 
 def echo(ctx: Ctx, args: Args) -> str:

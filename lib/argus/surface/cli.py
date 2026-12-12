@@ -5,6 +5,7 @@ fast. Without a daemon it loads the op's handler named in OPS through importlib,
 import importlib
 import json
 import os
+import pwd
 import socket
 import struct
 import sys
@@ -160,7 +161,8 @@ def _readable(path: str, ws: str) -> bytes:
     argus's data folder (the vault, approval tokens, keyfile and guard policy live there). OSError says why not."""
     real = os.path.realpath(path)
     data = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "argus")
-    if any(real == d or real.startswith(d + os.sep) for d in map(os.path.realpath, (f"{ws}/.argus", data))):
+    home = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "share", "argus")  # not the caller's to move
+    if any(real == d or real.startswith(d + os.sep) for d in map(os.path.realpath, (f"{ws}/.argus", data, home))):
         raise OSError("argus reads no file of its own folders")
     fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as f:
