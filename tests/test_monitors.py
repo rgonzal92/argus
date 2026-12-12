@@ -309,7 +309,7 @@ async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     assert lookups == ["/devices/units/unit-01/overview"]
     for path in ("/devices/units/unit-02/overview", "/nowhere/1", "/nowhere/2"):
         mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
-    assert lookups == ["/devices/units/unit-01/overview", "/nowhere/1"]
+    assert lookups == ["/devices/units/unit-01/overview", "/nowhere/1", "/nowhere/2"]
 
     # When sink is None, Monitor creates its own StoreSink and still caches once per route
     monkeypatch.setattr(admin.network, "sink", None)
@@ -317,7 +317,7 @@ async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     lookups.clear()
     for path in ("/devices/units/unit-01/overview", "/devices/units/unit-02/overview", "/missing/1", "/missing/2"):
         solo._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
-    assert lookups == ["/devices/units/unit-01/overview", "/missing/1"]
+    assert lookups == ["/devices/units/unit-01/overview", "/missing/1", "/missing/2"]
 
 
 @BROWSER

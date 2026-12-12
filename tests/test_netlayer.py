@@ -22,10 +22,12 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core.config import AppConfig, DenyPolicy, GuardPolicy, HttpDeny, parse_config
+from argus.core.enums import SignalKind
 from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import MASK
 from argus.integrations import netlayer
 from argus.integrations.browser_pool import Lease, Pool
+from argus.integrations.monitors import Monitor
 from argus.integrations.netlayer import (
     Block,
     Blocked,
@@ -42,6 +44,7 @@ from argus.integrations.netlayer import (
 )
 from argus.integrations.recorder import Recorder
 from argus.store import db
+from argus.store.cas import CAS
 from argus.store.pages import ensure_page, page_for_path
 from redirect_server import Server, serving
 from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, Twin
@@ -302,9 +305,7 @@ async def test_sink_writes_never_wait_on_a_held_write_lock(tmp_path: Path) -> No
     other.close()
 
 
-def test_the_sink_looks_a_page_up_once_per_route_misses_included(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sink_caches_only_successful_lookups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     conn = db.connect(tmp_path / "argus.db")
     with db.write(conn):
         ensure_page(conn, "/items/:itemId")
@@ -318,7 +319,7 @@ def test_the_sink_looks_a_page_up_once_per_route_misses_included(
     sink = StoreSink(conn)
     ids = [sink.page_id(f"{APP}{p}") for p in ("/items/1", "/items/2?x=1", "/nowhere/1", "/nowhere/2", "/items/3")]
     assert ids[0] is not None and ids == [ids[0], ids[0], None, None, ids[0]]
-    assert lookups == ["/items/1", "/nowhere/1"]
+    assert lookups == ["/items/1", "/nowhere/1", "/nowhere/2"]
     conn.close()
 
 
@@ -1140,3 +1141,24 @@ async def test_handler_aborts_unverified_reads(error: Exception, rule: str) -> N
     route.abort.assert_awaited_once()
     route.continue_.assert_not_awaited()
     assert [b.rule for b in net.drain_blocks()] == [rule]
+
+
+@pytest.mark.asyncio
+async def test_new_page_visible_to_network_and_monitor(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    sink = StoreSink(conn)
+    net = Net(cast(BrowserContext, None), CFG, sink)
+    mon = Monitor(cast(Lease, SimpleNamespace(network=net)), conn, CAS(tmp_path / "cas"))
+    url = f"{APP}/fresh/1"
+    shape = classify(CFG, "GET", f"{API}/api/items", None)
+    call = netlayer._Pending(0, shape, None, False, url, None)
+    netlayer._record_call(sink, call, 200)
+    assert mon._route(url)[1] is None
+    with db.write(conn):
+        pid = ensure_page(conn, "/fresh/:id")
+    netlayer._record_call(sink, call, 200)
+    fresh, route = mon._claim(url, SignalKind.JS_ERROR, "new")
+    assert fresh and mon._route(url)[1] == pid
+    mon._record(route, SignalKind.JS_ERROR, "new", None)
+    await sink.flush()
+    for table in ("api_calls", "signals"):
+        assert conn.execute(f"SELECT page_id FROM {table}").fetchone()[0] == pid
