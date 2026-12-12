@@ -23,7 +23,7 @@ from argus.store import approvals, db, drafts
 
 TIMEOUT_S = 60.0
 KEY_BATCH = 50  # FILED keys per `key in (...)` search: one failing batch spares the rest
-VIEW_FIELDS = ("summary", "description")  # what the hydrator reads besides the mapped fields
+VIEW_FIELDS = ("summary", "description", "comment")  # what the hydrator reads besides the mapped fields
 _NOT_FOUND = "issue does not exist or you do not have permission to see it"  # Jira's words, lower-cased
 
 
@@ -37,11 +37,10 @@ class JiraError(Exception):
 
 
 def _view_argv(key: str, fields: Sequence[str] = ()) -> list[str]:
-    # `--fields <a,b>` returns those fields (view's help: "any work item field"; its default set holds no custom
-    # one). UNVERIFIED for custom field ids: not run yet. Passed only when [jira.fields] maps one, so an unmapped
-    # workspace runs the verified form.
-    more = ["--fields", ",".join(dict.fromkeys([*VIEW_FIELDS, *fields]))] if fields else []
-    return ["jira", "workitem", "view", key, *more, "--json"]
+    # `--fields <a,b>` returns those fields (view's help: "any work item field", with `--fields summary,comment`
+    # as its own example; its default set holds no custom one). Always passed, so the ticket's comments come with
+    # the one read. UNVERIFIED on a real site: the reply's shape for custom field ids and for `comment`.
+    return ["jira", "workitem", "view", key, "--fields", ",".join(dict.fromkeys([*VIEW_FIELDS, *fields])), "--json"]
 
 
 def _search_argv(jql: str) -> list[str]:
@@ -93,23 +92,6 @@ def field_list(key: str, *, timeout_s: float = TIMEOUT_S) -> list[tuple[str, str
     raw = _obj(_parse_json(_run(_all_argv(key), timeout_s)))
     names = _obj(raw.get("names"))
     return [(k, str(names.get(k) or k), v) for k, v in sorted(_obj(raw.get("fields")).items())]
-
-
-def _comments_argv(key: str) -> list[str]:
-    # UNVERIFIED: the reply's shape on a real site. A list, or an object holding one, of items with a `body`.
-    return ["jira", "workitem", "comment", "list", "--key", key, "--json"]
-
-
-def comments(key: str, *, timeout_s: float = TIMEOUT_S) -> list[JsonValue]:
-    """The body of each comment on the ticket, as Jira gives it (text or ADF). A read that only ever feeds a hint:
-    a failed call or an unknown reply shape gives [], never an error."""
-    try:
-        _check_keys([key])
-        raw = _parse_json(_run(_comments_argv(key), timeout_s))
-    except JiraError:
-        return []
-    rows = raw if isinstance(raw, list) else next((v for v in _obj(raw).values() if isinstance(v, list)), [])
-    return [body for r in rows if (body := _obj(r).get("body"))]
 
 
 def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
