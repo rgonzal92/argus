@@ -25,7 +25,7 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import fsm, triage
+from argus.engine import fsm, triage, unverified
 from argus.engine.fsm import TRANSITIONS, FsmError, GuardRefused, IllegalTransition, StaleStatus
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
@@ -242,7 +242,8 @@ def _ob(
     if status is OB.WAIVED:
         coverage.resolve(conn, oid, status, ResolvedBy.HUMAN, waiver_reason="out of scope")
     elif status is not OB.OPEN:
-        coverage.resolve(conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id)
+        why = "no matching item" if status is OB.UNVERIFIED else None
+        coverage.resolve(conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id, waiver_reason=why)
     return oid
 
 
@@ -844,7 +845,9 @@ def test_report_stages_the_verification_comment_and_publishes_nothing(conn: sqli
     body = str(draft.payload["body"])
     for text in ("QA Status: BLOCKED", "b2", f"VERIFIED acceptance_criterion {AC1}", "out of scope", "NaN", "to check"):
         assert text in body
-    assert fsm.NO_LOG_CHECK in body  # no sweep obligation was planned ([grafana] sweep = false): the comment says so
+    assert (
+        unverified.NO_LOG_CHECK in body
+    )  # no sweep obligation was planned ([grafana] sweep = false): the comment says so
     assert events.for_run(conn, run_id)[-1].payload["draft_id"] == draft.draft_id
 
 
