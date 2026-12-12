@@ -882,7 +882,7 @@ def test_with_review_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     while (more := run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED)) and more:
         lease, page_id = claim(ctx, run_id)
         verify(ctx, run_id, lease, page_id)
-    ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
+    ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[[]]")
     out = ok(ctx, cmd_run.run_status, run_id)
     assert f"run {run_id} AWAITING_CLOSE_DECISION" in out and "is OPEN" in out
     assert last(out) == f"next: argus run close --requeue {run_id}"
@@ -937,7 +937,7 @@ def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx)
 def test_close_checks_drift(ctx: Ctx, acli: Path) -> None:
     run_id = explored(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else", NEW_CRITERIA)))
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[[]]")
     assert "acceptance criteria changed" in out and f"run {run_id} AWAITING_CLOSE_DECISION" in out
 
 
@@ -945,7 +945,7 @@ def test_a_ticket_whose_criteria_did_not_change_is_a_note_and_holds_no_gate(ctx:
     """Drift is a warning: a new summary or description adds a note to status and the report, and the Run goes on."""
     run_id = explored(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else")))
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[[]]")
     assert "not its acceptance criteria: a note only" in out
     (drift,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.DRIFT)
     assert drift.status is ObligationStatus.VERIFIED and "its criteria did not" in drift.text

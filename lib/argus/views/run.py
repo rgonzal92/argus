@@ -206,7 +206,8 @@ def sweep_calls(
         )
     if not queries:
         return ended(
-            f"the backend sweep of {run_id} has nothing to query (no trace or fixture ids)",
+            f"the backend sweep of {run_id} has nothing to query (no backend service or no trace or fixture id):"
+            " give it no replies, and it is recorded UNVERIFIED, since no log was read",
             f"argus run close --sweep {run_id} --results '[]'",
         )
     t, name = binding.tools, binding.mcp_name(binding.tools.query_loki)

@@ -351,7 +351,10 @@ def run_close(ctx: Ctx, args: Args) -> str:
             return view.sweep_calls(run_id, plan, left, grafana.source(conn, "loki"), g)
         note = drift_note(ctx, view.run_of(conn, run_id))
         if sweep:
-            outcome = triage.record_sweep(conn, run_id, lines, facts=facts, left_out=len(left))
+            try:
+                outcome = triage.record_sweep(conn, run_id, lines, facts=facts, left_out=len(left), planned=len(plan))
+            except ValueError as e:  # replies that do not match the printed calls: send them again
+                raise Usage(f"--results: {e}") from None
             note += "\n" + (view.partial(conn, run_id) or f"sweep {outcome}" + view.left_out(len(left)))
         elif waive:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
