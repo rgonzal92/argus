@@ -209,7 +209,7 @@ def test_a_yes_to_a_held_env_failure_does_not_hold_again_on_it(conn: sqlite3.Con
     (said,) = events.of_type(conn, ENV_WARNING, run_id=run_id)
     assert down.detail in str(said.payload["warning"])
     assert not prepass.apply_env(conn, run_id, msgspec.structs.replace(down, build="b"))  # another build: holds
-    assert _log(conn, run_id).count("T7") == 2
+    assert [p["pause"] for p in fsm.pauses(conn, _get(conn, run_id))] == ["env", "env"]  # the yes was for build a
 
 
 def test_a_yes_does_not_cover_another_failure(conn: sqlite3.Connection) -> None:
@@ -221,108 +221,21 @@ def test_a_yes_does_not_cover_another_failure(conn: sqlite3.Connection) -> None:
     assert not prepass.apply_env(conn, run_id, msgspec.structs.replace(down, detail="health: HTTP 503"))
 
 
-def test_without_review_the_first_build_change_starts_over_by_itself_and_the_second_holds(
-    conn: sqlite3.Connection,
-) -> None:
-    run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
-    _record(conn, run_id, ids["/dashboard"])
-    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))  # nobody is asked
-    run = _get(conn, run_id)
-    assert (run.status, run.build) == (S.PREPASS_RUNNING, "b") and not decisions.open_blocking(conn, KEY, run_id)
-    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [None, None]
-    assert set(_obligations(conn, run_id).values()) == {OB.OPEN}
-    assert not prepass.apply_env(conn, run_id, EnvReport(build="c", healthy=True))  # once per Run
-    (asked,) = decisions.open_blocking(conn, None, run_id)
-    assert _get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL and "from b to c" in asked.question
-    assert fsm.next_step(conn, run_id) == f"argus run plan {run_id} --answer {asked.decision_id} <answer>"
-
-
-def test_with_review_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3.Connection) -> None:
-    run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a", review=True)
-    _record(conn, run_id, ids["/dashboard"])
-    assert _obligations(conn, run_id)[(K.IMPACTED_PAGE, "/dashboard")] is OB.VERIFIED
-    b = EnvReport(build="b", healthy=True)
-    assert not prepass.apply_env(conn, run_id, b)
-    assert (_get(conn, run_id).status, _get(conn, run_id).build) == (S.AWAITING_PLAN_APPROVAL, "a")
-    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.CLEAN, None]  # kept until a yes
-    (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    assert (asked.run_id, asked.gate) == (run_id, "plan") and "from a to b" in asked.question
-    assert asked.question == (
-        "The Build changed from a to b since the Run was planned. Answer `yes` to re-check every page on b"
-        f" and reopen what the old Build decided, or run `argus run close --abort {run_id} <reason>`."
-    )
-    fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
-    fsm.approve(conn, run_id, "human")  # --review holds the Gate after the answer too
-    assert prepass.apply_env(conn, run_id, b)
-    run = _get(conn, run_id)
-    assert (run.status, run.build) == (S.PREPASS_RUNNING, "b")
-    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [None, None]
-    assert set(_obligations(conn, run_id).values()) == {OB.OPEN}
-    (changed,) = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
-    assert changed.payload == {"from": "a", "to": "b", "continued": True}
-    assert [t.page_id for t in prepass.pending(conn, run_id)] == [ids["/dashboard"], ids["/items"]]
-
-
-def test_a_declined_build_change_changes_nothing(conn: sqlite3.Connection) -> None:
-    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a", review=True)
-    _record(conn, run_id, ids["/dashboard"])
-    b = EnvReport(build="b", healthy=True)
-    prepass.apply_env(conn, run_id, b)
-    (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    fsm.answer(conn, run_id, asked.decision_id, "no")
-    fsm.approve(conn, run_id, "human")
-    assert fsm.next_step(conn, run_id) == f"argus run close --abort {run_id} <reason>"  # not a pre-pass it refuses
-    before = _log(conn, run_id)
-    with pytest.raises(prepass.PrepassError, match="abort"):
-        prepass.apply_env(conn, run_id, b)
-    assert (_get(conn, run_id).build, _log(conn, run_id)) == ("a", before)
-    assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
-
-
-def test_a_build_change_after_the_prepass_is_logged_and_keeps_the_run_from_passing(
-    conn: sqlite3.Connection,
-) -> None:
-    """Its results come from two Builds: the Run goes on, nobody is asked, and it cannot end PASSED."""
+def test_outside_the_prepass_the_env_check_only_hands_the_build_on(conn: sqlite3.Connection) -> None:
+    """What follows from a Build is build_change's to say (test_build_change.py). An unhealthy app pauses no
+    Run that is past its pre-pass."""
     run_id, _ = _run(conn, {"/dashboard": 1.0}, status=S.EXPLORING, build="a")
-    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
-    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))  # seen again: one row
-    assert (_get(conn, run_id).status, _get(conn, run_id).build) == (S.EXPLORING, "a")
-    changed = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
-    assert changed[0].payload == {"from": "a", "to": "b", "continued": False}
-    assert decisions.open_blocking(conn, KEY, run_id) == []
-    (moved,) = coverage.for_run(conn, run_id, kind=K.DRIFT)
-    assert (moved.status, moved.waiver_reason) == (OB.UNVERIFIED, unverified.build_moved("a", "b"))
-
-
-def test_starting_over_on_the_new_build_takes_back_the_row_that_said_two_builds(conn: sqlite3.Connection) -> None:
-    """Every result is taken again on one Build, so none of them is mixed; the ticket's own drift row stays."""
-    run_id, _ = _run(conn, {"/dashboard": 1.0}, status=S.EXPLORING, build="a")
-    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))  # as close reads it
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=False, detail="stats is down"))
+    assert _get(conn, run_id).status is S.EXPLORING and not decisions.open_blocking(conn, KEY, run_id)
     assert [o.ref for o in coverage.for_run(conn, run_id, kind=K.DRIFT)] == ["build b"]
-    with db.write(conn):  # the ticket changed too, and the Run is back in its pre-pass
-        coverage.add(conn, run_id, K.DRIFT, "ticket", "the ticket is as planned")
-        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (S.PREPASS_RUNNING.value, run_id))
-    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
-    assert _get(conn, run_id).build == "b"
-    assert [(o.ref, o.status) for o in coverage.for_run(conn, run_id, kind=K.DRIFT)] == [("ticket", OB.OPEN)]
 
 
-def test_a_build_change_reopens_an_unsettled_criterion_with_its_hint(conn: sqlite3.Connection) -> None:
-    """The ticket is as unsettled on the new Build: the hint must cap what the next explorer records too."""
-    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
-    hint = f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit: max 200 (V)"
-    with db.write(conn):
-        other = coverage.add(conn, run_id, K.ACCEPTANCE_CRITERION, AC2, "it saves", page_id=ids["/dashboard"])
-        coverage.resolve(conn, other, OB.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason="no matching item")
-        (ac1,) = [o for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION) if o.ref == AC1]
-        coverage.note(conn, ac1.obligation_id, hint)  # as the plan left it
-        said = unverified.recorded(hint, OB.VERIFIED.value)  # as its explorer's record was capped
-        coverage.resolve(conn, ac1.obligation_id, OB.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason=said)
-    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
-    found = {
-        o.ref: (o.status, o.hint, o.waiver_reason) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)
-    }
-    assert found == {AC1: (OB.OPEN, hint, None), AC2: (OB.OPEN, None, None)}  # what the old Build showed is gone
+def test_an_unhealthy_app_on_another_build_pauses_for_the_failure_first(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/dashboard": 1.0}, build="a")
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=False, detail="stats is down"))
+    (paused,) = fsm.pauses(conn, _get(conn, run_id))
+    assert (paused["pause"], paused["build"], paused["env"]) == ("env", "b", "stats is down")
+    assert _get(conn, run_id).build == "a" and not coverage.for_run(conn, run_id, kind=K.DRIFT)
 
 
 # ---------------------------------------------------------------- pending

@@ -6,6 +6,7 @@ list of reasons to wait; advance() takes the automatic steps. Each command opens
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Literal
 
 from argus.core import sanitize
 from argus.core.enums import BudgetMode, BugStatus, DraftAction, QAStatus, RunMode
@@ -24,10 +25,11 @@ from argus.store.decisions import Gate
 Conn = sqlite3.Connection
 Payload = Mapping[str, JsonValue]
 TRANSITION_EVENT = "run.transition"
-BUILD_CHANGED = "env.build_changed"  # {from, to, continued}: the pre-pass went on with the new Build or not
 AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
 WAIVED_EVENT, RELEASED_EVENT = "obligation.waived", "lease.released"
 AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
+PREPASS = "prepass"  # the actor of what the pre-pass does
+Pause = Literal["env", "build", "sign-in"]  # why T7 was taken: an unhealthy app, another Build, an expired sign-in
 CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED})  # FILED: CONFIRMED first
 NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
 TERMINAL = frozenset({S.REPORTED, S.ABORTED})
@@ -488,24 +490,35 @@ def _replanned(conn: Conn, run_id: str) -> bool:
     return any(e.payload.get("transition") == "T15" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id))
 
 
-def build_seen(conn: Conn, run: RunRecord, new: str, now: int) -> None:
-    """Another Build than the Run's after its pre-pass, inside the caller's write: logged, plus a drift row left
-    UNVERIFIED (one per Build), so the Run goes on but cannot pass on results from two Builds."""
-    events.append(conn, run.run_id, "env", BUILD_CHANGED, {"from": run.build, "to": new, "continued": False}, ts_ms=now)
-    obligations.builds_mixed(conn, run.run_id, str(run.build), new)
+def pause(conn: Conn, run_id: str, question: str, build: str | None, now: int, failure: str | None = None) -> None:
+    """T7 in the caller's write: the Run waits at the plan Gate on a new blocking Ambiguity of its own. The event
+    names the Build, the Decision and, for an unhealthy app, the failure."""
+    asked = decisions.ask(conn, question, run_id=run_id, gate=PLAN_GATE, blocking=True, ts_ms=now)
+    body: dict[str, JsonValue] = {"build": build, "decision": asked, "env": failure}
+    transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=PREPASS, payload=body, ts_ms=now)
+
+
+def _shape(body: Payload, build: str | None) -> Pause:
+    """Why a T7 event made the Run wait, read from what it names.
+    shortcut: 'build' is another Build than the Run's now, so a sign-in pause from before the Run switched Builds
+    reads as 'build'. Have the event say why instead."""
+    if body.get("env") is not None:
+        return "env"
+    return "sign-in" if body.get("build") in (None, build) else "build"
+
+
+def pauses(conn: Conn, run: RunRecord, *, after_seq: int = 0) -> list[Payload]:
+    """The Run's T7 events, oldest first, each with its `pause`: why the Run waited, read from its shape."""
+    found = events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id, after_seq=after_seq)
+    return [{**e.payload, "pause": _shape(e.payload, run.build)} for e in found if e.payload.get("transition") == "T7"]
 
 
 def _build_refused(conn: Conn, run: RunRecord) -> bool:
-    """The Run's last hold asked about another Build than the Run's, and a human said no to it."""
-    holds = [
-        e.payload
-        for e in events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id)
-        if e.payload.get("transition") == "T7"
-    ]
-    last = holds[-1] if holds else {}
+    """The Run's last pause asked about another Build, and a human said no to it."""
+    found = pauses(conn, run)
+    last = found[-1] if found else {}
     asked = decisions.get(conn, d) if isinstance(d := last.get("decision"), int) else None
-    changed = last.get("env") is None and last.get("build") not in (None, run.build)  # an env hold also names one
-    return bool(changed and asked and asked.answer and not affirmative(asked.answer))
+    return bool(last.get("pause") == "build" and asked and asked.answer and not affirmative(asked.answer))
 
 
 def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) -> str:
