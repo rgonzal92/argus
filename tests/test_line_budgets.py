@@ -20,12 +20,12 @@ BUDGETS = {
     "core": 1169,
     "store": 1004,
     "codemap": 2193,
-    "integrations": 3417,
+    "integrations": 3424,
     "engine": 1812,
     "views": 594,
-    "surface": 1533,
+    "surface": 1547,
 }
-LIB_TOTAL = 11_722
+LIB_TOTAL = 11_743
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

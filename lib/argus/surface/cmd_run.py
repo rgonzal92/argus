@@ -5,7 +5,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON
@@ -13,6 +13,7 @@ from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
 from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
+from argus.core.policy import FIELD_EXPORT
 from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
@@ -57,6 +58,26 @@ def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
     return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira))
 
 
+_CRITERIA = re.compile(r"(?im)accept|^\s*(?:given|when|then)\b")
+
+
+def _field_list(ctx: Ctx, key: str) -> None:
+    """Once per workspace: save the field list this ticket shows as jira_fields.json (admin doctor checks
+    [jira.fields] against it), and name the custom field that reads like acceptance criteria. It proposes; the
+    human sets [jira.fields]. A Jira failure changes nothing."""
+    path = ctx.argus_dir / FIELD_EXPORT
+    with suppress(jira.JiraError):
+        found = [] if path.exists() else jira.field_list(key)
+        if found:
+            write_file(path, json.dumps([{"id": i, "name": n} for i, n, _ in found], indent=1) + "\n")
+        texts = ((i, f"{n}\n{hydrator.field_text(v)}") for i, n, v in found if i.startswith("customfield_"))
+        looks = next((i for i, text in texts if _CRITERIA.search(text)), None)
+        if looks and not ctx.config.jira.fields.acceptance_criteria:
+            ctx.notices.append(
+                f'{looks} reads like acceptance criteria: set [jira.fields] acceptance_criteria = "{looks}"'
+            )
+
+
 def _learn(ctx: Ctx, conn: sqlite3.Connection, ticket: hydrator.Ticket | None) -> None:
     """Route values from the URLs on base_url's origin and the paths the ticket names (store/route_values)."""
     if ticket is not None:
@@ -91,6 +112,8 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
             key = run.ticket_key or ""
             raw = args.stdin().decode(errors="replace") if paste else ""
             ticket = hydrator.ticket_from_paste(raw, key) if paste else _ticket(ctx, key)
+            if not paste:
+                _field_list(ctx, key)
         run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, personas=names)
         _learn(ctx, conn, ticket)
         return view.status(conn, run_id, head=hydrator.render(hydrator.load(ctx.cas, run)))

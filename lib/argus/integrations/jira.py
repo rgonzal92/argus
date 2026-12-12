@@ -81,6 +81,20 @@ def view(key: str, fields: Sequence[str] = (), *, timeout_s: float = TIMEOUT_S) 
         raise JiraError(f"{key} was not found in Jira (or you may not see it)", output=e.output) from None
 
 
+def _all_argv(key: str) -> list[str]:
+    # `--fields '*all'` is in view's help. UNVERIFIED: what the reply holds on a real site (a `names` map or not).
+    return ["jira", "workitem", "view", key, "--fields", "*all", "--json"]
+
+
+def field_list(key: str, *, timeout_s: float = TIMEOUT_S) -> list[tuple[str, str, JsonValue]]:
+    """(id, name, value) of every field one ticket shows: Jira's field list as far as acli gives it (it has no
+    field-list command). The name is the id when the reply names no fields; an unknown reply shape gives []."""
+    _check_keys([key])
+    raw = _obj(_parse_json(_run(_all_argv(key), timeout_s)))
+    names = _obj(raw.get("names"))
+    return [(k, str(names.get(k) or k), v) for k, v in sorted(_obj(raw.get("fields")).items())]
+
+
 def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
     if jql.lstrip().startswith("-"):  # no JQL starts so; acli could read it as a flag
         raise JiraError(f"JQL may not start with '-': {_clip(jql)!r}")
