@@ -707,7 +707,7 @@ Without `--review` the engine passes most of these conditions itself (ADR 0005, 
 
 | Condition | Without `--review` |
 |---|---|
-| A ticket's blocking ambiguity is open | The criterion gets no explorer step and is `UNVERIFIED` at plan time (`not settled in the ticket ...`). The question stays open; an answer counts from the next Run. A Jira comment that names the criterion (first 200 characters, masked), else the validation rules the page's code holds for the one field the criterion names, is added to the reason as a hint. A hint decides nothing. |
+| A ticket's blocking ambiguity is open | The criterion gets no explorer step and is `UNVERIFIED` at plan time (`not settled in the ticket ...`). The question stays open; an answer counts from the next Run. A Jira comment that names the criterion (first 200 characters, masked), else the validation rules the page's code holds for the one field the criterion names, is added to the reason as a hint. A hinted criterion still gets its explorer step: the Brief names the hint, and whatever the explorer records is capped at `UNVERIFIED` with the reason and what was recorded (no `ac:` macro is named for it; a bug it records is kept and listed). A hint decides nothing. |
 | Drift changed the criteria | `next:` names `argus run plan <run> --replan` once per Run, and a reopened criterion's step is re-queued. A second drift waits. |
 | The Build changed | The pre-pass starts over on the new Build once per Run. A second change waits. |
 | An obligation with a page is `OPEN` at the close Gate | `UNVERIFIED` (`still open when the Run closed ...`). The sweep and drift obligations are not touched. |

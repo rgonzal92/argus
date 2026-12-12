@@ -112,7 +112,8 @@ def owed(conn: sqlite3.Connection, page: RunPage, *, status: ObligationStatus | 
 
 def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     """A criterion step's goal, its preconditions and its target, and how to work towards them."""
-    goal = next((o.text for o in owed(conn, page)), page.step)
+    ob = next(iter(owed(conn, page)), None)
+    goal, why = (ob.text, ob.waiver_reason) if ob else (page.step or "", None)
     stated = "; ".join(hydrator.preconditions(goal))
     pre = stated or "none stated: read them from the goal"
     seen = "; ".join(observed.candidates(conn, stated or goal))[:CANDIDATES_CAP]
@@ -122,6 +123,13 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
         *(
             [f"Records the app's own replies listed that may fit (check one before you rely on it): {seen}"]
             * bool(seen)
+        ),
+        *(
+            [
+                f"Unsettled: {why}. Check what the app does against that hint and record it: argus reports"
+                f" {page.step} UNVERIFIED whatever you record, with what you found."
+            ]
+            * bool(why)
         ),
         f"Target: {page.route}",
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"

@@ -244,12 +244,14 @@ def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlit
         seen.append((page_id, text))
         return "Limit max 200 (LimitValidator)"
 
-    after = planner.plan(conn, cas, run.run_id, facts, hint=hint)
+    planner.plan(conn, cas, run.run_id, facts, hint=hint)
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
-    assert found[AC[1]].status is ObligationStatus.UNVERIFIED  # a hint is never a verdict
+    # a hint to check: the criterion is explored, and its reason waits on it for record_page to cap the result
+    assert found[AC[1]].status is ObligationStatus.OPEN
     assert found[AC[1]].waiver_reason == f"{planner.NOT_SETTLED}{planner.HINTED}Limit max 200 (LimitValidator)"
     assert seen == [(p["/dashboard"], "the limit is TBD")]  # asked only for the unsettled criterion
-    assert found[AC[2]].status is ObligationStatus.OPEN and fsm.qa_status(conn, after) is QAStatus.BLOCKED
+    assert sorted(pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step) == [AC[1], AC[2]]
+    assert found[AC[2]].waiver_reason is None
 
 
 def test_a_jira_comment_that_names_the_criterion_is_quoted_ahead_of_the_code(

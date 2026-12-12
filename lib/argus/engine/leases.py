@@ -294,6 +294,13 @@ def record_page(
         # with tries left, a doubted VERIFIED is a slip: left OPEN, the step is queued again
         retried, downgraded = ({**doubted}, {}) if outcome == "done" and page.attempts < MAX_ATTEMPTS else ({}, doubted)
         downgraded |= {acs[ref]: "no matching item" for ref in no_match}
+        # a criterion the ticket left unsettled, explored for its hint: what was found is reported, never a verdict
+        capped = [
+            i for i in resolutions if mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION and mine[i].waiver_reason
+        ]
+        downgraded |= {
+            i: f"{mine[i].waiver_reason}; recorded {resolutions[i][0].value}" for i in capped if i not in retried
+        }
         unverified = {
             i: (ObligationStatus.UNVERIFIED, None, resolutions.get(i, (None, None, None))[2]) for i in downgraded
         }

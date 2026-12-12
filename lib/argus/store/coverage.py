@@ -91,6 +91,15 @@ def resolve(
     return cur.rowcount == 1
 
 
+def note(conn: sqlite3.Connection, obligation_id: int, reason: str) -> None:
+    """Keep, on an OPEN obligation, why it cannot end VERIFIED (a criterion the ticket left unsettled, explored
+    for its hint): leases.record_page caps what the explorer records at UNVERIFIED with this reason."""
+    conn.execute(
+        "UPDATE coverage_obligations SET waiver_reason = ? WHERE obligation_id = ? AND status = 'OPEN'",
+        (reason, obligation_id),
+    )
+
+
 def reopen_verified(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
     """Every VERIFIED obligation of the Run back to OPEN (the Build changed), except a drift one: that records a
     re-plan, which a new Build does not undo. Returns how many."""

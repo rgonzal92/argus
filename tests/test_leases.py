@@ -548,6 +548,43 @@ def test_a_blocked_page_reopens_the_obligation_the_prepass_verified_and_keeps_an
     assert fsm.next_step(conn, run_id) == f"argus run close --requeue {run_id}", "the Gate holds, and offers the page"
 
 
+def test_what_an_explorer_records_for_a_hinted_unsettled_criterion_is_capped_at_unverified(
+    conn: sqlite3.Connection,
+) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    conn.execute("UPDATE runs SET mode = 'VERIFY', ticket_key = 'DEMO-7' WHERE run_id = ?", (run_id,))
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "The limit is TBD", page_id=ids["/a"])
+    coverage.note(conn, ac, "not settled. A hint: Limit max 200")
+    run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
+    claim = _claim(conn, run_id, 1_000)
+    assert claim.page_id == ids["/a"] and "Unsettled: not settled. A hint: Limit max 200." in claim.brief
+    _did(conn, run_id, claim.lease_id, ids["/a"])
+    obs = BugObservation(route_pattern="/a", title="Takes 300", symptom="saved 300", severity=Severity.HIGH)
+    rec = leases.record_page(
+        conn,
+        claim.lease_id,
+        outcome="done",
+        resolutions={ac: (ObligationStatus.FAILED, None, None)},
+        finding=leases.Finding(obs, own_change=True),
+        no_preconditions=[AC1],
+        now=1_001,
+    )
+    (ob,) = [o for o in coverage.for_run(conn, run_id) if o.obligation_id == ac]
+    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == ()  # never FAILED (nor VERIFIED) on a hint
+    assert rec.downgraded == {ac: "not settled. A hint: Limit max 200; recorded FAILED"}
+    assert rec.bug_id is not None  # the bug it found is kept and listed
+
+
+def test_a_hinted_criterion_nobody_recorded_keeps_its_hint_at_close(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "TBD", page_id=ids["/a"])
+    coverage.note(conn, ac, "not settled. A hint: X")
+    leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_001)
+    leases.release(conn, _claim(conn, run_id, 1_002).lease_id, reason="SubagentStop", now=1_003)
+    (ob,) = coverage.for_run(conn, run_id)
+    assert (ob.status, ob.waiver_reason) == (ObligationStatus.UNVERIFIED, "not settled. A hint: X")
+
+
 def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0})
     claim = _claim(conn, run_id, 1_000)
