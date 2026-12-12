@@ -11,12 +11,18 @@ from argus.core.observability import MAX_SWEEP_CALLS
 NOT_SETTLED = "not settled in the ticket and nobody answered its question: nothing to check it against"
 HINTED = ". A hint from the code, matched by field name and checked by nobody: "
 COMMENTED = ". A Jira comment names it (a hint, checked by nobody): "
+_RECORDED = "; recorded "  # after an unsettled criterion's hint: what its explorer found, which decides nothing
 NOT_RESOLVED = "still open when the Run closed: no explorer verified or failed it"
 UNPLACED_TEXT = "Whether this bug is the ticket's own change"
 UNPLACED = "the code map cannot place the bug, so nothing says whether the ticket's change caused it"
 NO_LOG_SOURCE = "the backend sweep did not run: the Grafana server lists no single Loki datasource"
 NOTHING_TO_QUERY = "the backend sweep read no log: no backend service or no trace or fixture id to look up"
 NO_LOG_CHECK = "No backend log check ran ([grafana] sweep = false)."  # no obligation: said where the sweep would be
+
+
+def recorded(hint: str, found: str) -> str:
+    """The reason of an unsettled criterion that was explored for its hint: the hint, then what the explorer found."""
+    return f"{hint}{_RECORDED}{found}"
 
 
 def build_moved(old: str, new: str) -> str:

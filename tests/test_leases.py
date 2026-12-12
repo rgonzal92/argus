@@ -591,6 +591,17 @@ def test_a_hinted_criterion_nobody_recorded_keeps_its_hint_at_close(conn: sqlite
     assert (ob.status, ob.waiver_reason) == (ObligationStatus.UNVERIFIED, "not settled. A hint: X")
 
 
+def test_no_match_on_a_hinted_criterion_keeps_the_hint_in_its_reason(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    conn.execute("UPDATE runs SET mode = 'VERIFY', ticket_key = 'DEMO-7' WHERE run_id = ?", (run_id,))
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "The limit is TBD", page_id=ids["/a"])
+    coverage.note(conn, ac, "not settled. A hint: Limit max 200")
+    run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
+    lease = _claim(conn, run_id, 1_000).lease_id
+    rec = leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC1], now=1_001)
+    assert rec.downgraded == {ac: "not settled. A hint: Limit max 200; recorded no matching item"}
+
+
 def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0})
     claim = _claim(conn, run_id, 1_000)
