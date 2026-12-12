@@ -292,6 +292,7 @@ class RunMachine(RuleBasedStateMachine):
                 outcome=outcome,  # type: ignore[arg-type]
                 resolutions=resolutions,
                 checked=checked,
+                no_preconditions=[o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION],
                 now=self.clock,
             )
         elif choice == "reverify" and unchecked:

@@ -218,11 +218,18 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
     trace, reason, checked = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or "", args.opt("--checked")
     pairs = [dict(v.partition("=")[::2] for v in args.values(f)) for f in ("--data", "--found-by")]
-    no_match = args.many("--no-match")
+    no_match, bare = args.many("--no-match"), args.many("--no-preconditions")
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
     lease = lease or next(iter(rest), None)
-    if pairs[0].keys() != pairs[1].keys() or not all(v for p in pairs for v in p.values()):
-        raise Usage('each --data <AC>=<item id or path> needs its --found-by <AC>="<list or filter used>"')
+    if (
+        pairs[0].keys() != pairs[1].keys()
+        or not all(v for p in pairs for v in p.values())
+        or len(set(refs := [*pairs[0], *no_match, *bare])) < len(refs)  # each criterion takes one
+    ):
+        raise Usage(
+            'each --data <AC>=<item id or path> needs its --found-by <AC>="<list or filter used>"; give each criterion'
+            " one of --data, --no-preconditions or --no-match"
+        )
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
         raise Usage("name the lease and one of --done, --blocked, --release; --severity is LOW to CRITICAL")
     if bool(failed or title or symptom or status or endpoint or frame or err or trace) > bool(title and symptom):
@@ -272,6 +279,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             reached=ctx.browser.reached(lease) if ctx.browser is not None else None,
             data={ref: (item, pairs[1][ref]) for ref, item in pairs[0].items()},
             no_match=no_match,
+            no_preconditions=bare,
         )
         meta["ac_macros"] = list(rec.ac_macros)
         head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded)

@@ -28,6 +28,7 @@ from argus.core.enums import (
     BudgetMode,
     BugStatus,
     MacroOp,
+    ObligationKind,
     ObligationStatus,
     PrepassResult,
     QAStatus,
@@ -114,7 +115,10 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
     mine = dispatcher.owed(conn, held, status=ObligationStatus.OPEN)  # the step's: a criterion's, or its page's
     verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
     res = {o.obligation_id: verdict for o in mine}
-    leases.record_page(conn, claim.lease_id, outcome="done", resolutions=res, checked="the badge shows a number")
+    bare = [o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
+    leases.record_page(
+        conn, claim.lease_id, outcome="done", resolutions=res, checked="the badge shows a number", no_preconditions=bare
+    )
 
 
 async def _close(

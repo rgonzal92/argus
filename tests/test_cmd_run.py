@@ -195,9 +195,20 @@ def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
 def verify(ctx: Ctx, run_id: str, lease: str, page_id: int) -> Reply:
     """Steps on the leased page, then every open obligation there recorded VERIFIED, saying what was checked."""
     stepped(ctx, run_id, lease, page_id)
-    ids = ",".join(map(str, mine(ctx.db(), run_id, page_id)))
-    said = ["--verified", ids, "--checked", "the page lists rows"] if ids else []
+    owed = mine(ctx.db(), run_id, page_id)
+    ids = ",".join(map(str, owed))
+    said = ["--verified", ids, "--checked", "the page lists rows", *bare(ctx.db(), run_id, owed)] if ids else []
     return call(ctx, cmd_run.run_record_page, lease, "--done", *said)
+
+
+def bare(conn: sqlite3.Connection, run_id: str, ids: list[int]) -> list[str]:
+    """`--no-preconditions` for each criterion among the obligations: the fixture ticket's need no particular data."""
+    acs = [
+        o.ref
+        for o in coverage.for_run(conn, run_id)
+        if o.obligation_id in ids and o.kind is ObligationKind.ACCEPTANCE_CRITERION
+    ]
+    return ["--no-preconditions", ",".join(acs)] if acs else []
 
 
 def mine(conn: sqlite3.Connection, run_id: str, page_id: int) -> list[int]:
@@ -508,13 +519,23 @@ def test_run_brief_prints_the_leases_brief_again(ctx: Ctx) -> None:
 def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
-    ids = ",".join(f"#{i}" for i in mine(conn, run_id, page_id))
+    owed = mine(conn, run_id, page_id)
+    ids = ",".join(f"#{i}" for i in owed)
     assert (
         "--verified needs --checked"
         in call(ctx, cmd_run.run_record_page, lease, "--done", "--verified", ids, exit=2).err
     )
     stepped(ctx, run_id, lease, page_id)
-    argv = ["--lease", lease, "--done", "--verified", ids, "--checked", "the badge shows 12 minutes"]
+    argv = [
+        "--lease",
+        lease,
+        "--done",
+        "--verified",
+        ids,
+        "--checked",
+        "the badge shows 12 minutes",
+        *bare(conn, run_id, owed),
+    ]
     r = call(ctx, cmd_run.run_record_page, *argv)
     out = r.out
     assert out.startswith(f"lease {lease}: ") and " DONE" in out.splitlines()[0]
@@ -588,7 +609,15 @@ def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says
     lease, page_id = claim(ctx, run_id)
     first, *_ = ids = mine(conn, run_id, page_id)
     route = next(p.route for p in run_pages.for_run(conn, run_id) if p.page_id == page_id)
-    argv = [lease, "--done", "--verified", ",".join(map(str, ids)), "--checked", "it looked fine"]
+    argv = [
+        lease,
+        "--done",
+        "--verified",
+        ",".join(map(str, ids)),
+        "--checked",
+        "it looked fine",
+        *bare(conn, run_id, ids),
+    ]
     out = ok(ctx, cmd_run.run_record_page, *argv)
     assert f"#{first} recorded UNVERIFIED, not VERIFIED: reached no page, leased {route}" in out
     assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.UNVERIFIED}

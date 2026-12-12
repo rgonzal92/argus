@@ -323,7 +323,14 @@ def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn
     _did(conn, run_id, lease, ids["/b"])
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
     rec = leases.record_page(
-        conn, lease, outcome="done", resolutions=verified, reached=ids["/b"], checked="the Save toast shows", now=1_001
+        conn,
+        lease,
+        outcome="done",
+        resolutions=verified,
+        reached=ids["/b"],
+        checked="the Save toast shows",
+        no_preconditions=[AC1],
+        now=1_001,
     )
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == ()
@@ -337,7 +344,9 @@ def test_with_no_reached_page_the_last_steps_page_decides(conn: sqlite3.Connecti
     _did(conn, run_id, lease, ids["/a"])
     _did(conn, run_id, lease, None, op="goto")  # then left for a page the store does not know
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
-    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="saved", now=1_001)
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, checked="saved", no_preconditions=[AC1], now=1_001
+    )
     assert rec.downgraded == {ac: "reached no page, leased /a"}
 
 
@@ -350,7 +359,14 @@ def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_che
     checked = "the Save toast reads Saved for password=hunter2 " + "x" * 400
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
     rec = leases.record_page(
-        conn, lease, outcome="done", resolutions=verified, reached=ids["/a"], checked=checked, now=1_001
+        conn,
+        lease,
+        outcome="done",
+        resolutions=verified,
+        reached=ids["/a"],
+        checked=checked,
+        no_preconditions=[AC1],
+        now=1_001,
     )
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.VERIFIED and rec.downgraded == {}
@@ -377,7 +393,9 @@ def test_a_verify_without_an_interaction_or_a_check_is_unverified(
     for op in ops:
         _did(conn, run_id, lease, ids["/a"], op=op)
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
-    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked=checked, now=1_001)
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, checked=checked, no_preconditions=[AC1], now=1_001
+    )
     assert rec.downgraded == {ac: why}
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.UNVERIFIED
@@ -398,6 +416,7 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
         resolutions={ac: (ObligationStatus.VERIFIED, None, "cas1"), odd: (ObligationStatus.FAILED, "bug_1", None)},
         result_cas="cas_result",
         checked="the form saves",
+        no_preconditions=[AC1],
         now=2_000,
     )
     page = rec.page
@@ -466,7 +485,14 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
     _did(conn, run_id, lease, ids["/a"])
     rec = leases.record_page(
-        conn, lease, outcome="done", resolutions=res, finding=finding, checked="the badge", now=1_001
+        conn,
+        lease,
+        outcome="done",
+        resolutions=res,
+        finding=finding,
+        checked="the badge",
+        data={AC1: ("/a", "the badge list")},
+        now=1_001,
     )
     assert rec.bug_id is not None and rec.ac_macros == (ac_macro_name("DEMO-7", AC1, "Saves"),)
     assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}

@@ -88,13 +88,44 @@ def test_a_criterion_with_preconditions_is_not_verified_without_its_data(conn: s
     assert route_values.learned(conn)[UNIT] == ("/units/u-fault-7", "discovered", f"{AC1}: status filter Fault")
 
 
+def test_a_criterion_the_regex_reads_no_preconditions_in_still_needs_data_or_the_explorers_word(
+    conn: sqlite3.Connection,
+) -> None:
+    """The regex misses a phrasing: the explorer verified with whatever item was in view."""
+    run_id, page, ac, _ = _run(conn, ac_text="faulted units show a red chip")
+    lease = _claim(conn, run_id)
+    _step(conn, run_id, lease, page)
+    verified = {ac: (OB.VERIFIED, None, None)}
+    with pytest.raises(ValueError, match=rf"give --data {AC1}=.* or --no-preconditions {AC1} when it needs no"):
+        leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red")
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, checked="the chip is red", no_preconditions=[AC1]
+    )
+    assert rec.downgraded == {} and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.VERIFIED
+    (ev,) = events.of_type(conn, leases.RECORDED, run_id=run_id)
+    assert ev.payload["no_preconditions"] == [AC1]
+
+
+def test_no_preconditions_is_refused_for_a_criterion_whose_text_states_some(conn: sqlite3.Connection) -> None:
+    run_id, page, ac, _ = _run(conn)
+    lease = _claim(conn, run_id)
+    _step(conn, run_id, lease, page)
+    verified = {ac: (OB.VERIFIED, None, None)}
+    with pytest.raises(ValueError, match=rf"{AC1} has preconditions \(a unit with status Fault\): not --no-precond"):
+        leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="red", no_preconditions=[AC1])
+    with pytest.raises(ValueError, match=f"{AC9} is not a criterion of this step"):
+        leases.record_page(conn, lease, outcome="done", resolutions={}, no_preconditions=[AC9])
+    assert {p.step: p.status for p in run_pages.for_run(conn, run_id)}[AC1] is P.CLAIMED  # nothing was written
+
+
 # ---------------------------------------------------------------- views
 
 
 def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: sqlite3.Connection) -> None:
     run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
     lease = _claim(conn, run_id)  # the criterion's step: first on a tie
-    rec = leases.record_page(conn, lease, outcome="done", resolutions={ac: (OB.VERIFIED, None, None)}, checked="red")
+    verified = {ac: (OB.VERIFIED, None, None)}
+    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="red", no_preconditions=[AC1])
     assert rec.downgraded == {ac: f"reached no page, leased {UNIT}"}
     head = view.recorded(lease, rec.page, None, None, rec.downgraded)
     assert (
@@ -113,7 +144,8 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
     criterion, page_step = _claim(conn, run_id), _claim(conn, run_id)  # the criterion's step first on a tie
     for lease in (criterion, page_step):
         _step(conn, run_id, lease, page)
-    leases.record_page(conn, criterion, outcome="done", resolutions={ac: (OB.VERIFIED, None, None)})  # no --checked
+    verified = {ac: (OB.VERIFIED, None, None)}
+    leases.record_page(conn, criterion, outcome="done", resolutions=verified, no_preconditions=[AC1])  # no --checked
     leases.record_page(conn, page_step, outcome="done", resolutions={own: (OB.VERIFIED, None, None)}, checked="loads")
     with db.write(conn):
         for i in range(485):
@@ -159,6 +191,8 @@ def ctx(tmp_path: Path) -> Ctx:
         (["--data", f"{AC1}=u7"], 'each --data <AC>=<item id or path> needs its --found-by <AC>="'),
         (["--found-by", f"{AC1}=filter"], "each --data"),
         (["--data", f"{AC1}=", "--found-by", f"{AC1}=filter"], "each --data"),
+        (["--no-preconditions", AC1, "--no-match", AC1], "give each criterion one of --data"),
+        (["--no-preconditions", AC1, "--data", f"{AC1}=u7", "--found-by", f"{AC1}=f"], "one of --data, --no-precond"),
     ],
 )
 def test_record_page_usage_errors(ctx: Ctx, argv: list[str], said: str) -> None:
@@ -170,7 +204,10 @@ def test_record_page_through_the_cli_says_which_ids_were_recorded_unverified(ctx
     conn = ctx.db()
     run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
     lease = _claim(conn, run_id)
-    r = invoke(cmd_run.run_record_page, ctx, [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"])
+    argv = [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"]
+    r = invoke(cmd_run.run_record_page, ctx, argv)
+    assert r.exit == 1 and f"or --no-preconditions {AC1}" in r.err, r.err
+    r = invoke(cmd_run.run_record_page, ctx, [*argv, "--no-preconditions", AC1])
     assert r.exit == 0, r.err
     assert r.out.splitlines()[:2] == [
         f"lease {lease}: page {UNIT} DONE",

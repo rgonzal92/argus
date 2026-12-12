@@ -221,14 +221,21 @@ def _acs(owed: Iterable[Obligation], refs: Iterable[str]) -> dict[str, int]:
     return acs
 
 
-def _need_data(mine: Mapping[int, Obligation], res: Resolutions, data: Mapping[str, tuple[str, str]]) -> None:
-    """A criterion with preconditions is not verified without the item used and how it was found."""
-    for o in (mine[i] for i, r in res.items() if r[0] is ObligationStatus.VERIFIED):
-        pre = hydrator.preconditions(o.text) if o.kind is ObligationKind.ACCEPTANCE_CRITERION else []
-        if pre and not all(data.get(o.ref, ("", ""))):
+def _need_data(
+    mine: Mapping[int, Obligation], res: Resolutions, data: Mapping[str, tuple[str, str]], bare: Collection[str]
+) -> None:
+    """A criterion is not verified without the item used and how it was found, or the explorer's word that it needs
+    no particular data (`bare`), which a criterion whose text states preconditions cannot take."""
+    for o in (o for o in mine.values() if o.kind is ObligationKind.ACCEPTANCE_CRITERION):
+        pre, verified = "; ".join(hydrator.preconditions(o.text)), res.get(o.obligation_id, (None,))[0]
+        if pre and o.ref in bare:
+            raise ValueError(f"{o.ref} has preconditions ({pre}): not --no-preconditions; give --data {o.ref}=<item>")
+        if verified is ObligationStatus.VERIFIED and o.ref not in bare and not all(data.get(o.ref, ("", ""))):
             raise ValueError(
-                f"{o.ref} has preconditions ({'; '.join(pre)}): give --data {o.ref}=<item id or path> and"
-                f' --found-by {o.ref}="<list or filter used>", or --no-match {o.ref} when nothing matched'
+                f"{o.ref}{f' has preconditions ({pre})' if pre else ''}: give --data {o.ref}=<item id or path> and"
+                f' --found-by {o.ref}="<list or filter used>"'
+                + f", or --no-preconditions {o.ref} when it needs no particular data" * (not pre)
+                + f", or --no-match {o.ref} when nothing matched"
             )
 
 
@@ -246,6 +253,7 @@ def record_page(
     reached: int | None = None,
     data: Mapping[str, tuple[str, str]] | None = None,
     no_match: Collection[str] = (),
+    no_preconditions: Collection[str] = (),
     now: int | None = None,
 ) -> Recorded:
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
@@ -253,8 +261,9 @@ def record_page(
     or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
     page (`reached`: the stored page the daemon's session is on; None: the page of the lease's last step), after a
     step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why.
-    A criterion with preconditions is verified only with the `data` used ({AC id: (item, how it was found)}),
-    which is stored and its path learned as a `discovered` route value; a `no_match` criterion is UNVERIFIED."""
+    A criterion is verified only with the `data` used ({AC id: (item, how it was found)}), which is stored and its
+    path learned as a `discovered` route value, or when listed in `no_preconditions` (refused for one whose text
+    states preconditions); a `no_match` criterion is UNVERIFIED."""
     now = now or now_ms()
     own = finding.own_change if finding is not None else None
     if finding is not None and facts is not None:
@@ -271,8 +280,8 @@ def record_page(
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)
         doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
-        acs = _acs(mine.values(), [*no_match, *data])
-        _need_data(mine, resolutions, data)
+        acs = _acs(mine.values(), [*no_match, *data, *no_preconditions])
+        _need_data(mine, resolutions, data, no_preconditions)
         downgraded = {i: doubt for i, r in resolutions.items() if r[0] is ObligationStatus.VERIFIED and doubt}
         downgraded |= {acs[ref]: "no matching item" for ref in no_match}
         unverified = {
@@ -321,6 +330,7 @@ def record_page(
                 r: {"item": mask(i[:EVIDENCE_CHARS]), "found_by": mask(h[:EVIDENCE_CHARS])}
                 for r, (i, h) in data.items()
             },
+            "no_preconditions": sorted(no_preconditions),
             "checked": {
                 str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS]
                 for i in resolved
