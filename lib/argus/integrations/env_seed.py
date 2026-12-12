@@ -354,8 +354,7 @@ async def _undo(net: Net, fx: Fixture) -> bool:
         status, raw = await send(net, str(args["method"]), str(args["url"]), args.get("body"))
     except (Blocked, Error):
         return False
-    # shortcut: a 404 or 410 counts as done, so a deleted designated record counts as restored.
-    return accepted(status, raw) or status in GONE
+    return accepted(status, raw) or (status in GONE and args.get("restore") is not True)
 
 
 async def _restore_one(conn: sqlite3.Connection, net: Net, fx: Fixture) -> FixtureStatus:

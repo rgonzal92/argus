@@ -970,10 +970,10 @@ async def test_every_hop_of_a_page_write_redirect_is_checked(pool: Pool, origins
 
 
 @BROWSER
-async def test_an_event_stream_flows_under_a_deny_list(pool: Pool, origins: tuple[Server, Server]) -> None:
+async def test_an_event_stream_flows_without_read_rules(pool: Pool, origins: tuple[Server, Server]) -> None:
     """A redirect check waits for the whole response; a stream's never ends."""
     staging, _ = origins
-    async with _guarded(pool, staging, DenyPolicy(routes=(DENY_ROUTE,))) as (page, _):
+    async with _guarded(pool, staging, DenyPolicy()) as (page, _):
         read = """async u => { const r = await fetch(u, {headers: {accept: 'text/event-stream'}});
                      const reader = r.body.getReader(); const {value} = await reader.read(); reader.cancel();
                      return new TextDecoder().decode(value); }"""
@@ -1094,3 +1094,18 @@ def test_learned_sign_in_hosts_join_the_policy_only_when_auth_hosts_is_unset() -
     assert netlayer.net_config(ws, POLICY, learned=["sso.example.net"]).policy.auth_hosts[-1] == "sso.example.net"
     exact = parse_config('[app]\nbase_url = "https://app.staging.example.com"\nauth_hosts = []\n')
     assert "sso.example.net" not in netlayer.net_config(exact, POLICY, learned=["sso.example.net"]).policy.auth_hosts
+
+
+@BROWSER
+async def test_static_and_slow_stream_redirects(pool: Pool, origins: tuple[Server, Server]) -> None:
+    staging, _ = origins
+    async with _guarded(pool, staging, DenyPolicy(routes=("/private",))) as (page, net):
+        await page.evaluate(
+            "u=>new Promise(done=>{const i=new Image();i.onerror=i.onload=()=>done(true);i.src=u})",
+            staging.url("/r302?to=/private"),
+        )
+        await page.evaluate(
+            "u=>fetch(u,{headers:{accept:'text/event-stream'}}).then(()=>1,()=>0)", staging.url("/r302slow?to=/private")
+        )
+        assert not any(h.path == "/private" for h in staging.hits)
+        assert [b.rule for b in net.drain_blocks()] == ["deny.routes", "redirect.timeout"]
