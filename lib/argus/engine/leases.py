@@ -61,6 +61,13 @@ def _explorer(lease_id: str) -> str:
     return f"explorer:{lease_id}"
 
 
+def _block(conn: sqlite3.Connection, p: RunPage, now: int) -> None:
+    """A step out of attempts is BLOCKED; a page step's clean pre-pass load no longer stands for the page."""
+    run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED}, step=p.step)
+    if not p.step:
+        coverage.reopen_page_check(conn, p.run_id, p.page_id, ts_ms=now)
+
+
 def _expire(conn: sqlite3.Connection, now: int) -> None:
     """Re-queue every expired lease; a page out of attempts is BLOCKED instead (and the obligation its pre-pass
     verified is owed again, as wherever a page ends BLOCKED). Logs lease.expired for each, then
@@ -69,8 +76,7 @@ def _expire(conn: sqlite3.Connection, now: int) -> None:
     for p in expired:
         to = BLOCKED if p.attempts >= MAX_ATTEMPTS else Q
         if to is BLOCKED:
-            run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED})
-            coverage.reopen_page_check(conn, p.run_id, p.page_id, ts_ms=now)
+            _block(conn, p, now)
         payload: dict[str, JsonValue] = {"lease_id": p.lease_id, "attempts": p.attempts, "to": to.value}
         events.append(conn, p.run_id, "daemon", EXPIRED, payload, page_id=p.page_id, ts_ms=now)
     for run_id in dict.fromkeys(p.run_id for p in expired):
@@ -174,8 +180,7 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
             return None
         to = BLOCKED if page.attempts >= MAX_ATTEMPTS else Q
         if to is BLOCKED:
-            run_pages.set_status_many(conn, page.run_id, {page.page_id: BLOCKED})
-            coverage.reopen_page_check(conn, page.run_id, page.page_id, ts_ms=now)
+            _block(conn, page, now)
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
             "attempts": page.attempts,

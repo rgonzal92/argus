@@ -180,7 +180,7 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     run = _run(conn, run_id)
     open_acs = coverage.for_run(conn, run_id, status=OB.OPEN, kind=K.ACCEPTANCE_CRITERION)
     tasks = []
-    for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None):
+    for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None and not p.step):
         macro = navigation.macro_for_page(conn, p.page_id)
         key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
         names = [ac_macro_name(key, o.ref, o.text) for o in mine] if key else []
@@ -212,7 +212,7 @@ def record(
     with db.write(conn):
         if _run(conn, run_id).status is not S.PREPASS_RUNNING:
             return False
-        if not any(p.page_id == page_id and p.prepass is None for p in run_pages.for_run(conn, run_id)):
+        if not any(p.page_id == page_id and p.prepass is None and not p.step for p in run_pages.for_run(conn, run_id)):
             return False
         run_pages.set_prepass(conn, run_id, page_id, result)
         for o in coverage.for_run(conn, run_id, status=OB.OPEN):

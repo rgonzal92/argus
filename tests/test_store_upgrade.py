@@ -126,3 +126,52 @@ def test_v2_to_v3_migration_backfills_run_scoped_decisions_and_preserves_workspa
         ("[DEMO-7] which count", None, None, None),
     ]
     conn.close()
+
+
+def test_v4_to_v5_migration_adds_criterion_steps_and_unverified_and_keeps_every_row(tmp_path: Path) -> None:
+    store = tmp_path / "argus.db"
+    raw = sqlite3.connect(store, autocommit=True)
+    raw.execute("BEGIN")
+    for migration in db.MIGRATIONS[:4]:
+        for stmt in db._statements(migration):
+            raw.execute(stmt)
+    raw.execute("PRAGMA user_version = 4")
+    raw.execute("INSERT INTO pages(route_pattern) VALUES ('/units')")
+    raw.execute(
+        "INSERT INTO runs(run_id, mode, status, persona, budget, created_ms, updated_ms)"
+        " VALUES ('run_a', 'EXPLORE', 'EXPLORING', 'admin', 'standard', 1, 1)"
+    )
+    raw.execute(
+        "INSERT INTO run_pages(run_id, page_id, reason, priority, lease_id) VALUES ('run_a', 1, 'target', 2, 'l1')"
+    )
+    raw.execute(
+        "INSERT INTO coverage_obligations(run_id, kind, ref, text, page_id, status, resolved_by, updated_ms)"
+        " VALUES ('run_a', 'impacted_page', '/units', 'works', 1, 'VERIFIED', 'prepass', 3)"
+    )
+    raw.execute("INSERT INTO route_values VALUES ('/units/:id', 'visited', '/units/7', '', 4)")
+    raw.execute("COMMIT")
+    raw.close()
+
+    conn = db.connect(store)
+    assert db.schema_drift(conn) == ([], [])
+    assert tuple(conn.execute("SELECT page_id, step, priority, lease_id FROM run_pages").fetchone()) == (
+        1,
+        "",
+        2.0,
+        "l1",
+    )
+    assert tuple(conn.execute("SELECT ref, status, resolved_by FROM coverage_obligations").fetchone()) == (
+        "/units",
+        "VERIFIED",
+        "prepass",
+    )
+    assert tuple(conn.execute("SELECT path, source FROM route_values").fetchone()) == ("/units/7", "visited")
+    conn.execute(
+        "INSERT INTO run_pages(run_id, page_id, step, reason, priority) VALUES ('run_a', 1, ?, 'ticket', 2)",
+        (f"AC-{1}",),
+    )  # a criterion step on the same page: the key holds the step
+    conn.execute("UPDATE coverage_obligations SET status = 'UNVERIFIED'")
+    conn.execute("INSERT INTO route_values VALUES ('/units/:id', 'discovered', '/units/9', 'found', 5)")
+    indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert {"run_pages_claim", "run_pages_lease", "coverage_open"} <= indexes
+    conn.close()

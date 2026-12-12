@@ -535,6 +535,17 @@ def test_advance_takes_t10_and_waits_at_a_close_gate_with_an_open_obligation(con
     assert _log(conn, run_id) == ["T10"]
 
 
+def test_an_unverified_obligation_does_not_hold_the_close_gate_and_the_run_closes_blocked(
+    conn: sqlite3.Connection,
+) -> None:
+    run_id = _run_at(conn, S.EXPLORING)
+    _page(conn, run_id, "/dashboard", Q.DONE)
+    _ob(conn, run_id, status=OB.UNVERIFIED)
+    with db.write(conn):
+        run = fsm.advance(conn, run_id)
+    assert (run.status, run.qa_status) == (S.CLOSED, QAStatus.BLOCKED)
+
+
 def test_advance_closes_an_explore_run_without_a_qa_status(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.EXPLORING, mode=RunMode.EXPLORE)
     with db.write(conn):
@@ -557,6 +568,7 @@ def test_advance_needs_the_callers_write(conn: sqlite3.Connection) -> None:
         (OB.VERIFIED, None, False, QAStatus.PASSED),
         (OB.WAIVED, None, False, QAStatus.BLOCKED),
         (OB.OPEN, None, False, QAStatus.BLOCKED),
+        (OB.UNVERIFIED, None, False, QAStatus.BLOCKED),
         (OB.FAILED, BugStatus.CONFIRMED, True, QAStatus.FAILED),
         (OB.FAILED, BugStatus.FILED, True, QAStatus.FAILED),
         (OB.FAILED, BugStatus.REGRESSED, True, QAStatus.FAILED),

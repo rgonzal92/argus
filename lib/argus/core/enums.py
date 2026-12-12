@@ -56,6 +56,7 @@ class ObligationStatus(StrEnum):
     VERIFIED = "VERIFIED"
     FAILED = "FAILED"
     WAIVED = "WAIVED"
+    UNVERIFIED = "UNVERIFIED"  # an explorer could not truly check it (wrong page, no check, no data): never PASSED
 
 
 class BugStatus(StrEnum):

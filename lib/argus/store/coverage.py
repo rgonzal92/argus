@@ -77,7 +77,8 @@ def resolve(
     waiver_reason: str | None = None,
     ts_ms: int | None = None,
 ) -> bool:
-    """Move an OPEN obligation to VERIFIED, FAILED or WAIVED (a human, with a reason). False when it is not OPEN."""
+    """Move an OPEN obligation to VERIFIED, FAILED, UNVERIFIED (checked, but not truly: the note on why goes in the
+    caller's event) or WAIVED (a human, with a reason). False when it is not OPEN."""
     if status is ObligationStatus.OPEN:
         raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_verified or a new text")
     if status is ObligationStatus.WAIVED and (resolved_by is not ResolvedBy.HUMAN or not waiver_reason):

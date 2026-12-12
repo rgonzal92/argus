@@ -219,7 +219,9 @@ GUARDS: dict[str, Guard] = {
         _ask_reasons(open_ambiguities(c, r, gate="plan")) if _approved(c, r) else plan_gate(c, r)
     ),
     "prepass_complete": lambda c, r, a, p: [
-        f"no pre-pass result yet for {pg.route}" for pg in run_pages.for_run(c, r.run_id) if pg.prepass is None
+        f"no pre-pass result yet for {pg.route}"
+        for pg in run_pages.for_run(c, r.run_id)
+        if pg.prepass is None and not pg.step
     ],
     "env_failure_recorded": lambda c, r, a, p: _unless(
         open_ambiguities(c, r, gate="plan", run_only=True), "no env failure recorded"
@@ -385,8 +387,10 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
     """T12: the pages of the OPEN obligations go back to QUEUED with their attempts reset."""
     with db.write(conn):
         _get(conn, run_id, live=True)
-        pages = sorted({o.page_id for o in _open(conn, run_id) if o.page_id is not None})
-        if not pages or not run_pages.requeue(conn, run_id, pages):
+        steps = {(p.page_id, p.step) for p in run_pages.for_run(conn, run_id)}
+        own = [(o.page_id, o.ref if (o.page_id, o.ref) in steps else "") for o in _open(conn, run_id) if o.page_id]
+        pages = sorted({p for p, _ in own})
+        if not pages or not run_pages.requeue(conn, run_id, set(own)):
             raise FsmError(f"{run_id}: no OPEN obligation has a page to re-queue")
         transition(conn, run_id, S.EXPLORING, actor=actor, payload={"pages": list(pages)})
         return advance(conn, run_id)
