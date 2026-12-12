@@ -119,12 +119,21 @@ def drift(run: RunRecord, what: str) -> str:
     return f"{head}; it waits at its next Gate" if what else ""
 
 
-def recorded(lease: str, page: RunPage, bug: Bug | None, own: bool | None, doubts: Mapping[int, str] = {}) -> str:
+def recorded(
+    lease: str,
+    page: RunPage,
+    bug: Bug | None,
+    own: bool | None,
+    doubts: Mapping[int, str] = {},
+    retried: Mapping[int, str] = {},
+) -> str:
     """The head of `run record-page`: the page's new state, the bug it filed, and each VERIFIED that was recorded
-    UNVERIFIED, with why."""
+    UNVERIFIED, or left OPEN for another try, with why."""
     mine = "unknown: the code map cannot place it" if own is None else "yes" if own else "no"
     found = f"\nbug {bug.bug_id} {bug.status} (the ticket's own change: {mine}):\n{fence(bug.title)}" if bug else ""
-    said = "".join(f"\n#{i} recorded UNVERIFIED, not VERIFIED: {why}" for i, why in doubts.items())
+    said = "".join(f"\n#{i} recorded UNVERIFIED, not VERIFIED: {why}" for i, why in doubts.items()) + "".join(
+        f"\n#{i} not VERIFIED yet, another try is queued: {why}" for i, why in retried.items()
+    )
     return f"lease {lease}: page {page.route} {page.status}{found}{said}"
 
 

@@ -282,7 +282,9 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             no_preconditions=bare,
         )
         meta["ac_macros"] = list(rec.ac_macros)
-        head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded)
+        head = view.recorded(
+            lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded, rec.retried
+        )
         return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
 
 

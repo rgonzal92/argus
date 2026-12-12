@@ -64,6 +64,12 @@ def _claim(conn: sqlite3.Connection, run_id: str) -> str:
     return claim.lease_id
 
 
+def _last_try(conn: sqlite3.Connection, run_id: str) -> str:
+    """The criterion's step claimed for its last try (first on a tie each time): a doubted VERIFIED is UNVERIFIED."""
+    leases.release(conn, _claim(conn, run_id), reason="SubagentStop")
+    return _claim(conn, run_id)
+
+
 # ---------------------------------------------------------------- record_page: criterion data
 
 
@@ -123,25 +129,29 @@ def test_no_preconditions_is_refused_for_a_criterion_whose_text_states_some(conn
 
 def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: sqlite3.Connection) -> None:
     run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
-    lease = _claim(conn, run_id)  # the criterion's step: first on a tie
-    verified = {ac: (OB.VERIFIED, None, None)}
-    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="red", no_preconditions=[AC1])
-    assert rec.downgraded == {ac: f"reached no page, leased {UNIT}"}
-    head = view.recorded(lease, rec.page, None, None, rec.downgraded)
-    assert (
-        head
-        == f"lease {lease}: page {UNIT} DONE\n#{ac} recorded UNVERIFIED, not VERIFIED: reached no page, leased {UNIT}"
-    )
+    verified, why = {ac: (OB.VERIFIED, None, None)}, f"reached no page, leased {UNIT}"
+    for tries in (1, 2):
+        lease = _claim(conn, run_id)  # the criterion's step: first on a tie
+        rec = leases.record_page(
+            conn, lease, outcome="done", resolutions=verified, checked="red", no_preconditions=[AC1]
+        )
+        head = view.recorded(lease, rec.page, None, None, rec.downgraded, rec.retried)
+        if tries == 1:  # a try left: the step goes back to the queue, its criterion OPEN
+            assert (rec.downgraded, rec.retried) == ({}, {ac: why})
+            assert head == f"lease {lease}: page {UNIT} QUEUED\n#{ac} not VERIFIED yet, another try is queued: {why}"
+            assert coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.OPEN
+    assert (rec.downgraded, rec.retried) == ({ac: why}, {})
+    assert head == f"lease {lease}: page {UNIT} DONE\n#{ac} recorded UNVERIFIED, not VERIFIED: {why}"
     lines = view.status(conn, run_id).splitlines()
     assert "pages (1, and 1 criterion steps [AC id]):" in lines
-    assert f"- {UNIT} [{AC1}] DONE prepass - tries 1" in lines
+    assert f"- {UNIT} [{AC1}] DONE prepass - tries 2" in lines
     assert f"- #{ac} UNVERIFIED acceptance_criterion {AC1}: reached no page, leased {UNIT}" in lines
 
 
 def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_report(conn: sqlite3.Connection) -> None:
     run_id, page, ac, own = _run(conn, ac_text="the chip is red")
     sweep = coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
-    criterion, page_step = _claim(conn, run_id), _claim(conn, run_id)  # the criterion's step first on a tie
+    criterion, page_step = _last_try(conn, run_id), _claim(conn, run_id)
     for lease in (criterion, page_step):
         _step(conn, run_id, lease, page)
     verified = {ac: (OB.VERIFIED, None, None)}
@@ -203,17 +213,19 @@ def test_record_page_usage_errors(ctx: Ctx, argv: list[str], said: str) -> None:
 def test_record_page_through_the_cli_says_which_ids_were_recorded_unverified(ctx: Ctx) -> None:
     conn = ctx.db()
     run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
-    lease = _claim(conn, run_id)
-    argv = [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"]
-    r = invoke(cmd_run.run_record_page, ctx, argv)
-    assert r.exit == 1 and f"or --no-preconditions {AC1}" in r.err, r.err
-    r = invoke(cmd_run.run_record_page, ctx, [*argv, "--no-preconditions", AC1])
-    assert r.exit == 0, r.err
-    assert r.out.splitlines()[:2] == [
-        f"lease {lease}: page {UNIT} DONE",
-        f"#{ac} recorded UNVERIFIED, not VERIFIED: reached no page, leased {UNIT}",
-    ]
-    assert r.meta["ac_macros"] == []
+    why = f"reached no page, leased {UNIT}"
+    for head, said in (
+        ("QUEUED", "not VERIFIED yet, another try is queued"),
+        ("DONE", "recorded UNVERIFIED, not VERIFIED"),
+    ):
+        lease = _claim(conn, run_id)
+        argv = [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"]
+        r = invoke(cmd_run.run_record_page, ctx, argv)
+        assert r.exit == 1 and f"or --no-preconditions {AC1}" in r.err, r.err
+        r = invoke(cmd_run.run_record_page, ctx, [*argv, "--no-preconditions", AC1])
+        assert r.exit == 0, r.err
+        assert r.out.splitlines()[:2] == [f"lease {lease}: page {UNIT} {head}", f"#{ac} {said}: {why}"]
+        assert r.meta["ac_macros"] == []
 
 
 def test_close_sweep_through_the_cli_says_partial_or_the_outcome(ctx: Ctx) -> None:

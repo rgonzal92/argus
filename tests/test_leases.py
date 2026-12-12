@@ -309,12 +309,59 @@ def test_next_step_claims_again_when_the_claimed_page_lease_expired(conn: sqlite
 # ---------------------------------------------------------------- record_page
 
 
-def _verify(conn: sqlite3.Connection, routes: dict[str, float]) -> tuple[str, dict[str, int], int, str]:
-    """A Run with an acceptance criterion on its top page, claimed: (run, page ids, obligation, lease)."""
+def _verify(
+    conn: sqlite3.Connection, routes: dict[str, float], tries: int = leases.MAX_ATTEMPTS
+) -> tuple[str, dict[str, int], int, str]:
+    """A Run with an acceptance criterion on its top page, claimed for its `tries`th time (by default its last, where
+    a doubted VERIFIED is recorded UNVERIFIED): (run, page ids, obligation, lease)."""
     run_id, ids = _run(conn, routes)
     top = max(routes, key=lambda r: routes[r])
     ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids[top])
-    return run_id, ids, ac, _claim(conn, run_id, 1_000).lease_id
+    for _ in range(tries - 1):
+        leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_000)
+    claim = _claim(conn, run_id, 1_000)
+    held = run_pages.live_lease(conn, claim.lease_id, 1_000)
+    assert held is not None and (held.route, held.attempts) == (top, tries)
+    return run_id, ids, ac, claim.lease_id
+
+
+def test_a_doubted_verify_with_tries_left_queues_the_step_again_and_its_next_brief_says_why(
+    conn: sqlite3.Connection,
+) -> None:
+    """One wrong final page ended the criterion for the whole Run: UNVERIFIED does not hold the close Gate."""
+    run_id, ids, ac, lease = _verify(conn, {"/a": 2.0, "/b": 1.0}, tries=1)
+    _did(conn, run_id, lease, ids["/b"])
+    verified = {ac: (ObligationStatus.VERIFIED, None, None)}
+
+    def record(lease: str, now: int) -> leases.Recorded:
+        said = "the Save toast shows"
+        return leases.record_page(
+            conn, lease, outcome="done", resolutions=verified, checked=said, no_preconditions=[AC1], now=now
+        )
+
+    rec = record(lease, 1_001)
+    assert (rec.page.status, rec.downgraded, rec.retried) == (P.QUEUED, {}, {ac: "reached /b, leased /a"})
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.OPEN
+    (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
+    assert (ev.payload["retry"], ev.payload["unverified"]) == ({str(ac): "reached /b, leased /a"}, {})
+    run = runs.get(conn, run_id)
+    assert run and run.status is S.EXPLORING and fsm.next_step(conn, run_id) == f"argus run claim-page {run_id}"
+    again = _claim(conn, run_id, 1_002)
+    assert again.route == "/a" and "last try: reached /b, leased /a" in again.brief.splitlines()
+    _did(conn, run_id, again.lease_id, ids["/b"])
+    rec = record(again.lease_id, 1_003)
+    assert (rec.page.status, rec.downgraded, rec.retried) == (P.DONE, {ac: "reached /b, leased /a"}, {})
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.UNVERIFIED
+
+
+def test_a_no_match_is_an_answer_not_a_slip_and_is_not_retried(conn: sqlite3.Connection) -> None:
+    run_id, _, ac, lease = _verify(conn, {"/a": 1.0}, tries=1)
+    rec = leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC1], now=1_001)
+    assert (rec.page.status, rec.downgraded, rec.retried) == (P.DONE, {ac: "no matching item"}, {})
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.UNVERIFIED
 
 
 def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn: sqlite3.Connection) -> None:

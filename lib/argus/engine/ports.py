@@ -22,6 +22,7 @@ from argus.core.models import (
 
 BUG_REVERIFIED = "bug.reverified"
 SWEEP_RECORDED = "sweep.recorded"
+PAGE_RECORDED = "page.recorded"  # an explorer's result for its leased step
 PREPASS_PAGE = "prepass.page"  # one page's pre-pass outcome: result, evidence, hit count, bugs, error
 
 

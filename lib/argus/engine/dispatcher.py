@@ -20,7 +20,7 @@ from argus.core.models import Obligation, RouteParams, RunPage, RunRecord, Struc
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import hydrator
-from argus.engine.ports import NET_TRACE, PREPASS_PAGE
+from argus.engine.ports import NET_TRACE, PAGE_RECORDED, PREPASS_PAGE
 from argus.store import bugs, coverage, decisions, events, navigation, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
 
@@ -124,6 +124,16 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     ]
 
 
+def _last_try(conn: sqlite3.Connection, page: RunPage) -> list[str]:
+    """Why the step's last VERIFIED did not stand, when its last record sent it back to the queue."""
+    last = [
+        e.payload.get("retry")
+        for e in events.of_type(conn, PAGE_RECORDED, run_id=page.run_id, page_id=page.page_id)
+        if e.payload.get("step", "") == page.step
+    ][-1:]
+    return [f"last try: {why}" for retry in last if isinstance(retry, dict) for why in dict.fromkeys(retry.values())]
+
+
 def _trace_lines(
     conn: sqlite3.Connection,
     run: RunRecord,
@@ -191,6 +201,7 @@ def brief(
         f" (page {page.page_id}){f', criterion step {page.step}' * bool(page.step)}, lease {page.lease_id},"
         f" pre-pass {page.prepass.value if page.prepass else 'none'}",
         *(_criterion(conn, page) if page.step else []),
+        *_last_try(conn, page),
         f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
         if unset
         else f"Open it: argus browser goto {path} --lease {page.lease_id}",

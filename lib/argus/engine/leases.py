@@ -1,7 +1,8 @@
 """Explorer leases on the run-page queue (spec 6.6). Each command is one BEGIN IMMEDIATE: a claim first
 re-queues expired leases in every Run, then honours max_explorers (global) and lean's one explorer per Run,
 takes T8 on the Run's first claim, and claims the highest-priority QUEUED page. A page claimed twice without a
-result is BLOCKED; its obligations stay OPEN for the close Gate."""
+result is BLOCKED; its obligations stay OPEN for the close Gate. A VERIFIED that does not stand, with tries left,
+sends the step back to QUEUED with its obligations OPEN."""
 
 import re
 import sqlite3
@@ -15,14 +16,14 @@ from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQ
 from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
 from argus.engine import dispatcher, fsm, hydrator, triage
-from argus.engine.ports import BROWSER_STEP, EXPECT_OP, CodeFacts, ac_macro_name
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PAGE_RECORDED, CodeFacts, ac_macro_name
 from argus.store import coverage, db, events, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
 LEASE_TTL_MS = run_pages.LEASE_TTL_MS
 MAX_EXPLORERS = fsm.MAX_EXPLORERS
 MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
-CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", "page.recorded", fsm.RELEASED_EVENT
+CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", PAGE_RECORDED, fsm.RELEASED_EVENT
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
 
 Q, BLOCKED = PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED
@@ -59,6 +60,8 @@ class Recorded(Struct, frozen=True):
     own_change: bool | None = None  # whether the finding's bug was placed on the ticket's own change
     # obligation id -> why it was recorded UNVERIFIED: a VERIFIED that did not stand, or a criterion with no match
     downgraded: dict[int, str] = msgspec.field(default_factory=dict)
+    # obligation id -> why a VERIFIED did not stand while the step had tries left: left OPEN, the step QUEUED again
+    retried: dict[int, str] = msgspec.field(default_factory=dict)
 
 
 class StaleLease(Exception):
@@ -260,7 +263,8 @@ def record_page(
     before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
     or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
     page (`reached`: the stored page the daemon's session is on; None: the page of the lease's last step), after a
-    step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why.
+    step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why, or,
+    on a done step with tries left, left OPEN while the step goes back to QUEUED and its next brief gives the why.
     A criterion is verified only with the `data` used ({AC id: (item, how it was found)}), which is stored and its
     path learned as a `discovered` route value, or when listed in `no_preconditions` (refused for one whose text
     states preconditions); a `no_match` criterion is UNVERIFIED."""
@@ -282,12 +286,14 @@ def record_page(
         doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
         acs = _acs(mine.values(), [*no_match, *data, *no_preconditions])
         _need_data(mine, resolutions, data, no_preconditions)
-        downgraded = {i: doubt for i, r in resolutions.items() if r[0] is ObligationStatus.VERIFIED and doubt}
+        doubted = {i: doubt for i, r in resolutions.items() if r[0] is ObligationStatus.VERIFIED and doubt}
+        # with tries left, a doubted VERIFIED is a slip: left OPEN, the step is queued again
+        retried, downgraded = ({**doubted}, {}) if outcome == "done" and page.attempts < MAX_ATTEMPTS else ({}, doubted)
         downgraded |= {acs[ref]: "no matching item" for ref in no_match}
         unverified = {
             i: (ObligationStatus.UNVERIFIED, None, resolutions.get(i, (None, None, None))[2]) for i in downgraded
         }
-        resolutions = {**resolutions, **unverified}
+        resolutions = {i: r for i, r in {**resolutions, **unverified}.items() if i not in retried}
         for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
             path = item if item.startswith(("/", "http")) else re.sub(r":\w+", item, page.route, count=1)
             route_values.learn(conn, [path] if ":" not in path else [], "discovered", detail=f"{ref}: {how}", now=now)
@@ -312,8 +318,12 @@ def record_page(
                 conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id, evidence_cas=evidence_cas, ts_ms=now
             ):
                 resolved.append(oid)
-        done = run_pages.finish(
-            conn, lease_id, BLOCKED if outcome == "blocked" else PageQueueStatus.DONE, result_cas=result_cas
+        done = (
+            run_pages.release(conn, lease_id)
+            if retried
+            else run_pages.finish(
+                conn, lease_id, BLOCKED if outcome == "blocked" else PageQueueStatus.DONE, result_cas=result_cas
+            )
         )
         if done is None:
             raise StaleLease(f"lease {lease_id} is not held")
@@ -321,11 +331,13 @@ def record_page(
             coverage.reopen_page_check(conn, page.run_id, page.page_id, ts_ms=now)
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
+            "step": page.step,
             "outcome": outcome,
             "resolved": resolved,
             "result_cas": result_cas,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
             "unverified": {str(i): why for i, why in downgraded.items()},
+            "retry": {str(i): why for i, why in retried.items()},
             "data": {
                 r: {"item": mask(i[:EVIDENCE_CHARS]), "found_by": mask(h[:EVIDENCE_CHARS])}
                 for r, (i, h) in data.items()
@@ -343,4 +355,4 @@ def record_page(
         key = run.ticket_key if run else None
         verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
         macros = tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key)
-        return Recorded(done, found, macros, own_change=own, downgraded=downgraded)
+        return Recorded(done, found, macros, own_change=own, downgraded=downgraded, retried=retried)
