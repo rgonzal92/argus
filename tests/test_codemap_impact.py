@@ -1943,3 +1943,10 @@ def test_a_non_ascii_path_comes_back_from_git_as_written(tmp_path: Path) -> None
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, [RepoConfig(id="web", root=str(repo), role="frontend")], tmp_path, NAMES)
     assert sync.churn(conn) == {("web", "Réglages.tsx"): 1}
+
+
+def test_a_repo_reached_through_a_symlink_is_walked_like_its_target(tmp_path: Path) -> None:
+    (real := tmp_path / "real").mkdir()
+    (real / "App.tsx").write_text("export const App = () => null;\n")
+    (tmp_path / "link").symlink_to(real)
+    assert sync.walk(tmp_path / "link") == {"App.tsx"}
