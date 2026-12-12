@@ -353,12 +353,14 @@ def run_close(ctx: Ctx, args: Args) -> str:
         with suppress(Refused):  # a Build deployed while explorers worked; no staging base: no check
             if (
                 run.build
-                and (seen := env_report(checked_base(ctx), ctx.config.env).build)
-                and seen != run.build
                 and run.status is not RunStatus.PREPASS_RUNNING
+                and (seen := (report := env_report(checked_base(ctx), ctx.config.env)).build) != run.build
             ):
-                with db.write(conn):
-                    fsm.build_seen(conn, run, seen, now_ms())
+                if seen:
+                    with db.write(conn):
+                        fsm.build_seen(conn, run, seen, now_ms())
+                else:  # shortcut: no session here, so a version page behind a sign-in is never read at close
+                    note += f"\nBuild not re-checked at close: {report.warning or report.detail}"
         if sweep:
             try:
                 outcome = triage.record_sweep(conn, run_id, lines, facts=facts, left_out=len(left), planned=len(plan))
