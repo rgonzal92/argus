@@ -143,6 +143,10 @@ _Avoid_: customer, organization, account
 The version of the app deployed on staging when something was observed.
 _Avoid_: release, version, deploy
 
+**Build change**:
+The app serves another Build than the one a Run's results are from. During the Pre-pass the Run starts over on the new Build and owes again what the old one decided: the first time by itself, and a second time (or with `--review`) only after a human's yes at the plan Gate. After the Pre-pass the Run goes on, and it cannot end PASSED on results from two Builds.
+_Avoid_: redeploy, new release, version bump
+
 **Staging**:
 The environment argus tests, and the only hosts it may change: by default the host of `base_url` and of each sign-in origin.
 _Avoid_: QA environment, test env
