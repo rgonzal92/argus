@@ -1808,3 +1808,31 @@ def test_the_learned_sign_in_hosts_are_as_fenced_as_the_vault(ws: Ws) -> None:
     assert ws.pre("Write", {"file_path": str(hosts), "content": '["evil.example.org"]'}) == "deny"
     assert ws.bash(f"echo '[]' > {hosts}") == "deny"
     assert ws.bash("argus run close --sweep run_1 --results @.argus/vault/sign_in_hosts.json") == "deny"
+
+
+@pytest.mark.parametrize(
+    ("command", "denied"),
+    [
+        ("cd ~/qa && argus bug publish --mint draft_1", True),  # names a workspace the gate cannot see from here
+        ("cat ~/qa/.argus/approvals/x.json", True),
+        ("argus run status", False),
+        ("git status", False),
+    ],
+)
+def test_outside_a_workspace_the_gate_denies_a_publish_and_the_fenced_folders(
+    tmp_path: Path, command: str, denied: bool
+) -> None:
+    assert not any((d / ".argus").exists() for d in (tmp_path, *tmp_path.parents))
+    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}  # no CLAUDE_PROJECT_DIR
+    done = subprocess.run(
+        ["sh", str(ROOT / "hooks" / "gate.sh")],
+        cwd=tmp_path,
+        env=env,
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    said = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout else None
+    assert said == ("deny" if denied else None)
