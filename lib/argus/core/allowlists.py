@@ -34,7 +34,14 @@ RULE_NAMES = (
     "schema-zod",
     "schema-openapi",
 )
-DETECTED_PACKAGES = ("zustand", "redux", "zod", "openapi")  # 1 when a package.json in a source repo names it
+DETECTED_PACKAGES = (
+    "zustand",
+    "redux",
+    "zod",
+    "openapi",
+    "yup",
+    "react-hook-form",
+)  # 1 when a package.json in a source repo names it
 
 # The only keys `admin clean-diag` may emit; every value is an integer. Per rule: matches, and misses (its trigger
 # seen but not readable; codemap.sync.rule_counts). Then package detection, code-map totals and guard denials.

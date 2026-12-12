@@ -73,7 +73,7 @@ LANGS = {
 }
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
-RULES_VERSION = 5  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 6  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -338,7 +338,14 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
     """One indexed_files row (repo, path, hash, lang, time) with its import data, then its nodes."""
     repo_id, rel = file[:2]
     imports = list(dict.fromkeys(facts.imports))
-    parts = (("imports", imports), ("reexports", facts.reexports), ("unresolved", facts.unresolved))
+    parts = (
+        ("patterns", facts.patterns),
+        ("schemas", facts.schemas),
+        ("exports", facts.exports),
+        ("imports", imports),
+        ("reexports", facts.reexports),
+        ("unresolved", facts.unresolved),
+    )
     module = {
         k: v for k, v in (*parts, ("rules", facts.counts), ("pw_refs", facts.pw_refs), ("pw_seed", facts.pw_seed)) if v
     }
@@ -347,13 +354,17 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
         (*file, _encode(module).decode() if module else None),
     )
     for n in facts.nodes:
+        if n.kind == "component" and (
+            n.attrs.get("schema_imports") or any(c[1] == "pattern_ref" for c in n.constraints)
+        ):
+            n.attrs["local_rules"] = n.constraints
         cur = conn.execute(
             "INSERT INTO code_nodes(repo_id, rel_path, kind, name, terms, line, attrs) VALUES (?,?,?,?,?,?,?)",
             (repo_id, rel, n.kind, n.name, _terms(n.name), n.line, _encode(dict(n.attrs, refs=n.refs)).decode()),
         )
         conn.executemany(
             "INSERT OR IGNORE INTO schema_constraints(node_id, field, rule, value) VALUES (?,?,?,?)",
-            [(cur.lastrowid, *c) for c in n.constraints],
+            [(cur.lastrowid, *c) for c in n.constraints if "local_rules" not in n.attrs],
         )
 
 
@@ -404,6 +415,47 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
         doc = sym.removesuffix("Document")  # graphql-codegen names the document of operation X `XDocument`
         return by.get(("operation", doc), []) if tag == "opconst" and doc != sym else []
 
+    @cache
+    def validation(repo: str, source: str, spec: str, sym: str, hops: int = 0) -> set[tuple[str, str]]:
+        path = resolve(repo, source, spec)[0]
+        if not path or hops >= 5:
+            return set()
+        mod = modules.get((repo, path), {})
+        if sym in mod.get("exports", {}):
+            return {(path, mod["exports"][sym])}
+        via = mod.get("reexports", {})
+        if sym in via:
+            target, original = via[sym]
+            return validation(repo, path, target, original, hops + 1)
+        return {
+            pair
+            for target in via.get("*", [])
+            if sym != "default"
+            for pair in validation(repo, path, target, sym, hops + 1)
+        }
+
+    def rules(repo: str, source: str, attrs: dict[str, Any]) -> list[tuple[str, str, str]]:
+        groups = [(source, attrs.get("local_rules", []))]
+        for spec, sym in attrs.get("schema_imports", []):
+            targets = validation(repo, source, spec, sym)
+            if len(targets) == 1:
+                path, name = next(iter(targets))
+                groups.append((path, modules[repo, path].get("schemas", {}).get(name, [])))
+        result = []
+        for path, rows in groups:
+            for field, rule, value in rows:
+                if rule == "pattern_ref":
+                    spec, _, sym = value.rpartition("#")
+                    targets = validation(repo, path, spec, sym)
+                    if len(targets) != 1:
+                        continue
+                    file, local = next(iter(targets))
+                    rule, value = "regex", modules[repo, file].get("patterns", {}).get(local)
+                    if not value:
+                        continue
+                result.append((field, rule, value))
+        return result
+
     nodes = []
     first: dict[tuple[str, str], int] = {}  # a file's import problems are recorded on its first node
     for node_id, repo_id, rel, kind, name, raw in rows:
@@ -445,6 +497,13 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
         lambda r, p, s: resolve(r, p, s)[0],
     )
     for node_id, repo_id, rel, kind, name, a in nodes:
+        # Rebuild only consumers of imports. Their dependencies may have changed independently.
+        if "local_rules" in a:
+            conn.execute("DELETE FROM schema_constraints WHERE node_id=?", (node_id,))
+            conn.executemany(
+                "INSERT OR IGNORE INTO schema_constraints(node_id,field,rule,value) VALUES (?,?,?,?)",
+                [(node_id, *row) for row in rules(repo_id, rel, a)],
+            )
         for edge_kind, target, variant in a.get("refs", []) + pom_refs.get(node_id, []):
             soft = target.startswith("?")
             tag, _, rest = target.lstrip("?").partition(":")

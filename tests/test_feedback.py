@@ -80,7 +80,11 @@ def _repo(tmp_path: Path, name: str, deps: dict[str, dict[str, str]]) -> Path:
 
 
 def test_clean_diag_is_allowlisted_ints_only(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    web = _repo(tmp_path, "web-secret-name", {"dependencies": {"zustand": "^4", "@reduxjs/toolkit": "^2"}})
+    web = _repo(
+        tmp_path,
+        "web-secret-name",
+        {"dependencies": {"yup": "1", "react-hook-form": "7", "zustand": "^4", "@reduxjs/toolkit": "^2"}},
+    )
     (web / "packages" / "api").mkdir(parents=True)
     (web / "packages" / "api" / "package.json").write_text(json.dumps({"devDependencies": {"openapi-fetch": "1"}}))
     (web / "node_modules" / "zod").mkdir(parents=True)  # an installed package is not a dependency
@@ -93,7 +97,14 @@ def test_clean_diag_is_allowlisted_ints_only(conn: sqlite3.Connection, tmp_path:
     assert all(type(v) is int for v in out.values())  # no strings, no bools
     assert (out["rule.route-jsx.matches"], out["rule.import.missed"], out["guard.denials"]) == (5, 2, 1)
     packages = {k: v for k, v in out.items() if k.startswith("package.")}
-    assert packages == {"package.zustand": 1, "package.redux": 1, "package.zod": 0, "package.openapi": 1}
+    assert packages == {
+        "package.yup": 1,
+        "package.react-hook-form": 1,
+        "package.zustand": 1,
+        "package.redux": 1,
+        "package.zod": 0,
+        "package.openapi": 1,
+    }
     assert out["map.files"] == out["map.nodes"] == out["map.edges"] == out["map.unresolved_edges"] == 0
     dumped = json.dumps(out)
     assert "web-secret-name" not in dumped and str(tmp_path) not in dumped and "toolkit" not in dumped

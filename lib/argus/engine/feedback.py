@@ -23,6 +23,8 @@ _PACKAGES = {
     "zustand": re.compile(r"zustand"),
     "redux": re.compile(r"redux|react-redux|@reduxjs/toolkit"),
     "zod": re.compile(r"zod"),
+    "yup": re.compile("yup"),
+    "react-hook-form": re.compile("react-hook-form"),
     "openapi": re.compile(r".*openapi.*"),
 }
 _DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")

@@ -30,6 +30,9 @@ class FileFacts(msgspec.Struct):
     imports: list[str] = []  # every import spec, resolved later against the files indexed then
     reexports: dict[str, list[str]] = {}  # exported name -> [spec, original name]; '*' -> [specs]
     counts: dict[str, int] = {}  # 'rule.<name>.matches' | 'rule.<name>.missed' -> times (sync.rule_counts)
+    patterns: dict[str, str] = {}
+    schemas: dict[str, list[Constraint]] = {}
+    exports: dict[str, str] = {}  # public name -> local constant for validation rules
     pw_refs: dict[str, list[str]] = {}  # a tests repo's page object: 'routes' | 'test_ids' | 'operations' -> values
     pw_seed: dict[str, list[Any]] = {}  # a tests repo's file: 'opens' | 'paths' | 'locators' (pwtest.harvest)
 
