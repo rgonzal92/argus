@@ -44,6 +44,14 @@ _Avoid_: staleness
 One thing a Run owes a check before it may close: an acceptance criterion, an impacted page, a hidden state or a backend sweep.
 _Avoid_: case, test case, check
 
+**Criterion step**:
+One acceptance criterion as its own queue step, on the page where its result is checked. Its explorer may take several steps across pages to set up the criterion's preconditions, and must end on that page. No page step resolves it.
+_Avoid_: AC page, criterion page
+
+**Unverified**:
+An obligation status: looked at, but not truly checked (the explorer ended on another page, made no check, found no matching data, or the sweep was cut short). It does not hold the close Gate, and the Run's QA Status is then BLOCKED, never PASSED.
+_Avoid_: partial pass, soft pass
+
 **Waiver**:
 A human's recorded choice to close a Run with an obligation unverified.
 _Avoid_: exclusion, skip
@@ -53,7 +61,7 @@ A point where a Run waits for a human: plan approval or the close decision. A ga
 _Avoid_: amber gate, hold
 
 **QA Status**:
-The result of a VERIFY Run: PASSED, FAILED or BLOCKED. FAILED only for a confirmed bug in the ticket's own change; a waiver caps it at BLOCKED.
+The result of a VERIFY Run: PASSED, FAILED or BLOCKED. FAILED only for a confirmed bug in the ticket's own change; a waiver or an UNVERIFIED obligation caps it at BLOCKED.
 _Avoid_: verdict, outcome
 
 **Budget**:
