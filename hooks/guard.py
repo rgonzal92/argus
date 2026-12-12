@@ -441,7 +441,7 @@ class Call:
             lane
             and self.tool == "Bash"
             and not (
-                re.fullmatch(r"""[ \t]*argus[ \t]+(?:[\w./:@%+,= \t-]|'[^'\r\n]*'|"[^"$`\\\r\n]*")*""", self.text)
+                re.fullmatch(r"""[ \t]*argus[ \t](?:[\w./:@%+,= \t-]|'[^'\r\n]*'|"[^"$`\\\r\n]*")*""", self.text)
                 and self.cmds
                 and any(
                     said[: len(op)] == op and set(e) - set(op) <= {w.partition("=")[0] for w in said}

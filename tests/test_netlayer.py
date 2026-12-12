@@ -13,11 +13,13 @@ from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
 from playwright.async_api import APIResponse, BrowserContext, Page, Request, Route, StorageState
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core.config import AppConfig, DenyPolicy, GuardPolicy, HttpDeny, parse_config
 from argus.core.models import ApiCall, encode_json
@@ -1109,3 +1111,25 @@ async def test_static_and_slow_stream_redirects(pool: Pool, origins: tuple[Serve
         )
         assert not any(h.path == "/private" for h in staging.hits)
         assert [b.rule for b in net.drain_blocks()] == ["deny.routes", "redirect.timeout"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "rule"), [(FetchTimeout("late"), "redirect.timeout"), (ValueError("bad"), "netlayer.error")]
+)
+async def test_handler_aborts_unverified_reads(error: Exception, rule: str) -> None:
+    net = Net(cast(BrowserContext, None), CFG)
+    request = Mock(
+        method="GET",
+        url=f"{APP}/updates",
+        resource_type="eventsource",
+        post_data_buffer=None,
+        headers={"accept": "text/event-stream"},
+    )
+    route = AsyncMock()
+    route.fetch.side_effect = error
+    await net._route(route, request)
+    route.fetch.assert_awaited_once()
+    route.abort.assert_awaited_once()
+    route.continue_.assert_not_awaited()
+    assert [b.rule for b in net.drain_blocks()] == [rule]
