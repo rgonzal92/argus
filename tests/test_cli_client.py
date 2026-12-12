@@ -447,6 +447,19 @@ def test_a_missing_file_or_two_bodies_are_refused(ws: Path, tmp_path: Path, caps
         cli.bodies("bug attach-logs", ["bug_1", "[]", "{}"], str(ws))
 
 
+def test_a_body_flag_takes_its_value_after_an_equals_sign_too(ws: Path, tmp_path: Path) -> None:
+    """`--paste=@file` is the same call as `--paste @file`: the handlers read both forms of an option."""
+    (tmp_path / "ticket.txt").write_bytes(b"AC1: shows the count")
+    for flag in ("--paste", "--results", "--resolve", "--grafana"):
+        named = cli.bodies("plan hydrate", ["run_1", f"{flag}=@{tmp_path / 'ticket.txt'}"], str(ws))
+        assert named == (["run_1", flag, "-"], b"AC1: shows the count")
+    assert cli.bodies("plan hydrate", ["run_1", "--paste=a=b"], str(ws)) == (["run_1", "--paste", "-"], b"a=b")
+    assert cli.bodies("plan hydrate", ["run_1", "--paste=-"], str(ws)) == (["run_1", "--paste", "-"], None)  # stdin
+    assert cli.bodies("plan hydrate", ["run_1", "--pastel=@x"], str(ws)) == (["run_1", "--pastel=@x"], None)
+    with pytest.raises(ValueError, match="No such file"):
+        cli.bodies("plan hydrate", [f"--paste=@{tmp_path / 'none.txt'}"], str(ws))
+
+
 def test_an_at_sign_outside_a_body_is_not_read_as_a_file(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A waiver reason or other word that starts with '@' is left as it is."""
     assert cli.main(["test", "body", "--no-daemon", "@team agreed"]) == 0
