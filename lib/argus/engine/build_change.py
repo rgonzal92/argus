@@ -56,7 +56,7 @@ def seen(conn: sqlite3.Connection, run_id: str, build: str | None, now: int) -> 
         # without --review the first Build change of a Run starts the pre-pass over by itself; a second one waits
         asked = _decision(conn, run, new, max(went_on, default=0)) if run.review or went_on else None
         if (run.review or went_on) and not (asked and asked.answer):
-            fsm.pause(conn, run_id, question(run_id, str(run.build), new), new, now)
+            fsm.pause(conn, run_id, "build", question(run_id, str(run.build), new), new, now)
             return False
         if asked and not fsm.affirmative(asked.answer or ""):
             raise fsm.FsmError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
