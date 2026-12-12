@@ -19,12 +19,14 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 
 from argus.core.enums import SignalKind
 from argus.core.models import JsonValue
+from argus.core.sanitize import sensitive_key
 
 Fields = dict[str, JsonValue]
 Finding = tuple[SignalKind, str, str]  # (kind, signal key, message)
 DEPTH = 8
+SEEN_CAP = 200  # records one reply batch may add to observed_entities
 TENANT = re.compile(r"(tenant|org(ani[sz]ation)?)(_?id)?|tid", re.IGNORECASE)
-ROLE = re.compile(r"roles?|groups", re.IGNORECASE)
+ROLE = re.compile(r"roles?", re.IGNORECASE)  # not "groups": a directory group is no app role
 
 
 def claims(bearer: str) -> JsonValue:
@@ -53,15 +55,29 @@ def identity(doc: JsonValue, depth: int = 0) -> tuple[set[str], set[str]]:
     return tenants, roles
 
 
-def records(doc: JsonValue, depth: int = 0) -> Iterator[tuple[str, Fields]]:
-    """(id, flat scalar fields) of every object with a string or whole-number `id`, at any depth up to DEPTH."""
+def records(doc: JsonValue, depth: int = 0, under: str = "") -> Iterator[tuple[str, Fields, str]]:
+    """(id, flat scalar fields, the key it was kept under) of every object with a string or whole-number `id`, at
+    any depth up to DEPTH."""
+    inner: list[tuple[str, JsonValue]] = [(under, v) for v in doc] if isinstance(doc, list) else []
     if isinstance(doc, dict):
         rid = doc.get("id")
         if isinstance(rid, (str, int)) and not isinstance(rid, bool):
-            yield str(rid), {k: v for k, v in doc.items() if k != "id" and not isinstance(v, (dict, list))}
-        doc = list(doc.values())
-    for value in doc if isinstance(doc, list) and depth < DEPTH else ():
-        yield from records(value, depth + 1)
+            yield str(rid), {k: v for k, v in doc.items() if k != "id" and not isinstance(v, (dict, list))}, under
+        inner = list(doc.items())
+    for key, value in inner if depth < DEPTH else ():
+        yield from records(value, depth + 1, key)
+
+
+def traits(fields: Fields) -> Fields:
+    """The fields of a record worth keeping to find it again by a precondition's words ("a disabled rule", "a unit
+    in Manual mode"): booleans and short one-word values. Never a name, free text, or a key that reads as secret."""
+    return {
+        k: v
+        for k, v in fields.items()
+        if not sensitive_key(k)
+        and "name" not in k.lower()
+        and (isinstance(v, bool) or (isinstance(v, str) and re.fullmatch(r"[A-Za-z][A-Za-z_-]{1,23}", v)))
+    }
 
 
 def _named(doc: JsonValue, depth: int = 0) -> Iterator[tuple[str, str, bool]]:
@@ -104,6 +120,7 @@ class Watch:
         self._contract = contract
         self._read: dict[str, Fields] = {}
         self._sent: dict[str, tuple[str, Fields]] = {}  # record id -> (the write's call, changed field -> old value)
+        self.seen: dict[tuple[str, str], Fields] = {}  # (key, record id) -> traits, new since the Monitor took them
 
     def saw(self, method: str, path: str, call: str, write: bool, sent: JsonValue, got: JsonValue) -> list[Finding]:
         """One 2xx exchange: `sent` is the request's JSON (None without one), `got` the reply's."""
@@ -114,13 +131,15 @@ class Watch:
         ]
         if write:
             tail = path.rstrip("/").rsplit("/", 1)[-1]
-            for rid, fields in list(records(sent)) or [(tail, sent if isinstance(sent, dict) else {})]:
+            for rid, fields, _ in list(records(sent)) or [(tail, sent if isinstance(sent, dict) else {}, "")]:
                 before = self._read.get(rid, {})
                 changed = {k: before[k] for k, v in fields.items() if k in before and before[k] != v}
                 if changed and fields.keys() <= before.keys() | {"id"}:  # the same kind of record, not just the same id
                     self._sent[rid] = (call, changed)
             return out
-        for rid, fields in records(got):
+        for rid, fields, under in records(got):
+            if under and (kept := traits(fields)) and len(self.seen) < SEEN_CAP:
+                self.seen[under, rid] = kept
             sender, changed = self._sent.pop(rid, ("", {}))
             if changed and all(k in fields and fields[k] == old for k, old in changed.items()):
                 names = ", ".join(sorted(changed))

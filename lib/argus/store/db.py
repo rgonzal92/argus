@@ -163,6 +163,13 @@ CREATE TABLE signals(
 INSERT INTO signals SELECT * FROM old_signals;
 DROP TABLE old_signals;
 CREATE INDEX IF NOT EXISTS signals_status ON signals(status, page_id);
+CREATE TABLE observed_entities(
+  kind      TEXT NOT NULL,                  -- the key an API reply kept the record under: 'units', 'adminAlertRules'
+  remote_id TEXT NOT NULL,
+  fields    TEXT NOT NULL,                  -- JSON: booleans and short one-word values only (watch.traits)
+  seen_ms   INTEGER NOT NULL,
+  PRIMARY KEY(kind, remote_id)
+) STRICT, WITHOUT ROWID;
 """,
 )
 

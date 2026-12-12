@@ -11,7 +11,7 @@ from argus.core.models import PageOutcome, PageTask
 from argus.integrations import runtime
 from argus.integrations.auth import Auth
 from argus.integrations.runtime import BrowserRuntime
-from argus.integrations.watch import Watch, claims, identity, paths, records
+from argus.integrations.watch import Watch, claims, identity, paths, records, traits
 
 RULES = [
     {"id": "r1", "name": "High drift", "threshold": 5, "enabled": True, "notify": ["ops"]},
@@ -27,9 +27,10 @@ def _sent(threshold: int) -> dict[str, object]:
 
 
 def test_records_are_found_at_any_depth_with_their_flat_scalars() -> None:
-    got = dict(records({"data": {"adminAlertRules": RULES, "viewer": {"id": 7, "tags": ["a"], "name": None}}}))
-    assert got["r1"] == {"name": "High drift", "threshold": 5, "enabled": True}
-    assert got["7"] == {"name": None} and "data" not in got
+    found = list(records({"data": {"adminAlertRules": RULES, "viewer": {"id": 7, "tags": ["a"], "name": None}}}))
+    got = {rid: (fields, under) for rid, fields, under in found}
+    assert got["r1"] == ({"name": "High drift", "threshold": 5, "enabled": True}, "adminAlertRules")
+    assert got["7"] == ({"name": None}, "viewer") and "data" not in got
     assert list(records({"id": True, "x": [{"id": 1.5}]})) == []
 
 
@@ -141,3 +142,12 @@ def test_paths_fill_a_single_name_route_from_a_named_field_or_the_records_of_the
     }
     assert paths(["/people/:userId", "/:id"], {"user": {"id": "u2"}}) == {"/people/:userId": "/people/u2"}
     assert paths(["/units/:id"], {"units": []}) == {} and paths(["/units/:id"], [1]) == {}
+
+
+def test_only_booleans_and_short_one_word_values_are_kept_of_a_record_and_never_a_name_or_a_secret() -> None:
+    kept = traits({"name": "Ada", "userName": "ada", "enabled": False, "mode": "Manual", "note": "two words"})
+    assert kept == {"enabled": False, "mode": "Manual"}
+    assert traits({"count": 3, "apiToken": "abc", "status": "x" * 30}) == {}
+    w = Watch()
+    w.saw(*READ, None, {"data": {"adminAlertRules": RULES, "viewer": {"id": 7, "name": "Ada"}}})
+    assert w.seen == {("adminAlertRules", "r1"): {"enabled": True}, ("adminAlertRules", "r2"): {"enabled": False}}
