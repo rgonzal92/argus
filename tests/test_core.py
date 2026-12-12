@@ -28,6 +28,21 @@ from argus.core.models import JsonValue, MonitorHit, ProbeResult, RouteParams, s
         ("", "/"),
         ("/settings/notification-preferences", "/settings/notification-preferences"),
         ("/files/Xk3_9aQ2-bbbbcccc_ddddeeee", "/files/:id"),
+        # a word prefix, then a part with a digit (2+ characters): a record id
+        ("/devices/units/unit-02/overview", "/devices/units/:id/overview"),
+        ("/devices/units/unit-fault-07", "/devices/units/:id"),
+        ("/devices/units/TEST-UNIT-01/settings", "/devices/units/:id/settings"),
+        ("/api/config-transfers/ct-1001", "/api/config-transfers/:id"),
+        ("/api/orders/ord_2024_00017", "/api/orders/:id"),
+        ("/api/v1/users/u_8f3k2", "/api/v1/users/:id"),
+        ("/shop/sku-AB12CD", "/shop/:id"),
+        # words, versions, dates and one-digit steps stay
+        ("/api/v2/items", "/api/v2/items"),
+        ("/reports/2024-q3", "/reports/2024-q3"),
+        ("/onboarding/step-2", "/onboarding/step-2"),
+        ("/blog/my-first-post-2", "/blog/my-first-post-2"),
+        ("/auth/oauth2-callback", "/auth/oauth2-callback"),
+        ("/docs/getting-started", "/docs/getting-started"),
     ],
 )
 def test_normalize_route(raw: str, route: str) -> None:
