@@ -234,6 +234,19 @@ def test_without_review_an_unsettled_criterion_is_unverified_at_plan_time_and_th
     assert fsm.qa_status(conn, after) is QAStatus.BLOCKED
 
 
+def test_a_criterion_the_ticket_has_since_settled_is_planned_whatever_its_old_question(
+    conn: sqlite3.Connection, cas: CAS
+) -> None:
+    """The question asked about "TBD" stays open, but it is about text no longer on the ticket."""
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD\nAC2: shows the count")  # an earlier Run asked
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is 50\nAC2: shows the count")
+    planner.plan(conn, cas, run.run_id, facts)
+    found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    assert (found[AC[1]].status, found[AC[1]].waiver_reason) == (ObligationStatus.OPEN, None)
+
+
 def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])

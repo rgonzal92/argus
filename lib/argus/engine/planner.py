@@ -117,7 +117,7 @@ def build(
     unsettled = {
         ac.id: unverified.NOT_SETTLED
         for ac in acs
-        if any(q.startswith(f"{run.ticket_key} {ac.id} {UNSETTLED}") for q in asked)
+        if f"{run.ticket_key} {ac.id} {UNSETTLED}: {ac.text}" in asked  # this text's question: an edit settles it
     }
     for ac in acs:
         page_id = _ac_page(conn, ac, table, ranked or list(named))
