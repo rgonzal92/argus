@@ -159,7 +159,7 @@ def _listed(root: Path, *paths: str) -> set[str] | None:
     return None if out is None else set(out.split("\0"))
 
 
-def _walk(root: Path) -> set[str]:
+def walk(root: Path) -> set[str]:
     """Every file to index: what git tracks or would track, or the whole tree outside git."""
     paths = _listed(root, ".")
     if paths is None:
@@ -188,7 +188,7 @@ def _pick(
     changed = _changed(root, since) if since else None
     dirty = changed if changed is not None or head is None else _changed(root, head)
     if changed is None:
-        present = _walk(root)
+        present = walk(root)
         return present, set(indexed) - present, dirty or set()
     cands = changed | set(dirty_before) | {p for p in indexed if not os.path.isfile(root / p)}
     present = {p for p in cands if _regular(root, p)}
