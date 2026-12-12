@@ -177,9 +177,17 @@ def _readable(path: str, ws: str) -> bytes:
 def bodies(op: str, rest: list[str], ws: str) -> tuple[list[str], bytes | None]:
     """Where '-' may stand (the value of --results, --resolve, --paste or --grafana; browser batch's and bug
     attach-logs' body), '@<path>' names a file and anything else but '-' is the body itself, inline; either becomes
-    '-' with the bytes as standard input, so no call needs a pipe. (rest, those bytes or None). ValueError says why."""
+    '-' with the bytes as standard input, so no call needs a pipe. A flag's value may follow `=` instead: it is read
+    the same way, as two words. (rest, those bytes or None). ValueError says why."""
     if not reads_stdin(op):
         return rest, None
+    rest = [  # `--paste=@file` is `--paste @file`; the word after a bare body flag is that flag's value, kept whole
+        w
+        for i, a in enumerate(rest)
+        for w in (
+            [a] if (i and rest[i - 1] in _BODY_FLAGS) or a.partition("=")[0] not in _BODY_FLAGS else a.split("=", 1)
+        )
+    ]
     out, body = list(rest), None
     for i, word in enumerate(rest):
         after = rest[i - 1] if i else ""
