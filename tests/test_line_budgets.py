@@ -16,7 +16,8 @@ from conftest import ROOT
 # verify evidence (the user's sign-off on the verify work covers it): views. Set 2026-12-11 to the measured use for the
 # code-learning work (user decision: ceilings codemap +560, integrations +235, engine +90, surface +70, core +30,
 # views +10 over the caps of that day; the v1 import retired, so store and surface went down), and again for the
-# runtime work (same ceilings): core, store, codemap, integrations
+# runtime work (same ceilings): core, store, codemap, integrations; and on 2026-12-12 for the unattended-run work
+# (same ceilings): every layer
 BUDGETS = {
     "core": 1171,
     "store": 1028,

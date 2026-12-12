@@ -115,6 +115,7 @@ inbox_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY update
 [grafana]                            # the Grafana MCP server installed in Claude Code
 server = "grafana"                   # tools are called mcp__<server>__<tool>
 service_label = "service_name"       # the Loki label holding the service name
+# sweep = false                      # plan no backend log sweep; the report then says no log check ran
 
 [grafana.tools]                      # tool and argument names, if your server differs
 list_datasources = "list_datasources"

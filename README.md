@@ -87,6 +87,8 @@ In Claude Code, from the workspace folder:
 
 Each `argus run …` command ends with a `next:` line naming the one command that moves the Run forward.
 
+A verify Run asks you nothing between its start and its report. What it could not settle (an open `TBD` criterion, a bug the code map cannot place, a page nobody resolved, a missing log source) is recorded UNVERIFIED with its reason, and the Run ends BLOCKED: read the report, then answer or re-run. Add `--review` to get the plan and close pauses back. Jira is written only by `/argus:publish`.
+
 From a shell: `argus help` lists every command, `argus <command> --help` (for example `argus map sync --help`)
 prints its usage, and `argus --version` prints the version and the checkout's commit.
 
