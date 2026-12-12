@@ -4,6 +4,7 @@ import sqlite3
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
+import msgspec
 import pytest
 
 from argus.codemap.impact import ImpactHit
@@ -17,7 +18,7 @@ from argus.core.enums import (
     RunMode,
     RunStatus,
 )
-from argus.core.models import BugObservation, RunRecord
+from argus.core.models import BugObservation, RunRecord, encode_json
 from argus.engine import fsm, hydrator, leases, planner
 from argus.engine.planner import PlanError
 from argus.store import coverage, db, decisions, events, run_pages, runs
@@ -249,6 +250,28 @@ def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlit
     assert found[AC[1]].waiver_reason == f"{planner.NOT_SETTLED}{planner.HINTED}Limit max 200 (LimitValidator)"
     assert seen == [(p["/dashboard"], "the limit is TBD")]  # asked only for the unsettled criterion
     assert found[AC[2]].status is ObligationStatus.OPEN and fsm.qa_status(conn, after) is QAStatus.BLOCKED
+
+
+def test_a_jira_comment_that_names_the_criterion_is_quoted_ahead_of_the_code(
+    conn: sqlite3.Connection, cas: CAS
+) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD\nAC2: the colour is TBD")
+    dossier = hydrator.load(cas, run)
+    assert dossier.ticket
+    said = ("AC12 is fine", "For ac 1 the limit\nis 200, password=hunter2 " + "x" * 300)
+    with db.write(conn):
+        ticket = msgspec.structs.replace(dossier.ticket, comments=said)
+        h = cas.put(encode_json(msgspec.structs.replace(dossier, ticket=ticket)))
+        runs.set_fields(conn, run.run_id, {"dossier_cas": h})
+    assert hydrator.ticket_hash(ticket) == hydrator.ticket_hash(dossier.ticket)  # a new comment is not drift
+    planner.plan(conn, cas, run.run_id, facts, hint=lambda page_id, text: "Limit: max 200 (V)")
+    found = {o.ref: o.waiver_reason or "" for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    quote = found[AC[1]].removeprefix(planner.NOT_SETTLED + planner.COMMENTED)
+    assert quote.startswith('"For ac 1 the limit is 200, password=') and "hunter2" not in quote
+    assert len(quote) == planner.COMMENT_CAP + 2 and planner.HINTED not in found[AC[1]]
+    assert found[AC[2]] == f"{planner.NOT_SETTLED}{planner.HINTED}Limit: max 200 (V)"  # no comment names it
 
 
 def test_with_the_sweep_switched_off_no_sweep_is_planned_or_re_planned(conn: sqlite3.Connection, cas: CAS) -> None:

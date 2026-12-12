@@ -95,6 +95,23 @@ def field_list(key: str, *, timeout_s: float = TIMEOUT_S) -> list[tuple[str, str
     return [(k, str(names.get(k) or k), v) for k, v in sorted(_obj(raw.get("fields")).items())]
 
 
+def _comments_argv(key: str) -> list[str]:
+    # UNVERIFIED: the reply's shape on a real site. A list, or an object holding one, of items with a `body`.
+    return ["jira", "workitem", "comment", "list", "--key", key, "--json"]
+
+
+def comments(key: str, *, timeout_s: float = TIMEOUT_S) -> list[JsonValue]:
+    """The body of each comment on the ticket, as Jira gives it (text or ADF). A read that only ever feeds a hint:
+    a failed call or an unknown reply shape gives [], never an error."""
+    try:
+        _check_keys([key])
+        raw = _parse_json(_run(_comments_argv(key), timeout_s))
+    except JiraError:
+        return []
+    rows = raw if isinstance(raw, list) else next((v for v in _obj(raw).values() if isinstance(v, list)), [])
+    return [body for r in rows if (body := _obj(r).get("body"))]
+
+
 def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
     if jql.lstrip().startswith("-"):  # no JQL starts so; acli could read it as a flag
         raise JiraError(f"JQL may not start with '-': {_clip(jql)!r}")

@@ -99,7 +99,7 @@ def test_the_policy_read_list_admits_argus_reads_and_none_of_its_writes(tmp_path
         return any(argv[: len(r)] == r for r in reads)
 
     assert listed(jira._view_argv("DEMO-7")) and listed(jira._search_argv("project = DEMO"))
-    assert listed(jira._all_argv("DEMO-7"))
+    assert listed(jira._all_argv("DEMO-7")) and listed(jira._comments_argv("DEMO-7"))
     assert not listed(jira._comment_argv("DEMO-7", tmp_path / "b.txt"))
     assert not listed(jira._create_argv(tmp_path / "b.json"))
     assert "workitem comment list" in policy.JIRA["acli_read_commands"]  # a leaf of the comment group
