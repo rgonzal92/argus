@@ -28,7 +28,7 @@ from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from
 from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
 from argus.integrations.netlayer import origin_of
 from argus.integrations.reach import learn, not_found
-from argus.integrations.snapshot import MAX_TOKENS, diff, render, snapshot
+from argus.integrations.snapshot import diff, render, snapshot
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page, save_locator
@@ -378,7 +378,7 @@ class Session:
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 
     async def _output(
-        self, page: Page, body: str, notes: list[str], max_tokens: int = MAX_TOKENS, cut_note: bool = True
+        self, page: Page, body: str, notes: list[str], max_tokens: int | None = None, cut_note: bool = True
     ) -> str:
         if self._quiet is not None:  # in a batch: the notes wait for its one output
             self._quiet += notes

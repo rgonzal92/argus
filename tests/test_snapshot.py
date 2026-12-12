@@ -8,7 +8,17 @@ import sqlite3
 from argus.core.enums import TokenKind
 from argus.core.sanitize import MASK, est_tokens
 from argus.integrations.browser_pool import Lease
-from argus.integrations.snapshot import CUT, MAX_TOKENS, MIN_TOKENS, diff, render, snapshot, strip_refs
+from argus.integrations.snapshot import (
+    CUT,
+    MAX_TOKENS,
+    MIN_TOKENS,
+    SNAPSHOT_TOKENS,
+    diff,
+    fold,
+    render,
+    snapshot,
+    strip_refs,
+)
 from argus.store.events import token_totals
 from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, app_url, main_frame
@@ -64,18 +74,67 @@ def test_render_caps_counts_fences_masks_and_books_tokens(conn: sqlite3.Connecti
     assert MASK in small
     totals = {t.kind: t for t in token_totals(conn)}
     assert totals[TokenKind.BROWSER_OUTPUT].entries == 2
-    assert MIN_TOKENS == 250 and MAX_TOKENS == 600
+    assert (MIN_TOKENS, MAX_TOKENS, SNAPSHOT_TOKENS) == (250, 600, 1_200)
 
 
 def test_a_cut_snapshot_says_how_to_see_the_rest_and_no_other_output_does(conn: sqlite3.Connection) -> None:
     """A page with a long frame was cut at the cap with a bare count of lines: it read as if the frame's rows were
     never in the snapshot."""
-    body = "\n".join(f"- row [ref=f1e{i}]: member number {i} with a long description" for i in range(400))
+    body = "\n".join(f"- paragraph [ref=f1e{i}]: member number {i} with a long description" for i in range(400))
     out = render(conn, body, notes=["monitor js_error: boom"], cut_note=True).splitlines()
-    assert out[1:3] == ["monitor js_error: boom", CUT] and out[3].startswith("- row [ref=f1e0]")
+    assert out[1:3] == ["monitor js_error: boom", CUT] and out[3].startswith("- paragraph [ref=f1e0]")
     assert "--scope <ref>" in CUT and "--depth <n>" in CUT
     assert CUT not in render(conn, body), "an eval's value, a screenshot's hash, a probe's report"
     assert CUT not in render(conn, "- row [ref=e1]: all of it", cut_note=True)
+
+
+SHELL_AND_GRID = (
+    """- banner [ref=e4]:
+  - navigation "Modules" [ref=e6]:
+    - link "Main" [ref=e7] [cursor=pointer]:
+      - /url: /devices/units
+    - link "Config Tool" [ref=e8] [cursor=pointer]:
+      - /url: /config-tool/presets
+  - combobox "Organization" [ref=e11] [cursor=pointer]
+- navigation "Section" [ref=e23]:
+  - list [ref=e27]:
+"""
+    + "".join(f'    - link "Page {i}" [ref=e{30 + i}] [cursor=pointer]:\n      - /url: /page-{i}\n' for i in range(20))
+    + """- main [ref=e81]:
+  - iframe [ref=e82]:
+    - heading "Units" [level=1] [ref=f1e6]
+    - grid "Units" [ref=f1e40]:
+      - rowgroup [ref=f1e41]:
+"""
+    + "".join(
+        f"        - row [ref=f1e{100 + 10 * i}]:\n          - gridcell [ref=f1e{101 + 10 * i}]:\n"
+        f'            - link "Unit {i}" [ref=f1e{102 + 10 * i}]\n'
+        f'          - gridcell "Online" [ref=f1e{103 + 10 * i}]\n'
+        for i in range(16)
+    )
+    + """    - button "Export CSV" [ref=f1e900]
+"""
+)
+
+
+def test_fold_keeps_the_page_and_leaves_navigation_and_repeated_rows_one_line_each() -> None:
+    folded = fold(SHELL_AND_GRID).splitlines()
+    assert '  - navigation "Modules" [ref=e6]: 2 links folded (--scope e6 shows them)' in folded
+    assert '- navigation "Section" [ref=e23]: 20 links folded (--scope e23 shows them)' in folded
+    assert '  - combobox "Organization" [ref=e11] [cursor=pointer]' in folded, "the banner's own controls stay"
+    assert '            - link "Unit 0" [ref=f1e102]' in folded and not any('"Unit 1"' in line for line in folded)
+    assert "        - 15 more rows folded (--scope f1e41 shows them)" in folded
+    assert folded[-1] == '    - button "Export CSV" [ref=f1e900]', "what follows the rows stays"
+    assert fold("- row [ref=e1]: one\n- paragraph [ref=e2]: two") == "- row [ref=e1]: one\n- paragraph [ref=e2]: two"
+
+
+def test_a_snapshot_over_the_cap_is_folded_before_it_is_cut(conn: sqlite3.Connection) -> None:
+    out = render(conn, SHELL_AND_GRID, cut_note=True, max_tokens=MAX_TOKENS)
+    assert est_tokens(SHELL_AND_GRID) > MAX_TOKENS and CUT not in out
+    assert '"Unit 0"' in out and '"Unit 1"' not in out and 'button "Export CSV"' in out
+    small = '- navigation "N" [ref=e1]:\n  - link "A" [ref=e2]'
+    assert small in render(conn, small, cut_note=True), "a snapshot under the cap is not folded"
+    assert '"Page 3"' in render(conn, SHELL_AND_GRID), "only a snapshot is folded"
 
 
 def test_render_clamps_the_cap_into_its_range(conn: sqlite3.Connection) -> None:
@@ -84,6 +143,8 @@ def test_render_clamps_the_cap_into_its_range(conn: sqlite3.Connection) -> None:
     assert MIN_TOKENS - 20 <= est_tokens(low) <= MIN_TOKENS + 40
     high = render(conn, body, max_tokens=5000)
     assert est_tokens(high) <= MAX_TOKENS + 40
+    snap = render(conn, body, max_tokens=5000, cut_note=True)  # a snapshot's own, higher cap
+    assert MAX_TOKENS + 100 < est_tokens(snap) <= SNAPSHOT_TOKENS + 40
 
 
 @BROWSER
@@ -97,6 +158,20 @@ async def test_snapshot_reaches_the_iframe_and_scopes(admin: Lease, twin: Twin) 
     assert "Fan Coil South 1" not in scoped and 'link "Config Tool"' in scoped
     shallow = await snapshot(page, depth=1)
     assert len(shallow.splitlines()) < len(full.splitlines())
+
+
+@BROWSER
+async def test_a_full_snapshot_of_a_data_page_reaches_its_content(
+    admin: Lease, twin: Twin, conn: sqlite3.Connection
+) -> None:
+    """The admin shell's navigation alone filled the cap, so the main module's page never showed. Folded, the
+    navigation is one line and the page's own heading and controls follow; its grid is still past a 600-token cap."""
+    page = await admin.page()
+    await page.goto(app_url(twin, "/devices/units"))
+    await main_frame(page).get_by_role("link", name="Fan Coil South 1").wait_for()
+    out = render(conn, await snapshot(page), cut_note=True)
+    assert re.search(r'navigation "Section" \[ref=e\d+\]: \d+ links folded', out), out
+    assert 'heading "Units"' in out and 'searchbox "Search units"' in out, out
 
 
 PASSWORDS = """<!doctype html><html><body>
