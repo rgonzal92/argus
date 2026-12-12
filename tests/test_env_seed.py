@@ -302,6 +302,7 @@ def test_teardown_counts_a_graphql_error_as_not_removed(conn: sqlite3.Connection
     assert run_with(refused) is FixtureStatus.ORPHANED and refused.sent == 2  # the first try and one retry
     assert run_with(_FakeNet(200, b'{"data": {"deleteItem": true}}')) is FixtureStatus.TORN_DOWN
     assert run_with(_FakeNet(404)) is FixtureStatus.TORN_DOWN  # already gone
+    assert run_with(_FakeNet(410)) is FixtureStatus.TORN_DOWN
 
 
 def test_a_create_that_may_have_landed_without_an_id_is_logged_orphaned(conn: sqlite3.Connection) -> None:
@@ -501,8 +502,9 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failure", [404, 410, 500])
 def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_on_cancel_and_timeout(
-    conn: sqlite3.Connection, tmp_path: Path
+    conn: sqlite3.Connection, tmp_path: Path, failure: int
 ) -> None:
     cas = CAS(tmp_path / "cas")
     gql = BASE + "/graphql"
@@ -551,7 +553,7 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
 
         # 2. Failed restore retries once, marks ORPHANED, logs fixture.orphaned, appends warning, blocks next capture
         run_fail = _new_run(conn, "run_r_fail")
-        replies = iter([_Reply(200, UNIT), _Reply(500, b""), _Reply(500, b"")])
+        replies = iter([_Reply(200, UNIT), _Reply(failure, b""), _Reply(failure, b"")])
         fail_net = _FakeNet(on_request=lambda *_: next(replies))
         async with restore_env(run_fail).provision(_lease(fail_net), "UpdateUnitSettings") as aimed:
             pass

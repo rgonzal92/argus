@@ -479,11 +479,8 @@ class Net:
                 headers = {**request.headers, "traceparent": tp.header()}
         deny = self.cfg.policy.deny
         read_deny = bool(deny.routes or deny.graphql_operations or any(h.method in ("*", method) for h in deny.http))
-        # shortcut: an image, script, style, font or media file follows a redirect unchecked (fetching each whole
-        # would slow every page and buffer media); add its type here once a denied read is reachable through one.
-        check_redirect = read_deny and request.resource_type in (*API_RESOURCE_TYPES, "document", "eventsource")
         stream = method in READ_METHODS and "text/event-stream" in request.headers.get("accept", "").lower()
-        if method in READ_METHODS and not check_redirect and (headers is None or stream):
+        if method in READ_METHODS and not read_deny and (headers is None or stream):
             await route.continue_()  # a stream: route.fetch() would wait for a body that never ends
             return
         # Sent from here, without following redirects: the browser would send headers set by continue_() on to any
@@ -494,8 +491,12 @@ class Net:
         for _ in range(_MAX_HOPS):
             try:  # a stream's body never ends: wait for a redirect only so long
                 resp = await route.fetch(url=url, headers=headers, max_redirects=0, timeout=2_000 if stream else 0)
-            except FetchTimeout:  # shortcut: the browser reopens the stream unchecked, so a redirect slower than 2 s
-                await route.continue_()  # gets through; upgrade once Playwright hands over headers before the body
+            except FetchTimeout:
+                self._record_block(
+                    Block(rule="redirect.timeout", entry="unverified destination", method=method, url=mask(url)),
+                    request,
+                )
+                await route.abort("blockedbyclient")
                 return
             try:
                 if (hop := self._next_hop(resp, method, url, body, origin, headers, request.headers)) is not None:

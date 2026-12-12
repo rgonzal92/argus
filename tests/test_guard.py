@@ -453,11 +453,11 @@ def test_every_command_an_agents_text_gives_it_is_one_it_may_run(ws: Ws, agent: 
 
 
 def test_the_guards_command_words_are_the_tables() -> None:
-    """After a word naming argus, one of these starts a command; the guard judges an agent's command by them."""
+    """Every listed command or family exists in the CLI."""
     guard = _guard()
-    assert {op.split()[0] for op in cli.OPS} == guard._OP_WORDS
+    families = {op.split()[0] for op in cli.OPS}
     named = {" ".join(w for w in e.split() if w[:2] != "--") for es in guard._AGENT_OPS.values() for e in es.split(",")}
-    assert named <= set(cli.OPS) | guard._OP_WORDS  # a command, or a family by its first word
+    assert named <= set(cli.OPS) | families  # a command, or a family by its first word
     assert set(guard._AGENT_OPS) == set(AGENT_MAY)
 
 
@@ -504,21 +504,21 @@ def test_a_mapper_never_syncs_the_map(ws: Ws, said: str) -> None:
         ("argus bug search argus", None),
         ("argus browser goto /partners/argus --lease L1", None),
         ("argus browser fill e3 argus run close --lease L1", None),  # still the fill's own words
-        ("argus help", None),  # the client answers these itself, and an unknown command runs nothing
-        ("argus --version", None),
-        ("argus frobnicate now", None),
-        ("env ARGUS_NO_DAEMON=1 argus browser snapshot --lease L1", None),
-        ("uv run argus run record-page --lease L1 --done", None),
+        ("argus help", "deny"),  # the client answers these itself, and an unknown command runs nothing
+        ("argus --version", "deny"),
+        ("argus frobnicate now", "deny"),
+        ("env ARGUS_NO_DAEMON=1 argus browser snapshot --lease L1", "deny"),
+        ("uv run argus run record-page --lease L1 --done", "deny"),
         ("env ARGUS_NO_DAEMON=1 argus run close run_1", "deny"),  # behind a wrapper it is judged the same
         ("uv run argus run start PROJ-1", "deny"),
         ("ls lib/argus && argus run status", "deny"),
         ("argus run close record-page --lease L1", "deny"),  # a command is its first words, in their order
-        ("grep -rn x lib/argus", None),  # a path that ends in `argus` names no command
-        ("ls lib/argus tests", None),
-        ("cd ~/argus && git log -3", None),
+        ("grep -rn x lib/argus", "deny"),  # a path that ends in `argus` names no command
+        ("ls lib/argus tests", "deny"),
+        ("cd ~/argus && git log -3", "deny"),
     ],
 )
-def test_only_a_word_that_names_a_command_is_judged(ws: Ws, command: str, decision: str | None) -> None:
+def test_only_the_direct_command_counts_for_an_explorer(ws: Ws, command: str, decision: str | None) -> None:
     assert ws.bash(command, **EXPLORER) == decision, command
 
 
@@ -954,7 +954,7 @@ def test_recursive_readers_may_not_walk_a_folder_that_holds_a_secret(ws: Ws, com
 def test_recursive_readers_of_other_folders_pass(ws: Ws, command: str, who: dict[str, str]) -> None:
     for d in ("src", "tests", ".argus/views"):
         (ws.root / d).mkdir()
-    assert ws.bash(command, **who) is None
+    assert ws.bash(command, **who) == ("deny" if who else None)
 
 
 @pytest.mark.parametrize(
@@ -1108,7 +1108,7 @@ REPORT = "cat >> report.md <<'EOF'\n## Guard\nThe vault, approvals, keyfile and 
     ],
 )
 def test_ordinary_commands_that_mention_secrets_pass(ws: Ws, checkout: Path, command: str, who: dict[str, str]) -> None:
-    assert ws.bash(command.format(ws=ws.root, co=checkout), **who) is None
+    assert ws.bash(command.format(ws=ws.root, co=checkout), **who) == ("deny" if who else None)
 
 
 @pytest.mark.parametrize("who", [{}, EXPLORER], ids=["coordinator", "explorer"])
@@ -1711,7 +1711,7 @@ def test_secret_paths_hidden_in_braces_flags_and_walkers_are_denied(ws: Ws, comm
 def test_the_argus_folder_itself_stays_readable(ws: Ws, command: str, who: dict[str, str]) -> None:
     for d in ("src", "tests"):
         (ws.root / d).mkdir()
-    assert ws.bash(command, **who) is None
+    assert ws.bash(command, **who) == ("deny" if who else None)
 
 
 @pytest.mark.parametrize("who", [{}, EXPLORER], ids=["coordinator", "explorer"])
@@ -1880,9 +1880,9 @@ def test_ripgrep_globs_that_match_a_hidden_folder_walk_it(ws: Ws, who: dict[str,
     assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
     assert ws.pre("Grep", {"pattern": "token", "glob": "*.py", "path": str(ws.root / "lib")}, **who) is None
     assert ws.pre("Grep", {"pattern": "token", "glob": "*", "path": str(ws.root / "lib")}, **who) is None
-    assert ws.bash("rg -g '*.py' x lib", **who) is None
-    assert ws.bash("rg -g '*.py' x", **who) is None
-    assert ws.bash("rg -g 'lib/**' x", **who) is None
+    assert ws.bash("rg -g '*.py' x lib", **who) == ("deny" if who else None)
+    assert ws.bash("rg -g '*.py' x", **who) == ("deny" if who else None)
+    assert ws.bash("rg -g 'lib/**' x", **who) == ("deny" if who else None)
 
 
 @pytest.mark.parametrize(
@@ -1906,8 +1906,8 @@ def test_python_importing_the_argus_jira_module_is_denied(ws: Ws) -> None:
 def test_ripgrep_globs_that_match_only_files_leave_hidden_folders_alone(ws: Ws, glob: str, who: dict[str, str]) -> None:
     # ripgrep walks into a hidden folder only when the whole glob matches that folder's own path
     assert ws.pre("Grep", {"pattern": "foo", "glob": glob}, **who) is None
-    assert ws.bash(f"rg -g '{glob}' foo", **who) is None
-    assert ws.bash(f"rg --glob={glob} foo", **who) is None
+    assert ws.bash(f"rg -g '{glob}' foo", **who) == ("deny" if who else None)
+    assert ws.bash(f"rg --glob={glob} foo", **who) == ("deny" if who else None)
 
 
 @pytest.mark.parametrize(
@@ -1981,3 +1981,23 @@ def test_outside_a_workspace_the_gate_denies_a_publish_and_the_fenced_folders(
     )
     said = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout else None
     assert said == ("deny" if denied else None)
+
+
+@pytest.mark.parametrize("who", [EXPLORER, MAPPER])
+def test_only_a_direct_command(ws: Ws, who: dict[str, str]) -> None:
+    for line in (
+        "env argus map dossier",
+        "/tmp/argus map dossier",
+        "copy map dossier",
+        "argus map dossier | cat",
+        "argus map dossier > out",
+        "argus map dossier; true",
+        "argus map dossier\ntrue",
+        "argus map dossier $(true)",
+        "argus map dossier `true`",
+        "argus map dossier && true",
+        "argus map dossier $X",
+        "argus map dossier <(true)",
+    ):
+        assert ws.bash(line, **who) == "deny", line
+    assert ws.bash("argus map dossier '/a?b=1&c=2'", **who) is None

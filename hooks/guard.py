@@ -395,10 +395,6 @@ _AGENT_OPS = {  # all of argus an agent may run: a command, or a family by its f
     "map dossier",
     "argus-mapper": "map dossier,map sync --status,map sync --resolve",
 }
-_OP_WORDS = {  # each command's first word: after an `argus`, one names a command; a path ending in `argus` has none
-    *("admin", "auth", "browser", "bug", "ci", "env", "feedback", "inbox", "map", "nav", "ping", "plan", "probe"),
-    *("run", "seed"),
-}
 _METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
 _WALKS = ("grep", "egrep", "fgrep", "rg", "ag", "find", "fd", "fdfind", "tree")  # no path operand: where they run
@@ -440,6 +436,24 @@ class Call:
     def hits(self) -> list[Hit]:
         self.cmds, self.redirs, self.texts = parse(self.text)  # here, not in __init__: a lexer error reaches on_pre
         out = [self.fence_mcp()] + [h for c in self.cmds for h in (self.fence_jira(c), self.fence_staging(c))]
+        lane = _AGENT_OPS.get(field(self.ev, "agent_type").rpartition(":")[2])
+        if (
+            lane
+            and self.tool == "Bash"
+            and not (
+                re.fullmatch(r"""[ \t]*argus[ \t]+(?:[\w./:@%+,= \t-]|'[^'\r\n]*'|"[^"$`\\\r\n]*")*""", self.text)
+                and self.cmds
+                and any(
+                    said[: len(op)] == op and set(e) - set(op) <= {w.partition("=")[0] for w in said}
+                    for a in self.cmds[:1]
+                    for said in [[w for w in a[1 : a.index("--") if "--" in a else None] if w != "--no-daemon"]]
+                    for e in map(str.split, lane.split(","))
+                    for op in [[w for w in e if not w.startswith("--")]]
+                )
+            )
+        ):
+            out = [h for h in out if h and h[1] not in ("jira.subagent", "policy.setup")]
+            out.append(("deny", "agent.scope", "run one listed argus command directly"))
         progs = {w for c in self.cmds for w in c if re.search("python|pypy", os.path.basename(w))}
         code = set(self.text.replace(".argus", "").replace("-m argus", "").split()) - progs  # -m argus...: the CLI
         ops = self.agent or re.search(  # argus's jira module imported or called, not "jira" in a file or acli word
@@ -478,7 +492,6 @@ class Call:
         version = (["--version"], ["-V"], ["version"])  # exactly these words: it prints the version
         if any(all(a[:n] != r for r, n in reads) and not _asks_help(a) and a not in version for a in runs(c, "acli")):
             return "deny", "jira.acli_write", "only listed acli reads may run, written out; writes: argus bug publish"
-        lane = _AGENT_OPS.get(field(self.ev, "agent_type").rpartition(":")[2], "")
         # (family, verb) is any two adjacent non-option words: options may come first. A program that is a shell word
         # ($A, `...`) may be argus; an argus given fewer than two words (`... | xargs argus`) gets its op elsewhere
         for a in runs(c, "argus") + [c[1:]] * bool(c and set(c[0]) & set("$`")):
@@ -488,27 +501,6 @@ class Call:
                 re.search(r"publish|--mint|--approve-", self.text),
             )
             publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2]) or (len(nf) < 2 and told)
-            # an agent's argus command is one its list names: its first words, and the flag an entry asks for among
-            # its options. With argus as the program itself, a later word that reads `argus` is an argument (a
-            # field's text, a route), not a second command; behind a wrapper every such word is judged
-            if (
-                lane
-                and (os.path.basename(c[0]) != "argus" or a == c[1:])
-                and (
-                    publish
-                    or (
-                        _OP_WORDS & set(nf[:2])
-                        and not any(
-                            said[: len(op)] == op and set(e) - set(op) <= flags
-                            for said in [[w for w in a if w != "--no-daemon"]]
-                            for flags in [{w.partition("=")[0] for w in (a[: a.index("--")] if "--" in a else a)}]
-                            for e in map(str.split, lane.split(","))
-                            for op in [[w for w in e if w[:2] != "--"]]
-                        )
-                    )
-                )
-            ):
-                return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is not a command for this agent"
             if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
                 return "deny" if self.agent else "ask", "policy.setup", "`argus admin setup` rewrites the guard policy"
             seen = ("bug", "publish") in ops and not any(set(w) & set("$`{*?[") for w in a)  # a shell word may hide one
@@ -796,7 +788,11 @@ class Call:
         try:
             hits = self.hits()
         except Exception as e:  # an error denies a call that looks fenced (too deep: any), and steps aside otherwise
-            fenced = isinstance(e, RecursionError) or any(m in self.tool + json.dumps(self.raw) for m in _MARKERS)
+            fenced = (
+                field(self.ev, "agent_type").rpartition(":")[2] in _AGENT_OPS
+                or isinstance(e, RecursionError)
+                or any(m in self.tool + json.dumps(self.raw) for m in _MARKERS)
+            )
             hits = [("deny", "guard.error", "the guard could not check this call")] if fenced else []
         if hits and malformed and any(h[1] != "policy.setup" for h in hits):  # setup is how a policy is fixed
             hits = [("deny", "policy", ".argus/guard_policy.json is missing or malformed; run `argus admin setup`")]

@@ -220,7 +220,7 @@ A recorded sequence of steps that brings the browser to a known state on a page.
 _Avoid_: script, setup path
 
 **Fixture**:
-A record argus created in the app for a Run and must remove afterwards.
+A temporary record argus must remove, or a designated record whose original values it must restore.
 _Avoid_: test data, seed (noun)
 
 **Seed recipe**:

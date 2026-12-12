@@ -45,6 +45,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.record.hits.append(Hit(self.command, self.path, headers, body))
         status, extra, payload = 200, {"content-type": "text/plain"}, b"ok"
         if self.path.startswith("/r") and "?to=" in self.path:
+            if self.path.startswith("/r302slow"):
+                time.sleep(2.2)
             to = self.path.split("?to=", 1)[1]
             location = bytes.fromhex(to[4:]).decode() if to.startswith("hex:") else to
             status, extra, payload = int(self.path[2:5]), {"location": location}, b""
