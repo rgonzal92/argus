@@ -225,9 +225,9 @@ def record(
         trace = next(iter(traces), None)
         found = [
             triage.observe(
-                conn, run_id, f, own_change=own, page_id=page_id, trace_id=trace, evidence_cas=cas, actor=ACTOR
+                conn, run_id, f, own_change=own, via=via, page_id=page_id, trace_id=trace, evidence_cas=cas, actor=ACTOR
             )
-            for f, own in zip(outcome.findings, owns, strict=True)
+            for f, (own, via) in zip(outcome.findings, owns, strict=True)
         ]
         failed = dict(outcome.failed_calls)
         for t in traces:

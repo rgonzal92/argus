@@ -85,8 +85,9 @@ class CodeFacts(Protocol):
         """Backend service names the page reaches: the log-query selectors."""
         ...
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
-        """Files the bug's page, endpoint or top stack frame connect it to; None when the map cannot place it."""
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
+        """The files the bug's endpoint or top stack frame connect it to (else its page's components), and what
+        placed it, as a note for people; None when the map cannot place it."""
         ...
 
 

@@ -542,12 +542,15 @@ class MapFacts:
     def oracles(self, page_id: int, personas: Sequence[Persona]) -> dict[str, frozenset[str]]:
         return oracles(self.conn, page_id, personas)
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
-        """With an endpoint or a top frame, only the files they connect the bug to (_endpoint_files, _frame_files);
-        with neither, the component files the page is built from. None when that finds nothing: the map cannot
-        place the bug, and the human decides at the close Gate."""
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
+        """With an endpoint or a top frame, only the files they connect the bug to (_endpoint_files, _frame_files),
+        and which of them did; with neither, the component files the page is built from, a weak link (any bug on a
+        page the ticket touched reads as its own). None when that finds nothing: the map cannot place the bug."""
         deps = dependencies(self.conn, page_id)
+        by = {
+            "its endpoint": _endpoint_files(self.conn, obs.endpoint, deps) if obs.endpoint else set(),
+            "its stack frame": _frame_files(self.conn, obs.top_frame, deps) if obs.top_frame else set(),
+        }
         if not (obs.endpoint or obs.top_frame):
-            return {file_key(d[1], d[2]) for d in deps if d[3] == "component"} or None
-        found = _endpoint_files(self.conn, obs.endpoint, deps) if obs.endpoint else set()
-        return (found | (_frame_files(self.conn, obs.top_frame, deps) if obs.top_frame else set())) or None
+            by = {"the page's components (weak)": {file_key(d[1], d[2]) for d in deps if d[3] == "component"}}
+        return (files, " and ".join(k for k, v in by.items() if v)) if (files := set().union(*by.values())) else None

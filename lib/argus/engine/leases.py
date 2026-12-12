@@ -273,12 +273,12 @@ def record_page(
     path learned as a `discovered` route value, or when listed in `no_preconditions` (refused for one whose text
     states preconditions); a `no_match` criterion is UNVERIFIED."""
     now = now or now_ms()
-    own = finding.own_change if finding is not None else None
+    own, via = (finding.own_change if finding is not None else None), None
     if finding is not None and facts is not None:
         live = run_pages.live_lease(conn, lease_id, now)
         if live is None:
             raise StaleLease(f"lease {lease_id} is not live")
-        own = triage.own_change(conn, live.run_id, live.page_id, finding.obs, facts)
+        own, via = triage.own_change(conn, live.run_id, live.page_id, finding.obs, facts)
     with db.write(conn):
         page = run_pages.live_lease(conn, lease_id, now)
         if page is None:
@@ -318,6 +318,7 @@ def record_page(
                 page.run_id,
                 finding.obs,
                 own_change=own,
+                via=via,
                 page_id=page.page_id,
                 trace_id=finding.trace_id,
                 actor=actor,

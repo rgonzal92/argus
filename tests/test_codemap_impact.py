@@ -1462,8 +1462,8 @@ def test_map_facts_answer_from_the_map(twin: sqlite3.Connection) -> None:
     assert facts.services(settings) == ["atlas-device-service", "atlas-gateway"]
     obs = BugObservation(route_pattern=ZONES, title="t", symptom="s", severity=Severity.LOW)
     placed = facts.place(_page(twin, ZONES), obs)
-    assert placed is not None and _file_of(twin, "ZoneReportsPage") in placed
-    assert all(f.startswith("web:") for f in placed)
+    assert placed is not None and _file_of(twin, "ZoneReportsPage") in placed[0]
+    assert all(f.startswith("web:") for f in placed[0]) and placed[1] == "the page's components (weak)"
     assert facts.place(9999, obs) is None
 
 
@@ -1670,7 +1670,8 @@ def _place(
     obs = BugObservation(
         route_pattern=route, title="t", symptom="s", severity=Severity.HIGH, endpoint=endpoint, top_frame=top_frame
     )
-    return impact.MapFacts(conn).place(_page(conn, route), obs)
+    placed = impact.MapFacts(conn).place(_page(conn, route), obs)
+    return placed[0] if placed else None
 
 
 def test_a_graphql_endpoint_places_the_bug_on_its_operation_chain_and_its_caller(placed: sqlite3.Connection) -> None:
@@ -1706,6 +1707,23 @@ def test_a_top_frame_places_the_bug_on_its_file_among_the_pages(placed: sqlite3.
     assert (
         both and {"web:libs/components/src/PermissionButton.tsx", "web:apps/main/src/graphql/reports.graphql"} <= both
     )
+
+
+def test_place_names_what_found_the_files(placed: sqlite3.Connection) -> None:
+    """The note says what actually placed the bug: an endpoint the map does not know does not get the credit."""
+    frame = "at PermissionButton (https://app.example.com/assets/PermissionButton-3f9a1c2b.js:5:3)"
+
+    def via(endpoint: str | None = None, top_frame: str | None = None) -> str | None:
+        obs = BugObservation(
+            route_pattern=ZONES, title="t", symptom="s", severity=Severity.HIGH, endpoint=endpoint, top_frame=top_frame
+        )
+        found = impact.MapFacts(placed).place(_page(placed, ZONES), obs)
+        return found[1] if found else None
+
+    assert via(endpoint="GET /favicon.ico", top_frame=frame) == "its stack frame"
+    assert via(endpoint="POST /graphql ZoneReportStats", top_frame=frame) == "its endpoint and its stack frame"
+    assert via(endpoint="POST /graphql ZoneReportStats") == "its endpoint"
+    assert via() == "the page's components (weak)" and via(endpoint="GET /favicon.ico") is None
 
 
 def test_a_dotnet_frame_places_the_bug_on_its_handler(placed: sqlite3.Connection) -> None:

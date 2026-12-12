@@ -453,12 +453,13 @@ async def abort_with_teardown(
 
 def placed(conn: Conn, run_id: str) -> dict[str, str]:
     """By bug id, what placed each bug the Run saw in the code, as a note for the report, the comment and `bug
-    show`: the sighting event's `via`, or that the code map could not place it. A sighting from before `via`
-    existed has no note."""
-    said = [e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id) if "via" in e.payload]
+    show`: the sighting event's `via`, or that the code map could not place it (`own_change` None). A sighting with
+    neither (one from before `via`, or an EXPLORE Run's) has no note."""
+    said = [e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id)]
+    notes = {str(p["bug_id"]): f" (placed by {p['via']})" for p in said if p.get("via")}
     return {
-        str(p["bug_id"]): f" (placed by {p['via']})" if p["via"] else " (the code map could not place it)" for p in said
-    }
+        str(p["bug_id"]): " (the code map could not place it)" for p in said if p.get("own_change", 0) is None
+    } | notes
 
 
 def _comment(conn: Conn, run: RunRecord) -> str:

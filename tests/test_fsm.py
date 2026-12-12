@@ -1034,7 +1034,7 @@ def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connec
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     _traced(conn, run_id, 10)
     obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
-    found = [triage.Finding(page, obs, None, None)]
+    found = [triage.Finding(page, obs, None, None, None)]
     assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=found, left_out=5) is OB.FAILED
 
 
@@ -1083,7 +1083,7 @@ def test_next_step_waits_on_a_lease_when_max_explorers_are_live(conn: sqlite3.Co
 
 def _sweep_finding(conn: sqlite3.Connection, error_class: str, own: bool | None) -> triage.Finding:
     obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
-    return triage.Finding(ensure_page(conn, "/dashboard"), replace(obs, error_class=error_class), own, None)
+    return triage.Finding(ensure_page(conn, "/dashboard"), replace(obs, error_class=error_class), own, None, None)
 
 
 def _swept_at_the_close_gate(conn: sqlite3.Connection, *owns: bool) -> tuple[str, list[str]]:

@@ -52,7 +52,7 @@ class FakeFacts:
     def services(self, page_id: int) -> list[str]:
         return []
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         return None
 
 
