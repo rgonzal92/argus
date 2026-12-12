@@ -109,6 +109,16 @@ def test_an_unknown_command_is_refused(argv: list[str]) -> None:
         cli.split(argv)
 
 
+def test_a_two_word_command_given_as_one_word_is_no_command() -> None:
+    """`argus "bug publish" --mint ...` ran the mint, and the guard, which reads a command by its words, saw none."""
+    two = [op for op in cli.OPS if " " in op]
+    assert "bug publish" in two and "admin setup" in two and "run close" in two
+    for op in two:
+        for argv in ([op], [op, "x"], [op, *op.split()]):
+            with pytest.raises(ValueError, match="unknown command"):
+                cli.split(argv)
+
+
 def test_resolve_imports_the_handler_on_demand(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(cli.OPS, "test echo", ("tests_surface_echo:echo", 0))
     monkeypatch.setitem(cli.OPS, "test value", ("argus.surface.context:STORE_FILE", 0))
