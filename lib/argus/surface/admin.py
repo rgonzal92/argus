@@ -118,11 +118,14 @@ def _named(name: str, uid: str) -> str:
     return f"{name!r} (uid {uid})" if name else f"uid {uid}"
 
 
-def grafana_sources(doc: object, service_label: str, picks: Sequence[str] = ()) -> list[tuple[GrafanaSource, str]]:
-    """Select one Loki and one Tempo source from a list_datasources reply."""
+def grafana_sources(
+    doc: object, service_label: str, picks: Sequence[str] = (), kinds: Sequence[str] = ("loki", "tempo")
+) -> list[tuple[GrafanaSource, str]]:
+    """Select one source of each kind in `kinds` from a list_datasources reply; other kinds are not looked at, so
+    two Tempo sources cannot hide a single Loki one."""
     items = doc.get("datasources") if isinstance(doc, dict) else doc
     usable = [d for d in items if isinstance(d, dict) and d.get("uid")] if isinstance(items, list) else []
-    found = {(str(d["uid"]), str(d.get("name") or "")): d["type"] for d in usable if d.get("type") in ("loki", "tempo")}
+    found = {(str(d["uid"]), str(d.get("name") or "")): d["type"] for d in usable if d.get("type") in kinds}
     if not found:
         raise ValueError("no Loki or Tempo datasource in the list")
     if unknown := [p for p in picks if not any(p in s for s in found)]:

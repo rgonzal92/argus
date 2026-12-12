@@ -347,6 +347,7 @@ class GrafanaConfig(Struct, frozen=True):
     server: str = "grafana"  # the MCP server name: its tools are called mcp__<server>__<tool>
     service_label: str = "service_name"  # the Loki label carrying the service name
     tools: GrafanaTools = GrafanaTools()
+    sweep: bool = True  # false: no backend log sweep is planned, and the report says no log check ran
 
     def __post_init__(self) -> None:
         if not _SERVER.fullmatch(self.server):

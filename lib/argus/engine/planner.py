@@ -76,8 +76,16 @@ def _ac_page(
     return ranked[0] if ranked else None
 
 
-def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: CodeFacts, extra: Sequence[str]) -> Plan:
-    """The Run's pages and obligations, computed outside any write. Raises PlanError when there is no page."""
+def build(
+    conn: sqlite3.Connection,
+    run: RunRecord,
+    dossier: Dossier,
+    facts: CodeFacts,
+    extra: Sequence[str],
+    sweep: bool = True,
+) -> Plan:
+    """The Run's pages and obligations, computed outside any write. Raises PlanError when there is no page.
+    `sweep` False ([grafana] sweep = false): no backend sweep obligation, so nothing waits for logs."""
     table = _page_table(conn)
     named: dict[int, PageReason] = {}
     for route in extra:
@@ -114,7 +122,7 @@ def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: Cod
         if run.budget is BudgetMode.DEEP:
             for kind, names in sorted(facts.dark_features(p).items()):
                 obligations += [(K.DARK_FEATURE, f"{route} {kind}:{n}", f"{kind} '{n}' on {route}", p) for n in names]
-    obligations.append((K.BACKEND_SWEEP, BACKEND_REF, "No backend errors on the Run's traces", None))
+    obligations += [(K.BACKEND_SWEEP, BACKEND_REF, "No backend errors on the Run's traces", None)] * sweep
     return Plan(pages=plan_pages, obligations=obligations, steps=steps, unsettled=unsettled)
 
 
@@ -139,12 +147,18 @@ def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 
 
 def plan(
-    conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, *, extra_routes: Sequence[str] = ()
+    conn: sqlite3.Connection,
+    cas: CAS,
+    run_id: str,
+    facts: CodeFacts,
+    *,
+    extra_routes: Sequence[str] = (),
+    sweep: bool = True,
 ) -> RunRecord:
     """T3 then the plan Gate in one write: queue the pages, add the obligations, take T4, and T5 when the Gate
     has nothing to decide (6.4)."""
     run = _run(conn, run_id)
-    p = build(conn, run, hydrator.load(cas, run), facts, extra_routes)
+    p = build(conn, run, hydrator.load(cas, run), facts, extra_routes, sweep)
     with db.write(conn):
         _apply(conn, run_id, p)
         body = {"pages": len(p.pages), "obligations": len(p.obligations)}
@@ -153,7 +167,14 @@ def plan(
 
 
 def replan(
-    conn: sqlite3.Connection, cas: CAS, run_id: str, facts: CodeFacts, ticket: Ticket, *, personas: Sequence[str]
+    conn: sqlite3.Connection,
+    cas: CAS,
+    run_id: str,
+    facts: CodeFacts,
+    ticket: Ticket,
+    *,
+    personas: Sequence[str],
+    sweep: bool = True,
 ) -> RunRecord:
     """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket and its
     ambiguities, found against `personas` as hydrate's were; an obligation whose text is unchanged keeps its
@@ -165,7 +186,7 @@ def replan(
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
     amb = tuple(hydrator.ambiguities(ticket, personas))
     dossier = msgspec.structs.replace(hydrator.load(cas, run), ticket=ticket, ambiguities=amb)
-    p = build(conn, run, dossier, facts, ())
+    p = build(conn, run, dossier, facts, (), sweep)
     h = cas.put(encode_json(dossier))
     with db.write(conn):
         if (now := _run(conn, run_id).status) not in GATES:  # HYDRATED -> PLANNED is T3, not a re-plan

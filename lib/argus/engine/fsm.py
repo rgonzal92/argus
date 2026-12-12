@@ -35,6 +35,7 @@ PLAN_GATE: Gate = "plan"
 CLOSE_GATE: Gate = "close"
 
 
+NO_LOG_CHECK = "No backend log check ran ([grafana] sweep = false)."
 NOT_RESOLVED = "still open when the Run closed: no explorer verified or failed it"
 
 
@@ -453,6 +454,7 @@ def _comment(conn: Conn, run: RunRecord) -> str:
     obligations, sightings = coverage.for_run(conn, run.run_id), bugs.run_sightings(conn, run.run_id)
     lines = [f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})", "Coverage:"]
     lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in obligations]
+    lines += [NO_LOG_CHECK] * (not any(o.kind is K.BACKEND_SWEEP for o in obligations))
     lines += ["Bugs seen:"] * bool(sightings)
     for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
         mine = any(s.own_change for s in sightings if s.bug_id == bug.bug_id)

@@ -274,7 +274,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
 
 
 @BROWSER
-async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
+async def test_a_build_deployed_during_the_prepass_starts_it_over_without_a_human(
     store: tuple[sqlite3.Connection, CAS],
     mapped: tw.Mapped,
     acli: None,
@@ -297,15 +297,7 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     try:
         with rt.cached_states(personas):
             run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
-        assert (run.status, run.build) == (RunStatus.AWAITING_PLAN_APPROVAL, "a")
-        reasons = fsm.plan_gate(conn, run)
-        assert len(reasons) == 1 and "from a to b" in reasons[0]
-        assert "--answer" in fsm.next_step(conn, run_id)
-        (asked,) = decisions.open_blocking(conn, KEY, run_id)
-
-        assert fsm.answer(conn, run_id, asked.decision_id, "yes").status is RunStatus.PREPASS_RUNNING
-        with rt.cached_states(personas):
-            run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
+        assert not decisions.open_blocking(conn, KEY, run_id)  # the first Build change of a Run asks nobody
     finally:
         twin.build = "a"
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "b")
@@ -318,4 +310,4 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
         if not p.step  # a criterion step has no pre-pass
     )
     moves = [e.payload["transition"] for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)]
-    assert moves[-3:] == ["T7", "T5", "T6"]
+    assert moves[-1] == "T6" and "T7" not in moves

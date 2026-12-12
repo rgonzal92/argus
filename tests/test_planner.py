@@ -233,6 +233,19 @@ def test_without_review_an_unsettled_criterion_is_unverified_at_plan_time_and_th
     assert fsm.qa_status(conn, after) is QAStatus.BLOCKED
 
 
+def test_with_the_sweep_switched_off_no_sweep_is_planned_or_re_planned(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: shows the count")
+    planner.plan(conn, cas, run.run_id, facts, sweep=False)
+    assert not coverage.for_run(conn, run.run_id, kind=K.BACKEND_SWEEP)
+    with db.write(conn):
+        conn.execute("UPDATE runs SET status = 'AWAITING_CLOSE_DECISION' WHERE run_id = ?", (run.run_id,))
+    new = hydrator.ticket_from_paste("Badge\nAC1: shows the total", KEY)
+    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"], sweep=False)
+    assert not coverage.for_run(conn, run.run_id, kind=K.BACKEND_SWEEP)
+
+
 def test_an_answered_question_gives_its_criterion_a_normal_obligation(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])

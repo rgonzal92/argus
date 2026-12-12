@@ -18,15 +18,15 @@ from conftest import ROOT
 # views +10 over the caps of that day; the v1 import retired, so store and surface went down), and again for the
 # runtime work (same ceilings): core, store, codemap, integrations
 BUDGETS = {
-    "core": 1170,
+    "core": 1171,
     "store": 1022,
     "codemap": 2199,
     "integrations": 3593,
-    "engine": 1841,
-    "views": 597,
-    "surface": 1547,
+    "engine": 1845,
+    "views": 598,
+    "surface": 1558,
 }
-LIB_TOTAL = 11_969
+LIB_TOTAL = 11_986
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 
