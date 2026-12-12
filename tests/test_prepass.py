@@ -66,8 +66,8 @@ class Facts:
     def services(self, page_id: int) -> list[str]:
         return ["stats"]
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
-        return {"web:src/shared/Badge.tsx"}
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
+        return {"web:src/shared/Badge.tsx"}, "its endpoint"
 
 
 FACTS = Facts()
@@ -382,9 +382,9 @@ class OwnFacts(Facts):
         assert not self.conn.in_transaction, "touched_files ran inside a write"
         return super().touched_files(ticket_key)
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         assert not self.conn.in_transaction, "place ran inside a write"
-        return self.touched_files("")
+        return self.touched_files(""), "its endpoint"
 
 
 def test_record_asks_the_code_map_before_its_write(conn: sqlite3.Connection) -> None:

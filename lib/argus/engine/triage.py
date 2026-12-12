@@ -105,28 +105,22 @@ def _near_v1(conn: sqlite3.Connection, obs: BugObservation, page_id: int) -> str
     return None
 
 
-def placed_by(obs: BugObservation) -> str:
-    """What the code map placed a finding by (CodeFacts.place reads the same fields): the call that failed, else
-    the stack frame, else only the components of its page. The last is a weak link: any bug on a page the ticket
-    touched reads as the ticket's own."""
-    return "its endpoint" if obs.endpoint else "its stack frame" if obs.top_frame else "the page's components (weak)"
-
-
 def own_change(
     conn: sqlite3.Connection, run_id: str, page_id: int, obs: BugObservation, facts: CodeFacts
-) -> bool | None:
-    """Whether the bug is the ticket's own change: the files the code map places it at meet the files the ticket's
-    commits touched. None when the map cannot place it; False for an EXPLORE Run, which has no change of its own.
-    The code map runs git, so this is asked before the caller's write opens, and its answer passed to observe."""
+) -> tuple[bool | None, str | None]:
+    """Whether the bug is the ticket's own change (the files the code map places it at meet the files the ticket's
+    commits touched), and what placed it. (None, None) when the map cannot place it; (False, None) for an EXPLORE
+    Run, which has no change of its own. The code map runs git, so this is asked before the caller's write opens,
+    and both parts are passed to observe."""
     if conn.in_transaction:
         raise RuntimeError("own_change asks the code map: call it before the write opens")
     run = _run(conn, run_id)
     if run.ticket_key is None:
-        return False
+        return False, None
     placed = facts.place(page_id, obs)
     if placed is None:
-        return None
-    return bool(placed & facts.touched_files(run.ticket_key))
+        return None, None
+    return bool(placed[0] & facts.touched_files(run.ticket_key)), placed[1]
 
 
 def observe(
@@ -136,6 +130,7 @@ def observe(
     *,
     own_change: bool | None,
     page_id: int,
+    via: str | None = None,
     trace_id: str | None = None,
     evidence_cas: str | None = None,
     actor: str,
@@ -144,9 +139,9 @@ def observe(
     page's: its fingerprint takes the page's route, not the one the finding names. Tier 1: the exact fingerprint.
     Tier 2: a near match on an imported 'v1:' bug on the page, which takes the fingerprint. Else a new SUSPECTED bug.
     A FIXED bug is REGRESSED. The sighting (strike = the bug's strikes) is the ticket's own when `own_change` (asked
-    before the write) says so. None, an unplaceable bug: with --review it asks a blocking run question that holds
-    the close Gate; without, it adds an UNVERIFIED `anomaly` obligation naming the bug, so the Run ends BLOCKED,
-    never PASSED and never FAILED on a guess."""
+    before the write) says so, and `via` (from own_change too) is what placed it. None, an unplaceable bug: with
+    --review it asks a blocking run question that holds the close Gate; without, it adds an UNVERIFIED `anomaly`
+    obligation naming the bug, so the Run ends BLOCKED, never PASSED and never FAILED on a guess."""
     _in_write(conn, "observe")
     run, route = _run(conn, run_id), pages.route(conn, page_id)
     if route is None:
@@ -170,7 +165,7 @@ def observe(
         coverage.resolve(conn, ob, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=UNPLACED)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
-    payload["via"] = None if own_change is None else placed_by(obs)
+    payload["via"] = via
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
     return bug_id
 
@@ -271,6 +266,7 @@ class Finding(NamedTuple):
     page_id: int
     obs: BugObservation
     own_change: bool | None
+    via: str | None
     trace_id: str | None
 
 
@@ -350,7 +346,7 @@ def sweep_findings(
             error_class=error[0] if error else SWEEP_ERROR_CLASS,
             top_frame=frame[1] if frame else None,
         )
-        found.append(Finding(page_id, obs, own_change(conn, run_id, page_id, obs, facts), tid))
+        found.append(Finding(page_id, obs, *own_change(conn, run_id, page_id, obs, facts), tid))
     return found
 
 
@@ -384,9 +380,11 @@ def record_sweep(
             outcome = ObligationStatus.UNVERIFIED if left_out else ObligationStatus.VERIFIED
         else:
             outcome = ObligationStatus.FAILED
-            for page_id, obs, own, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own first
+            for page_id, obs, own, via, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own 1st
                 found.append(
-                    observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=tid, actor=SWEEP_ACTOR)
+                    observe(
+                        conn, run_id, obs, own_change=own, via=via, page_id=page_id, trace_id=tid, actor=SWEEP_ACTOR
+                    )
                 )
             found = list(dict.fromkeys(found))
         if outcome is not ObligationStatus.OPEN:  # an own-change bug, when the sweep found one

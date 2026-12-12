@@ -88,8 +88,9 @@ class Facts:
     def services(self, page_id: int) -> list[str]:
         return ["stats"]
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
-        return {"/dashboard": {OWN}, "/items": {OTHER}}.get(self.route[page_id])
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
+        files = {"/dashboard": {OWN}, "/items": {OTHER}}.get(self.route[page_id])
+        return (files, "its endpoint") if files else None
 
 
 def _bug_obs(route: str) -> BugObservation:
@@ -265,9 +266,9 @@ class RunMachine(RuleBasedStateMachine):
             page = data.draw(st.sampled_from(held))
             actor = f"explorer:{page.lease_id}"
             obs = _bug_obs(page.route)
-            own = triage.own_change(self.conn, r, page.page_id, obs, self.facts)
+            own, via = triage.own_change(self.conn, r, page.page_id, obs, self.facts)
             with db.write(self.conn):
-                triage.observe(self.conn, r, obs, own_change=own, page_id=page.page_id, actor=actor)
+                triage.observe(self.conn, r, obs, own_change=own, via=via, page_id=page.page_id, actor=actor)
                 fsm.advance(self.conn, r)
         elif choice == "record" and held:
             page = data.draw(st.sampled_from(held))

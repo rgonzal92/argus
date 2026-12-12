@@ -105,12 +105,16 @@ async def _explore(conn: sqlite3.Connection, run_id: str, facts: MapFacts, look:
 def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: leases.Claim, broken: bool) -> None:
     actor = f"explorer:{claim.lease_id}"
     step = {"lease_id": claim.lease_id, "op": MacroOp.GOTO.value, "target": claim.route, "value": ""}
-    own = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else None
+    own, via = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else (None, None)
     with db.write(conn):
         events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
         looked = {"lease_id": claim.lease_id, "op": MacroOp.WAIT.value, "target": "", "value": "Drift"}
         events.append(conn, run_id, actor, BROWSER_STEP, dict(looked), page_id=claim.page_id)  # the check: a wait
-        bug = triage.observe(conn, run_id, NAN, own_change=own, page_id=claim.page_id, actor=actor) if broken else None
+        bug = (
+            triage.observe(conn, run_id, NAN, own_change=own, via=via, page_id=claim.page_id, actor=actor)
+            if broken
+            else None
+        )
     held = next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id)
     mine = dispatcher.owed(conn, held, status=ObligationStatus.OPEN)  # the step's: a criterion's, or its page's
     verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)

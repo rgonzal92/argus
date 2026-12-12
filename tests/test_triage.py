@@ -6,7 +6,6 @@ import sqlite3
 import subprocess
 from collections.abc import Collection, Sequence
 
-import msgspec
 import pytest
 from msgspec.structs import replace
 
@@ -72,9 +71,9 @@ class Facts:
     def services(self, page_id: int) -> list[str]:
         return ["stats"]
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         self.place_calls += 1
-        return self.placed
+        return (self.placed, "its endpoint") if self.placed is not None else None
 
 
 NOT_OWN = Facts(placed={"web:src/shared/Badge.tsx"}, touched={"web:src/dashboard/DashboardPage.tsx"})
@@ -102,9 +101,11 @@ def _observe(
 ) -> str:
     with db.write(conn):
         page_id = ensure_page(conn, obs.route_pattern)
-    own = triage.own_change(conn, run_id, page_id, obs, facts)
+    own, via = triage.own_change(conn, run_id, page_id, obs, facts)
     with db.write(conn):
-        return triage.observe(conn, run_id, obs, own_change=own, page_id=page_id, trace_id=trace_id, actor=actor)
+        return triage.observe(
+            conn, run_id, obs, own_change=own, via=via, page_id=page_id, trace_id=trace_id, actor=actor
+        )
 
 
 def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
@@ -250,7 +251,7 @@ def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     bug_id = _observe(conn, run.run_id, facts=NOT_OWN)
     said = events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"]
-    assert said == triage.placed_by(OBS) and f"(placed by {said})" in view.report_md(conn, run, None)
+    assert said == "its endpoint" and f"(placed by {said})" in view.report_md(conn, run, None)  # what place said
     assert f"(placed by {said})" in fsm._comment(conn, run)  # the staged Jira comment
     assert f"(placed by {said})" in tables.bug_detail(conn, _bug(conn, bug_id), bugs.sightings(conn, bug_id))
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
@@ -291,7 +292,7 @@ class WriteFreeFacts(Facts):
         assert not self.conn.in_transaction, "touched_files ran inside a write"
         return super().touched_files(ticket_key)
 
-    def place(self, page_id: int, obs: BugObservation) -> set[str] | None:
+    def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         assert not self.conn.in_transaction, "place ran inside a write"
         return super().place(page_id, obs)
 
@@ -300,9 +301,9 @@ def test_own_change_asks_the_code_map_before_the_write(conn: sqlite3.Connection)
     run = _run(conn)
     facts = WriteFreeFacts(conn, {"web:a.tsx"}, {"web:a.tsx"})
     page_id = ensure_page(conn, "/dashboard")
-    own = triage.own_change(conn, run.run_id, page_id, OBS, facts)
+    own, via = triage.own_change(conn, run.run_id, page_id, OBS, facts)
     with db.write(conn):
-        triage.observe(conn, run.run_id, OBS, own_change=own, page_id=page_id, actor="explorer:lease_a")
+        triage.observe(conn, run.run_id, OBS, own_change=own, via=via, page_id=page_id, actor="explorer:lease_a")
         with pytest.raises(RuntimeError, match="before"):
             triage.own_change(conn, run.run_id, page_id, OBS, facts)
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [True]
@@ -740,12 +741,3 @@ def test_sweep_bugs_are_told_apart_by_exception_class_and_top_frame(conn: sqlite
         ("java.lang.NullPointerException", "com.acme.Items.load(Items.java:5)"),
         (triage.SWEEP_ERROR_CLASS, None),
     }
-
-
-def test_a_bug_is_placed_by_its_call_then_its_frame_then_only_its_page() -> None:
-    bare = msgspec.structs.replace(OBS, endpoint=None, top_frame=None)
-    assert (
-        triage.placed_by(msgspec.structs.replace(bare, endpoint="GET /api/items", top_frame="a.js")) == "its endpoint"
-    )
-    assert triage.placed_by(msgspec.structs.replace(bare, top_frame="a.js")) == "its stack frame"
-    assert "weak" in triage.placed_by(bare)
