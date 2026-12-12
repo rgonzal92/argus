@@ -4,7 +4,8 @@ picks any of those. The SQL is store/coverage.py's, whose write functions nothin
 (tests/test_obligations.py checks it); readers keep calling `coverage.for_run`.
 
 Every function runs inside the caller's write. Only an OPEN obligation is ever resolved: a result for one that is
-not OPEN changes nothing."""
+not OPEN changes nothing. A criterion the ticket left unsettled never ends VERIFIED or FAILED, whoever records it
+(ADR 0005)."""
 
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -42,9 +43,10 @@ def planned(
 ) -> list[str]:
     """A plan was applied: `owed` is its (kind, ref, text, page id) rows, `unsettled` the criteria the ticket left
     unsettled with the reason so far, `steps` the criteria that get a step of their own. An obligation whose text is
-    unchanged keeps its state; a new text is OPEN again. An unsettled criterion with a step keeps its reason as a
-    hint and is explored; one without is UNVERIFIED at once. On a re-plan a criterion that left the ticket is deleted
-    (a VERIFIED one stays, as history) and the open drift obligations are VERIFIED: returns the refs deleted."""
+    unchanged keeps its state and its hint; a new text is OPEN again, with no hint. An unsettled criterion with a
+    step keeps that reason as its hint and is explored against it; one without is UNVERIFIED from the start: nobody
+    resolved it. On a re-plan a criterion that left the ticket is deleted (a VERIFIED one stays, as history) and the
+    open drift obligations are VERIFIED: returns the refs deleted."""
     criteria = [ref for kind, ref, _, _ in owed if kind is K.ACCEPTANCE_CRITERION]
     dropped = coverage.delete_dropped(conn, run_id, K.ACCEPTANCE_CRITERION, keep=criteria) if replan else []
     stepped = {ref for ref, _ in steps}
@@ -58,6 +60,31 @@ def planned(
     for o in coverage.for_run(conn, run_id, status=O.OPEN, kind=K.DRIFT) if replan else ():
         coverage.resolve(conn, o.obligation_id, O.VERIFIED, ResolvedBy.COORDINATOR)
     return dropped
+
+
+def _record(
+    conn: Conn,
+    o: Obligation,
+    status: O,
+    by: ResolvedBy,
+    *,
+    why: str | None = None,
+    bug_id: str | None = None,
+    evidence_cas: str | None = None,
+    now: int | None = None,
+) -> tuple[bool, str | None]:
+    """Resolve `o` with what `by` recorded for it: `status`, or UNVERIFIED when `why` says why that does not stand.
+    A criterion with a hint ends UNVERIFIED whoever records it and whatever they record: the ticket never settled
+    it, so nothing decides it (ADR 0005). Its reason is the hint, then what was recorded, else why nothing was; the
+    bug stays the explorer's finding and fails nothing. Returns (it was OPEN, its Unverified reason or None)."""
+    if o.hint:
+        why = unverified.recorded(o.hint, why if status is O.UNVERIFIED and why else status.value)
+    if why:
+        status, bug_id = O.UNVERIFIED, None
+    moved = coverage.resolve(
+        conn, o.obligation_id, status, by, bug_id=bug_id, evidence_cas=evidence_cas, waiver_reason=why, ts_ms=now
+    )
+    return moved, why
 
 
 def explored(
@@ -81,25 +108,18 @@ def explored(
     fell = {i: unsound for i, r in said.items() if r[0] is O.VERIFIED and unsound}
     retry, why = (fell, {}) if tries_left else ({}, fell)  # with tries left it is a slip: the step is tried again
     why |= {acs[ref]: "no matching item" for ref in no_match}
-    # a criterion the ticket left unsettled, explored for its hint: what was found is reported, never a verdict
-    found = why | {i: r[0].value for i, r in said.items()}  # what it recorded, else why none stands
-    why |= {
-        i: unverified.recorded(hint, what)
-        for i, what in found.items()
-        if mine[i].kind is K.ACCEPTANCE_CRITERION and (hint := mine[i].hint) and i not in retry
-    }
-    resolved, verified = [], []
+    resolved, verified, reasons = [], [], dict[int, str]()
     for i, (status, bug, evidence) in {**dict.fromkeys(why, (O.UNVERIFIED, None, None)), **said}.items():
         if i in retry:
             continue
-        status, bug = (O.UNVERIFIED, None) if i in why else (status, bug or (bug_id if status is O.FAILED else None))
+        bug = bug or (bug_id if status is O.FAILED else None)
         by = ResolvedBy.EXPLORER
-        if coverage.resolve(
-            conn, i, status, by, bug_id=bug, evidence_cas=evidence, waiver_reason=why.get(i), ts_ms=now
-        ):
+        moved, reason = _record(conn, mine[i], status, by, why=why.get(i), bug_id=bug, evidence_cas=evidence, now=now)
+        reasons |= {i: reason} if reason else {}
+        if moved:
             resolved.append(i)
-            verified += [i] * (status is O.VERIFIED)
-    return Explored(tuple(resolved), tuple(verified), why, retry)
+            verified += [i] * (status is O.VERIFIED and not reason)
+    return Explored(tuple(resolved), tuple(verified), reasons, retry)
 
 
 def prepass_checked(
@@ -113,13 +133,12 @@ def prepass_checked(
     now: int | None = None,
 ) -> None:
     """The pre-pass checked a page: a clean load verifies the page's impacted_page obligation, and each criterion
-    whose recorded macro passed (`passed`, by AC id) is VERIFIED."""
+    whose recorded macro passed (`passed`, by AC id) is VERIFIED, but for one with a hint: UNVERIFIED, as for any
+    recorder."""
     for o in coverage.for_run(conn, run_id, status=O.OPEN):
         page = clean and o.kind is K.IMPACTED_PAGE and o.page_id == page_id
         if page or (o.kind is K.ACCEPTANCE_CRITERION and o.ref in passed):
-            coverage.resolve(
-                conn, o.obligation_id, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, ts_ms=now
-            )
+            _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
 
 
 def page_blocked(conn: Conn, run_id: str, page_id: int, *, now: int | None = None) -> None:
