@@ -154,7 +154,7 @@ def _wanted(rel: str) -> bool:
 def _regular(root: Path, rel: str) -> bool:
     """A regular file, or a link to one inside the repo. Dangling and escaping links are skipped."""
     real = os.path.realpath(root / rel)
-    return real.startswith(str(root) + os.sep) and os.path.isfile(real)
+    return real.startswith(os.path.realpath(root) + os.sep) and os.path.isfile(real)  # a root may be a link
 
 
 def _listed(root: Path, *paths: str) -> set[str] | None:
