@@ -1,0 +1,212 @@
+"""Honest verification without the twin or a browser (these run in CI): what `run status`, `run record-page` and the
+REPORT say about UNVERIFIED obligations, criterion steps and a partial sweep; the record-page rules on criterion
+data; its usage errors; and the browser runtime's `reached` and logged `eval` step, on a runtime given a session."""
+
+import asyncio
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from argus.core.enums import (
+    BudgetMode,
+    ObligationKind,
+    ObligationStatus,
+    PageQueueStatus,
+    PageReason,
+    PrepassResult,
+    QAStatus,
+    RunMode,
+    RunStatus,
+)
+from argus.core.models import JsonValue
+from argus.engine import leases, triage
+from argus.engine.ports import BROWSER_STEP
+from argus.integrations.runtime import BrowserRuntime
+from argus.store import coverage, db, events, route_values, run_pages, runs
+from argus.store.pages import ensure_page
+from argus.surface import cmd_run
+from argus.surface.context import Ctx, invoke
+from argus.views import run as view
+
+AC1, AC9 = f"AC-{1}", f"AC-{9}"
+UNIT = "/units/:unitId"
+FAULT = "a unit with status Fault shows a red chip"
+CONFIG = '[app]\nstaging_hosts = ["127.0.0.1:8123"]\n'
+K, OB, P = ObligationKind, ObligationStatus, PageQueueStatus
+
+
+def _run(conn: sqlite3.Connection, *, ac_text: str = FAULT) -> tuple[str, int, int, int]:
+    """A dispatched VERIFY Run on UNIT: (run, page id, the criterion's obligation, the page's obligation), with the
+    criterion's own step queued first."""
+    run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key="DEMO-7", budget=BudgetMode.STANDARD)
+    conn.execute("UPDATE runs SET status = 'DISPATCHED' WHERE run_id = ?", (run.run_id,))
+    page = ensure_page(conn, UNIT)
+    run_pages.add(conn, run.run_id, page, PageReason.TICKET, 1.0)
+    run_pages.set_prepass(conn, run.run_id, page, PrepassResult.ANOMALY)
+    run_pages.add(conn, run.run_id, page, PageReason.TICKET, 1.0, step=AC1)
+    ac = coverage.add(conn, run.run_id, K.ACCEPTANCE_CRITERION, AC1, ac_text, page_id=page)
+    own = coverage.add(conn, run.run_id, K.IMPACTED_PAGE, UNIT, "works", page_id=page)
+    return run.run_id, page, ac, own
+
+
+def _step(conn: sqlite3.Connection, run_id: str, lease: str, page_id: int, op: str = "click") -> None:
+    step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Row", "value": ""}
+    with db.write(conn):
+        events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
+
+
+def _claim(conn: sqlite3.Connection, run_id: str) -> str:
+    claim = leases.claim(conn, run_id)
+    assert claim is not None
+    return claim.lease_id
+
+
+# ---------------------------------------------------------------- record_page: criterion data
+
+
+def test_a_no_match_for_a_criterion_the_step_does_not_owe_is_refused(conn: sqlite3.Connection) -> None:
+    run_id, _, _, _ = _run(conn)
+    lease = _claim(conn, run_id)
+    with pytest.raises(ValueError, match=f"{AC9} is not a criterion of this step; it owes {AC1}"):
+        leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC9])
+    assert {p.step: p.status for p in run_pages.for_run(conn, run_id)}[AC1] is P.CLAIMED  # nothing was written
+
+
+def test_a_criterion_with_preconditions_is_not_verified_without_its_data(conn: sqlite3.Connection) -> None:
+    run_id, page, ac, _ = _run(conn)
+    lease = _claim(conn, run_id)
+    _step(conn, run_id, lease, page)
+    verified = {ac: (OB.VERIFIED, None, None)}
+    with pytest.raises(ValueError, match=rf"{AC1} has preconditions \(a unit with status Fault\): give --data"):
+        leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red")
+    data = {AC1: ("u-fault-7", "status filter Fault")}
+    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data)
+    assert rec.downgraded == {} and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.VERIFIED
+    assert route_values.learned(conn)[UNIT] == ("/units/u-fault-7", "discovered", f"{AC1}: status filter Fault")
+
+
+# ---------------------------------------------------------------- views
+
+
+def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: sqlite3.Connection) -> None:
+    run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
+    lease = _claim(conn, run_id)  # the criterion's step: first on a tie
+    rec = leases.record_page(conn, lease, outcome="done", resolutions={ac: (OB.VERIFIED, None, None)}, checked="red")
+    assert rec.downgraded == {ac: f"reached no page, leased {UNIT}"}
+    head = view.recorded(lease, rec.page, None, None, rec.downgraded)
+    assert (
+        head
+        == f"lease {lease}: page {UNIT} DONE\n#{ac} recorded UNVERIFIED, not VERIFIED: reached no page, leased {UNIT}"
+    )
+    lines = view.status(conn, run_id).splitlines()
+    assert "pages (1, and 1 criterion steps [AC id]):" in lines
+    assert f"- {UNIT} [{AC1}] DONE prepass - tries 1" in lines
+    assert f"- #{ac} UNVERIFIED acceptance_criterion {AC1}: reached no page, leased {UNIT}" in lines
+
+
+def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_report(conn: sqlite3.Connection) -> None:
+    run_id, page, ac, own = _run(conn, ac_text="the chip is red")
+    sweep = coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
+    criterion, page_step = _claim(conn, run_id), _claim(conn, run_id)  # the criterion's step first on a tie
+    for lease in (criterion, page_step):
+        _step(conn, run_id, lease, page)
+    leases.record_page(conn, criterion, outcome="done", resolutions={ac: (OB.VERIFIED, None, None)})  # no --checked
+    leases.record_page(conn, page_step, outcome="done", resolutions={own: (OB.VERIFIED, None, None)}, checked="loads")
+    with db.write(conn):
+        for i in range(485):
+            events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}")
+    assert triage.record_sweep(conn, run_id, [[], [], [], []], left_out=285) is OB.UNVERIFIED
+    partial = "backend sweep PARTIAL: 200 of 485 ids swept, 285 left out past the 4-call cap"
+    assert view.partial(conn, run_id) == partial
+    assert view.doubts(conn, run_id) == {ac: "no check recorded (--checked)", sweep: partial}
+    run = runs.get(conn, run_id)
+    assert run is not None and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
+    text = view.report_md(conn, run, None)
+    assert (
+        f"- {partial}" in text
+        and f"UNVERIFIED backend_sweep backend: No backend errors (unverified: {partial})" in text
+    )
+    assert f"UNVERIFIED acceptance_criterion {AC1}: the chip is red (unverified: no check recorded (--checked))" in text
+    assert f"- #{sweep} UNVERIFIED backend_sweep backend: {partial}" in view.status(conn, run_id).splitlines()
+
+
+def test_a_partial_line_needs_an_unverified_sweep(conn: sqlite3.Connection) -> None:
+    run_id, _, _, _ = _run(conn)
+    assert view.partial(conn, run_id) == ""
+    coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
+    triage.record_sweep(conn, run_id, [])
+    assert view.partial(conn, run_id) == "" and view.doubts(conn, run_id) == {}
+
+
+# ---------------------------------------------------------------- the CLI, on a workspace with no twin
+
+
+@pytest.fixture
+def ctx(tmp_path: Path) -> Ctx:
+    (tmp_path / ".argus").mkdir()
+    (tmp_path / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
+    return Ctx(tmp_path, data_dir=tmp_path / "data")
+
+
+@pytest.mark.parametrize(
+    ("argv", "said"),
+    [
+        (["--verified", "1"], "--verified needs --checked"),
+        (["--checked", "red"], "--verified needs --checked"),
+        (["--data", f"{AC1}=u7"], 'each --data <AC>=<item id or path> needs its --found-by <AC>="'),
+        (["--found-by", f"{AC1}=filter"], "each --data"),
+        (["--data", f"{AC1}=", "--found-by", f"{AC1}=filter"], "each --data"),
+    ],
+)
+def test_record_page_usage_errors(ctx: Ctx, argv: list[str], said: str) -> None:
+    r = invoke(cmd_run.run_record_page, ctx, ["lease_x", "--done", *argv])
+    assert r.exit == 2 and said in r.err, r.err
+
+
+def test_record_page_through_the_cli_says_which_ids_were_recorded_unverified(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
+    lease = _claim(conn, run_id)
+    r = invoke(cmd_run.run_record_page, ctx, [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"])
+    assert r.exit == 0, r.err
+    assert r.out.splitlines()[:2] == [
+        f"lease {lease}: page {UNIT} DONE",
+        f"#{ac} recorded UNVERIFIED, not VERIFIED: reached no page, leased {UNIT}",
+    ]
+    assert r.meta["ac_macros"] == []
+
+
+def test_close_sweep_through_the_cli_says_partial_or_the_outcome(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id, _, _, _ = _run(conn)
+    coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
+    r = invoke(cmd_run.run_close, ctx, [run_id, "--sweep", "--results", "-"], stdin=b"[]")
+    assert r.exit == 0 and r.out.splitlines()[0] == "sweep VERIFIED", r.out + r.err
+
+
+# ---------------------------------------------------------------- the runtime, given a session
+
+
+class _Session(SimpleNamespace):
+    async def eval(self, expression: str, scope: str | None) -> str:
+        return "true"
+
+
+class _Pool:
+    def refresh_net_cfg(self) -> None:
+        pass
+
+
+def test_the_runtime_says_where_a_lease_is_and_logs_an_eval_as_a_check(conn: sqlite3.Connection) -> None:
+    run_id, page, _, _ = _run(conn)
+    lease = _claim(conn, run_id)
+    rt = BrowserRuntime(cast(Any, _Pool()), cast(Any, None), conn, cast(Any, None), cast(Any, None))
+    assert rt.reached(lease) is None  # no session
+    rt.sessions[lease] = cast(Any, _Session(page_id=page, last_steps=[], run_id=run_id, actor=f"explorer:{lease}"))
+    assert rt.reached(lease) == page
+    assert asyncio.run(rt.command(lease, "eval", "document.title.length > 0")) == "true"
+    (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
+    assert (step.page_id, step.payload) == (page, {"lease_id": lease, "op": "eval", "target": "", "value": ""})
