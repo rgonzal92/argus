@@ -56,7 +56,7 @@ def env_check(ctx: Ctx, args: Args) -> Reply:
 
 def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
     """The ticket read from Jira with the [jira.fields] the workspace maps."""
-    return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira), comments=jira.comments(key))
+    return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira))
 
 
 _CRITERIA = re.compile(r"(?im)accept|^\s*(?:given|when|then)\b")

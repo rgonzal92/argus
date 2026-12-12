@@ -78,12 +78,13 @@ def test_view_and_search_parse_json(fake_dir: Path) -> None:
     assert jira.search("project = DEMO") == [{"key": "DEMO-1", "fields": {"summary": "s"}}]
 
 
-def test_view_asks_for_mapped_fields_only_when_there_are_some(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`--fields` (unverified) is passed only for [jira.fields]; it names what the hydrator reads besides them."""
+def test_view_asks_for_the_fields_the_hydrator_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--fields` names what the hydrator reads (the comments too), then [jira.fields]."""
     _stub(tmp_path, monkeypatch, 'import json, sys; print(json.dumps({"argv": sys.argv[1:]}))')
-    assert jira.view("DEMO-1") == {"argv": ["jira", "workitem", "view", "DEMO-1", "--json"]}
+    plain = ["jira", "workitem", "view", "DEMO-1", "--fields", "summary,description,comment", "--json"]
+    assert jira.view("DEMO-1") == {"argv": plain}
     got = jira.view("DEMO-1", ["customfield_10001", "environment"])
-    fields = "summary,description,customfield_10001,environment"
+    fields = "summary,description,comment,customfield_10001,environment"
     assert got == {"argv": ["jira", "workitem", "view", "DEMO-1", "--fields", fields, "--json"]}
     with pytest.raises(JiraError, match="field id"):
         jira.view("DEMO-1", ["customfield_1,summary"])
@@ -469,34 +470,3 @@ def test_search_text_keeps_line_breaks_out_of_the_jql(monkeypatch: pytest.Monkey
 def test_a_negative_batch_size_is_an_error(size: int) -> None:
     with pytest.raises(ValueError, match="batch"):
         jira.lookup_keys(["DEMO-1"], batch_size=size)
-
-
-@pytest.mark.parametrize(
-    ("reply", "want"),
-    [
-        ('[{"body": "one"}, {"body": ""}, 3, {"id": 1}]', ["one"]),
-        ('{"comments": [{"body": {"type": "doc"}}], "total": 1}', [{"type": "doc"}]),
-        ('{"total": 0}', []),
-        ("not json", []),
-    ],
-)
-def test_comments_are_the_bodies_of_whatever_list_the_reply_holds(
-    monkeypatch: pytest.MonkeyPatch, reply: str, want: list[JsonValue]
-) -> None:
-    ran: list[list[str]] = []
-
-    def run(argv: list[str], timeout_s: float) -> str:
-        ran.append(argv)
-        return reply
-
-    monkeypatch.setattr(jira, "_run", run)
-    assert jira.comments("DEMO-7") == want
-    assert ran == [["jira", "workitem", "comment", "list", "--key", "DEMO-7", "--json"]]
-
-
-def test_a_failed_comment_read_gives_no_comments(monkeypatch: pytest.MonkeyPatch) -> None:
-    def down(argv: list[str], timeout_s: float) -> str:
-        raise jira.JiraError("acli is down")
-
-    monkeypatch.setattr(jira, "_run", down)
-    assert jira.comments("DEMO-7") == [] and jira.comments("not a key") == []
