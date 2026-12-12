@@ -265,6 +265,9 @@ async def run(
     and recorded as it completes (a check that raises or runs past PAGE_CHECK_S records an error), then finish()
     once every page holds a result. An expired sign-in stops it: no further page is checked. Returns the Run; it
     stays put when the env check failed or another process moved it."""
+    # shortcut: apply_env, record and finish each take the store's write lock by blocking (db.write) while this runs
+    # on the daemon's event loop, so while another connection holds the lock, every command the daemon is serving
+    # waits with them, up to the 5 s busy timeout. Writes are short; if the wait shows, open them with awrite.
     if not apply_env(conn, run_id, env):
         return _run(conn, run_id)
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
