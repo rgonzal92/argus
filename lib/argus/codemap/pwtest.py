@@ -31,6 +31,7 @@ from ast_grep_py import SgNode
 
 from argus.codemap import typescript
 from argus.codemap.facts import FileFacts
+from argus.core.models import FRAME_SEP
 
 SPEC_SUFFIXES = (".spec.ts", ".test.ts")
 TEST_MODIFIERS = {"only", "skip", "fixme", "fail", "slow"}
@@ -41,6 +42,12 @@ _TEST_ID = re.compile(r"""data-testid\s*=\s*["']?([^"'\]\s]+)""")
 _OPERATION = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_]\w*)")
 _CANDIDATE = re.compile(r"[A-Z][a-z][^\WA-Z]*[A-Z]\w*")
 _ROUTE = re.compile(r"/(?!/)\S*")
+_Q = r"""(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")"""
+_FRAME = re.compile(rf"(?:locator\({_Q}\)\.contentFrame\(\)|frameLocator\({_Q}\))\.")
+_BY_TEST_ID = re.compile(rf"getByTestId\({_Q}\)")
+_BY_ROLE = re.compile(rf"getByRole\({_Q}(?:\s*,\s*\{{[^}}]*?\bname\s*:\s*{_Q}[^}}]*\}})?\)")
+_BY_TEXT = re.compile(rf"getByText\({_Q}\)")
+_CSS = re.compile(rf"locator\({_Q}\)")
 
 Key = tuple[int, int]  # a node's span in the source: the same node however it was reached
 Ref = tuple[str, str, str]  # ('route' | 'test_id' | 'operation', value, '?' for a guessed operation, else '')
@@ -48,6 +55,34 @@ Ref = tuple[str, str, str]  # ('route' | 'test_id' | 'operation', value, '?' for
 
 def is_spec(rel_path: str) -> bool:
     return rel_path.endswith(SPEC_SUFFIXES)
+
+
+def _q(m: re.Match[str], first: int) -> str:
+    return m.group(first) if m.group(first) is not None else m.group(first + 1)
+
+
+def parse_locator(expr: str) -> dict[str, str] | None:
+    """Anchors from one Playwright locator expression (its leading `page.` already gone), or None when it is not a
+    shape argus keeps: a test id, a role with or without a name, a text, or a CSS selector, behind any frames."""
+    frames: list[str] = []
+    rest = expr.strip()
+    while m := _FRAME.match(rest):
+        frames.append(_q(m, 1) if m.group(1) is not None or m.group(2) is not None else _q(m, 3))
+        rest = rest[m.end() :]
+    out = {"frame_chain": FRAME_SEP.join(frames)}
+    if m := _BY_TEST_ID.fullmatch(rest):
+        out["test_id"] = _q(m, 1)
+    elif m := _BY_ROLE.fullmatch(rest):
+        out["aria_role"] = _q(m, 1)
+        if m.group(3) is not None or m.group(4) is not None:
+            out["aria_name"] = _q(m, 3)
+    elif m := _BY_TEXT.fullmatch(rest):
+        out["stable_selector"] = f"text={_q(m, 1)}"
+    elif m := _CSS.fullmatch(rest):
+        out["stable_selector"] = _q(m, 1)
+    else:
+        return None
+    return out
 
 
 def _key(node: SgNode) -> Key:

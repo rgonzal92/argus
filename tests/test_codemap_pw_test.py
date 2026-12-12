@@ -13,6 +13,7 @@ import pytest
 from argus.codemap import impact, pwtest, sync, typescript
 from argus.core.allowlists import CLEAN_DIAG_KEYS, RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig, parse_config
+from argus.core.models import FRAME_SEP
 from argus.store import db
 from argus.store.pages import best_route, ensure_page
 from conftest import ROOT
@@ -410,3 +411,25 @@ def test_sync_parses_tests_repo_page_object_once(tmp_path: Path, monkeypatch: py
     )
     _, _, _, _, facts = sync._parse(task)
     assert calls == 1 and facts.pw_refs == {"routes": ["/catalog"]}
+
+
+@pytest.mark.parametrize(
+    ("expr", "anchors"),
+    [
+        ("getByTestId('save')", {"frame_chain": "", "test_id": "save"}),
+        (
+            'getByRole("button", { exact: true, name: "Save" })',
+            {"frame_chain": "", "aria_role": "button", "aria_name": "Save"},
+        ),
+        (
+            "frameLocator('#a').locator('iframe.b').contentFrame().locator('.x > y')",
+            {"frame_chain": f"#a{FRAME_SEP}iframe.b", "stable_selector": ".x > y"},
+        ),
+        ("getByRole('tab')", {"frame_chain": "", "aria_role": "tab"}),
+        ("frameLocator('#a').getByText('Saved')", {"frame_chain": "#a", "stable_selector": "text=Saved"}),
+        ("getByTestId('a').nth(1)", None),
+        ("getByLabel('Name')", None),
+    ],
+)
+def test_parse_locator(expr: str, anchors: dict[str, str] | None) -> None:
+    assert pwtest.parse_locator(expr) == anchors
