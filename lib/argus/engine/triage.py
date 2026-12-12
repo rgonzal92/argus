@@ -105,6 +105,13 @@ def _near_v1(conn: sqlite3.Connection, obs: BugObservation, page_id: int) -> str
     return None
 
 
+def placed_by(obs: BugObservation) -> str:
+    """What the code map placed a finding by (CodeFacts.place reads the same fields): the call that failed, else
+    the stack frame, else only the components of its page. The last is a weak link: any bug on a page the ticket
+    touched reads as the ticket's own."""
+    return "its endpoint" if obs.endpoint else "its stack frame" if obs.top_frame else "the page's components (weak)"
+
+
 def own_change(
     conn: sqlite3.Connection, run_id: str, page_id: int, obs: BugObservation, facts: CodeFacts
 ) -> bool | None:
@@ -163,6 +170,7 @@ def observe(
         coverage.resolve(conn, ob, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=UNPLACED)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
+    payload["via"] = None if own_change is None else placed_by(obs)
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
     return bug_id
 

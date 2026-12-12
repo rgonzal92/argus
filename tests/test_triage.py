@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 from collections.abc import Collection, Sequence
 
+import msgspec
 import pytest
 from msgspec.structs import replace
 
@@ -29,6 +30,7 @@ from argus.engine import fsm, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
+from argus.views import run as view
 
 KEY = "DEMO-7"
 TRACE_A, TRACE_B = (f"{n:032x}" for n in (0xA1, 0xB2))
@@ -142,7 +144,7 @@ def test_first_sight_inserts_a_suspected_bug_with_a_strike_one_sighting(conn: sq
     [s] = bugs.run_sightings(conn, run.run_id)
     assert (s.bug_id, s.strike, s.own_change, s.trace_id, s.build) == (bug_id, 1, False, TRACE_A, "b1")
     [e] = events.of_type(conn, triage.BUG_OBSERVED, run_id=run.run_id)
-    assert e.payload == {"bug_id": bug_id, "tier": 0, "lease_id": None, "own_change": False}
+    assert e.payload == {"bug_id": bug_id, "tier": 0, "lease_id": None, "own_change": False, "via": "its endpoint"}
 
 
 def test_the_same_fingerprint_is_one_bug_across_sightings_and_runs(conn: sqlite3.Connection) -> None:
@@ -246,6 +248,8 @@ def test_own_change_when_the_placed_files_meet_the_touched_files(conn: sqlite3.C
 def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     _observe(conn, run.run_id, facts=NOT_OWN)
+    said = events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"]
+    assert said == triage.placed_by(OBS) and f"(placed by {said})" in view.report_md(conn, run, None)
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
     assert decisions.open_blocking(conn, KEY, run.run_id) == []
 
@@ -257,6 +261,8 @@ def test_without_review_an_unplaceable_bug_blocks_the_run_and_asks_nobody(conn: 
     (ob,) = coverage.for_run(conn, run.run_id, kind=ObligationKind.ANOMALY)
     assert (ob.ref, ob.status, ob.waiver_reason) == (f"bug {bug_id}", ObligationStatus.UNVERIFIED, triage.UNPLACED)
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]  # never FAILED on a guess
+    assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"] is None
+    assert "(the code map could not place it)" in view.report_md(conn, run, None)
     assert fsm.qa_status(conn, run) is QAStatus.BLOCKED  # and never PASSED
 
 
@@ -730,3 +736,12 @@ def test_sweep_bugs_are_told_apart_by_exception_class_and_top_frame(conn: sqlite
         ("java.lang.NullPointerException", "com.acme.Items.load(Items.java:5)"),
         (triage.SWEEP_ERROR_CLASS, None),
     }
+
+
+def test_a_bug_is_placed_by_its_call_then_its_frame_then_only_its_page() -> None:
+    bare = msgspec.structs.replace(OBS, endpoint=None, top_frame=None)
+    assert (
+        triage.placed_by(msgspec.structs.replace(bare, endpoint="GET /api/items", top_frame="a.js")) == "its endpoint"
+    )
+    assert triage.placed_by(msgspec.structs.replace(bare, top_frame="a.js")) == "its stack frame"
+    assert "weak" in triage.placed_by(bare)
