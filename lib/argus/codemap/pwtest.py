@@ -32,8 +32,10 @@ from ast_grep_py import SgNode
 
 from argus.codemap import typescript
 from argus.codemap.facts import FileFacts
-from argus.core.models import FRAME_SEP, Locator
+from argus.core.enums import MacroOp
+from argus.core.models import FRAME_SEP, Locator, MacroStep, NavMacro
 from argus.store import navigation, route_values
+from argus.store.navigation import SPEC_MACRO
 from argus.store.pages import page_for_path
 
 SPEC_SUFFIXES = (".spec.ts", ".test.ts")
@@ -54,6 +56,8 @@ _CSS = re.compile(rf"locator\({_Q}\)")
 _ALIAS = re.compile(r"(?:\b(?:const|let)\s+|\bthis\.)(\w+)\s*=\s*([^;\n]+)")
 _CONST = re.compile(rf"\bconst\s+(\w+)\s*=\s*{_Q}")
 LOCATES = {"getByTestId", "getByRole", "getByText", "locator"}
+ACTS = {"click", "dblclick", "fill", "type", "press", "check", "uncheck", "selectOption", "setInputFiles"}
+NAV_ROLES = {"link", "tab", "menuitem"}  # a click on one of these only moves: a macro may hold it
 NARROWS = LOCATES | {"nth", "first", "last", "filter", "contentFrame", "frameLocator"}  # the anchor alone is not it
 _DATA = re.compile(r"\bdata\s*:\s*(\{.*\})\s*,?\s*\}$", re.S)
 _ID = re.compile(r"\.json\(\)\)\.([\w.]+)|\{\s*(\w+)\s*\}\s*=\s*await\s+\w+\.json\(\)")
@@ -107,19 +111,33 @@ def harvest(root: SgNode, text: str) -> dict[str, list[Any]]:
     anchors of its locators ('locators'), each behind the frames its receiver was built from (`this.frame`, a
     `const frame = …`). A locator narrowed further (`.nth(1)`, `.filter(…)`), one with a variable part, a
     `getByLabel` and a `getByRole` with no name are left out: none is an anchor argus could resolve alone.
+    'macros' holds each `goto` of a constant path followed by exactly one click on a named link, tab or menu item
+    and then `toHaveURL('<path>')`: navigation only, never a fill or a button. Any other action in between drops it.
     'recipes' holds a seed recipe for each `request.post('/x', { data: {literal} })` the file pairs with a
     `request.delete(`/x/${id}`)` and whose reply it reads the id from: complete, or not there at all."""
     consts = {m[1]: _q(m, 2) for m in _CONST.finditer(text)}
     alias = dict(_ALIAS.findall(text))
-    out: dict[str, list[Any]] = {"opens": [], "paths": [], "locators": [], "recipes": []}
+    out: dict[str, list[Any]] = {"opens": [], "paths": [], "locators": [], "recipes": [], "macros": []}
     posts: dict[str, Any] = {}
     deletes, id_path = set(), _ID.search(text)
-    for call in root.find_all(kind="call_expression"):
+    chain: dict[str, Any] | None = None  # since the last goto: its path, and the one navigation click
+    for call in root.find_all(kind="call_expression"):  # in source order: an action before the locator it acts on
         method, args, up = _method(call), typescript.call_args(call), call.parent()
         if method == "goto" and args and (route := typescript.string_literal(args[0])) and route.startswith("/"):
             path = re.sub(r"\$\{(\w+)\}", lambda m: consts.get(m[1], m[0]), args[0].text()[1:-1])
             out["opens"].append(re.split(r"[?#]", route)[0])
             out["paths"] += [path] * ("${" not in path)
+            chain = {"from": path, "click": None} if "${" not in path else None
+        if method in ACTS and chain is not None:
+            fn = call.field("function")
+            recv = fn.field("object") if fn is not None else None
+            found = _anchor(recv, alias) if recv is not None and _method(recv) in LOCATES else None
+            nav = method == "click" and chain["click"] is None and found and found.get("aria_role") in NAV_ROLES
+            chain = {**chain, "click": found} if nav and "aria_name" in (found or {}) else None
+        to = typescript.string_literal(args[0]) if method == "toHaveURL" and args else None
+        if to and to.startswith("/") and chain is not None and chain["click"]:
+            out["macros"].append({**chain, "to": to})
+            chain = None
         url = typescript.string_literal(args[0]) if args and method in ("post", "delete") else None
         if url and url.startswith("/") and method == "delete" and url.endswith("/:p"):
             deletes.add(url[:-3])
@@ -130,12 +148,7 @@ def harvest(root: SgNode, text: str) -> dict[str, list[Any]]:
                 posts[url] = msgspec.json.decode(re.sub(r"(\w+)\s*:", r'"\1":', data[1]).replace("'", '"'))
         if method not in LOCATES or (up is not None and _method(up.parent()) in NARROWS):
             continue
-        expr = call.text().removeprefix("this.")
-        for _ in range(4):  # a receiver is page, or a name bound to a frame built from page
-            head, _, rest = expr.partition(".")
-            bound = alias.get(head, "").strip().removeprefix("this.")
-            expr = rest if head == "page" else f"{bound}.{rest}" if bound else expr
-        found = parse_locator(expr)
+        found = _anchor(call, alias)
         if found and (found.get("aria_role") is None or "aria_name" in found) and found not in out["locators"]:
             out["locators"].append(found)
     for url in sorted(posts.keys() & deletes) if id_path else ():
@@ -148,6 +161,20 @@ def harvest(root: SgNode, text: str) -> dict[str, list[Any]]:
     return {k: v for k, v in out.items() if v}
 
 
+def _anchor(call: SgNode, alias: Mapping[str, str]) -> dict[str, str] | None:
+    """The anchors of a locator call, its receiver followed back to `page` through the names bound to frames."""
+    expr = call.text().removeprefix("this.")
+    for _ in range(4):  # a receiver is page, or a name bound to a frame built from page
+        head, _, rest = expr.partition(".")
+        bound = alias.get(head, "").strip().removeprefix("this.")
+        expr = rest if head == "page" else f"{bound}.{rest}" if bound else expr
+    return parse_locator(expr)
+
+
+def _intent(anchors: Mapping[str, str]) -> str:
+    return " ".join(v for k, v in anchors.items() if k != "frame_chain")
+
+
 def seed(conn: sqlite3.Connection) -> None:
     """Give the store what the harvested files know: a route value per concrete path (source 'spec', the lowest
     but one), and, for a file that opens exactly one page, its locators as unconfirmed rows that never replace
@@ -155,13 +182,22 @@ def seed(conn: sqlite3.Connection) -> None:
     for rel, raw in conn.execute(_HARVESTED).fetchall():
         got = msgspec.json.decode(raw)
         route_values.learn(conn, got.get("paths", ()), "spec", detail=rel)
+        for m in got.get("macros", ()):  # unverified until a pre-pass replays it; never over a macro argus has
+            start, end = page_for_path(conn, m["from"]), page_for_path(conn, m["to"])
+            if start is None or end is None or start == end or navigation.macro_for_page(conn, end) is not None:
+                continue
+            navigation.seed_locator(conn, Locator(page_id=start, intent=_intent(m["click"]), **m["click"]))
+            steps = (
+                MacroStep(op=MacroOp.GOTO, target=m["from"]),
+                MacroStep(op=MacroOp.CLICK, target=_intent(m["click"])),
+            )
+            navigation.save_macro(conn, NavMacro(name=f"{SPEC_MACRO}{m['to']}", target_page_id=end, steps=steps))
         opened = {page_for_path(conn, route) for route in got.get("opens", ())}
         page_id = next(iter(opened)) if len(opened) == 1 else None
         if page_id is None:
             continue
         for anchors in got.get("locators", ()):
-            intent = " ".join(v for k, v in anchors.items() if k != "frame_chain")
-            navigation.seed_locator(conn, Locator(page_id=page_id, intent=intent, **anchors))
+            navigation.seed_locator(conn, Locator(page_id=page_id, intent=_intent(anchors), **anchors))
 
 
 def _key(node: SgNode) -> Key:

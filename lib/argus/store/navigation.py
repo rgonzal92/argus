@@ -12,6 +12,9 @@ _decode_steps = msgspec.json.Decoder(tuple[MacroStep, ...]).decode
 _ANCHORS = ("frame_chain", "test_id", "aria_role", "aria_name", "stable_selector", "component_ref")
 
 
+SPEC_MACRO = "spec:"  # the name prefix of a navigation macro read from the tests repo (codemap.pwtest)
+
+
 def save_locator(conn: sqlite3.Connection, loc: Locator, build: str | None, *, ts_ms: int | None = None) -> None:
     """Insert, or replace the anchors of, a locator confirmed on this build."""
     conn.execute(
@@ -61,11 +64,12 @@ def key_locators(conn: sqlite3.Connection, page_ids: Collection[int], *, limit: 
 
 def has_navigation(conn: sqlite3.Connection, page_id: int) -> bool:
     """True when the page has a confirmed locator or a macro: something an explorer would not have to rediscover.
-    A locator seeded from the tests repo does not count until argus has confirmed it."""
+    A locator or a macro seeded from the tests repo does not count until argus has confirmed or replayed it."""
     row = conn.execute(
         "SELECT EXISTS(SELECT 1 FROM locator_cache WHERE page_id = :p AND confirmed_ms IS NOT NULL)"
-        " OR EXISTS(SELECT 1 FROM nav_macros WHERE target_page_id = :p)",
-        {"p": page_id},
+        " OR EXISTS(SELECT 1 FROM nav_macros WHERE target_page_id = :p"
+        " AND (substr(name, 1, length(:spec)) != :spec OR verified_build IS NOT NULL))",
+        {"p": page_id, "spec": SPEC_MACRO},
     ).fetchone()
     return bool(row[0])
 
