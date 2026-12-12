@@ -18,6 +18,7 @@ from argus.core.enums import (
     PageReason,
     PrepassResult,
     QAStatus,
+    ResolvedBy,
     RunMode,
     RunStatus,
 )
@@ -148,6 +149,39 @@ def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: 
     assert "pages (1, and 1 criterion steps [AC id]):" in lines
     assert f"- {UNIT} [{AC1}] DONE prepass - tries 2" in lines
     assert f"- #{ac} UNVERIFIED acceptance_criterion {AC1}: reached no page, leased {UNIT}" in lines
+
+
+def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_used(conn: sqlite3.Connection) -> None:
+    """A VERIFIED row names its check and the item used (or the explorer's word that none was needed); the page's
+    obligation, never verified, shows neither."""
+    run_id, page, ac, own = _run(conn)
+    other = coverage.add(conn, run_id, K.ACCEPTANCE_CRITERION, AC9, "the list shows a count", page_id=page)
+    conn.execute("UPDATE coverage_obligations SET page_id = NULL WHERE obligation_id = ?", (other,))
+    lease = _claim(conn, run_id)
+    _step(conn, run_id, lease, page)
+    data = {AC1: ("u-fault-7", "status filter Fault")}
+    verified = {ac: (OB.VERIFIED, None, None)}
+    leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data)
+    run = runs.get(conn, run_id)
+    assert run is not None
+    report = view.report_md(conn, run, None)
+    assert (
+        f"- #{ac} VERIFIED acceptance_criterion {AC1}: {FAULT}"
+        " (checked: the chip is red; data: u-fault-7, found by status filter Fault)" in report
+    )
+    assert f"- #{own} OPEN impacted_page {UNIT}: works\n" in report  # nothing verified: no evidence
+    with db.write(conn):  # the explorer's word that a criterion needs no particular data
+        events.append(
+            conn,
+            run_id,
+            "explorer:x",
+            leases.RECORDED,
+            {"checked": {str(other): "the count reads 16"}, "no_preconditions": [AC9]},
+        )
+        coverage.resolve(conn, other, OB.VERIFIED, ResolvedBy.EXPLORER)
+    report = view.report_md(conn, run, None)
+    said = "(checked: the count reads 16; no preconditions, the explorer's word)"
+    assert f"{AC9}: the list shows a count {said}" in report
 
 
 def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_report(conn: sqlite3.Connection) -> None:

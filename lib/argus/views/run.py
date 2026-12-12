@@ -152,9 +152,28 @@ def doubts(conn: sqlite3.Connection, run_id: str) -> dict[int, str]:
     return said | (dict.fromkeys(sweep, why) if (why := partial(conn, run_id)) else {})
 
 
-def _notes(payload: Mapping[str, JsonValue]) -> list[tuple[str, JsonValue]]:
-    notes = payload.get("unverified")
-    return list(notes.items()) if isinstance(notes, dict) else []
+def evidence(conn: sqlite3.Connection, run_id: str) -> dict[int, str]:
+    """What each obligation's record-page said it checked, and for a criterion the item used and how it was found,
+    or the explorer's word that it needs none; the last record wins."""
+    acs = {o.ref: o.obligation_id for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)}
+    said: dict[int, list[str]] = {}
+    for p in (e.payload for e in events.of_type(conn, RECORDED, run_id=run_id)):
+        new = [(int(i), f"checked: {c}") for i, c in _notes(p, "checked")]
+        new += [
+            (acs[r], f"data: {d.get('item')}, found by {d.get('found_by')}")
+            for r, d in _notes(p, "data")
+            if r in acs and isinstance(d, dict)
+        ]
+        new += [(acs[r], "no preconditions, the explorer's word") for r, _ in _notes(p, "no_preconditions") if r in acs]
+        said |= {i: [n for j, n in new if j == i] for i, _ in new}
+    return {i: "; ".join(n) for i, n in said.items()}
+
+
+def _notes(payload: Mapping[str, JsonValue], key: str = "unverified") -> list[tuple[str, JsonValue]]:
+    """A payload's dict as (key, value) pairs, or its list as (item, None) pairs."""
+    notes = payload.get(key)
+    listed = notes if isinstance(notes, list) else []
+    return list(notes.items()) if isinstance(notes, dict) else [(str(n), None) for n in listed]
 
 
 def partial(conn: sqlite3.Connection, run_id: str) -> str:
@@ -215,9 +234,10 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     lines += [f"- {said}"] if said else []
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
-    rows, why = [], doubts(conn, run.run_id)
+    rows, why, saw = [], doubts(conn, run.run_id), evidence(conn, run.run_id)
     for o in coverage.for_run(conn, run.run_id):
         note = f" (waived: {o.waiver_reason})" if o.waiver_reason else f" (bug {o.bug_id})" if o.bug_id else ""
+        note += f" ({saw[o.obligation_id]})" if o.status == "VERIFIED" and o.obligation_id in saw else ""
         note += f" (unverified: {why[o.obligation_id]})" if o.status == "UNVERIFIED" and o.obligation_id in why else ""
         rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
     lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
