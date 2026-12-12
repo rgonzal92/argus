@@ -206,8 +206,10 @@ def bodies(op: str, rest: list[str], ws: str) -> tuple[list[str], bytes | None]:
 
 
 def split(argv: list[str]) -> tuple[str, list[str]]:
-    """argv after the program name -> (op, the op's own arguments). ValueError for an unknown command."""
-    if argv and argv[0] in OPS:
+    """argv after the program name -> (op, the op's own arguments). ValueError for an unknown command. A two-word
+    op is two words: one word holding both (`argus "bug publish"`) names none, since the guard reads a command by
+    its words (spec 11.2) and would not see that one."""
+    if argv and argv[0] in OPS and " " not in argv[0]:
         op, rest = argv[0], argv[1:]
     elif len(argv) > 1 and f"{argv[0]} {argv[1]}" in OPS:
         op, rest = f"{argv[0]} {argv[1]}", argv[2:]

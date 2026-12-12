@@ -25,6 +25,7 @@ from argus.core import policy as pol
 from argus.core.config import GuardPolicy, host_allowed, parse_config, parse_policy
 from argus.core.enums import DraftAction
 from argus.store import approvals
+from argus.surface import cli
 from conftest import ROOT
 
 GUARD = ROOT / "hooks" / "guard.py"
@@ -739,6 +740,37 @@ def test_harmless_paths_after_a_cd_pass(ws: Ws) -> None:
 
 
 EXPLORER = {"agent_id": "a1", "agent_type": "argus:argus-explorer"}
+
+
+SPELLED = ("{0} {1}", "--no-daemon {0} {1}", "{0} --no-daemon {1}", '"{0} {1}"', "'{0} {1}'", "{0}\\ {1}")
+
+
+@pytest.mark.parametrize("spelled", SPELLED)
+@pytest.mark.parametrize(
+    ("gated", "who"),
+    [
+        ("bug publish --mint draft_1 --sha 0", {}),
+        ("bug publish draft_1 --approve-token " + "f" * 32, {}),
+        ("admin setup --write-settings", {}),
+        ("bug publish --mint draft_1 --sha 0", EXPLORER),
+        ("admin setup --write-settings", EXPLORER),
+        ("run close run_1", EXPLORER),
+    ],
+)
+def test_a_gated_command_is_gated_or_no_command_however_it_is_spelled(
+    ws: Ws, spelled: str, gated: str, who: dict[str, str]
+) -> None:
+    """The guard reads a command by its words. A spelling it does not read (`argus "bug publish"`: one word) must
+    name no command to the thin client; else the mint, the setup and the agents' scope each have a way around."""
+    a, b, *rest = gated.split()
+    command = f"argus {spelled.format(a, b)} {' '.join(rest)}"
+    words = [w for w in shlex.split(command)[1:] if w != "--no-daemon"]  # as cli.main reads them
+    try:
+        runs = cli.split(words)[0] == f"{a} {b}"
+    except ValueError:
+        runs = False
+    assert runs == (spelled in SPELLED[:3]), command  # the first three are the command; the others name none
+    assert ws.bash(command, **who) in ("ask", "deny") or not runs, command
 
 
 @pytest.mark.parametrize("who", [{}, EXPLORER], ids=["coordinator", "explorer"])

@@ -141,6 +141,7 @@ def test_daemon_stop_without_a_daemon_succeeds(ws: Path, capsys: pytest.CaptureF
         (["nope"], "unknown command: nope"),
         (["run"], "unknown command: run"),
         (["--no-daemon"], "unknown command: (none)"),
+        (["bug publish", "--mint", "draft_1", "--sha", "0"], "unknown command: bug publish --mint"),
         (["test", "echo", "--no-daemon", "--bogus"], "unknown option --bogus"),
         (["test", "echo", "--no-daemon", "--loud=yes"], "--loud takes no value"),
     ],

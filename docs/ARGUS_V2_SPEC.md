@@ -1092,6 +1092,7 @@ All values below are fictional.
 ### 12.2 `argus`
 
 - `surface/cli.py` is the thin client: it imports `socket`, `struct`, `json`, `os` and `sys` and nothing from the rest of argus.
+- An operation is named by its own words: `argus bug publish` is two. One word that holds both (`argus "bug publish"`) names no operation: exit 2, and nothing runs. The guard (11.2) reads a command by its words, so it counts on this.
 - `--no-daemon`, or a daemon that cannot start: the client looks the operation up in a table of `"module:function"` strings and loads the handler with `importlib.import_module`. This is the only place that call is allowed; `tests/test_architecture_dag.py` treats it as an import everywhere else. Browser commands are refused on this path.
 - `argus --version` prints the package version (the checkout's `pyproject.toml`) and the checkout's commit, both read as files, as the daemon handshake reads the commit. `argus help` (or `--help`, `-h`) lists every operation with one line from the `USAGE` table next to `OPS`; `argus <op> --help` (or `-h`, before any `--`) prints that operation's usage line and exits 0. All three are answered by the client itself: no workspace, store, daemon or handler module is needed.
 - All output is plain text sized for a model to read, scrubbed and wrapped as in 8.3.
