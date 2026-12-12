@@ -840,6 +840,7 @@ Applied to every context by route interception, for the pre-pass and for explore
 - **Heal:** on a miss, search the page's scoped structure once for the next anchor that matches, store it, and add one to `heal_count`. If the role and name anchor was the one that stopped matching, set `a11y_regressed` and raise a `wcag` signal.
 - **Macro steps:** a JSON list of `{op, intent or route, value}` with `op` in `goto`, `click`, `fill`, `select`, `press`, `wait`. Values never hold secrets. `writes` is 1 when any step submits data.
 - **Seeded locators:** rows read from the tests repo (section 9.1) have no `confirmed_ms`. They resolve like any row; the first heal or confirmation makes them ordinary rows.
+- **Spec macros** (2026-12-12): a tests-repo test that does `goto(<constant path>)`, exactly one click on a named link, tab or menu item, then `expect(page).toHaveURL('<path>')` gives an unverified navigation macro named `spec:<path>` (a goto and that click, its locator seeded on the start page) for the page reached, unless that page has a macro already. A fill, a button or any other action in between drops it, so a spec macro never writes. The pre-pass replays it like any unverified macro; until one replay passes it does not count for `has_navigation`, so the STANDARD budget never skips a page for it.
 - **Harvest:** when an explorer verifies an obligation, the browser commands from the page start to that point are stored as an unverified macro. A macro is trusted after one clean replay by a pre-pass.
 
 ### 8.6 Monitors and probes

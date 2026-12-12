@@ -13,6 +13,7 @@ import pytest
 from argus.codemap import impact, pwtest, sync, typescript
 from argus.core.allowlists import CLEAN_DIAG_KEYS, RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig, parse_config
+from argus.core.enums import MacroOp
 from argus.core.models import FRAME_SEP, Locator
 from argus.store import db, navigation, route_values
 from argus.store.pages import best_route, ensure_page
@@ -479,3 +480,54 @@ def test_sync_seeds_unconfirmed_locators_and_spec_route_values(tmp_path: Path) -
     )
     assert navigation.has_navigation(conn, page)
     conn.close()
+
+
+NAV_SPEC = (
+    "const ITEM = 'item-7';\n"
+    "test('history', async ({ page }) => {\n"
+    "  await page.goto(`/items/${ITEM}/overview`);\n"
+    "  await page.getByRole('tab', { name: 'History' }).click();\n"
+    "  await expect(page).toHaveURL('/items/item-7/history');\n"
+    "});\n"
+    "test('edits first', async ({ page }) => {\n"
+    "  await page.goto('/items');\n  await page.getByTestId('name').fill('x');\n"
+    "  await page.getByRole('link', { name: 'Item' }).click();\n"
+    "  await expect(page).toHaveURL('/items/item-7/overview');\n"
+    "});\n"
+    "test('a button', async ({ page }) => {\n"
+    "  await page.goto('/items');\n  await page.getByRole('button', { name: 'Open' }).click();\n"
+    "  await expect(page).toHaveURL('/items/item-7/overview');\n"
+    "});\n"
+)
+
+
+def test_harvest_keeps_a_goto_one_navigation_click_and_the_url_it_reached() -> None:
+    got = pwtest.harvest(typescript.parse(NAV_SPEC, "t.spec.ts"), NAV_SPEC)
+    tab = {"frame_chain": "", "aria_role": "tab", "aria_name": "History"}
+    # a fill, or a button (which may write), drops the chain: only the first test is a macro
+    assert got["macros"] == [{"from": "/items/item-7/overview", "click": tab, "to": "/items/item-7/history"}]
+
+
+def test_a_spec_macro_is_seeded_unverified_and_never_over_one_argus_has(conn: sqlite3.Connection) -> None:
+    start, end = ensure_page(conn, "/items/:id/overview"), ensure_page(conn, "/items/:id/history")
+    got = pwtest.harvest(typescript.parse(NAV_SPEC, "t.spec.ts"), NAV_SPEC)
+    conn.execute("INSERT INTO repos(repo_id, root, role) VALUES ('t', 't', 'tests')")
+    conn.execute(
+        "INSERT INTO indexed_files(repo_id, rel_path, blake3_hash, lang, last_synced_ms, module)"
+        " VALUES ('t', 't.spec.ts', 'h', 'ts', 1, ?)",
+        (json.dumps({"pw_seed": got}),),
+    )
+    with db.write(conn):
+        pwtest.seed(conn)
+    macro = navigation.macro_for_page(conn, end)
+    assert macro is not None and [(s.op, s.target) for s in macro.steps] == [
+        (MacroOp.GOTO, "/items/item-7/overview"),
+        (MacroOp.CLICK, "tab History"),
+    ]
+    assert navigation.get_locator(conn, start, "tab History") is not None  # the click resolves on the start page
+    assert not navigation.has_navigation(conn, end)  # unverified: the budget does not skip the page for it
+    with db.write(conn):
+        conn.execute("UPDATE nav_macros SET verified_build = 'b1'")
+        pwtest.seed(conn)  # a second sync leaves the replayed macro alone
+    assert navigation.has_navigation(conn, end)
+    assert [tuple(r) for r in conn.execute("SELECT verified_build FROM nav_macros")] == [("b1",)]
