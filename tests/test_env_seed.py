@@ -384,6 +384,35 @@ def test_write_env_gate_refuses_all_modes_before_borrowing_any_lease(conn: sqlit
     assert borrowed == []  # gate runs before any Persona Lease borrow or network call
 
 
+def test_provision_proves_the_tenant_of_the_lease_that_sends_the_writes_too(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The recipe's persona creates the record on a borrowed lease; the probe then writes through the caller's."""
+    cas, run_id = CAS(tmp_path / "cas"), _new_run(conn, "run_two_leases", tenant="north")
+    body: JsonValue = {"operationName": "UpdateItem", "variables": {"id": "42", "name": "a"}}
+    _record_captured(
+        conn, cas, method="POST", url=BASE + "/graphql", path_pattern="/graphql", body=body, operation="UpdateItem"
+    )
+    seeder, sender = _FakeNet(200, b'{"data": {"createItem": {"id": "105"}}}'), _FakeNet(200, b"{}")
+    seeder.bearer[BASE], sender.bearer[BASE] = _jwt({"tenant_id": "north"}), _jwt({"tenant_id": "south"})
+
+    @contextlib.asynccontextmanager
+    async def borrow(persona: str) -> AsyncIterator[Lease]:
+        yield _lease(seeder, persona)
+
+    env = WriteEnv(conn, cas, REVIEWED, [_create_recipe()], BASE, run_id, allowed_tenants=("north",), borrow=borrow)
+
+    async def provision(lease: Lease) -> None:
+        async with env.provision(lease, "UpdateItem"):
+            pass
+
+    with pytest.raises(WriteRefused, match=r"readonly's session: tenant \['south'\] is not in seed.allowed_tenants"):
+        asyncio.run(provision(_lease(sender, "readonly")))
+    assert (seeder.sent, sender.sent) == (0, 0)  # refused before the record is created
+    asyncio.run(provision(_lease(seeder, "readonly")))  # both sessions in the tenant: the record is created
+    assert seeder.sent > 0
+
+
 def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:

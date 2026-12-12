@@ -545,6 +545,8 @@ class WriteEnv:
                 else lease
             )
             await self.live(on, cap[2])
+            if on is not lease:  # the probe sends its writes through the caller's lease: prove that session too
+                await self.live(lease, cap[2])
             if isinstance(recipe, RestoreRecipe):
                 assert restore_aimed is not None
                 await stack.enter_async_context(_target_lock(recipe.kind, recipe.target_id))
