@@ -83,7 +83,7 @@ def _refs(literal: SgNode) -> list[Ref]:
     if _ROUTE.fullmatch(value):
         out.append(("route", re.split(r"[?#]", value)[0] or "/", ""))
     call = parent.parent() if parent is not None and parent.kind() == "arguments" else None
-    fn = call.field("function") if call is not None else None
+    fn = typescript.callee(call) if call is not None else None
     if fn is not None and fn.text().endswith("getByTestId"):
         out.append(("test_id", value, ""))
     out += [("test_id", m, "") for m in _TEST_ID.findall(value)]

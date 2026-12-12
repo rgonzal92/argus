@@ -1363,6 +1363,27 @@ def test_http_calls_inside_classes_are_read_and_a_store_calls_them(tmp_path: Pat
     assert (counts["rule.rest-call.matches"], counts["rule.rest-call.missed"]) == (3, 1)  # fetch(url) in a class
 
 
+def test_an_awaited_call_with_type_arguments_is_read_like_any_other(tmp_path: Path) -> None:
+    """The TypeScript grammar parses `await f<T>(x)` as a call of `await f`: the call is still read."""
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/load.ts": "export async function loadUnits() { return http.get('/api/units/all'); }\n",
+            "src/UnitStore.ts": "import { makeAutoObservable } from 'mobx';\nexport class UnitStore {\n"
+            "  constructor() { makeAutoObservable(this); }\n"
+            "  async load() { const u = await http.get<Unit[]>('/api/units'); }\n"
+            "  async save(u: Unit) { await http.post<Unit>('/api/units', u); }\n}\n",
+            "src/Units.tsx": "import { loadUnits } from './load';\n"
+            "export function Units() { useEffect(() => { void (async () => { await fetch<R>('/api/me'); "
+            "await loadUnits<Unit[]>(); })(); }); return <div />; }\n",
+        },
+    )
+    assert _edge(conn, "UnitStore", "GET /api/units", "calls_operation")
+    assert _edge(conn, "UnitStore", "POST /api/units", "calls_operation")
+    assert _edge(conn, "Units", "GET /api/me", "calls_operation")
+    assert _edge(conn, "Units", "GET /api/units/all", "calls_operation")  # through the imported loadUnits
+
+
 # ---------------------------------------------------------------- GraphQL reader
 
 

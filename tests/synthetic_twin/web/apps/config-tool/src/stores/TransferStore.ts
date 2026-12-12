@@ -20,7 +20,7 @@ export class TransferStore {
     this.loading = true;
     this.error = null;
     try {
-      const transfers = (await http.get('/api/config-transfers')) as ConfigTransfer[];
+      const transfers = await http.get<ConfigTransfer[]>('/api/config-transfers');
       runInAction(() => {
         this.transfers = transfers;
       });
@@ -36,7 +36,7 @@ export class TransferStore {
   }
 
   async create(input: CreateTransferInput): Promise<void> {
-    await http.post('/api/config-transfers', input);
+    await http.post<ConfigTransfer>('/api/config-transfers', input);
     await this.load();
   }
 

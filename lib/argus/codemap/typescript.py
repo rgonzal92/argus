@@ -93,6 +93,12 @@ def string_literal(node: SgNode | None) -> str | None:
     return None
 
 
+def callee(call: SgNode) -> SgNode | None:
+    """A call's function. The grammar parses `await f<T>(x)` as a call of `await f`: the `await` is dropped."""
+    fn = call.field("function")
+    return next((c for c in fn.children() if c.is_named()), None) if fn and fn.kind() == "await_expression" else fn
+
+
 def call_args(call: SgNode) -> list[SgNode]:
     a = call.field("arguments")
     return [c for c in a.children() if c.is_named()] if a else []
@@ -380,20 +386,20 @@ class _File:
         return keys
 
     def _rest(self, call: SgNode) -> str | None:
-        fn, args = call.field("function"), call_args(call)
+        fn, args = callee(call), call_args(call)
         path = string_literal(args[0]) if args else None
         if fn is None or not path or not path.startswith("/"):
             self.facts.tally("rest-call", False, n=fn is not None and fn.text() == "fetch")
             return None
         if fn.text() == "fetch":
-            method = "GET"
-            for pair in args[1].find_all(kind="pair") if len(args) > 1 else []:
-                if pair.field("key") and pair.field("key").text() == "method":  # type: ignore[union-attr]
-                    method = string_literal(pair.field("value")) or "GET"
-            return rest_key(method, path)
-        if fn.kind() == "member_expression" and (prop := fn.field("property")) and prop.text() in HTTP_VERBS:
-            return rest_key(prop.text(), path)
-        return None
+            pairs = args[1].find_all(kind="pair") if len(args) > 1 else []
+            method = next(
+                (string_literal(p.field("value")) for p in pairs if (k := p.field("key")) and k.text() == "method"),
+                None,
+            )
+            return rest_key(method or "GET", path)
+        verb = fn.field("property") if fn.kind() == "member_expression" else None
+        return rest_key(verb.text(), path) if verb is not None and verb.text() in HTTP_VERBS else None
 
     def _component_body(self, comp: NodeFact, body: SgNode) -> None:
         names = self.ctx.names
@@ -454,7 +460,7 @@ class _File:
                 self.facts.tally("guard-branch")
 
     def _component_call(self, comp: NodeFact, call: SgNode) -> None:
-        fn, args = call.field("function"), call_args(call)
+        fn, args = callee(call), call_args(call)
         if fn is None:
             return
         text = fn.text()
