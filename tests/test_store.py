@@ -74,6 +74,7 @@ V2_INDEXES = {
     "unresolved_edges_src",
     "page_nodes_node",
     "nav_macros_page",
+    "run_pages_live",
 }
 
 
