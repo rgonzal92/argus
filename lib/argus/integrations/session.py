@@ -25,7 +25,7 @@ from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, encode_j
 from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
-from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, replay, wait_for_text
+from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, path_of, replay, wait_for_text
 from argus.integrations.netlayer import origin_of
 from argus.integrations.reach import learn, not_found
 from argus.integrations.snapshot import diff, render, snapshot
@@ -111,6 +111,7 @@ class Session:
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
+        self.path = ""  # and its URL path: a page the store does not know is still somewhere
         self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
         self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
         self._told: set[str] = set()  # hosts whose refused writes an output has named
@@ -384,7 +385,7 @@ class Session:
             self._quiet += notes
             return ""
         hits = await self.monitor.collect(page) if self.monitor is not None else ()
-        self.page_id = page_id_of(self.conn, page)
+        self.page_id, self.path = page_id_of(self.conn, page), path_of(page)
         await learn(self.conn, page, self.lease.network.cfg, persona=self.lease.persona)  # route values (6.6)
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         for b in self.lease.network.drain_blocks():  # a deny rule's block every time; a host that is no staging

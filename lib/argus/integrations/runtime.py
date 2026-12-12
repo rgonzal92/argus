@@ -468,10 +468,11 @@ class BrowserRuntime:
                     await mon.settle()
         return (bool(plan.expect_texts) and shown) or hit, ""
 
-    def reached(self, lease_id: str) -> int | None:
-        """The stored page the lease's browser is on now; None with no session or on a page the store lacks."""
+    def reached(self, lease_id: str) -> tuple[int | None, str] | None:
+        """Where the lease's browser is now: (the stored page, None on a page the store lacks; its URL path). None
+        with no session."""
         s = self.sessions.get(lease_id)
-        return s.page_id if s is not None else None
+        return (s.page_id, s.path) if s is not None else None
 
     async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):

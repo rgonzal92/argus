@@ -127,7 +127,7 @@ class FakeRuntime:
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
         self.closed = False
 
-    def reached(self, lease_id: str) -> int | None:
+    def reached(self, lease_id: str) -> tuple[int | None, str] | None:
         return None
 
     async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
