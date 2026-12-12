@@ -19,6 +19,11 @@ NOTHING_TO_QUERY = "the backend sweep read no log: no backend service or no trac
 NO_LOG_CHECK = "No backend log check ran ([grafana] sweep = false)."  # no obligation: said where the sweep would be
 
 
+def build_moved(old: str, new: str) -> str:
+    """The reason of the drift obligation a Build change after the pre-pass leaves: nothing was checked twice."""
+    return f"the Build changed from {old} to {new} after the pre-pass: the Run's results come from both"
+
+
 def partial(swept: int, left: int) -> str:
     """The sweep's reason when the call cap cut it short and nothing failed."""
     return (

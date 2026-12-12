@@ -9,7 +9,7 @@ from contextlib import contextmanager, suppress
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import ANON
-from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
+from argus.core.enums import BudgetMode, ObligationStatus, RunMode, RunStatus, Severity
 from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
@@ -349,7 +349,12 @@ def run_close(ctx: Ctx, args: Args) -> str:
                 return view.status(conn, run_id, head=unverified.NO_LOG_SOURCE, most=_most(ctx))
         if sweep and results is None:
             return view.sweep_calls(run_id, plan, left, grafana.source(conn, "loki"), g)
-        note = drift_note(ctx, view.run_of(conn, run_id))
+        note = drift_note(ctx, run := view.run_of(conn, run_id))
+        with suppress(Refused):  # a Build deployed while explorers worked; no staging base: no check
+            seen = env_report(checked_base(ctx), ctx.config.env).build
+            if seen and run.build and seen != run.build and run.status is not RunStatus.PREPASS_RUNNING:
+                with db.write(conn):
+                    fsm.build_seen(conn, run, seen, now_ms())
         if sweep:
             try:
                 outcome = triage.record_sweep(conn, run_id, lines, facts=facts, left_out=len(left), planned=len(plan))

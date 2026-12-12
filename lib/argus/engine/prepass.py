@@ -38,7 +38,7 @@ from argus.store import coverage, db, decisions, events, navigation, run_pages, 
 from argus.store.db import now_ms
 
 ACTOR = "prepass"
-BUILD_CHANGED = "env.build_changed"
+BUILD_CHANGED = fsm.BUILD_CHANGED
 PAGE_CHECK_S = 60.0  # one page's check; past it the page is an error, so a hung page cannot hold every rerun
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 
@@ -132,8 +132,8 @@ def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:
     return [p for p, body in last.items() if p is not None and body.get("auth_expired")]
 
 
-def _changed(conn: sqlite3.Connection, run: RunRecord, new: str, continued: bool, now: int) -> None:
-    body: dict[str, JsonValue] = {"from": run.build, "to": new, "continued": continued}
+def _changed(conn: sqlite3.Connection, run: RunRecord, new: str, now: int) -> None:
+    body: dict[str, JsonValue] = {"from": run.build, "to": new, "continued": True}
     events.append(conn, run.run_id, ACTOR, BUILD_CHANGED, body, ts_ms=now)
 
 
@@ -152,7 +152,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
             if run.status is S.PREPASS_RUNNING:
                 _env_failed(conn, run, env, now)
             elif new:
-                _changed(conn, run, new, False, now)
+                fsm.build_seen(conn, run, new, now)
             return False
         if new:
             # without --review the first Build change of a Run starts the pre-pass over by itself; a second one holds
@@ -165,7 +165,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
                 raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
             run_pages.reset_prepass(conn, run_id)
             coverage.reopen_for_build(conn, run_id, ts_ms=now)
-            _changed(conn, run, new, True, now)
+            _changed(conn, run, new, now)
         elif signed_out := _left_in_error(conn, run_id):
             run_pages.reset_prepass(conn, run_id, signed_out)
         _warn(conn, run, env, now)

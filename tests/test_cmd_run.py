@@ -901,6 +901,19 @@ def test_with_review_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
 
 
+def test_close_checks_the_build_and_a_new_one_keeps_the_run_from_passing(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id, conn = dispatched(ctx), ctx.db()
+    with db.write(conn):
+        conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
+    monkeypatch.setattr(cmd_run, "checked_base", lambda ctx: "http://127.0.0.1:1")
+    monkeypatch.setattr(cmd_run, "env_report", lambda base, env: EnvReport(build="b", healthy=True))
+    call(ctx, cmd_run.run_close, run_id, exit=1)  # refused for its open obligations, but the Build was read
+    (moved,) = coverage.for_run(conn, run_id, kind=ObligationKind.DRIFT)
+    assert (moved.status, moved.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.build_moved("a", "b"))
+
+
 def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx) -> None:
     """T1 to T13 through the commands: a page nobody could test and a Grafana server with no Loki source. Every
     `next:` on the way is a command the Coordinator may run on its own."""
