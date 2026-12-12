@@ -99,6 +99,7 @@ def test_the_policy_read_list_admits_argus_reads_and_none_of_its_writes(tmp_path
         return any(argv[: len(r)] == r for r in reads)
 
     assert listed(jira._view_argv("DEMO-7")) and listed(jira._search_argv("project = DEMO"))
+    assert listed(jira._all_argv("DEMO-7"))
     assert not listed(jira._comment_argv("DEMO-7", tmp_path / "b.txt"))
     assert not listed(jira._create_argv(tmp_path / "b.json"))
     assert "workitem comment list" in policy.JIRA["acli_read_commands"]  # a leaf of the comment group
@@ -117,5 +118,5 @@ def test_the_bug_publish_runs_create_with_flags_it_has(tmp_path: Path) -> None:
 def test_the_view_read_passes_flags_view_has() -> None:
     leaf = _help("workitem_view")
     assert leaf.path == ["jira", "workitem", "view"]
-    for argv in (jira._view_argv("DEMO-7"), jira._view_argv("DEMO-7", ["customfield_10001"])):
+    for argv in (jira._view_argv("DEMO-7"), jira._view_argv("DEMO-7", ["customfield_10001"]), jira._all_argv("DEMO-7")):
         assert argv[:3] == leaf.path and {w for w in argv if w.startswith("-")} <= leaf.flags

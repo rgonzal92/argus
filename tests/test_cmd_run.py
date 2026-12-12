@@ -54,7 +54,7 @@ from argus.store import (
     signals,
 )
 from argus.store.grafana import GrafanaSource
-from argus.surface import cmd_run
+from argus.surface import admin, cmd_run
 from argus.surface.context import Ctx, Handler, Reply, invoke
 from argus.views import inbox as inbox_view
 from argus.views import run as view
@@ -1216,3 +1216,32 @@ def test_a_blocked_page_says_which_step_failed_in_run_status(ctx: Ctx) -> None:
     )
     out = ok(ctx, cmd_run.run_record_page, lease, "--blocked", "--reason", "no link to /items/:itemId on /items")
     assert "blocked pages (the step that failed):" in out and "no link to /items/:itemId on /items" in out
+
+
+def test_the_first_hydrate_saves_the_field_list_and_names_the_criteria_field(ctx: Ctx, acli: Path) -> None:
+    issue = json.loads(json.dumps(tw.TICKET))
+    issue["fields"] |= {"customfield_10042": "Given a unit\nWhen it drifts\nThen the badge is red", "customfield_7": 3}
+    issue["names"] = {"customfield_7": "Story points"}
+    (acli / f"{KEY}.json").write_text(json.dumps(issue), encoding="utf-8")
+    saved = ctx.argus_dir / "jira_fields.json"
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    r = call(ctx, cmd_run.plan_hydrate, run_id)
+    assert (
+        'customfield_10042 reads like acceptance criteria: set [jira.fields] acceptance_criteria = "customfield_10042"'
+        in r.err
+    )
+    assert {"id": "customfield_7", "name": "Story points"} in json.loads(saved.read_text())
+    assert admin.jira_fields({"story_points": "customfield_7"}, json.loads(saved.read_text()))[0]
+    saved.write_text("[]")  # it is written once: a list the human saved is never replaced
+    cmd_run._field_list(ctx, KEY)
+    assert saved.read_text() == "[]"
+
+
+def test_a_jira_failure_on_the_field_list_changes_nothing(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    def down(key: str) -> list[tuple[str, str, object]]:
+        raise jira.JiraError("acli exited 1")
+
+    monkeypatch.setattr(jira, "field_list", down)
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    assert last(ok(ctx, cmd_run.plan_hydrate, run_id)) == f"next: argus run plan {run_id}"
+    assert not (ctx.argus_dir / "jira_fields.json").exists()

@@ -6,7 +6,7 @@ Reads answer from $ACLI_FAKE_DIR/issues/<KEY>.json, as the real tool does (spec 
   none exists, exit 1 and `✗ Error: failed to parse JQL query: issue does not exist or you do not have permission
   to see it` (verified for a single missing key; assumed for a list of only missing keys). Other JQL: every issue.
 - `workitem view KEY --json`: the issue; a missing key exits 1 with Jira's not-found message (wording unverified).
-  With `--fields a,b` (an unverified flag) only those fields are kept.
+  With `--fields a,b` (an unverified flag) only those fields are kept; `--fields '*all'` keeps them all.
 
 The writes `workitem create --from-json F` and `workitem comment create --key K --body-file F` are recorded, with
 their argv and payload (--from-json's JSON as "payload", the body file's text as "body"), as one line of
@@ -45,7 +45,7 @@ def view(key: str) -> None:
         fail(VIEW_NOT_FOUND)
     if "--fields" in args and isinstance(fields := found.get("fields"), dict):  # an unverified flag of acli
         wanted = args[args.index("--fields") + 1].split(",")
-        found = {**found, "fields": {k: v for k, v in fields.items() if k in wanted}}
+        found = {**found, "fields": {k: v for k, v in fields.items() if k in wanted or wanted == ["*all"]}}
     print(json.dumps(found))
 
 
