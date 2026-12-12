@@ -195,11 +195,11 @@ async def test_eval_and_a_snapshot_can_be_scoped_into_the_cross_origin_iframe(
     frame = _ref(await s.snapshot(depth=3), "iframe")
     inside = await s.snapshot(scope=frame)
     assert 'heading "Units"' in inside, "an iframe's ref shows what is in the frame"
-    grid = await s.snapshot(scope=_ref(inside, 'region "Units"'))  # the frame's rows are past its own cap
+    grid = await s.snapshot(scope=_ref(inside, 'region "Units"'))  # its first row stays when the rest fold
     top, links = "String(window === window.top)", "String(document.querySelectorAll('a[href]').length > 1)"
     assert '"true"' in await s.eval(top)
     assert "null" in await s.eval("document.querySelector('#module-main').contentDocument")
-    for scope in (frame, _ref(grid, r'link "Fan Coil South 1"')):  # the iframe itself, and an element inside it
+    for scope in (frame, _ref(grid, r'link "[^"]+"')):  # the iframe itself, and an element inside it
         assert '"false"' in await s.eval(top, scope) and '"true"' in await s.eval(links, scope)
     assert "cut to fit" not in await s.eval("'x'.repeat(10000)", frame)
     with pytest.raises(SessionError, match="not in the latest snapshot"):
