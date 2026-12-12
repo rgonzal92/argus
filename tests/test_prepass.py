@@ -464,6 +464,20 @@ def test_a_page_is_recorded_once_and_only_during_the_prepass(conn: sqlite3.Conne
 # ---------------------------------------------------------------- finish
 
 
+def test_a_passed_macro_does_not_verify_a_criterion_the_ticket_left_unsettled(conn: sqlite3.Connection) -> None:
+    """However its macro came to be kept, nothing settled the criterion in this Run (ADR 0005)."""
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    hint = f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit: max 200 (V)"
+    with db.write(conn):
+        (ac1,) = coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)
+        coverage.note(conn, ac1.obligation_id, hint)  # as the plan left it
+    outcome = PageOutcome(result=PrepassResult.CLEAN, ac_passed=(AC1,), evidence_cas=("c1",))
+    assert _record(conn, run_id, ids["/dashboard"], outcome)
+    (ac1,) = coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)
+    assert (ac1.status, ac1.resolved_by, ac1.evidence_cas) == (OB.UNVERIFIED, ResolvedBy.PREPASS, "c1")
+    assert ac1.waiver_reason == unverified.recorded(hint, OB.VERIFIED.value)
+
+
 def test_finish_dispatches_and_advances_in_one_write(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
     with pytest.raises(fsm.GuardRefused, match="T6"):

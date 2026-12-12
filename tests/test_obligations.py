@@ -130,8 +130,9 @@ def test_an_explorers_record_resolves_what_it_names_and_a_failure_takes_the_bug_
     )
     assert [(rows[r].status, rows[r].bug_id) for r in (AC2, AC3)] == [(O.FAILED, "bug_1"), (O.FAILED, "bug_2")]
     assert rows[AC1].bug_id is None  # the bug belongs to what failed
-    again = obligations.explored(conn, coverage.for_run(conn, run_id), {a: (O.FAILED, None, None)})
-    assert again.resolved == () and _statuses(conn, run_id, AC1) == [O.VERIFIED]  # not OPEN: nothing changes
+    again = obligations.explored(conn, coverage.for_run(conn, run_id), {a: (O.FAILED, None, None)}, no_match=[AC2])
+    assert again.resolved == () and _statuses(conn, run_id, AC1, AC2) == [O.VERIFIED, O.FAILED]  # not OPEN: no change
+    assert again.unverified == {b: "no matching item"}  # the record is still told why it does not count
 
 
 def test_a_verified_that_does_not_stand_is_left_for_the_next_try_or_ends_unverified(
@@ -188,6 +189,18 @@ def test_a_hinted_criterion_keeps_its_hint_through_a_retry_and_a_no_match(
     assert last.unverified == {a: unverified.recorded(HINT, "no matching item")}
 
 
+def test_a_hinted_criterions_reason_says_what_was_recorded_before_why_it_does_not_stand(
+    conn: sqlite3.Connection, run_id: str
+) -> None:
+    page = ensure_page(conn, "/units")
+    obligations.planned(conn, run_id, _criteria((AC1,), page), {AC1: HINT}, [(AC1, page)])
+    owed = coverage.for_run(conn, run_id)
+    a = owed[0].obligation_id
+    got = obligations.explored(conn, owed, {a: (O.VERIFIED, None, "ab" * 32)}, unsound="off the page")
+    assert (got.resolved, got.verified, got.unverified) == ((a,), (), {a: unverified.recorded(HINT, "VERIFIED")})
+    assert _owed(conn, run_id)[AC1].evidence_cas == "ab" * 32
+
+
 # ---------------------------------------------------------------- the pre-pass and a blocked page
 
 
@@ -208,6 +221,20 @@ def test_the_prepass_verifies_a_clean_pages_obligation_and_each_criterion_whose_
     assert (row.resolved_by, row.evidence_cas, row.updated_ms) == (BY.PREPASS, "cd" * 32, 5)
     obligations.prepass_checked(conn, run_id, other, clean=False, passed=[AC2])  # a page with an anomaly
     assert _statuses(conn, run_id, "/other", AC2) == [O.OPEN, O.VERIFIED]
+
+
+def test_a_hinted_criterion_ends_unverified_when_its_macro_passes_in_the_prepass(
+    conn: sqlite3.Connection, run_id: str
+) -> None:
+    """However its macro came to be kept, nothing settled the criterion in this Run (ADR 0005): the pre-pass's
+    record is capped like an explorer's."""
+    page = ensure_page(conn, "/units")
+    obligations.planned(conn, run_id, _criteria((AC1, AC2), page), {AC1: HINT}, [(AC1, page), (AC2, page)])
+    obligations.prepass_checked(conn, run_id, page, clean=True, passed=[AC1, AC2], evidence_cas="cd" * 32)
+    got = _owed(conn, run_id)
+    assert (got[AC1].status, got[AC1].resolved_by) == (O.UNVERIFIED, BY.PREPASS)
+    assert (got[AC1].waiver_reason, got[AC1].evidence_cas) == (unverified.recorded(HINT, "VERIFIED"), "cd" * 32)
+    assert (got[AC2].status, got[AC2].waiver_reason) == (O.VERIFIED, None)
 
 
 def test_a_blocked_page_owes_its_page_check_again_unless_an_explorer_verified_it(
