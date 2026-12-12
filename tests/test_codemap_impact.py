@@ -1800,11 +1800,18 @@ def test_a_generated_client_and_an_object_form_hook_link_without_a_mapper(tmp_pa
             "export const ItemsDocument = gql`query Items { items { id } }`;\n",
             "src/List.tsx": "import { useQuery } from 'urql';\nimport { ItemsDocument } from './docs';\n"
             "export function List() {\n  const [r] = useQuery({ query: ItemsDocument });\n  return <p />;\n}\n",
+            "src/Edit.tsx": "export function Edit() {\n  const save = () => itemsClient.getItem('1');\n"
+            "  return <button onClick={save} />;\n}\n",
+            "src/ItemStore.ts": "import { makeAutoObservable } from 'mobx';\nexport class ItemStore {\n"
+            "  constructor() { makeAutoObservable(this); }\n  load() { return this.itemsClient.getItem('1'); }\n"
+            "  other() { return this.itemsClient.nothing(); }\n}\n",
         },
     )
     clients = {str(r[0]) for r in conn.execute("SELECT name FROM code_nodes WHERE kind = 'api_client'")}
     assert clients == {"PUT /api/items/:p"}
     assert ("List", "Items") in _edges(conn, "calls_operation")
+    # a call on a <Name>Client receiver reaches that client method's REST call, from a component or a store
+    assert {("Edit", "PUT /api/items/:p"), ("ItemStore", "PUT /api/items/:p")} <= _edges(conn, "calls_operation")
     conn.close()
 
 
