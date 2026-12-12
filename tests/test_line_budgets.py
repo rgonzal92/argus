@@ -20,16 +20,18 @@ from conftest import ROOT
 # (same ceilings): every layer. Lowered 2026-12-12 to the measured use after the engine refactor: engine, views;
 # raised 2026-12-12 to the measured use of the audit fixes (within the same signed-off ceilings): every layer
 # Raised 2026-12-12 past its ceiling (user decision): surface 1568, so close says when it read no Build
+# Raised 2026-12-12 (user decision): lib total 15,000, split in proportion to each layer's use; hooks stay 550.
+# From here a cap holds headroom: raising one past these needs the user's sign-off again.
 BUDGETS = {
-    "core": 1172,
-    "store": 1032,
-    "codemap": 2316,
-    "integrations": 3601,
-    "engine": 1900,
-    "views": 600,
-    "surface": 1568,
+    "core": 1442,
+    "store": 1270,
+    "codemap": 2850,
+    "integrations": 4432,
+    "engine": 2338,
+    "views": 738,
+    "surface": 1930,
 }
-LIB_TOTAL = 12_189
+LIB_TOTAL = 15_000
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 
