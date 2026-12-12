@@ -283,7 +283,7 @@ async def test_the_validator_bypass_is_found_by_boundary_inputs(
         _writes(twin_store, reviewed, recipes, base, run_id),
         admin,
         target="UpdateUnitSettings",
-        constraints=impact.constraints(twin_store.conn, _page_id(twin_store, UNIT_TAB)),
+        constraints=impact.MapFacts(twin_store.conn).constraints(_page_id(twin_store, UNIT_TAB)),
     )
     assert result.ran, result.reason
     accepted = {f.symptom.split(" was accepted")[0] for f in result.findings}
@@ -312,7 +312,7 @@ async def test_boundary_inputs_replays_on_the_seeded_record_not_the_captured_one
             _writes(twin_store, reviewed, recipes, base, run_id),
             admin,
             target="UpdateUnitSettings",
-            constraints=impact.constraints(twin_store.conn, _page_id(twin_store, UNIT_TAB)),
+            constraints=impact.MapFacts(twin_store.conn).constraints(_page_id(twin_store, UNIT_TAB)),
         )
         assert result.ran and len(result.created_ids) == 1, result.reason
         (made,) = result.created_ids

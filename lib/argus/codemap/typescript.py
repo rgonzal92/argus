@@ -542,6 +542,33 @@ class _File:
             tgt, exported, _ = self.imports[text]
             comp.refs.append(("calls_operation", f"?fn:{tgt}#{exported}", ""))
 
+    def zod(self) -> None:
+        """schema-zod: each `field: z.<type>()...` member of an object (a `z.object({...})` or a plain record of
+        rules) gives `schema_constraints` rows, read the way the back-end rules are: `min`/`max` (`min_length`/
+        `max_length` on a string), `regex`, `type` email or url, `enum`, `nullable`. They go on the file's
+        components that name its top-level constant. shortcut: a schema no component of its file names (kept in a
+        file of its own) is counted missed and recorded nowhere; follow its import if real code does that."""
+        comps = {n.name: n for n in self.facts.nodes if n.kind == "component"}
+        for pair in self.root.find_all(kind="pair"):
+            chain, key = _zod_chain(pair.field("value")), pair.field("key")
+            if not chain or key is None or chain[0][0] in ("object", "array"):
+                continue
+            field, base = key.text().strip("'\""), chain[0][0]
+            rows = [(field, *r) for m, args in chain if (r := _zod_rule(base, m, args))]
+            top = next((a for a in pair.ancestors() if a.kind() == "variable_declarator"), None)
+            const = (top.field("name") or top).text() if top is not None else "schema"
+            users = {
+                n.field("name").text()  # type: ignore[union-attr]
+                for i in self.root.find_all(kind="identifier")
+                if i.text() == const
+                for n in i.ancestors()
+                if n.kind() in ("function_declaration", "variable_declarator") and n.field("name") is not None
+            }
+            owners = [c for name, c in comps.items() if name in users]
+            for owner in owners:
+                owner.constraints += rows
+            self.facts.tally("schema-zod", bool(owners) and key.kind() != "computed_property_name")
+
     # ---------------------------------------------------------------- routes
     def routes(self) -> None:
         for el in _jsx(self.root, self.tsx):
@@ -595,6 +622,37 @@ class _File:
         return route
 
 
+_ZOD_RULES = {"regex": "regex", "email": "type", "url": "type", "optional": "nullable", "nullable": "nullable"}
+
+
+def _zod_chain(node: SgNode | None) -> list[tuple[str, list[SgNode]]]:
+    """`z.string().min(1).max(60)` as [('string', []), ('min', [1]), ('max', [60])]; [] unless it starts at `z`."""
+    out: list[tuple[str, list[SgNode]]] = []
+    while node is not None and node.kind() == "call_expression" and (f := node.field("function")) is not None:
+        prop = f.field("property") if f.kind() == "member_expression" else None
+        if prop is None:
+            return []
+        out.append((prop.text(), call_args(node)))
+        node = f.field("object")
+    return out[::-1] if node is not None and node.text() == "z" else []
+
+
+def _zod_rule(base: str, method: str, args: list[SgNode]) -> tuple[str, str] | None:
+    """One link of a Zod chain as (rule, value), named like the back end's rules; None for what is no limit."""
+    first = args[0].text() if args else ""
+    if method in ("min", "max") and first:
+        return (f"{method}_length" if base == "string" else method, first)
+    if method == "enum" and args:
+        return ("enum", "|".join(v for s in args[0].find_all(kind="string") if (v := string_literal(s)) is not None))
+    if method == "nonempty":
+        return ("min_length", "1")
+    if method == "regex":  # the pattern without its slashes and flags, as the probes compile it
+        body = next((c.text() for c in args[0].children() if c.kind() == "regex_pattern"), None) if args else None
+        return ("regex", body) if body else None  # shortcut: a pattern held in a constant is not followed
+    rule = _ZOD_RULES.get(method)
+    return (rule, method if rule == "type" else first) if rule else None
+
+
 def _client_call(call: SgNode) -> str | None:
     """'ItemsClient.getItem' for `itemsClient.getItem(…)` or `this.itemsClient.getItem(…)`: a receiver named
     `<Name>Client`, read as an instance of the class of that name. shortcut: a receiver named otherwise (`api`,
@@ -635,6 +693,8 @@ def extract(text: str, rel_path: str, ctx: TsContext, *, root: SgNode | None = N
     f = _File(root if root is not None else parse(text, rel_path), rel_path, tsx, ctx)
     f.declarations()
     f.routes()
+    if f.imports.get("z", ("",))[0] == "@zod":
+        f.zod()
     f.facts.tally("import", n=len(f.facts.imports))
     for call in f.root.find_all(kind="call_expression"):  # a store set up outside a class declaration
         init = (fn := call.field("function")) is not None and fn.text() in STORE_INIT

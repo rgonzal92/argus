@@ -358,9 +358,32 @@ def constraints_for_nodes(conn: sqlite3.Connection, node_ids: Collection[int]) -
     return [(r[0], r[1], r[2], r[3], r[4]) for r in conn.execute(sql, (_json(node_ids),))]
 
 
-def constraints(conn: sqlite3.Connection, page_id: int) -> list[Constraint]:
-    rows = constraints_for_nodes(conn, [r[0] for r in dependencies(conn, page_id)])
-    return [Constraint(node=name, field=f, rule=r, value=v) for _, name, f, r, v in rows]
+def constraints(conn: sqlite3.Connection, page_id: int, *, forms: bool = True) -> list[Constraint]:
+    """The rules in the code the page reaches. `forms` False leaves out a form's own rules (schema-zod rows, on a
+    component): a write probe sends values outside the API's rules only, since a form may be stricter than its
+    API on purpose. A component's guard branches stay."""
+    deps = dependencies(conn, page_id)
+    comps = set() if forms else {d[0] for d in deps if d[3] == "component"}
+    rows = constraints_for_nodes(conn, [d[0] for d in deps])
+    return [Constraint(node=name, field=f, rule=r, value=v) for i, name, f, r, v in rows if i not in comps or not f]
+
+
+def drift(conn: sqlite3.Connection, page_id: int) -> list[str]:
+    """Where the page's front-end rules (TS files) and back-end rules (any other file) set the same rule on the same
+    field, by name with case dropped, to different values: 'fanSpeed min: front end 0, back end >0'. A note for
+    the dossier: a value one side takes and the other refuses is a boundary worth testing."""
+    deps = dependencies(conn, page_id)
+    front = {d[0] for d in deps if d[2].endswith((".ts", ".tsx"))}
+    sides: dict[tuple[str, str], dict[bool, set[str]]] = {}
+    spelt: dict[str, str] = {}  # the front end's spelling of each field
+    for node_id, _, f, rule, value in constraints_for_nodes(conn, [d[0] for d in deps]):
+        sides.setdefault((f.lower(), rule), {}).setdefault(node_id in front, set()).add(value)
+        spelt.setdefault(f.lower(), f) if node_id in front else None
+    return [
+        f"{spelt.get(f, f)} {rule}: front end {', '.join(sorted(s[True]))}, back end {', '.join(sorted(s[False]))}"
+        for (f, rule), s in sorted(sides.items())
+        if f and len(s) == 2 and s[True] != s[False] and rule not in ("required", "nullable", "guard_branch")
+    ]
 
 
 def oracles(conn: sqlite3.Connection, page_id: int, personas: Sequence[Persona]) -> dict[str, frozenset[str]]:
@@ -502,7 +525,7 @@ class MapFacts:
         return services(self.conn, page_id)
 
     def constraints(self, page_id: int) -> list[Constraint]:
-        return constraints(self.conn, page_id)
+        return constraints(self.conn, page_id, forms=False)
 
     def evidence(self, page_id: int, text: str) -> str:
         """The validation rules in the code the page reaches for the one field `text` (an unsettled criterion)

@@ -42,6 +42,7 @@ def page_dossier(conn: sqlite3.Connection, page_id: int) -> str:
         *_section("signals", sigs),
         *_section("decisions", ruled),
         *_section("constraints", rules),
+        *_section("front end and back end disagree", impact.drift(conn, page_id)),
         *_section("dark features", dark),
         *_section("depends on", deps, MAX_DEPS),
         *_section("locators", locators, MAX_LOCATORS),
