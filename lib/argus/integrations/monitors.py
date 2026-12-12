@@ -24,13 +24,13 @@ from playwright.async_api import ConsoleMessage, Error, Page, Request, Response,
 
 from argus.core.enums import SignalKind
 from argus.core.fingerprint import ID_IN_TEXT, normalize_frame, normalize_route
-from argus.core.models import MonitorHit
+from argus.core.models import MonitorHit, encode_json
 from argus.core.sanitize import clean, mask
 from argus.integrations import audits, watch
 from argus.integrations.browser_pool import Lease, page_of
 from argus.integrations.locators import LOCATOR_WCAG_PREFIX
 from argus.integrations.netlayer import API_RESOURCE_TYPES, Shape, StoreSink
-from argus.store import db, route_values
+from argus.store import db, observed, route_values
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 from argus.store.signals import has_baseline, known_keys, record_signal
@@ -432,6 +432,9 @@ class Monitor:
             call = shape.call_key
             for kind, key, message in self.watch.saw(shape.method, shape.path_pattern, call, shape.is_write, sent, got):
                 self._hit(page_of(response.request), kind, key, message)
+            if rows := [(k, rid, encode_json(f).decode()) for (k, rid), f in self.watch.seen.items()]:
+                self.watch.seen.clear()
+                self.writes.put(lambda conn: observed.record(conn, rows))
             # a bare REST list is the records of the segment its URL ends on
             new = {} if shape.is_write else watch.paths(self._unset, {shape.path_pattern.rsplit("/", 1)[-1]: got})
             if new:

@@ -10,6 +10,7 @@ from sqlite3 import Connection
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
+from msgspec import structs
 from playwright.async_api import Error, Page, StorageState, ViewportSize
 
 from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, Persona, SeedRecipe, WorkspaceSettings
@@ -27,13 +28,13 @@ from argus.core.models import (
     ac_macro_id,
     sample_path,
 )
-from argus.integrations import audits, env_seed, locators, macros, monitors, probes, reach
+from argus.integrations import audits, env_seed, locators, macros, monitors, probes, reach, watch
 from argus.integrations.auth import Auth
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import SIGNED_OUT, Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
-from argus.store import events, fixtures, navigation, pages, route_values, run_pages, runs
+from argus.store import events, fixtures, navigation, observed, pages, route_values, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
@@ -126,7 +127,13 @@ class BrowserRuntime:
         return self._intel.contract(method, path) if self._intel is not None else ()
 
     def _oracles(self, page_id: int) -> probes.Oracles:
-        return self._intel.oracles(page_id, self._settings.config.auth.personas) if self._intel is not None else {}
+        """Who must be refused what on the page. A persona's roles are the configured ones plus those its own
+        session has named (store/observed): observed roles add, they never take a configured role away."""
+        personas = [
+            structs.replace(p, roles=tuple(dict.fromkeys((*p.roles, *observed.roles(self.conn, p.name)))))
+            for p in self._settings.config.auth.personas
+        ]
+        return self._intel.oracles(page_id, personas) if self._intel is not None else {}
 
     def _writes(
         self, policy: GuardPolicy, run_id: str | None, *, base_url: str | None = None, tenant: str | None = None
@@ -188,6 +195,11 @@ class BrowserRuntime:
         )
         lease = await pool.lease(f"{persona}-{secrets.token_hex(4)}", state, persona=persona)
         try:
+            # shortcut: roles are read off a JWT bearer only; an app with an opaque token keeps its configured roles.
+            named = set[str]().union(*(watch.identity(watch.claims(b))[1] for b in lease.network.bearer.values()))
+            if named - set(observed.roles(self.conn, persona)):
+                async with awrite(self.conn):
+                    observed.add_roles(self.conn, persona, named)
             yield lease
         finally:
             await pool.release(lease.lease_id)
