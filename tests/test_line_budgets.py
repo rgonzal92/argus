@@ -17,7 +17,7 @@ from conftest import ROOT
 # code-learning work (user decision: ceilings codemap +560, integrations +235, engine +90, surface +70, core +30,
 # views +10 over the caps of that day; the v1 import retired, so store and surface went down), and again for the
 # runtime work (same ceilings): core, store, codemap, integrations; and on 2026-12-12 for the unattended-run work
-# (same ceilings): every layer
+# (same ceilings): every layer. Lowered 2026-12-12 to the measured use after the engine refactor: engine, views
 BUDGETS = {
     "core": 1171,
     "store": 1031,
