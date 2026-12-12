@@ -21,6 +21,7 @@ from types import ModuleType
 import msgspec
 import pytest
 
+import test_plugin_files as plugin
 from argus.core import policy as pol
 from argus.core.config import GuardPolicy, host_allowed, parse_config, parse_policy
 from argus.core.enums import DraftAction
@@ -413,10 +414,112 @@ def test_explorers_and_mappers_stay_in_their_lane(ws: Ws) -> None:
         assert ws.bash("argus auth login", **who) == "deny"
         assert ws.bash("argus --no-daemon run start PROJ-1", **who) == "deny"
         assert ws.bash("argus --lease L1 admin gc", **who) == "deny"
-        assert ws.bash("argus run record-page --lease L1 --done", **who) is None
+        own = "deny" if agent_type == "argus-mapper" else None  # an explorer's commands; a mapper's list has none
+        assert ws.bash("argus run record-page --lease L1 --done", **who) == own
         assert ws.bash("argus map dossier /items", **who) is None
-        assert ws.bash("argus bug show B1", **who) is None and ws.bash("argus run brief L1", **who) is None
+        assert ws.bash("argus bug show B1", **who) == own and ws.bash("argus run brief L1", **who) == own
     assert ws.bash("argus run start PROJ-1") is None
+
+
+AGENT_MAY = {  # the whole of argus each agent runs; the rest is the coordinator's
+    "argus-explorer": {
+        *("browser goto", "browser snapshot", "browser click", "browser fill", "browser select", "browser press"),
+        *("browser wait", "browser eval", "browser screenshot", "browser batch"),
+        *("probe", "run record-page", "run brief", "bug search", "bug show", "bug attach-logs", "nav stats"),
+        "map dossier",
+    },
+    "argus-mapper": {"map dossier"},  # and `map sync`, but only to read the map's state or to resolve: see below
+}
+MAPPER = {"agent_id": "a2", "agent_type": "argus:argus-mapper"}
+
+
+@pytest.mark.parametrize("agent", sorted(AGENT_MAY))
+def test_an_agent_runs_the_commands_on_its_list_and_no_other(ws: Ws, agent: str) -> None:
+    """Every command of the thin client's table, run by the agent: the guard passes its list, to the command. A new
+    command is the coordinator's until a list names it, and a list cannot name one the table does not have."""
+    who = {"agent_id": "a1", "agent_type": f"argus:{agent}"}
+    passed = {op for op in cli.OPS if ws.bash(f"argus {op} x --lease L1", **who) is None}
+    assert passed == AGENT_MAY[agent]
+    assert all(d["rule"] == "agent.scope" for d in ws.denials()) and len(ws.denials()) == len(cli.OPS) - len(passed)
+
+
+@pytest.mark.parametrize("agent", sorted(AGENT_MAY))
+def test_every_command_an_agents_text_gives_it_is_one_it_may_run(ws: Ws, agent: str) -> None:
+    text = (plugin.AGENTS / f"{agent}.md").read_text(encoding="utf-8")
+    commands = [shlex.join(["argus", *plugin.command_argv(c)]) for c in plugin.whole_commands_in_markdown(text)]
+    who = {"agent_id": "a1", "agent_type": f"argus:{agent}"}
+    assert len(commands) >= 3, commands
+    assert [c for c in commands if ws.bash(c, **who) is not None] == []
+
+
+def test_the_guards_command_words_are_the_tables() -> None:
+    """After a word naming argus, one of these starts a command; the guard judges an agent's command by them."""
+    guard = _guard()
+    assert {op.split()[0] for op in cli.OPS} == guard._OP_WORDS
+    named = {" ".join(w for w in e.split() if w[:2] != "--") for es in guard._AGENT_OPS.values() for e in es.split(",")}
+    assert named <= set(cli.OPS) | guard._OP_WORDS  # a command, or a family by its first word
+    assert set(guard._AGENT_OPS) == set(AGENT_MAY)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "map sync --status",
+        "map sync --status --kind import --repo web --after 12",
+        "--no-daemon map sync --status",
+        'map sync --resolve \'[{"id": 12, "file": "web:src/pages/Orders.tsx", "name": "OrdersPage"}]\'',
+        "map sync --resolve=@pairs.json",
+        "map dossier --route /orders",
+    ],
+)
+def test_a_mapper_reads_the_maps_state_and_resolves_edges(ws: Ws, said: str) -> None:
+    assert ws.bash(f"argus {said}", **MAPPER) is None
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "map sync",  # indexes the repos
+        "map sync --full",
+        "map sync --drop web",
+        "map sync -- --status",  # after `--` it is no option
+        "map sync $HOW",
+        "$WHAT sync --status",  # a computed word may name any command
+        "map sync --statusx",
+        "map sync --drop=--status",  # the repo to drop, not the option
+        "map impact",
+        "browser goto /orders --lease L1",
+    ],
+)
+def test_a_mapper_never_syncs_the_map(ws: Ws, said: str) -> None:
+    """`map sync` alone indexes every repo and drops the ones it is not given: the coordinator's call."""
+    assert ws.bash(f"argus {said}", **MAPPER) == "deny"
+    assert ws.denials()[-1]["rule"] == "agent.scope"
+
+
+@pytest.mark.parametrize(
+    ("command", "decision"),
+    [
+        ("argus browser fill e3 argus --lease L1", None),  # the text `argus`, typed into a field
+        ("argus bug search argus", None),
+        ("argus browser goto /partners/argus --lease L1", None),
+        ("argus browser fill e3 argus run close --lease L1", None),  # still the fill's own words
+        ("argus help", None),  # the client answers these itself, and an unknown command runs nothing
+        ("argus --version", None),
+        ("argus frobnicate now", None),
+        ("env ARGUS_NO_DAEMON=1 argus browser snapshot --lease L1", None),
+        ("uv run argus run record-page --lease L1 --done", None),
+        ("env ARGUS_NO_DAEMON=1 argus run close run_1", "deny"),  # behind a wrapper it is judged the same
+        ("uv run argus run start PROJ-1", "deny"),
+        ("ls lib/argus && argus run status", "deny"),
+        ("argus run close record-page --lease L1", "deny"),  # a command is its first words, in their order
+        ("grep -rn x lib/argus", None),  # a path that ends in `argus` names no command
+        ("ls lib/argus tests", None),
+        ("cd ~/argus && git log -3", None),
+    ],
+)
+def test_only_a_word_that_names_a_command_is_judged(ws: Ws, command: str, decision: str | None) -> None:
+    assert ws.bash(command, **EXPLORER) == decision, command
 
 
 def test_standalone_decisions_are_the_coordinators_not_a_subagents(ws: Ws) -> None:

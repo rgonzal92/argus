@@ -243,6 +243,24 @@ def test_map_sync_resolve_reads_pairs_from_stdin(ctx: Ctx) -> None:
     assert ctx.db().execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
 
 
+def test_reading_the_maps_state_or_resolving_never_syncs(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard lets a mapper run `map sync` only with --status or --resolve (hooks/guard.py, _AGENT_OPS). Whatever
+    else such a call carries, it indexes no repo and drops none: both happen in sync.sync alone."""
+
+    synced: list[object] = []
+
+    def never(*given: object, **_: object) -> None:
+        synced.append(given)
+        raise AssertionError("map sync indexed")
+
+    monkeypatch.setattr(sync, "sync", never)
+    assert call(ctx, cmd_misc.map_sync, "--status", "--full", "--drop", "web").out.startswith("map: ")
+    r = call(ctx, cmd_misc.map_sync, "--resolve", "-", "--full", "--drop", "web", stdin=b"[]")
+    assert r.exit == 0 and r.out.startswith("resolved: 0 edges"), r.err
+    assert not synced
+    assert call(ctx, cmd_misc.map_sync, "--full", "--drop", "web").exit != 0 and len(synced) == 1  # the sync itself
+
+
 def test_map_sync_resolve_refuses_malformed_input(ctx: Ctx) -> None:
     r = call(ctx, cmd_misc.map_sync, "--resolve", "-", stdin=b'[{"id": "x"}]')
     assert r.exit == 1 and "argus:" in r.err and "next:" in r.err
