@@ -217,8 +217,12 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
     trace, reason, checked = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or "", args.opt("--checked")
+    pairs = [dict(v.partition("=")[::2] for v in args.values(f)) for f in ("--data", "--found-by")]
+    no_match = args.many("--no-match")
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
     lease = lease or next(iter(rest), None)
+    if pairs[0].keys() != pairs[1].keys() or not all(v for p in pairs for v in p.values()):
+        raise Usage('each --data <AC>=<item id or path> needs its --found-by <AC>="<list or filter used>"')
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
         raise Usage("name the lease and one of --done, --blocked, --release; --severity is LOW to CRITICAL")
     if bool(failed or title or symptom or status or endpoint or frame or err or trace) > bool(title and symptom):
@@ -266,6 +270,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             reason=reason,
             checked=checked or "",
             reached=ctx.browser.reached(lease) if ctx.browser is not None else None,
+            data={ref: (item, pairs[1][ref]) for ref, item in pairs[0].items()},
+            no_match=no_match,
         )
         meta["ac_macros"] = list(rec.ac_macros)
         head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded)

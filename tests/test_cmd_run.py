@@ -39,7 +39,20 @@ from argus.core.observability import LogQuery, bind_loki
 from argus.engine import dispatcher, fsm, prepass, triage
 from argus.engine.ports import BROWSER_STEP, ENV_WARNING, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
-from argus.store import bugs, coverage, db, decisions, drafts, events, grafana, pages, run_pages, runs, signals
+from argus.store import (
+    bugs,
+    coverage,
+    db,
+    decisions,
+    drafts,
+    events,
+    grafana,
+    pages,
+    route_values,
+    run_pages,
+    runs,
+    signals,
+)
 from argus.store.grafana import GrafanaSource
 from argus.surface import cmd_run
 from argus.surface.context import Ctx, Handler, Reply, invoke
@@ -514,6 +527,59 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     ]
     assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
     assert r.meta == {"lease": lease, "run": run_id, "ac_macros": acs}
+
+
+FAULT_AC = "AC3: a unit with status Fault shows a red status chip on /devices/units"
+
+
+def _fault_step(ctx: Ctx, acli: Path) -> tuple[str, str, int, int]:
+    """A Run whose third criterion needs a unit in Fault status, its step claimed and stepped through:
+    (run, lease, page id, the criterion's obligation id)."""
+    ticket: dict[str, Any] = json.loads(json.dumps(TICKET))
+    ticket["fields"]["description"] += "\n" + FAULT_AC
+    (acli / f"{KEY}.json").write_text(json.dumps(ticket), encoding="utf-8")
+    run_id, conn = dispatched(ctx), ctx.db()
+    while True:
+        lease, page_id = claim(ctx, run_id)
+        held = next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == lease)
+        if held.step == f"AC-{3}":
+            break
+        ok(ctx, cmd_run.run_record_page, lease, "--done")
+    stepped(ctx, run_id, lease, page_id)
+    (ac,) = mine(conn, run_id, page_id)
+    return run_id, lease, page_id, ac
+
+
+def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx, acli: Path) -> None:
+    """No test data was searched for: an explorer verified a Fault criterion on whatever unit it saw first."""
+    run_id, lease, _, ac = _fault_step(ctx, acli)
+    ac3 = f"AC-{3}"
+    argv = [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"]
+    r = call(ctx, cmd_run.run_record_page, *argv, exit=1)
+    assert f"{ac3} has preconditions (a unit with status Fault)" in r.err and "--data" in r.err
+    assert "--found-by" in call(ctx, cmd_run.run_record_page, *argv, "--data", f"{ac3}=unit-fault-07", exit=2).err
+    found = ["--data", f"{ac3}=/devices/units/unit-fault-07/overview", "--found-by", f"{ac3}=status filter Fault"]
+    out = ok(ctx, cmd_run.run_record_page, *argv, *found)
+    conn = ctx.db()
+    assert next(o for o in coverage.for_run(conn, run_id) if o.obligation_id == ac).status is ObligationStatus.VERIFIED
+    (ev,) = [e for e in events.of_type(conn, "page.recorded", run_id=run_id) if e.payload["lease_id"] == lease]
+    item = {"item": "/devices/units/unit-fault-07/overview", "found_by": "status filter Fault"}
+    assert ev.payload["data"] == {ac3: item}
+    learned = route_values.learned(conn)
+    assert learned["/devices/units/:unitId/:tabId"] == (
+        "/devices/units/unit-fault-07/overview",
+        "discovered",
+        f"{ac3}: status filter Fault",
+    )
+    assert "route values learned:" in out and "(discovered: " in out
+
+
+def test_no_match_records_the_criterion_unverified(ctx: Ctx, acli: Path) -> None:
+    run_id, lease, _, ac = _fault_step(ctx, acli)
+    out = ok(ctx, cmd_run.run_record_page, lease, "--done", "--no-match", f"AC-{3}")
+    assert f"#{ac} recorded UNVERIFIED, not VERIFIED: no matching item" in out
+    ob = next(o for o in coverage.for_run(ctx.db(), run_id) if o.obligation_id == ac)
+    assert ob.status is ObligationStatus.UNVERIFIED
 
 
 def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says_why(ctx: Ctx) -> None:

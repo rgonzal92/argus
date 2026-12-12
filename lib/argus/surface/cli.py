@@ -58,7 +58,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run claim-page": ("<run>", "claim the Run's next page for an explorer"),
     "run brief": ("<lease>", "a live lease's brief again, as the store stands now; the lease and its tries stay"),
     "run record-page": (
-        "--lease <lease> [--verified <ids> --checked <what was asserted>] "
+        "--lease <lease> [--verified <ids> --checked <what was asserted>] [--data <AC>=<item> --found-by <AC>=<how>] "
+        "[--no-match <AC>] "
         "[--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
         "[--top-frame <frame>] [--trace-id <id>] --done | --blocked [--reason <step that failed>] | --release",

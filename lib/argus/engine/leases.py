@@ -3,19 +3,20 @@ re-queues expired leases in every Run, then honours max_explorers (global) and l
 takes T8 on the Run's first claim, and claims the highest-priority QUEUED page. A page claimed twice without a
 result is BLOCKED; its obligations stay OPEN for the close Gate."""
 
+import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Literal
 
 import msgspec
 
 from argus.core.config import GrafanaConfig
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
-from argus.core.models import BugObservation, JsonValue, RouteParams, RunPage, Struct
+from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
-from argus.engine import dispatcher, fsm, triage
+from argus.engine import dispatcher, fsm, hydrator, triage
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, CodeFacts, ac_macro_name
-from argus.store import coverage, db, events, pages, run_pages, runs
+from argus.store import coverage, db, events, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
 LEASE_TTL_MS = run_pages.LEASE_TTL_MS
@@ -213,6 +214,25 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: int 
     return "" if checked.strip() else "no check recorded (--checked)"
 
 
+def _acs(owed: Iterable[Obligation], refs: Iterable[str]) -> dict[str, int]:
+    """The step's criteria by AC id; ValueError for an id the step does not owe."""
+    acs = {o.ref: o.obligation_id for o in owed if o.kind is ObligationKind.ACCEPTANCE_CRITERION}
+    if bad := sorted(set(refs) - set(acs)):
+        raise ValueError(f"{bad[0]} is not a criterion of this step; it owes {', '.join(acs) or 'none'}")
+    return acs
+
+
+def _need_data(mine: Mapping[int, Obligation], res: Resolutions, data: Mapping[str, tuple[str, str]]) -> None:
+    """A criterion with preconditions is not verified without the item used and how it was found."""
+    for o in (mine[i] for i, r in res.items() if r[0] is ObligationStatus.VERIFIED):
+        pre = hydrator.preconditions(o.text) if o.kind is ObligationKind.ACCEPTANCE_CRITERION else []
+        if pre and not all(data.get(o.ref, ("", ""))):
+            raise ValueError(
+                f"{o.ref} has preconditions ({'; '.join(pre)}): give --data {o.ref}=<item id or path> and"
+                f' --found-by {o.ref}="<list or filter used>", or --no-match {o.ref} when nothing matched'
+            )
+
+
 def record_page(
     conn: sqlite3.Connection,
     lease_id: str,
@@ -225,13 +245,17 @@ def record_page(
     reason: str = "",
     checked: str = "",
     reached: int | None = None,
+    data: Mapping[str, tuple[str, str]] | None = None,
+    no_match: Collection[str] = (),
     now: int | None = None,
 ) -> Recorded:
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
     before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
     or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
     page (`reached`: the stored page the daemon's session is on; None: the page of the lease's last step), after a
-    step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why."""
+    step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why.
+    A criterion with preconditions is verified only with the `data` used ({AC id: (item, how it was found)}),
+    which is stored and its path learned as a `discovered` route value; a `no_match` criterion is UNVERIFIED."""
     now = now or now_ms()
     own = finding.own_change if finding is not None else None
     if finding is not None and facts is not None:
@@ -247,11 +271,18 @@ def record_page(
         if bad := sorted(set(resolutions) - set(mine)):
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)
-        doubt = _doubt(conn, page, lease_id, reached, checked)
+        doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
+        acs = _acs(mine.values(), [*no_match, *data])
+        _need_data(mine, resolutions, data)
         downgraded = {i: doubt for i, r in resolutions.items() if r[0] is ObligationStatus.VERIFIED and doubt}
-        resolutions = {
-            i: (ObligationStatus.UNVERIFIED, *r[1:]) if i in downgraded else r for i, r in resolutions.items()
+        downgraded |= {acs[ref]: "no matching item" for ref in no_match}
+        unverified = {
+            i: (ObligationStatus.UNVERIFIED, None, resolutions.get(i, (None, None, None))[2]) for i in downgraded
         }
+        resolutions = {**resolutions, **unverified}
+        for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
+            path = item if item.startswith(("/", "http")) else re.sub(r":\w+", item, page.route, count=1)
+            route_values.learn(conn, [path] if ":" not in path else [], "discovered", detail=f"{ref}: {how}", now=now)
         if finding is not None:
             if finding.expect_text:  # bug reverify replays the lease's steps; the last one waits for this text
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
@@ -287,6 +318,10 @@ def record_page(
             "result_cas": result_cas,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
             "unverified": {str(i): why for i, why in downgraded.items()},
+            "data": {
+                r: {"item": mask(i[:EVIDENCE_CHARS]), "found_by": mask(h[:EVIDENCE_CHARS])}
+                for r, (i, h) in data.items()
+            },
             "checked": {
                 str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS]
                 for i in resolved
