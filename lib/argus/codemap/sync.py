@@ -346,6 +346,14 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
         )
 
 
+def _near(known: str, wanted: str) -> bool:
+    """The same method and path but for one leading segment either side has and the other lacks: a gateway's
+    '/device/api/units' for a service's '/api/units'."""
+    (method, path), (verb, want) = known.split(" ", 1), wanted.split(" ", 1)
+    long, short = sorted((path, want), key=len, reverse=True)
+    return method == verb and long.endswith(short) and long.count("/") == short.count("/") + 1
+
+
 def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[int, int]:
     """Rebuild code_edges and unresolved_edges from the refs stored on every node and the import specs
     stored on every file. Specs resolve against the files indexed now; a symbol a file does not declare
@@ -414,6 +422,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 for v in values if isinstance(values, list) else [values]:
                     add((tag, fk, v) if tag in ("opconst", "fn") else (tag, v), node_id)
     routes = [key[1] for key in by if len(key) == 2 and key[0] == "route"]
+    rest_keys = [key[1] for key in by if len(key) == 2 and key[0] == "rest"]
     splats = [(n[0], n[4]) for n in nodes if n[3] == "route" and n[4].endswith("/*")]
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
@@ -452,6 +461,10 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             elif tag == "rest":  # an action's route, the same with `v1` as `v{version}`, then an OpenAPI operation's
                 keys = [(t, k) for t in ("rest", "openapi_rest") for k in (rest, ver_wildcard(rest))]
                 dsts = next((by[k] for k in keys if k in by), [])
+                if not dsts and not soft:  # a typed client: its method named like an operationId, then a near route
+                    named = [by.get(("handler", f"openapi:{m.rsplit('.', 1)[-1]}"), []) for m in a.get("cs_method", [])]
+                    near = {k for k in rest_keys if _near(k, rest)}
+                    dsts = next(filter(None, named), by[("rest", near.pop())] if len(near) == 1 else [])
             else:
                 dsts = by.get((tag, rest), [])
             dsts = [d for d in dsts if d != node_id]
