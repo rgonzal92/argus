@@ -152,7 +152,7 @@ The environment argus tests, and the only hosts it may change: by default the ho
 _Avoid_: QA environment, test env
 
 **Code map**:
-What argus knows about the app from its source: routes, components, state, API operations, backend handlers and validation rules, and how they connect.
+What argus knows about the app from its source: routes, components, state, API operations, backend handlers and validation rules, and how they connect. A criterion hint can include validation rules from a component’s imported schema. It cannot verify an obligation.
 _Avoid_: shadow graph, index
 
 **Impact**:

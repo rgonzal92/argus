@@ -159,8 +159,14 @@ def read_imports(root: SgNode, facts: FileFacts) -> dict[str, Imported]:
             ]
             named = [(n.text(), a.text()) for n, a in pairs if n is not None and a is not None]
             value = exp.field("value")
-            for local, as_name in named + ([(value.text(), "default")] if value is not None else []):
-                if local in out:
+            if value is not None:
+                named.append((value.text() if value.kind() == "identifier" else "default", "default"))
+                if value.kind() == "regex" and (pattern := _pattern(value)):
+                    facts.patterns["default"] = pattern
+            for local, as_name in named:
+                if local not in out:
+                    facts.exports[as_name] = local
+                else:
                     facts.reexports[as_name] = [out[local][0][1:], out[local][1]]
             continue
         facts.imports.append(source)
@@ -283,6 +289,11 @@ class _File:
                 tops.append((child, False))
         for node, is_default in tops:
             for name, body in self._named(node):
+                if node.kind() == "lexical_declaration" and node.children()[0].kind() == "const":
+                    if (parent := node.parent()) and parent.kind() == "export_statement":
+                        self.facts.exports[name] = name
+                    if body.kind() == "regex" and (pattern := _pattern(body)):
+                        self.facts.patterns[name] = pattern
                 tsx = self.tsx and (_jsx(body, True) or _calls_hook(body))
                 if name[:1].isupper() and (tsx or _styled(body) is not None):
                     self.local_components.add(name)
@@ -431,6 +442,29 @@ class _File:
 
     def _component_body(self, comp: NodeFact, body: SgNode) -> None:
         names = self.ctx.names
+        uses = set()
+        identifiers = body.find_all(kind="identifier")
+        shadowed = {
+            n.text()
+            for n in identifiers
+            if (up := n.parent())
+            and up.kind() in ("required_parameter", "optional_parameter", "formal_parameters", "variable_declarator")
+            and (up.field("name") == n or up.kind() != "variable_declarator")
+        }
+        for ident in identifiers:
+            local = ident.text()
+            if local in shadowed or local not in self.imports:
+                continue
+            spec, sym, lazy = self.imports[local]
+            parent = ident.parent()
+            if (
+                not lazy
+                and parent
+                and parent.kind() in ("arguments", "member_expression", "jsx_expression", "pair", "return_statement")
+            ):
+                uses.add((spec[1:], sym))
+        if uses:
+            comp.attrs["schema_imports"] = sorted(uses)
         for el in _jsx(body, self.tsx):
             tag = _tag(el)
             if not tag[:1].isupper() or tag == "Route":
@@ -546,18 +580,28 @@ class _File:
         """schema-zod: each `field: z.<type>()...` member of an object (a `z.object({...})` or a plain record of
         rules) gives `schema_constraints` rows, read the way the back-end rules are: `min`/`max` (`min_length`/
         `max_length` on a string), `regex`, `type` email or url, `enum`, `nullable`. They go on the file's
-        components that name its top-level constant. shortcut: a schema no component of its file names (kept in a
-        file of its own) is counted missed and recorded nowhere; follow its import if real code does that."""
+        components that name the schema. Imported rules are linked after extraction."""
         comps = {n.name: n for n in self.facts.nodes if n.kind == "component"}
         users_of: dict[str, set[str]] = {}  # once per constant: a scan of the file's identifiers for each field is n^2
         for pair in self.root.find_all(kind="pair"):
             chain, key = _zod_chain(pair.field("value")), pair.field("key")
             if not chain or key is None or chain[0][0] in ("object", "array"):
                 continue
+            if key.kind() == "computed_property_name":
+                self.facts.tally("schema-zod", False)
+                continue
             field, base = key.text().strip("'\""), chain[0][0]
-            rows = [(field, *r) for m, args in chain if (r := _zod_rule(base, m, args))]
-            top = next((a for a in pair.ancestors() if a.kind() == "variable_declarator"), None)
-            const = (top.field("name") or top).text() if top is not None else "schema"
+            rows = [
+                (field, *r) for m, args in chain if (r := _zod_rule(base, m, args, self.facts.patterns, self.imports))
+            ]
+            # A conditional or factory may select different schemas at runtime.
+            top = next((a for a in pair.ancestors() if a.kind() in ("variable_declarator", "export_statement")), None)
+            if top is None or (value := top.field("value")) is None:
+                continue
+            if value.kind() != "object" and not _zod_chain(value):
+                self.facts.tally("schema-zod", False)
+                continue
+            const = binding.text() if (binding := top.field("name")) else "default"
             if comps and const not in users_of:  # no component in the file: no owner, no scan
                 users_of[const] = {
                     n.field("name").text()  # type: ignore[union-attr]
@@ -567,9 +611,16 @@ class _File:
                     if n.kind() in ("function_declaration", "variable_declarator") and n.field("name") is not None
                 }
             owners = [c for name, c in comps.items() if name in users_of.get(const, ())]
+            if top.kind() == "export_statement" or (
+                (decl := top.parent())
+                and decl.children()[0].kind() == "const"
+                and (scope := decl.parent())
+                and scope.kind() in ("program", "export_statement")
+            ):
+                self.facts.schemas.setdefault(const, []).extend(rows)
             for owner in owners:
-                owner.constraints += rows
-            self.facts.tally("schema-zod", bool(owners) and key.kind() != "computed_property_name")
+                owner.constraints.extend(rows)
+            self.facts.tally("schema-zod", bool(owners) or const in self.facts.exports.values())
 
     # ---------------------------------------------------------------- routes
     def routes(self) -> None:
@@ -639,7 +690,13 @@ def _zod_chain(node: SgNode | None) -> list[tuple[str, list[SgNode]]]:
     return out[::-1] if node is not None and node.text() == "z" else []
 
 
-def _zod_rule(base: str, method: str, args: list[SgNode]) -> tuple[str, str] | None:
+def _pattern(node: SgNode) -> str | None:
+    return next((c.text() for c in node.children() if c.kind() == "regex_pattern"), None)
+
+
+def _zod_rule(
+    base: str, method: str, args: list[SgNode], patterns: dict[str, str], imports: dict[str, Imported]
+) -> tuple[str, str] | None:
     """One link of a Zod chain as (rule, value), named like the back end's rules; None for what is no limit."""
     first = args[0].text() if args else ""
     if method in ("min", "max") and first:
@@ -649,8 +706,13 @@ def _zod_rule(base: str, method: str, args: list[SgNode]) -> tuple[str, str] | N
     if method == "nonempty":
         return ("min_length", "1")
     if method == "regex":  # the pattern without its slashes and flags, as the probes compile it
-        body = next((c.text() for c in args[0].children() if c.kind() == "regex_pattern"), None) if args else None
-        return ("regex", body) if body else None  # shortcut: a pattern held in a constant is not followed
+        if not args:
+            return None
+        if args[0].kind() == "identifier" and first in imports:
+            spec, sym, lazy = imports[first]
+            return None if lazy else ("pattern_ref", spec[1:] + "#" + sym)
+        body = patterns.get(first) if args[0].kind() == "identifier" else _pattern(args[0])
+        return ("regex", body) if body else None
     rule = _ZOD_RULES.get(method)
     return (rule, method if rule == "type" else first) if rule else None
 

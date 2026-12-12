@@ -230,12 +230,18 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 ticket,
                 personas=names,
                 sweep=ctx.config.grafana.sweep,
-                hint=facts.evidence,
+                hint=facts.criterion_hint,
             )
             _learn(ctx, conn, ticket)
         else:
             planner.plan(
-                conn, ctx.cas, run_id, facts, extra_routes=extra, sweep=ctx.config.grafana.sweep, hint=facts.evidence
+                conn,
+                ctx.cas,
+                run_id,
+                facts,
+                extra_routes=extra,
+                sweep=ctx.config.grafana.sweep,
+                hint=facts.criterion_hint,
             )
         return view.status(conn, run_id)
 

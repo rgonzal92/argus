@@ -579,8 +579,8 @@ class Call:
             named = (w for k, w in enumerate(a) if re.match(flags + "[cm]|-$", w) or (w[:1] != "-" and k not in value))
             stdin = stdin or next(named, "-") == "-"
         code = " ".join(given + [t for t, rs in self.texts if stdin and c in rs])
-        # shortcut: only Python's code is read for acli (node -e, perl -e, ruby -e calling it pass), add theirs when
-        # an agent is seen driving acli through another interpreter or the hooks budget has room
+        # shortcut: the Coordinator check reads only Python for indirect acli calls. Extend it if another
+        # interpreter is used for Jira. Explorer and Mapper can run only direct argus commands.
         if re.search(r"\bacli\b", code):  # through subprocess or os.system: Jira writes go through the CLI
             return "deny", "jira.python", "Python may not run acli; Jira writes go through `argus bug publish`"
         if not re.search(r"\b(urllib3?(?!\.parse\b)|http\.client|from\s+http\s+import|requests|httpx)\b", code):

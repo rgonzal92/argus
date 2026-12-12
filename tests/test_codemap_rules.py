@@ -570,3 +570,42 @@ def test_send_of_a_variable_is_typed_by_its_parameter_or_its_new() -> None:
     assert ("invokes", "cmd:CreateItem.Command", "") in handlers["ItemsController.Create"]
     assert ("invokes", "cmd:UpdateItem.Command", "") in handlers["ItemsController.Update"]
     assert not [r for r in handlers["ItemsController.Delete"] if r[0] == "invokes"]
+
+
+def test_sync_persists_each_extractors_nodes_and_rules(tmp_path: Path) -> None:
+    doc = {
+        "openapi": "3.0.0",
+        "paths": {},
+        "components": {
+            "schemas": {"Draft": {"type": "object", "properties": {"name": {"type": "string", "maxLength": 8}}}}
+        },
+    }
+    inputs = {
+        "Form.tsx": "export function Form(){return <form/>}",
+        "api.cs": CS,
+        "query.graphql": "input Filter { name: String! }",
+        "openapi.json": json.dumps(doc),
+        "form.spec.ts": "import {test} from '@playwright/test'; "
+        "test('opens', async ({ page }) => { await page.goto('/form'); });",
+    }
+    root = tmp_path / "suite"
+    root.mkdir()
+    for file, text in inputs.items():
+        (root / file).write_text(text)
+    conn = db.connect(tmp_path / "contract.db")
+    sync.sync(conn, [RepoConfig(id="suite", root="suite", role="tests")], tmp_path, NAMES)
+    nodes = {tuple(row) for row in conn.execute("SELECT rel_path,kind FROM code_nodes")}
+    assert {
+        ("Form.tsx", "component"),
+        ("api.cs", "validator"),
+        ("query.graphql", "validator"),
+        ("openapi.json", "validator"),
+        ("form.spec.ts", "e2e_test"),
+    } <= nodes
+    rows = {
+        tuple(row)
+        for row in conn.execute("SELECT rel_path,field,rule FROM code_nodes JOIN schema_constraints USING(node_id)")
+    }
+    assert {("query.graphql", "name", "required"), ("openapi.json", "name", "max_length")} <= rows
+    assert any(path == "api.cs" for path, _, _ in rows)
+    conn.close()

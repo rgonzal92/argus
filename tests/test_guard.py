@@ -1352,15 +1352,14 @@ def test_the_guards_defaults_match_core_policy_builder(ws: Ws) -> None:
     g = _guard()
     cfg = parse_config('[app]\nstaging_hosts = ["app.staging.example.com"]\n')
     doc = pol.build_policy_doc(cfg, Path("~/.local/share/argus"))
-    for name, expected in g._LISTS.items():
-        sec, key = name.split(".")
-        assert doc[sec][key] == expected, name
-    for name, expected in g._INTS.items():
-        sec, key = name.split(".")
-        assert doc[sec][key] == expected, name
-    for name, expected in g._TEXTS.items():
-        sec, key = name.split(".")
-        assert doc[sec][key] == expected, name
+    defaults = g.Policy(None)
+    assert defaults.staging == []
+    assert defaults.lists | defaults.ints | defaults.texts == {
+        f"{section}.{key}": value
+        for section in ("jira", "grafana", "secrets", "breaker", "approvals")
+        for key, value in doc[section].items()
+        if (section, key) != ("approvals", "ttl_s")  # token expiry is enforced by core
+    }
     toml = '[app]\nstaging_hosts = ["app.staging.example.com"]\n[grafana.tools]\nquery_loki = "loki_q"\n'
     custom = parse_config(toml)
     ws.write_policy(pol.build_policy_doc(custom, ws.root / ".argus" / "data"))
@@ -1473,6 +1472,11 @@ def test_the_spec_example_policy_parses_in_core_and_the_guard(ws: Ws) -> None:
     spec = (ROOT / "docs" / "ARGUS_V2_SPEC.md").read_text(encoding="utf-8")
     text = spec.split("### 11.3")[1].split("```json")[1].split("```")[0]
     parse_policy(text)
+    example = json.loads(text)
+    g = _guard()
+    for path, value in (g._LISTS | g._INTS | g._TEXTS).items():
+        section, key = path.split(".")
+        assert example[section][key] == value
     ws.write_policy(text)
     assert ws.bash("curl -X POST https://api.staging.example.com/x") is None
     assert ws.bash("acli jira workitem create") == "deny"

@@ -528,7 +528,7 @@ class MapFacts:
     def constraints(self, page_id: int) -> list[Constraint]:
         return constraints(self.conn, page_id, forms=False)
 
-    def evidence(self, page_id: int, text: str) -> str:
+    def criterion_hint(self, page_id: int, text: str) -> str:
         """The validation rules in the code the page reaches for the one field `text` (an unsettled criterion)
         names, as 'field: rule value, ... (where)'; '' when no field or more than one fits. A field counts when
         its name, four letters or more, is in the text with spaces and case dropped. A hint for the report: it

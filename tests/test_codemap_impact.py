@@ -199,11 +199,11 @@ def test_constraints_reach_from_the_page_to_the_backend_validator(twin: sqlite3.
 
 def test_evidence_is_the_one_rule_a_criterion_names_a_field_of(twin: sqlite3.Connection) -> None:
     facts, unit = impact.MapFacts(twin), _page(twin, UNIT)
-    assert facts.evidence(unit, "the airflow limit takes values up to TBD") == (
+    assert facts.criterion_hint(unit, "the airflow limit takes values up to TBD") == (
         "airflowLimit: max 200, min 20 (UnitSettingsTab, UpdateUnitSettingsValidator)"  # the form and the API agree
     )
-    assert facts.evidence(unit, "the page shows a banner?") == ""  # no field named
-    assert facts.evidence(unit, "airflow limit and fan speed are TBD") == ""  # two fields fit: no guess
+    assert facts.criterion_hint(unit, "the page shows a banner?") == ""  # no field named
+    assert facts.criterion_hint(unit, "airflow limit and fan speed are TBD") == ""  # two fields fit: no guess
 
 
 def test_zod_form_rules_are_constraints_and_their_drift_from_the_back_end_is_noted(twin: sqlite3.Connection) -> None:
@@ -215,7 +215,7 @@ def test_zod_form_rules_are_constraints_and_their_drift_from_the_back_end_is_not
         ("UnitSettingsTab", "fanSpeed", "min", "0"),
         ("UnitSettingsTab", "notes", "max_length", "500"),
     } <= got
-    assert not any(c[2] == "regex" for c in got)  # a pattern in a constant is not followed
+    assert ("UnitSettingsTab", "purgeDuration", "regex", r"^\d{2,}:[0-5]\d:[0-5]\d$") in got
     assert impact.drift(twin, unit) == [
         "fanSpeed min: front end 0, back end >0"
     ]  # the form takes 0, the API refuses it
@@ -1950,3 +1950,93 @@ def test_a_repo_reached_through_a_symlink_is_walked_like_its_target(tmp_path: Pa
     (real / "App.tsx").write_text("export const App = () => null;\n")
     (tmp_path / "link").symlink_to(real)
     assert sync.walk(tmp_path / "link") == {"App.tsx"}
+
+
+def test_imported_schema_incremental_equals_fresh(tmp_path: Path) -> None:
+    form = """import {rules as checks} from './barrel';
+export function Form(){useForm({resolver:zodResolver(checks)});return <form/>}
+export function Other(){return <form/>}"""
+    schema = """import {z} from 'zod';
+import {CODE as pattern} from './patterns';
+const LOCAL=/local/;
+export const rules=z.object({name:z.string().min(2).regex(LOCAL),
+code:z.string().regex(pattern),unknown:z.string().regex(makePattern())});"""
+    files = {
+        "Form.tsx": form,
+        "schema.ts": schema,
+        "patterns.ts": "export const CODE=/alpha/i;",
+        "barrel.ts": "export {rules} from './schema';",
+    }
+    conn = _sync_files(tmp_path, files)
+
+    def rows(db_conn: sqlite3.Connection) -> set[tuple[str, ...]]:
+        return {
+            tuple(r)
+            for r in db_conn.execute(
+                "SELECT name,field,rule,value FROM code_nodes JOIN schema_constraints USING(node_id)"
+            )
+        }
+
+    base = {("Form", "name", "min_length", "2"), ("Form", "name", "regex", "local")}
+    assert rows(conn) == base | {("Form", "code", "regex", "alpha")}
+    for case, (path, source, expected) in enumerate(
+        [
+            ("patterns.ts", "export const CODE=/beta/;", base | {("Form", "code", "regex", "beta")}),
+            ("patterns.ts", "export const CODE=dynamic();", base),
+            ("schema.ts", "export const rules=dynamic();", set()),
+        ]
+    ):
+        files[path] = source
+        (tmp_path / "repo" / path).write_text(source)
+        sync.sync(conn, [RepoConfig(id="r", root="repo", role="frontend")], tmp_path, NAMES)
+        fresh = _sync_files(tmp_path / str(case), files)
+        assert rows(conn) == rows(fresh) == expected
+        fresh.close()
+    conn.close()
+
+
+def test_ambiguous_barrel_and_shadowed_schema_are_skipped(tmp_path: Path) -> None:
+    schema = "import {z} from 'zod';export const form=z.object({name:z.string().max(4)});"
+    files = {
+        "a.ts": schema,
+        "b.ts": schema.replace("max(4)", "max(9)"),
+        "barrel.ts": "export * from './a';export * from './b';",
+        "Form.tsx": """import {form} from './barrel';
+export function Form(){useForm({resolver:zodResolver(form)}); return <div/>}""",
+        "Other.tsx": """import {form} from './a';
+export function Other(form:any){useForm({resolver:zodResolver(form)});return <form/>}""",
+        "Dynamic.tsx": """import {form} from './a';
+export function Dynamic(){useForm({resolver:zodResolver(flag?form:other)});return <form/>}""",
+    }
+    conn = _sync_files(tmp_path, files)
+    assert not conn.execute("SELECT * FROM schema_constraints WHERE field='name'").fetchall()
+    conn.close()
+
+
+def test_local_schema_imports_default_pattern_through_alias(tmp_path: Path) -> None:
+    files = {
+        "pattern.ts": "const code=/ABC/; export default code;",
+        "Form.tsx": """import {z} from 'zod';import pattern from './pattern';
+const schema=z.object({code:z.string().regex(pattern),[dynamic]:z.string().max(4)});
+export function Form(){schema.parse(data);return <form/>}""",
+    }
+    conn = _sync_files(tmp_path, files)
+    assert [tuple(row) for row in conn.execute("SELECT field,rule,value FROM schema_constraints")] == [
+        ("code", "regex", "ABC")
+    ]
+    conn.close()
+
+
+def test_imported_default_schema_and_conditional_schema(tmp_path: Path) -> None:
+    files = {
+        "rules.ts": """import {z} from 'zod';
+export default z.object({title:z.string().min(3)});
+export const conditional = flag ? z.object({wrong:z.string().max(4)}) : other;""",
+        "Form.tsx": """import schema, {conditional} from './rules';
+export function Form(){schema.parse(data);conditional.parse(data);return <form/>}""",
+    }
+    conn = _sync_files(tmp_path, files)
+    assert [tuple(row) for row in conn.execute("SELECT field,rule,value FROM schema_constraints")] == [
+        ("title", "min_length", "3")
+    ]
+    conn.close()
