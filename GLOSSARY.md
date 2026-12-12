@@ -186,6 +186,10 @@ A fixed bug sighted again on a newer build.
 **Evidence**:
 The stored record that shows a finding: a screenshot, the page's structure, recent requests, backend logs.
 
+**Silent write**:
+A write the app answered as saved that a later read of the same record does not show.
+_Avoid_: fake save, lost update
+
 **Deny list**:
 The actions argus must never perform on the app, whatever the Run. No approval overrides it.
 _Avoid_: hard ban, safety rule, blocklist

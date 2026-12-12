@@ -133,6 +133,8 @@ http = [{ method = "POST", path = "/api/commands/*" }]
 
 # Optional: the only tenants write probes may run in (a Run's --tenant), and a designated record they may change
 # in place when no recipe below can create one: its baseline is read first and written back after (spec D16).
+# With allowed_tenants set, argus also checks the session that sends each write: its tenant comes from the bearer
+# token (a JWT) or from one GET of [auth] check_path. A tenant it cannot tell refuses the write.
 # [seed]
 # allowed_tenants = ["north"]
 # [[seed.restores]]
