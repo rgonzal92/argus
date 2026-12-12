@@ -129,15 +129,15 @@ class Watch:
             (SignalKind.SCHEMA_DRIFT, f"{call}: no {f}", f"{call} answered 2xx without the required field {f}")
             for f in missing
         ]
+        tail = path.rstrip("/").rsplit("/", 1)[-1]  # a bare REST list is the records of the segment its URL ends on
         if write:
-            tail = path.rstrip("/").rsplit("/", 1)[-1]
             for rid, fields, _ in list(records(sent)) or [(tail, sent if isinstance(sent, dict) else {}, "")]:
                 before = self._read.get(rid, {})
                 changed = {k: before[k] for k, v in fields.items() if k in before and before[k] != v}
                 if changed and fields.keys() <= before.keys() | {"id"}:  # the same kind of record, not just the same id
                     self._sent[rid] = (call, changed)
             return out
-        for rid, fields, under in records(got):
+        for rid, fields, under in records(got, under=tail):
             if under and (kept := traits(fields)) and len(self.seen) < SEEN_CAP:
                 self.seen[under, rid] = kept
             sender, changed = self._sent.pop(rid, ("", {}))
