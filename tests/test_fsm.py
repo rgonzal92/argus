@@ -443,16 +443,19 @@ def test_the_plan_gate_waits_for_questions_drift_and_review(conn: sqlite3.Connec
     assert fsm.plan_gate(conn, _run(conn, run_id)) == []
     q, env = _ask(conn), _ask(conn, run_id)
     drift = _ob(conn, run_id, K.DRIFT, "drift")
-    assert fsm.plan_gate(conn, _run(conn, run_id)) == [
-        f"blocking question {q} is unanswered: Which roles may edit?",
+    assert fsm.plan_gate(conn, _run(conn, run_id)) == [  # the ticket's question holds no Run without --review
         f"blocking question {env} is unanswered: env check failed: b2 unhealthy",
         f"drift (obligation {drift}): re-plan or proceed",
     ]
-    decisions.answer(conn, q, "admins only")
     decisions.answer(conn, env, "redeployed")
     coverage.resolve(conn, drift, OB.WAIVED, ResolvedBy.HUMAN, waiver_reason="proceed")
     assert fsm.plan_gate(conn, _run(conn, run_id)) == []
     review = _run_at(conn, S.AWAITING_PLAN_APPROVAL, review=True)
+    asked = f"blocking question {q} is unanswered: Which roles may edit?"
+    assert fsm.plan_gate(conn, _run(conn, review)) == [asked, "the Run was started with --review"]
+    with pytest.raises(fsm.GuardRefused, match="Which roles may edit"):
+        fsm.approve(conn, review, "human")  # an approval does not pass an open question
+    decisions.answer(conn, q, "admins only")
     assert fsm.plan_gate(conn, _run(conn, review)) == ["the Run was started with --review"]
 
 
@@ -928,12 +931,14 @@ def test_next_step_on_a_closed_run_tears_its_live_fixtures_down_first(conn: sqli
 
 
 def test_next_step_answers_an_open_question_first(conn: sqlite3.Connection) -> None:
-    plan, close = _run_at(conn, S.AWAITING_PLAN_APPROVAL), _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    plan, close = _run_at(conn, S.AWAITING_PLAN_APPROVAL, review=True), _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    unattended = _run_at(conn, S.AWAITING_PLAN_APPROVAL)
     q, cause = (
         _ask(conn),
         decisions.ask(conn, "cannot place bug_1", run_id=close, gate="close", bug_id="bug_1", blocking=True),
     )
     assert fsm.next_step(conn, plan) == f"argus run plan {plan} --answer {q} <answer>"
+    assert fsm.next_step(conn, unattended) == f"argus run plan --approve {unattended}"  # no --review: nobody is asked
     assert fsm.next_step(conn, close) == f"argus run plan {close} --answer {cause} <answer>"
 
 

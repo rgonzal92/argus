@@ -23,6 +23,7 @@ from argus.store.cas import CAS
 ACTOR = "coordinator"
 RENDER_CAP = 800
 DRIFT_REF = "ticket"
+UNSETTLED = "is not settled"  # how the blocking question of a TBD or '?' criterion reads after its id
 SEARCH_ALONE, SEARCH_SUPPLEMENT = 10, 3  # code-search pages: without a commit's impact, and added to one
 _FENCE_TOKENS = est_tokens(fence("")) + 1
 _LIVE_BUGS = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
@@ -236,7 +237,7 @@ def ambiguities(ticket: Ticket, personas: Sequence[str]) -> list[Ambiguity]:
     as_whom = f"Check as persona '{personas[0]}'" if personas else "Check as the Run's persona"
     for ac in ticket.acs:
         if _UNSETTLED.search(_URL_QUERY.sub("", ac.text)):
-            out.append(Ambiguity(f"{k} {ac.id} is not settled: {ac.text}", True, None))
+            out.append(Ambiguity(f"{k} {ac.id} {UNSETTLED}: {ac.text}", True, None))
         elif m := _VAGUE.search(ac.text):
             q = f"{k} {ac.id} says '{m[1]}', which is vague: {ac.text}"
             out.append(Ambiguity(q, False, f"'{m[1]}' means no worse than the page behaves today"))

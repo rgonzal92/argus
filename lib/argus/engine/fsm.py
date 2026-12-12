@@ -151,6 +151,13 @@ def open_ambiguities(conn: Conn, run: RunRecord, *, gate: Gate | None = None, ru
     return decisions.open_blocking(conn, run.ticket_key, run.run_id, gate=gate, run_only=run_only)
 
 
+def _asks(conn: Conn, run: RunRecord, gate: Gate) -> list[Decision]:
+    """The questions that hold `run` at a Gate. Without --review only the Run's own do (the environment, the Build,
+    sign-in): a ticket's open question never holds, its criterion was recorded UNVERIFIED at plan time instead, so
+    the Run ends BLOCKED and the human answers afterwards."""
+    return open_ambiguities(conn, run, gate=gate, run_only=not run.review)
+
+
 def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
     """SUSPECTED bugs sighted in this Run with no bug.reverified event here at or after their last sighting."""
     sightings = bugs.run_sightings(conn, run.run_id)  # oldest first, so each bug keeps its last sighting
@@ -215,9 +222,7 @@ GUARDS: dict[str, Guard] = {
         + _unless(r.mode is RunMode.EXPLORE or r.ticket_hash, "the ticket was neither read nor pasted")
     ),
     "plan_complete": lambda c, r, a, p: _planned(c, r),
-    "plan_gate": lambda c, r, a, p: (
-        _ask_reasons(open_ambiguities(c, r, gate="plan")) if _approved(c, r) else plan_gate(c, r)
-    ),
+    "plan_gate": lambda c, r, a, p: _ask_reasons(_asks(c, r, "plan")) if _approved(c, r) else plan_gate(c, r),
     "prepass_complete": lambda c, r, a, p: [
         f"no pre-pass result yet for {pg.route}"
         for pg in run_pages.for_run(c, r.run_id)
@@ -236,10 +241,10 @@ GUARDS: dict[str, Guard] = {
 
 
 def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
-    """6.4: an unanswered blocking question of the ticket or Run (env, Build; not an unplaced bug's), drift,
-    --review. Empty: pass."""
+    """6.4: an unanswered blocking question of the Run (env, Build; not an unplaced bug's), and with --review of
+    the ticket too; drift; --review. Empty: pass."""
     drift = [f"drift (obligation {o.obligation_id}): re-plan or proceed" for o in _open(conn, run.run_id, K.DRIFT)]
-    return _ask_reasons(open_ambiguities(conn, run, gate="plan")) + drift + _unless(not run.review, REVIEW)
+    return _ask_reasons(_asks(conn, run, "plan")) + drift + _unless(not run.review, REVIEW)
 
 
 def close_gate(conn: Conn, run: RunRecord) -> list[str]:
@@ -463,7 +468,7 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     if s in TERMINAL:
         return f"nothing: {r} is {s}"
     closing = s is S.AWAITING_CLOSE_DECISION
-    asks = open_ambiguities(conn, run, gate=CLOSE_GATE if closing else PLAN_GATE)
+    asks = _asks(conn, run, CLOSE_GATE if closing else PLAN_GATE)
     if (closing or s is S.AWAITING_PLAN_APPROVAL) and asks:
         return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
