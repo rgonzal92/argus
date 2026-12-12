@@ -183,7 +183,7 @@ def partial(conn: sqlite3.Connection, run_id: str) -> str:
     swept = events.of_type(conn, SWEEP_RECORDED, run_id=run_id)
     p = swept[-1].payload if swept else {}
     left, done = p.get("left_out"), p.get("swept")
-    if p.get("outcome") != "UNVERIFIED" or not isinstance(left, int) or not isinstance(done, int):
+    if p.get("outcome") != "UNVERIFIED" or not isinstance(left, int) or not isinstance(done, int) or not left:
         return ""
     return (
         f"backend sweep PARTIAL: {done} of {done + left} ids swept, {left} left out past the {MAX_SWEEP_CALLS}-call cap"
@@ -203,10 +203,10 @@ def sweep_calls(
     if source is None:
         return ended(
             f"no Loki datasource is stored for the backend sweep of {run_id}.\n"
-            "Store one (save the list_datasources reply to a file, then `argus admin setup --grafana @<file>`), or"
-            " record the sweep as not run (it stays OPEN for the close Gate):"
-            f" argus run close --sweep {run_id} --results null",
-            "argus admin setup --grafana @<file>",
+            f"Call {binding.mcp_name(binding.tools.list_datasources)}, save its reply to a file and give it: argus"
+            " stores the one Loki datasource it lists, or records the sweep UNVERIFIED when there is none or more"
+            " than one.",
+            f"argus run close --sweep {run_id} --grafana @<file>",
         )
     if not queries:
         return ended(
@@ -234,6 +234,7 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     left = swept[-1].payload.get("left_out") if swept else 0
     said = partial(conn, run.run_id) or (f"Backend sweep{left_out(left)}" if isinstance(left, int) and left else "")
     lines += [f"- {said}"] if said else []
+    lines += [f"- {fsm.NO_LOG_CHECK}"] * (not coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP))
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
     rows, why, saw = [], doubts(conn, run.run_id), evidence(conn, run.run_id)

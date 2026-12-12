@@ -43,9 +43,11 @@ async def test_a_refused_build_change_is_refused_with_the_runs_next_step(
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     with db.write(conn):
         runs.set_fields(conn, run_id, {"build": "old"})  # planned on another build than the twin's "a"
+        conn.execute("UPDATE runs SET review = 1 WHERE run_id = ?", (run_id,))  # --review: a Build change asks
     await bc._ok(browser.run_prepass, ctx, run_id)
     (asked,) = decisions.open_blocking(conn, e2e.KEY, run_id)
     fsm.answer(conn, run_id, asked.decision_id, "no")
+    fsm.approve(conn, run_id, "human")
     r = await bc._call(browser.run_prepass, ctx, run_id)
     assert r.exit == EXIT_FAILED and "was refused" in r.err and "internal error" not in r.err
     assert f"next: {fsm.next_step(conn, run_id)}" in r.err

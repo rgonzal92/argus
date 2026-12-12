@@ -613,6 +613,14 @@ def test_without_a_grafana_source_the_sweep_stays_open(conn: sqlite3.Connection)
     assert e.payload["outcome"] == "OPEN"
 
 
+def test_a_sweep_with_no_log_source_to_ask_is_unverified_with_its_reason(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    assert triage.record_sweep(conn, run.run_id, None, no_source=True) is ObligationStatus.UNVERIFIED
+    [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, triage.NO_LOG_SOURCE)
+
+
 # ---------------------------------------------------------------- staging a create_bug Draft
 
 

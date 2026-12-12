@@ -55,6 +55,7 @@ _RECORD = frozenset({"level", "msg", "message"})  # a structured log record's fi
 _FIELDS = ("severity", "endpoint", "http_status", "error_class", "top_frame", "first_build", "last_build", "bug_id")
 
 
+NO_LOG_SOURCE = "the backend sweep did not run: the Grafana server lists no single Loki datasource"
 UNPLACED_TEXT = "Whether this bug is the ticket's own change"
 UNPLACED = "the code map cannot place the bug, so nothing says whether the ticket's change caused it"
 
@@ -353,11 +354,13 @@ def record_sweep(
     facts: CodeFacts | None = None,
     findings: Sequence[Finding] | None = None,
     left_out: int = 0,
+    no_source: bool = False,
 ) -> ObligationStatus:
     """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
     answer in its own write transaction, and advance the Run's FSM. Returns the outcome. `left_out`: how many ids the
     call cap kept out of the sweep: clean replies then make it UNVERIFIED (PARTIAL), never VERIFIED; error lines
-    still FAIL it. The payload holds how many ids were swept and left out."""
+    still FAIL it. The payload holds how many ids were swept and left out. `no_source` (with no results): there is
+    no single Loki datasource to ask, so the sweep is UNVERIFIED at once with that reason and nobody is asked."""
     lines = _lines(results)
     if findings is None:
         if lines and facts is None:
@@ -368,7 +371,7 @@ def record_sweep(
     with db.write(conn):
         found: list[str] = []
         if lines is None:
-            outcome = ObligationStatus.OPEN
+            outcome = ObligationStatus.UNVERIFIED if no_source else ObligationStatus.OPEN
         elif not lines:
             outcome = ObligationStatus.UNVERIFIED if left_out else ObligationStatus.VERIFIED
         else:
@@ -381,7 +384,10 @@ def record_sweep(
         if outcome is not ObligationStatus.OPEN:  # an own-change bug, when the sweep found one
             bug_id = found[0] if found else None
             for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):
-                coverage.resolve(conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id)
+                why = NO_LOG_SOURCE if no_source else None
+                coverage.resolve(
+                    conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id, waiver_reason=why
+                )
         payload: dict[str, JsonValue] = {
             "outcome": outcome.value,
             "queries": len(results or ()),

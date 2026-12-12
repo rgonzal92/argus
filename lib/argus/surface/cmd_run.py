@@ -19,6 +19,7 @@ from argus.integrations import jira
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, events, grafana, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
+from argus.surface.admin import grafana_sources
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import checked_base, env_report
 from argus.views import inbox as inbox_view
@@ -199,10 +200,11 @@ def run_plan(ctx: Ctx, args: Args) -> str:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
             ticket = _ticket(ctx, run.ticket_key or "")
-            planner.replan(conn, ctx.cas, run_id, facts, ticket, personas=[p.name for p in ctx.config.auth.personas])
+            names = [p.name for p in ctx.config.auth.personas]
+            planner.replan(conn, ctx.cas, run_id, facts, ticket, personas=names, sweep=ctx.config.grafana.sweep)
             _learn(ctx, conn, ticket)
         else:
-            planner.plan(conn, ctx.cas, run_id, facts, extra_routes=extra)
+            planner.plan(conn, ctx.cas, run_id, facts, extra_routes=extra, sweep=ctx.config.grafana.sweep)
         return view.status(conn, run_id)
 
 
@@ -313,10 +315,11 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
 
 def run_close(ctx: Ctx, args: Args) -> str:
     sweep, requeue = args.flag("--sweep"), args.flag("--requeue")
-    waive, results = args.opt("--waive"), args.opt("--results")
+    waive, results, listed = args.opt("--waive"), args.opt("--results"), args.opt("--grafana")
     run_id, *reason = args.finish(1)
-    if results not in (None, "-") or (results and not sweep) or sweep + requeue + bool(waive) > 1:
-        raise Usage("give one of --sweep [--results -], --requeue, or --waive <id> <reason>")
+    one_body = results in (None, "-") and listed in (None, "-") and not (results and listed)
+    if not one_body or ((results or listed) and not sweep) or sweep + requeue + bool(waive) > 1:
+        raise Usage("give one of --sweep [--results - | --grafana -], --requeue, or --waive <id> <reason>")
     if bool(reason) != bool(waive):
         raise Usage("--waive <id> needs a reason, and nothing else takes one")
     try:
@@ -326,6 +329,14 @@ def run_close(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         g, facts = ctx.config.grafana, MapFacts(conn)
         plan, left = triage.sweep_plan_for_run(conn, run_id, g.service_label, facts=facts) if sweep else ([], [])
+        if listed:  # the Coordinator's list_datasources reply: store its one Loki source, or give the sweep up
+            with suppress(ValueError):
+                found = [s for s, _ in grafana_sources(json.loads(args.stdin()), g.service_label, kinds=("loki",))]
+                with db.write(conn):
+                    grafana.put_sources(conn, found)
+            if grafana.source(conn, "loki") is None:
+                triage.record_sweep(conn, run_id, None, no_source=True)
+                return view.status(conn, run_id, head=triage.NO_LOG_SOURCE, most=_most(ctx))
         if sweep and results is None:
             return view.sweep_calls(run_id, plan, left, grafana.source(conn, "loki"), g)
         note = drift_note(ctx, view.run_of(conn, run_id))

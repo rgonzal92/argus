@@ -36,7 +36,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery, bind_loki
-from argus.engine import dispatcher, fsm, prepass, triage
+from argus.engine import dispatcher, fsm, planner, prepass, triage
 from argus.engine.ports import BROWSER_STEP, ENV_WARNING, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
 from argus.store import (
@@ -325,8 +325,19 @@ def test_an_explore_run_takes_targets_and_no_ticket(ctx: Ctx) -> None:
     assert "expected 1 arguments" in call(ctx, cmd_run.run_start, exit=2).err
 
 
-def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
+def test_without_review_a_tbd_criterion_is_unverified_and_the_plan_gate_passes(ctx: Ctx) -> None:
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
+    ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
+    out = ok(ctx, cmd_run.run_plan, run_id)
+    assert f"run {run_id} PREPASS_RUNNING" in out and last(out) == f"next: argus run prepass {run_id}"
+    (ac,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)
+    assert (ac.status, ac.waiver_reason) == (ObligationStatus.UNVERIFIED, planner.NOT_SETTLED)
+    assert decisions.open_blocking(ctx.db(), KEY, run_id)  # still there for the human, after the Run
+
+
+def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--review"))
     (acli / f"{KEY}.json").unlink()
     paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
     out = ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
@@ -337,7 +348,8 @@ def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
     asked = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
     assert f"run {run_id} AWAITING_PLAN_APPROVAL" in out and "is not settled" in out
     assert last(out) == f"next: argus run plan {run_id} --answer {asked} <answer>"
-    out = ok(ctx, cmd_run.run_plan, run_id, "--answer", str(asked), "a", "number", "or", "a", "dash")
+    ok(ctx, cmd_run.run_plan, run_id, "--answer", str(asked), "a", "number", "or", "a", "dash")
+    out = ok(ctx, cmd_run.run_plan, run_id, "--approve")  # --review: the human passes the Gate
     assert f"run {run_id} PREPASS_RUNNING" in out
     answered = decisions.get(ctx.db(), asked)
     assert answered and answered.answer == "a number or a dash"
@@ -405,7 +417,7 @@ def test_answer_sets_a_standalone_decision_and_refuses_an_unknown_one(ctx: Ctx) 
 
 def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
     """The first positional decides: a run id (run_...) makes it the Run's --answer; anything else is answer text."""
-    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--review"))
     paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
     ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
     ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
@@ -417,8 +429,8 @@ def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
     got = decisions.get(ctx.db(), free)
     assert got and got.answer == "run yes"
     assert runs.get(ctx.db(), run_id).status is RunStatus.AWAITING_PLAN_APPROVAL  # type: ignore[union-attr]
-    out = ok(ctx, cmd_run.run_plan, run_id, "--answer", str(blocking), "a", "number")  # the Run's own: advances
-    assert f"run {run_id} PREPASS_RUNNING" in out
+    ok(ctx, cmd_run.run_plan, run_id, "--answer", str(blocking), "a", "number")  # the Run's own form
+    assert f"run {run_id} PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, run_id, "--approve")
 
 
 def test_a_standalone_answer_to_a_runs_own_question_is_refused_with_the_run_form(ctx: Ctx) -> None:
@@ -735,6 +747,22 @@ def test_release_puts_the_page_back(ctx: Ctx) -> None:
 # ---------------------------------------------------------------- close, sweep, report
 
 
+@pytest.mark.parametrize(
+    "listed",
+    ['[{"uid": "t1", "type": "tempo"}]', '[{"uid": "a", "type": "loki"}, {"uid": "b", "type": "loki"}]', "not json"],
+)
+def test_a_sweep_with_no_single_loki_source_is_unverified_at_once_and_asks_nobody(ctx: Ctx, listed: str) -> None:
+    run_id, conn = explored(ctx), ctx.db()
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=listed.encode())
+    (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert (sweep.status, sweep.waiver_reason) == (ObligationStatus.UNVERIFIED, triage.NO_LOG_SOURCE)
+    run = view.run_of(conn, run_id)
+    assert (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)  # closed, never looping on --sweep
+    assert out.startswith(triage.NO_LOG_SOURCE) and last(out) == f"next: argus run report {run_id}"
+    text = view.report_md(conn, run, None)
+    assert f"(unverified: {triage.NO_LOG_SOURCE})" in text, [ln for ln in text.splitlines() if "sweep" in ln]
+
+
 def explored(ctx: Ctx) -> str:
     """dispatched, then every page claimed and verified: only the backend sweep is left."""
     run_id, conn = dispatched(ctx), ctx.db()
@@ -749,11 +777,16 @@ def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ct
     status = ok(ctx, cmd_run.run_status, run_id)
     assert last(status) == f"next: argus run close --sweep {run_id}"
     out = ok(ctx, cmd_run.run_close, "--sweep", run_id)
-    assert "no Loki datasource" in out and "argus admin setup --grafana @<file>" in out
+    assert "no Loki datasource" in out and "mcp__grafana__list_datasources" in out
+    assert last(out) == f"next: argus run close --sweep {run_id} --grafana @<file>"
+    both = call(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", "--results", "-", stdin=b"[]", exit=2)
+    assert "give one of" in both.err  # one body per call
 
-    with db.write(conn):
-        grafana.put_sources(conn, [GrafanaSource(kind="loki", datasource_uid=UID, service_label="service_name")])
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep")
+    # two Tempo sources do not hide the one Loki source; the reply is stored and the calls are printed at once
+    listed = [{"uid": "t1", "type": "tempo"}, {"uid": "t2", "type": "tempo"}, {"uid": UID, "type": "loki"}]
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=json.dumps(listed).encode())
+    assert (stored := grafana.source(conn, "loki")) and stored.datasource_uid == UID
+    assert grafana.source(conn, "tempo") is None
     calls = [line for line in out.splitlines() if line.startswith("mcp__grafana__query_loki_logs ")]
     assert calls, out
     first = json.loads(calls[0].split(" ", 1)[1])
@@ -831,8 +864,10 @@ def test_a_sweep_past_the_call_cap_with_clean_replies_is_partial_and_the_run_clo
     assert "QA Status: BLOCKED" in text and partial in text
 
 
-def test_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
+def test_with_review_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
+    with db.write(conn):
+        conn.execute("UPDATE runs SET review = 1 WHERE run_id = ?", (run_id,))
     lease, _ = claim(ctx, run_id)
     ok(ctx, cmd_run.run_record_page, lease, "--blocked")  # nothing resolved: its obligations stay OPEN
     while (more := run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED)) and more:
@@ -852,6 +887,7 @@ def test_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     opened = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)
     for o in opened:
         ok(ctx, cmd_run.run_close, run_id, "--waive", str(o.obligation_id), "covered", "by", "hand")
+    ok(ctx, cmd_run.run_close, run_id)  # --review: the human closes
     run = runs.get(conn, run_id)
     assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
 

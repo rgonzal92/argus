@@ -776,3 +776,13 @@ def test_discovered_seed_recipes_work_only_while_the_review_was_made_with_them(c
     )
     call(ctx, "--write-settings")
     assert _reviewed(ctx) == 0 and _recipes(ctx) == []  # and a plain setup resets the review
+
+
+def test_only_the_asked_kinds_of_grafana_source_are_looked_at() -> None:
+    listing = [{"uid": "t1", "type": "tempo"}, {"uid": "t2", "type": "tempo"}, {"uid": "l1", "type": "loki"}]
+    (found,) = admin.grafana_sources(listing, "service_name", kinds=("loki",))
+    assert (found[0].kind, found[0].datasource_uid) == ("loki", "l1")
+    with pytest.raises(ValueError, match="2 tempo datasources"):
+        admin.grafana_sources(listing, "service_name")
+    with pytest.raises(ValueError, match="no Loki or Tempo"):
+        admin.grafana_sources(listing[:2], "service_name", kinds=("loki",))
