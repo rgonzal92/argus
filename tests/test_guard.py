@@ -355,6 +355,20 @@ def test_mint_asks_the_human_and_is_denied_in_a_subagent(ws: Ws) -> None:
     assert ws.denials() == [] or ws.denials()[-1]["rule"] == "jira.subagent"
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "echo bug publish --mint draft_1 | xargs argus",  # the op reaches argus from outside its own words
+        "echo bug publish draft_1 --approve-token f00 | xargs -n9 argus",
+        "A=argus; $A bug publish --mint draft_1",  # the program itself is a shell word
+        "`which argus` bug publish --mint draft_1",
+    ],
+)
+def test_a_publish_whose_argus_is_hidden_still_asks_and_is_denied_in_a_subagent(ws: Ws, line: str) -> None:
+    assert ws.bash(line) == "ask"
+    assert ws.bash(line, agent_id="a1", agent_type="general-purpose") == "deny"
+
+
 def test_a_valid_token_passes_silently(ws: Ws) -> None:
     token = _mint(ws)
     assert ws.bash(f"argus bug publish draft_1 --approve-token {token}") is None
