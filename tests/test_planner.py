@@ -17,7 +17,7 @@ from argus.core.enums import (
     RunStatus,
 )
 from argus.core.models import BugObservation, RunRecord
-from argus.engine import fsm, hydrator, planner
+from argus.engine import fsm, hydrator, leases, planner
 from argus.engine.planner import PlanError
 from argus.store import coverage, db, events, run_pages, runs
 from argus.store.cas import CAS
@@ -267,3 +267,59 @@ def test_replan_asks_about_roles_against_the_same_personas_as_hydrate(conn: sqli
     new = hydrator.ticket_from_paste("Badge\nAC1: As an auditor, I see the count", KEY)
     after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin", "auditor"])
     assert not [a for a in hydrator.load(cas, after).ambiguities if "auditor" in a.question]
+
+
+# ---------------------------------------------------------------- criterion steps
+
+
+def test_a_criterion_is_its_own_step_and_a_page_step_cannot_resolve_it(conn: sqlite3.Connection, cas: CAS) -> None:
+    """A criterion over two surfaces was pinned to one page step, so that page's explorer verified it there."""
+    p = _pages(conn, "/units", "/unit-alerts")
+    facts = FakeFacts([_hit(p["/units"], "/units", 2.0), _hit(p["/unit-alerts"], "/unit-alerts", 1.0)])
+    run = _hydrated(conn, cas, facts, "Alerts\nAC1: a unit alert raised on the units list shows on the alerts page")
+    planner.plan(conn, cas, run.run_id, facts)
+    rows = run_pages.for_run(conn, run.run_id)
+    (ac,) = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
+    (step,) = [r for r in rows if r.step]
+    assert (step.step, step.page_id, step.reason) == (AC[1], ac.page_id, PageReason.TICKET)
+    assert {r.page_id for r in rows if not r.step} == set(p.values())  # and both pages keep their page steps
+    page_step = next(r for r in rows if not r.step and r.page_id == ac.page_id)
+    assert step.priority == page_step.priority  # at the ticket's priority
+    conn.execute("UPDATE runs SET status = 'DISPATCHED' WHERE run_id = ?", (run.run_id,))
+    conn.execute("UPDATE run_pages SET status = 'DONE' WHERE run_id = ? AND page_id != ?", (run.run_id, ac.page_id))
+    criterion = leases.claim(conn, run.run_id, now=1_000)
+    assert criterion is not None and criterion.page_id == ac.page_id and AC[1] in criterion.brief  # first on a tie
+    claim = leases.claim(conn, run.run_id, now=1_001)
+    assert claim is not None and claim.page_id == ac.page_id
+    held = next(r for r in run_pages.for_run(conn, run.run_id) if r.lease_id == claim.lease_id)
+    assert held.step == ""
+    verified = {ac.obligation_id: (ObligationStatus.VERIFIED, None, None)}
+    with pytest.raises(ValueError, match="not an obligation of"):
+        leases.record_page(conn, claim.lease_id, outcome="done", resolutions=verified, now=1_002)
+    impacted = next(o for o in coverage.for_run(conn, run.run_id) if o.kind is K.IMPACTED_PAGE)
+    with pytest.raises(ValueError, match="not an obligation of"):  # a criterion step owns its criterion only
+        held_res = {impacted.obligation_id: (ObligationStatus.VERIFIED, None, None)}
+        leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=held_res, now=1_004)
+    failed = {ac.obligation_id: (ObligationStatus.FAILED, "bug_1", None)}
+    leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=failed, now=1_005)
+    assert next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1]).status is ObligationStatus.FAILED
+
+
+def test_a_replan_drops_the_step_of_a_criterion_that_left_the_ticket(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/inbox", "/settings")
+    facts = FakeFacts([_hit(p["/inbox"], "/inbox", 1.0)])
+    run = _hydrated(
+        conn, cas, facts, "X\nAC1: the inbox lists mail\nAC2: the settings save", budget=BudgetMode.STANDARD
+    )
+    conn.execute("UPDATE runs SET review = 1 WHERE run_id = ?", (run.run_id,))
+    planner.plan(conn, cas, run.run_id, facts)
+    assert {r.step for r in run_pages.for_run(conn, run.run_id) if r.step} == {AC[1], AC[2]}
+    planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        hydrator.ticket_from_paste("X\nAC1: the inbox lists mail", KEY),
+        personas=["admin"],
+    )
+    assert {r.step for r in run_pages.for_run(conn, run.run_id) if r.step} == {AC[1]}

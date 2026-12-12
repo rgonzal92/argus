@@ -555,3 +555,18 @@ def test_record_page_refuses_a_run_wide_obligation_and_the_run_does_not_close(co
     assert _status(conn, run_id) == {ids["/a"]: P.CLAIMED}
     run = runs.get(conn, run_id)
     assert run and run.status is S.EXPLORING and run.qa_status is None
+
+
+def test_a_criterion_step_out_of_attempts_blocks_only_itself(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0})
+    page = coverage.add(conn, run_id, ObligationKind.IMPACTED_PAGE, "/a", "works", page_id=ids["/a"])
+    coverage.resolve(conn, page, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+    run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
+    for n in range(leases.MAX_ATTEMPTS):
+        claim = _claim(conn, run_id, 1_000 + n)
+        assert next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id).step == AC1
+        leases.release(conn, claim.lease_id, reason="SubagentStop", now=1_000 + n)
+    got = {p.step: p.status for p in run_pages.for_run(conn, run_id)}
+    assert got == {AC1: P.BLOCKED, "": P.QUEUED}
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.VERIFIED, "a criterion's step says nothing about the page's own load"

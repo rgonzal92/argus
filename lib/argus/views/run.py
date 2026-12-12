@@ -53,7 +53,8 @@ def status(
     lines += [f"QA Status: {run.qa_status}"] if run.qa_status else []
     lines += [f"env warning: {fence(w)}"] if (w := env_warning(conn, run_id)) else []
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := gate(conn, run)) else []
-    lines.append(f"pages ({len(pages)}):")
+    k = sum(bool(p.step) for p in pages)
+    lines.append(f"pages ({len(pages) - k}" + f", and {k} criterion steps [AC id]" * bool(k) + "):")
     lines += _rows(
         [
             f"- {p.route}{f' [{p.step}]' * bool(p.step)} {p.status} prepass {p.prepass or '-'} tries {p.attempts}"

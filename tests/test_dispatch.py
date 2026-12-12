@@ -358,3 +358,44 @@ def test_brief_uses_grafana_config_and_stored_loki_datasource(conn: sqlite3.Conn
     assert '"uid":"loki-1"' in with_source
     assert '"expr":"{svc=\\"lending\\"}' in with_source
     assert '"from":"' in with_source and '"to":"' in with_source
+
+
+def test_a_criterion_steps_brief_carries_its_goal_preconditions_and_target_within_the_cap(
+    conn: sqlite3.Connection,
+) -> None:
+    """Briefs carried no goal and no preconditions: an explorer opened the page and checked whatever showed."""
+    run = _run(conn, B.LEAN)
+    page_id = _page(conn, run.run_id, "/devices/units/:unitId", PrepassResult.CLEAN, nav=True)
+    goal = "Given a unit in Fault status, when its page opens, then a unit with an open alert shows the alert count"
+    coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, goal, page_id=page_id)
+    coverage.add(conn, run.run_id, ObligationKind.IMPACTED_PAGE, "/devices/units/:unitId", "Works", page_id=page_id)
+    run_pages.add(conn, run.run_id, page_id, PageReason.TICKET, 2.0, step=AC1)
+    conn.execute(
+        "UPDATE run_pages SET status = 'CLAIMED', lease_id = 'lease_c', lease_expires_ms = 9 WHERE step = ?", (AC1,)
+    )
+    (page,) = [p for p in run_pages.for_run(conn, run.run_id) if p.step]
+    with db.write(conn):
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
+    lines = text.splitlines()
+    assert f"Goal: {goal}" in lines
+    assert "Preconditions: a unit in Fault status; a unit with an open alert" in lines
+    assert "Target: /devices/units/:unitId" in lines
+    assert any("several steps to set up the preconditions" in x and "finish on the target page" in x for x in lines)
+    assert "reach it through the app's links" in text and "Impacted page" not in text and "Works" not in text
+    assert est_tokens(text) <= BRIEF_CAP[B.LEAN]
+    with db.write(conn):
+        coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "the count shows", page_id=page_id)
+        bare = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
+    assert "Preconditions: none stated: read them from the goal" in bare.splitlines()
+
+
+def test_dispatch_queues_a_criterion_step_while_its_criterion_is_open(conn: sqlite3.Connection) -> None:
+    run = _run(conn, B.LEAN)
+    ids = _archetypes(conn, run.run_id)
+    run_pages.add(conn, run.run_id, ids["open_ac"], PageReason.TICKET, 2.0, step=AC1)
+    run_pages.add(conn, run.run_id, ids["clean_nav"], PageReason.TICKET, 2.0, step=AC2)  # verified by the pre-pass
+    with db.write(conn):
+        dispatcher.apply(conn, run.run_id)
+    got = {(p.page_id, p.step): p.status for p in run_pages.for_run(conn, run.run_id)}
+    assert got[(ids["open_ac"], AC1)] is Q and got[(ids["clean_nav"], AC2)] is C
+    assert got[(ids["open_ac"], "")] is C, "lean: its criterion has a step of its own"

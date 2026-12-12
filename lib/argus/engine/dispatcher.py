@@ -16,9 +16,10 @@ from argus.core.enums import (
     PrepassResult,
     TokenKind,
 )
-from argus.core.models import RouteParams, RunPage, RunRecord, Struct, encode_json, sample_path
+from argus.core.models import Obligation, RouteParams, RunPage, RunRecord, Struct, encode_json, sample_path
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
+from argus.engine import hydrator
 from argus.engine.ports import NET_TRACE, PREPASS_PAGE
 from argus.store import bugs, coverage, decisions, events, navigation, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
@@ -71,10 +72,9 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
     run = runs.get(conn, run_id)
     if run is None:
         raise LookupError(f"no run {run_id}")
-    open_ac = {
-        o.page_id
-        for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.ACCEPTANCE_CRITERION)
-    }
+    queued, stepped = run_pages.for_run(conn, run_id, status=Q), {p.step for p in run_pages.for_run(conn, run_id)}
+    open_acs = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.ACCEPTANCE_CRITERION)
+    open_ac = {o.page_id for o in open_acs if o.ref not in stepped}  # a criterion with a step of its own has it
     rows = [
         PageRow(
             page_id=p.page_id,
@@ -82,16 +82,45 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
             open_ac=p.page_id in open_ac,
             navigation=navigation.has_navigation(conn, p.page_id),
         )
-        for p in run_pages.for_run(conn, run_id, status=Q)
+        for p in queued
+        if not p.step
     ]
     decided = decide(run.budget, rows)
     run_pages.set_status_many(conn, run_id, decided)
+    for p in (p for p in queued if p.step):  # every budget explores an open criterion's step, and only that
+        run_pages.set_status_many(
+            conn, run_id, {p.page_id: Q if p.step in {o.ref for o in open_acs} else C}, step=p.step
+        )
     cleared = [page_id for page_id, s in decided.items() if s is C]
     if cleared:
         value = _saved_value(conn)
         for page_id in cleared:
             events.record_tokens(conn, TokenKind.PREPASS_SAVED, value, run_id=run_id, page_id=page_id)
     return decided
+
+
+def owed(conn: sqlite3.Connection, page: RunPage, *, status: ObligationStatus | None = None) -> list[Obligation]:
+    """The obligations a step checks: a criterion step's criterion; a page step's page's, but no criterion that has a
+    step of its own."""
+    found = coverage.for_run(conn, page.run_id, status=status)
+    if page.step:
+        return [o for o in found if o.kind is ObligationKind.ACCEPTANCE_CRITERION and o.ref == page.step]
+    stepped = {p.step for p in run_pages.for_run(conn, page.run_id) if p.step}
+    ac = ObligationKind.ACCEPTANCE_CRITERION
+    return [o for o in found if o.page_id == page.page_id and not (o.kind is ac and o.ref in stepped)]
+
+
+def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
+    """A criterion step's goal, its preconditions and its target, and how to work towards them."""
+    goal = next((o.text for o in owed(conn, page)), page.step)
+    pre = "; ".join(hydrator.preconditions(goal)) or "none stated: read them from the goal"
+    return [
+        f"Goal: {goal}",
+        f"Preconditions: {pre}",
+        f"Target: {page.route}",
+        "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
+        " and filters); finish on the target page; record what you used.",
+    ]
 
 
 def _trace_lines(
@@ -146,9 +175,7 @@ def brief(
     page's trace ids with log-query arguments (standard and deep), and how to record the result. Masked, capped at
     `cap` tokens and fenced; records a 'brief' token row inside the caller's write."""
     lean = run.budget is BudgetMode.LEAN
-    obligations = [
-        o for o in coverage.for_run(conn, run.run_id, status=ObligationStatus.OPEN) if o.page_id == page.page_id
-    ]
+    obligations = owed(conn, page, status=ObligationStatus.OPEN)
     ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in obligations)
     if ac_only:
         obligations = [o for o in obligations if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
@@ -160,13 +187,16 @@ def brief(
     found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
     lines = [
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
-        f" (page {page.page_id}), lease {page.lease_id}, pre-pass {page.prepass.value if page.prepass else 'none'}",
+        f" (page {page.page_id}){f', criterion step {page.step}' * bool(page.step)}, lease {page.lease_id},"
+        f" pre-pass {page.prepass.value if page.prepass else 'none'}",
+        *(_criterion(conn, page) if page.step else []),
         f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
         if unset
         else f"Open it: argus browser goto {path} --lease {page.lease_id}",
         *([] if unset else [f"If the goto fails or the page reads as not found, {start}"]),
         "Record --blocked only when that fails too, with --reason naming the step that failed.",
-        f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id",
+        f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id;"
+        ' --verified <ids> takes --checked "<what you asserted, naming the content or interaction>"',
         f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
         *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),

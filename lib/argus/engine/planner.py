@@ -1,9 +1,11 @@
 """T3: turn the Ticket dossier into run pages and coverage obligations; T15: re-plan after drift.
 
-A page's priority is its impact score over the best one, plus 1.0 when the ticket or the human names it (an
-acceptance criterion's page, a target, a --page route), plus the page's risk. Every page owes an impacted_page
-obligation, every criterion one acceptance_criterion obligation, the Run one backend_sweep, and a deep Run one
-dark_feature obligation per dark feature of its pages. The code map is asked before the write opens."""
+Each criterion is also its own step, on the page where its result is checked: its explorer may go anywhere to set up
+the criterion's preconditions, and no page step resolves it. A page's priority is its impact score over the best one,
+plus 1.0 when the ticket or the human names it (an acceptance criterion's page, a target, a --page route), plus the
+page's risk. Every page owes an impacted_page obligation, every criterion one acceptance_criterion obligation, the Run
+one backend_sweep, and a deep Run one dark_feature obligation per dark feature of its pages. The code map is asked
+before the write opens."""
 
 import re
 import sqlite3
@@ -36,6 +38,7 @@ class PlanError(Exception):
 class Plan(NamedTuple):
     pages: dict[int, tuple[PageReason, float]]  # page id -> reason, priority
     obligations: list[tuple[ObligationKind, str, str, int | None]]  # kind, ref, text, page id
+    steps: list[tuple[str, int]]  # a criterion's own step: AC id, the page it is checked on
 
 
 class _Page(NamedTuple):
@@ -85,11 +88,13 @@ def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: Cod
     norm = {h.page_id: h.score / top for h in reversed(dossier.impact)}
     acs = dossier.ticket.acs if dossier.ticket else ()
     obligations: list[tuple[ObligationKind, str, str, int | None]] = []
+    steps: list[tuple[str, int]] = []
     for ac in acs:
         page_id = _ac_page(conn, ac, table, ranked or list(named))
         obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
+            steps.append((ac.id, page_id))
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")
@@ -104,12 +109,14 @@ def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: Cod
             for kind, names in sorted(facts.dark_features(p).items()):
                 obligations += [(K.DARK_FEATURE, f"{route} {kind}:{n}", f"{kind} '{n}' on {route}", p) for n in names]
     obligations.append((K.BACKEND_SWEEP, BACKEND_REF, "No backend errors on the Run's traces", None))
-    return Plan(pages=plan_pages, obligations=obligations)
+    return Plan(pages=plan_pages, obligations=obligations, steps=steps)
 
 
 def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
     for page_id, (reason, priority) in plan.pages.items():
         run_pages.add(conn, run_id, page_id, reason, priority)
+    for ref, page_id in plan.steps:  # each criterion its own step, at its page's (the ticket's) priority
+        run_pages.add(conn, run_id, page_id, PageReason.TICKET, plan.pages[page_id][1], step=ref)
     for kind, ref, text, on_page in plan.obligations:
         coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
 
@@ -159,6 +166,7 @@ def replan(
         for ref in coverage.delete_open(conn, run_id, K.ACCEPTANCE_CRITERION, keep=[a.id for a in ticket.acs]):
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})
         _apply(conn, run_id, p)
+        run_pages.drop_steps(conn, run_id, keep=p.steps)
         for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.DRIFT):
             coverage.resolve(conn, o.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
         return fsm.advance(conn, run_id)

@@ -17,7 +17,7 @@ _SELECT = (
     "SELECT rp.run_id, rp.page_id, rp.step, p.route_pattern AS route, rp.reason, rp.priority, rp.status, rp.attempts,"
     " rp.prepass, rp.lease_id, rp.lease_expires_ms, rp.result_cas FROM run_pages rp JOIN pages p USING (page_id)"
 )
-_ORDER = " ORDER BY rp.priority DESC, rp.page_id, rp.step"
+_ORDER = " ORDER BY rp.priority DESC, rp.page_id, rp.step = '', rp.step"  # a criterion before its page
 _CLEAR_LEASE = "lease_id = NULL, lease_expires_ms = NULL"
 
 
@@ -122,7 +122,7 @@ def claim_next(conn: sqlite3.Connection, run_id: str, *, now: int, ttl_ms: int) 
     row = conn.execute(
         "UPDATE run_pages SET status = 'CLAIMED', lease_id = ?, lease_expires_ms = ?, attempts = attempts + 1"
         " WHERE run_id = ? AND status = 'QUEUED' AND (page_id, step) = (SELECT page_id, step FROM run_pages"
-        "  WHERE run_id = ? AND status = 'QUEUED' ORDER BY priority DESC, page_id, step LIMIT 1)"
+        "  WHERE run_id = ? AND status = 'QUEUED' ORDER BY priority DESC, page_id, step = '', step LIMIT 1)"
         " RETURNING page_id, step",
         (new_id("lease", now), now + ttl_ms, run_id, run_id),
     ).fetchone()
@@ -164,6 +164,16 @@ def release(conn: sqlite3.Connection, lease_id: str, *, to: PageQueueStatus = Pa
     if to not in (PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED):
         raise ValueError("a released page is QUEUED or BLOCKED")
     return _end_lease(conn, lease_id, to, None)
+
+
+def drop_steps(conn: sqlite3.Connection, run_id: str, *, keep: Collection[tuple[str, int]]) -> int:
+    """Delete the Run's criterion steps not in `keep` ((AC id, page id): a re-plan's) that no explorer holds."""
+    gone = [(p.page_id, p.step) for p in for_run(conn, run_id) if p.step and (p.step, p.page_id) not in set(keep)]
+    cur = conn.executemany(
+        "DELETE FROM run_pages WHERE run_id = ? AND page_id = ? AND step = ? AND status != 'CLAIMED'",
+        [(run_id, p, s) for p, s in gone],
+    )
+    return cur.rowcount
 
 
 def blocked_since(conn: sqlite3.Connection, since_ms: int) -> int:

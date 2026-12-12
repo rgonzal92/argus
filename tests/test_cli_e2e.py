@@ -218,7 +218,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         out = ws.out("run", "claim-page", run_id)
         lease, route = re.search(r"claimed lease (\S+): page (\S+)", out).groups()  # type: ignore[union-attr]
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
-        assert ids or route == "/devices/groups", out  # the code search's page: verified by the pre-pass
+        # the code search's page, and the units page step (its criterion has a step of its own): pre-pass verified
+        assert ids or (route in ("/devices/groups", "/devices/units") and ", criterion step " not in out), out
         assert next_step(out) in (f"argus run claim-page {run_id}", f"argus run record-page {lease}")
         ws.out("browser", "goto", route, "--lease", lease)
         # the shell's navs fill a capped snapshot: the module's page is read in its iframe, by the iframe's ref

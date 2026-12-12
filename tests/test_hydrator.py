@@ -579,3 +579,23 @@ def test_acceptance_parsing_is_linear_on_adversarial_lines(line: str) -> None:
     start = time.perf_counter()
     hydrator.ticket_from_paste(line, KEY)
     assert time.perf_counter() - start < 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Given a unit in Fault status, when I open it, then its badge is red", ["a unit in Fault status"]),
+        ("a unit with status Fault shows a red badge on /devices/units", ["a unit with status Fault"]),
+        ("any order that belongs to a closed tenant cannot be edited", ["any order that belongs to a closed tenant"]),
+        (
+            "an alert whose zone is muted, and a unit which has no zone, show a dash",
+            [
+                "an alert whose zone is muted",
+                "a unit which has no zone",
+            ],
+        ),
+        ("the drift badge on /zone-reports shows a number", []),
+    ],
+)
+def test_preconditions_are_the_given_clause_and_the_restricted_noun_phrases(text: str, expected: list[str]) -> None:
+    assert hydrator.preconditions(text) == expected
