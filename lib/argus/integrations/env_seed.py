@@ -91,16 +91,20 @@ class Replay:
         return call_matches(oracle_key, self.call.method, self.url, self.call.operation)
 
 
-def _route_key(path: str) -> str:
-    """A path or route pattern with every parameter (':itemId', '42') reduced to ':id'."""
-    return "/".join(":id" if s.startswith(":") else s for s in normalize_route(path).split("/"))
-
-
 def call_matches(key: str, method: str, url: str, operation: str) -> bool:
-    """Does a recipe entry (an operation name, or 'METHOD /path' with ':param' segments) name this call?"""
+    """Does a recipe entry (an operation name, or 'METHOD /path' with ':param' segments) name this call? A
+    ':param' takes any one segment of the call's path, whatever the id looks like."""
     want_method, sep, path = key.partition(" ")
     if sep and path.startswith("/"):
-        return want_method in ("*", method.upper()) and _route_key(path) == _route_key(urlsplit(url).path or "/")
+        want, got = (  # every parameter (':itemId', '42') reduced to ':id'
+            [":id" if s.startswith(":") else s for s in normalize_route(p).split("/")]
+            for p in (path, urlsplit(url).path or "/")
+        )
+        return (
+            want_method in ("*", method.upper())
+            and len(want) == len(got)
+            and all(w in (g, ":id") for w, g in zip(want, got, strict=True))
+        )
     return bool(operation) and key == operation
 
 
