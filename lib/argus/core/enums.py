@@ -122,6 +122,7 @@ class SignalKind(StrEnum):
     OVERFLOW = "overflow"
     SCHEMA_DRIFT = "schema_drift"
     VISUAL_DRIFT = "visual_drift"
+    SILENT_WRITE = "silent_write"  # a write answered 2xx, and a later read shows none of what it changed
 
 
 class PrepassResult(StrEnum):

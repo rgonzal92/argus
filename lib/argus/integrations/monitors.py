@@ -16,7 +16,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Coroutine, Iterable
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -26,7 +26,7 @@ from argus.core.enums import SignalKind
 from argus.core.fingerprint import ID_IN_TEXT, normalize_frame, normalize_route
 from argus.core.models import MonitorHit
 from argus.core.sanitize import clean, mask
-from argus.integrations import audits
+from argus.integrations import audits, watch
 from argus.integrations.browser_pool import Lease, page_of
 from argus.integrations.locators import LOCATOR_WCAG_PREFIX
 from argus.integrations.netlayer import API_RESOURCE_TYPES, Shape, StoreSink
@@ -152,6 +152,7 @@ class Monitor:
         run_id: str | None = None,
         build: str | None = None,
         slow_ms: int = SLOW_MS,
+        contract: Callable[[str, str], Sequence[str]] = lambda method, path: (),
     ) -> None:
         self.lease, self.conn, self.cas = lease, conn, cas
         self.run_id, self.build, self.slow_ms = run_id, build, slow_ms
@@ -163,6 +164,7 @@ class Monitor:
         # page -> its IGNORED signals, (kind, key as made now) -> (stored key, IGNORED); read once per lease
         self._known: dict[int, dict[tuple[SignalKind, str], tuple[str, bool]]] = {}
         self._started: dict[Request, float] = {}
+        self.watch = watch.Watch(contract)
         self._tasks: set[asyncio.Task[None]] = set()
 
     # -------------------------------------------------- public
@@ -415,6 +417,22 @@ class Monitor:
             self._spawn(self._check_graphql(response, shape, "json" in ctype))
         elif response.status >= 400:
             self._http_error(response, shape)
+        elif "json" in ctype and request.resource_type in API_RESOURCE_TYPES and not shape.auth:
+            self._spawn(self._learn(response, shape, None))
+
+    async def _learn(self, response: Response, shape: Shape, body: bytes | None) -> None:
+        """Feed one 2xx first-party JSON exchange to the lease's watcher; the body is read here unless given.
+        A body over JSON_CAP is not parsed: a chunked reply has no Content-Length to tell beforehand."""
+        with contextlib.suppress(Error, ValueError):  # the page closed meanwhile, or no JSON after all
+            body = body if body is not None else await response.body()
+            if len(body) > JSON_CAP:
+                return
+            sent = response.request.post_data_json if response.request.post_data else None
+            found = self.watch.saw(
+                shape.method, shape.path_pattern, shape.call_key, shape.is_write, sent, json.loads(body)
+            )
+            for kind, key, message in found:
+                self._hit(page_of(response.request), kind, key, message)
 
     def _http_error(self, response: Response, shape: Shape) -> None:
         call, status = shape.call_key, response.status
@@ -435,6 +453,8 @@ class Monitor:
         elif drift and status < 300 and not shape.auth:
             key, message = f"{status} {call}: {drift}", f"{call} returned {drift} (HTTP {status})"
             self._hit(page_of(response.request), SignalKind.SCHEMA_DRIFT, key, message)
+        elif body and is_json and status < 300 and not shape.auth:
+            await self._learn(response, shape, body)
 
 
 def attach(
@@ -445,9 +465,11 @@ def attach(
     run_id: str | None = None,
     build: str | None = None,
     slow_ms: int = SLOW_MS,
+    contract: Callable[[str, str], Sequence[str]] = lambda method, path: (),
 ) -> Monitor:
-    """Start monitoring every page of the lease's context. Attach before the first navigation."""
-    mon = Monitor(lease, conn, cas, run_id=run_id, build=build, slow_ms=slow_ms)
+    """Start monitoring every page of the lease's context. Attach before the first navigation. `contract` gives
+    the fields a REST call's 2xx reply must carry (method, path pattern)."""
+    mon = Monitor(lease, conn, cas, run_id=run_id, build=build, slow_ms=slow_ms, contract=contract)
     ctx = lease.context
     ctx.on("weberror", mon._on_weberror)
     ctx.on("console", mon._on_console)

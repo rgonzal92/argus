@@ -63,8 +63,8 @@ async def _settle(net: Net) -> None:
     assert await net.idle(quiet_ms=300, timeout_ms=10_000), "the page never went quiet"
 
 
-def _monitor(lease: Lease, store: TwinStore, **kw: int) -> Monitor:
-    return attach(lease, store.conn, store.cas, run_id=store.run_id, build="a", **kw)
+def _monitor(lease: Lease, store: TwinStore, slow_ms: int = monitors.SLOW_MS) -> Monitor:
+    return attach(lease, store.conn, store.cas, run_id=store.run_id, build="a", slow_ms=slow_ms)
 
 
 def _signals(store: TwinStore, route: str) -> dict[tuple[str, str], str]:
@@ -681,3 +681,26 @@ def test_a_field_level_error_in_a_200_answer_is_found(body: dict[str, object], e
 )
 def test_ordinary_data_is_not_an_error(body: object) -> None:
     assert monitors._graphql_error(json.dumps(body).encode()) is None
+
+
+@BROWSER
+async def test_a_save_the_server_drops_is_a_silent_write_after_a_reload(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/admin/alerts"))
+    name = main_frame(page).get_by_test_id("AdminAlerts-name-input").first
+    await name.wait_for()
+    await _settle(admin.network)
+    await main_frame(page).get_by_test_id("AdminAlerts-save-button").click()  # nothing changed: no signal
+    await _settle(admin.network)
+    await name.fill("Renamed by argus")
+    await main_frame(page).get_by_test_id("AdminAlerts-save-button").click()
+    await _settle(admin.network)
+    await page.reload()
+    await main_frame(page).get_by_test_id("AdminAlerts-name-input").first.wait_for()
+    await _settle(admin.network)
+    await mon.settle()
+    (hit,) = _of(mon.drain(), SignalKind.SILENT_WRITE)
+    assert hit.sig_key == "POST /graphql SaveAdminAlertRules: name" and "did not save name" in hit.message
