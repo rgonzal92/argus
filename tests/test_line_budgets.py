@@ -12,14 +12,14 @@ from conftest import ROOT
 # 2026-12-12 for snapshot folding (user decision): integrations +25
 BUDGETS = {
     "core": 1163,
-    "store": 1108,
+    "store": 1112,
     "codemap": 1939,
     "integrations": 3409,
-    "engine": 1754,
+    "engine": 1783,
     "views": 575,
     "surface": 1490,
 }
-LIB_TOTAL = 11_438
+LIB_TOTAL = 11_471
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

@@ -36,12 +36,12 @@ from argus.core.enums import (
     RunStatus,
     Severity,
 )
-from argus.core.models import BugObservation, Fixture, RunRecord
-from argus.engine import fsm, hydrator, leases, planner, prepass, triage
+from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
+from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, triage
 from argus.engine.hydrator import HydrateError, PageRef
 from argus.engine.leases import StaleLease
 from argus.engine.planner import PlanError
-from argus.engine.ports import EnvReport, PageOutcome, PageTask
+from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
 from argus.engine.prepass import PrepassError
 from argus.store import bugs, coverage, db, decisions, events, fixtures, run_pages, runs
 from argus.store.cas import CAS
@@ -272,7 +272,7 @@ class RunMachine(RuleBasedStateMachine):
         elif choice == "record" and held:
             page = data.draw(st.sampled_from(held))
             assert page.lease_id
-            mine = [o for o in coverage.for_run(self.conn, r, status=OB.OPEN) if o.page_id == page.page_id]
+            mine = dispatcher.owed(self.conn, page, status=OB.OPEN)  # the step's: a criterion's, or its page's
             seen = [s.bug_id for s in bugs.run_sightings(self.conn, r)]
             resolutions: dict[int, tuple[ObligationStatus, str | None, str | None]] = {}
             for o in mine:
@@ -282,7 +282,18 @@ class RunMachine(RuleBasedStateMachine):
                 elif pick == "fail":
                     resolutions[o.obligation_id] = (OB.FAILED, seen[-1] if seen else None, None)
             outcome = data.draw(st.sampled_from(["done", "done", "blocked"]))
-            leases.record_page(self.conn, page.lease_id, outcome=outcome, resolutions=resolutions, now=self.clock)  # type: ignore[arg-type]
+            checked = data.draw(st.sampled_from(["the row shows its status", ""]))  # '': a VERIFIED is UNVERIFIED
+            step: dict[str, JsonValue] = {"lease_id": page.lease_id, "op": "click", "target": "Row", "value": ""}
+            with db.write(self.conn):
+                events.append(self.conn, r, f"explorer:{page.lease_id}", BROWSER_STEP, step, page_id=page.page_id)
+            leases.record_page(
+                self.conn,
+                page.lease_id,
+                outcome=outcome,  # type: ignore[arg-type]
+                resolutions=resolutions,
+                checked=checked,
+                now=self.clock,
+            )
         elif choice == "reverify" and unchecked:
             again = data.draw(st.sampled_from([True, False, None]))
             triage.record_reverify(self.conn, r, unchecked[0], again)
@@ -369,7 +380,7 @@ class RunMachine(RuleBasedStateMachine):
             self._terminal_and_qa(r)
         live = run_pages.live_leases(self.conn, self.clock)
         assert len(live) <= MAX_EXPLORERS
-        held = [(p.run_id, p.page_id) for p in live]
+        held = [(p.run_id, p.page_id, p.step) for p in live]
         assert len(held) == len(set(held))
         assert len(self.leases) == len(set(self.leases))
 

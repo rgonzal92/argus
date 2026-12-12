@@ -36,7 +36,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery, bind_loki
-from argus.engine import fsm, prepass, triage
+from argus.engine import dispatcher, fsm, prepass, triage
 from argus.engine.ports import BROWSER_STEP, ENV_WARNING, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
 from argus.store import bugs, coverage, db, decisions, drafts, events, grafana, pages, run_pages, runs, signals
@@ -188,9 +188,10 @@ def verify(ctx: Ctx, run_id: str, lease: str, page_id: int) -> Reply:
 
 
 def mine(conn: sqlite3.Connection, run_id: str, page_id: int) -> list[int]:
-    return [
-        o.obligation_id for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == page_id
-    ]
+    """The open obligations of the step claimed on the page (its page step when none is claimed)."""
+    steps = [p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id]
+    step = next((p for p in steps if p.status is PageQueueStatus.CLAIMED), next(p for p in steps if not p.step))
+    return [o.obligation_id for o in dispatcher.owed(conn, step, status=ObligationStatus.OPEN)]
 
 
 # ---------------------------------------------------------------- import hygiene
@@ -759,9 +760,11 @@ def test_status_lists_pages_obligations_and_events(ctx: Ctx) -> None:
     out = ok(ctx, cmd_run.run_status, run_id, "--events")
     lines = out.splitlines()
     assert lines[0] == f"run {run_id} PREPASS_RUNNING (VERIFY {KEY}, standard, persona admin, build -)"
-    assert "pages (3):" in lines and any(
-        line.startswith("- #") and f"acceptance_criterion {AC1}" in line for line in lines
+    assert (
+        "pages (3, and 2 criterion steps [AC id]):" in lines
+        and f"- /zone-reports [{AC1}] QUEUED prepass - tries 0" in lines
     )
+    assert any(line.startswith("- #") and f"acceptance_criterion {AC1}" in line for line in lines)
     assert any("run.transition" in line and "T3" in line for line in lines)
     assert ok(ctx, cmd_run.run_status) == ok(ctx, cmd_run.run_status, run_id)  # the newest open Run
     assert "no run run_nope" in call(ctx, cmd_run.run_status, "run_nope", exit=1).err

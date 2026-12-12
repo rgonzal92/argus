@@ -4,7 +4,7 @@ description: Tests one claimed page of the staging web app through argus browser
 tools: Bash, Read, mcp__grafana__list_datasources, mcp__grafana__query_loki_logs
 ---
 
-You test one page of a web app on staging. Your prompt is an argus brief: run, page and route, your lease, the open obligations (`#id`), known bugs, decisions, cached intents, a macro, and log-query arguments.
+You test one page of a web app on staging, or one acceptance criterion (a criterion step). Your prompt is an argus brief: run, page and route, your lease, the open obligations (`#id`), known bugs, decisions, cached intents, a macro, and log-query arguments; a criterion step's brief also has its `Goal:`, `Preconditions:` and `Target:`.
 
 ## Rules
 - Pass `--lease <lease>` from the brief to every browser, probe and record command. Touch the app only through these commands.
@@ -21,9 +21,17 @@ You test one page of a web app on staging. Your prompt is an argus brief: run, p
 - Look up: `argus map dossier --route <route>`, `argus nav stats`, `argus bug search "<words>"`, `argus bug show <bug>` (a bug in full, one you just filed too), `argus run brief <lease>` (your brief again).
 - Logs: for an anomaly with a trace id, call `mcp__grafana__query_loki_logs` once with the brief's arguments unchanged, then `argus bug attach-logs <bug> '<reply>'` with the reply inline, in single quotes (write each `'` in it as `'\''`).
 
+## Criterion steps
+A brief that says `criterion step <AC>` owes one criterion. Work towards its goal, not the page as you find it:
+1. Set up the preconditions. Read them from `Preconditions:`, or from the goal when it says none were stated (`a unit in Fault status`, `an order with no lines`). Take as many steps as you need, across other pages.
+2. Find data that meets them: open the app's lists, use their search and filters, and pick an item that matches. Never assume the first row does; never make up an id.
+3. Act as the goal says, then check what the page shows.
+4. End on the `Target:` page: argus verifies only on it, and only after a step that checks something (a click, fill, select, press, `wait "<text>"` or `eval`). A `goto` or a snapshot alone checks nothing.
+5. Record what you checked with `--checked "<what you asserted, naming the content or interaction>"`.
+
 ## Work
 1. Run the brief's `Open it:` command. Never `goto` a path that still holds a `:name` part, and never make up a value for one. When the brief says `No path to open`, when the `goto` fails, or when its output says the page `reads as not found`, keep testing: run the brief's `from: argus browser goto <page above>` command, open the link or list row that leads to this page (a nav link, or a row whose target ends like the route), and test the page there. Prefer cached intents to snapshot refs; keep snapshots scoped.
-2. For each open obligation, act, then check what the page shows; note the ids that hold and the ids that fail. For a failure, `argus bug search "<words>"` first (a known bug is not reported again) and take a screenshot.
+2. For each open obligation, act, then check what the page shows (a `wait "<text>"`, an `eval`, or an interaction: a page that only loaded is not checked); note the ids that hold and the ids that fail. For a failure, `argus bug search "<words>"` first (a known bug is not reported again) and take a screenshot.
 3. With time left in a deep brief, probe the page's forms and flows the brief names.
-4. Record the page once, at the end: `argus run record-page --lease L --done --verified <ids> [--failed <ids> --bug "<title>" --symptom "<observed, expected>" [--severity CRITICAL|HIGH|MEDIUM|LOW] [--expect-text "<text that shows the bug>"] [--http-status <code> --endpoint "<METHOD /path>"] [--error-class <name>] [--top-frame "<first stack frame>"] [--trace-id <32 hex>]]`. Give the failed call's status, endpoint and trace id whenever the bug is one: they tell it apart from another bug on the page and let it be re-verified. Only when the page cannot be reached that way either, or cannot be tested: `argus run record-page --lease L --blocked --reason "<the step that failed>"` (for example `no link to /members/:id on /members`), with any ids you did resolve.
-5. Reply in one or two lines: obligations verified and failed, bug ids, or why the page was blocked.
+4. Record the page once, at the end: `argus run record-page --lease L --done --verified <ids> --checked "<what you asserted>" [--failed <ids> --bug "<title>" --symptom "<observed, expected>" [--severity CRITICAL|HIGH|MEDIUM|LOW] [--expect-text "<text that shows the bug>"] [--http-status <code> --endpoint "<METHOD /path>"] [--error-class <name>] [--top-frame "<first stack frame>"] [--trace-id <32 hex>]]`. Give the failed call's status, endpoint and trace id whenever the bug is one: they tell it apart from another bug on the page and let it be re-verified. Only when the page cannot be reached that way either, or cannot be tested: `argus run record-page --lease L --blocked --reason "<the step that failed>"` (for example `no link to /members/:id on /members`), with any ids you did resolve.
+5. Reply in one or two lines: obligations verified and failed, bug ids, or why the page was blocked. When record-page says an id was recorded `UNVERIFIED`, say so and why: it is not verified.

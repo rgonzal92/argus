@@ -42,6 +42,12 @@ _VAGUE = re.compile(
 _ROLE = re.compile(r"\bas an? ([a-z][\w-]*)(?:\s+user)?,?\s+I\b", re.I)
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9]{2,}")
 _STOP = frozenset({"the", "and", "for", "with", "that", "this", "when", "then", "should", "page", "user", "from"})
+_GIVEN = re.compile(r"\bgiven\s+(.+?)\s*(?=[,;]|\.(?:\s|$)|\b(?:when|then)\b|$)", re.I)
+_RESTRICTED = re.compile(  # 'a|an|any <noun> that|which|with|whose|belonging to <clause>', up to the clause's end
+    r"\b(?:an?|any)\s+(?:[\w-]+\s+){0,3}?(?:that|which|with|whose|belonging\s+to)\s+.+?"
+    r"(?=\s*(?:[,;]|\.(?:\s|$)|$|\b(?:when|then|shows?|displays?|lists|appears?|opens|can|cannot|should|must|will)\b))",
+    re.I,
+)
 _ADF_BLOCKS = frozenset({"paragraph", "heading", "blockquote", "rule", "panel", "mediaSingle"})
 _ADF_ATTR = {"inlineCard": "url", "mention": "text", "status": "text", "date": "timestamp"}  # inline nodes: no content
 
@@ -201,6 +207,16 @@ def ticket_from_paste(text: str, key: str) -> Ticket:
     """A pasted ticket: its first non-blank line is the summary, the rest the description."""
     lines = text.strip().splitlines()
     return _ticket(key, lines[0] if lines else "", "\n".join(lines[1:]))
+
+
+def preconditions(ac_text: str) -> list[str]:
+    """What must hold before a criterion can be checked, as its text states it: a 'Given ...' clause, and each noun
+    phrase with a restricting clause ('a unit with status Fault'). A heuristic: empty when none is stated, and the
+    brief always carries the whole criterion as the goal."""
+    given = [(m.start(1), m.end(1), m[1]) for m in _GIVEN.finditer(ac_text)]
+    nouns = [(m.start(), m.end(), m[0]) for m in _RESTRICTED.finditer(ac_text)]
+    nouns = [n for n in nouns if not any(a <= n[0] < b for a, b, _ in given)]
+    return list(dict.fromkeys(t.strip() for _, _, t in given + nouns))
 
 
 def ticket_hash(ticket: Ticket) -> str:

@@ -243,7 +243,7 @@ def record_page(
         page = run_pages.live_lease(conn, lease_id, now)
         if page is None:
             raise StaleLease(f"lease {lease_id} is not live")
-        mine = {o.obligation_id: o for o in coverage.for_run(conn, page.run_id) if o.page_id == page.page_id}
+        mine = {o.obligation_id: o for o in dispatcher.owed(conn, page)}
         if bad := sorted(set(resolutions) - set(mine)):
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)

@@ -37,7 +37,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import BugObservation, MonitorHit, RunRecord
-from argus.engine import fsm, hydrator, leases, planner, prepass, triage
+from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
 from argus.integrations import auth, jira, runtime
 from argus.integrations.browser_pool import Pool
@@ -110,7 +110,8 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
         looked = {"lease_id": claim.lease_id, "op": MacroOp.WAIT.value, "target": "", "value": "Drift"}
         events.append(conn, run_id, actor, BROWSER_STEP, dict(looked), page_id=claim.page_id)  # the check: a wait
         bug = triage.observe(conn, run_id, NAN, own_change=own, page_id=claim.page_id, actor=actor) if broken else None
-    mine = [o for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == claim.page_id]
+    held = next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id)
+    mine = dispatcher.owed(conn, held, status=ObligationStatus.OPEN)  # the step's: a criterion's, or its page's
     verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
     res = {o.obligation_id: verdict for o in mine}
     leases.record_page(conn, claim.lease_id, outcome="done", resolutions=res, checked="the badge shows a number")
@@ -189,9 +190,13 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
     briefs = asyncio.run(drive())
     assert sorted(seen) == ["/devices/groups", "/devices/units", "/zone-reports"]  # the code search adds one
     _assert_closed_failed_and_reported(conn, run_id, briefs)
-    zones = next(b for b in briefs if "page /zone-reports" in b)
-    assert f"- {0xD0:032x} POST /graphql ZoneReportStats -> 500: query_loki_logs " in zones, "the failed call's logs"
-    assert not any("query_loki_logs" in b for b in briefs if b != zones), "a call that went through is not listed"
+    zones = [b for b in briefs if "page /zone-reports" in b]  # its page step and its criterion's step
+    assert len(zones) == 2 and any(f", criterion step AC-{1}," in b for b in zones)
+    for brief in zones:
+        assert f"- {0xD0:032x} POST /graphql ZoneReportStats -> 500: query_loki_logs " in brief, (
+            "the failed call's logs"
+        )
+    assert not any("query_loki_logs" in b for b in briefs if b not in zones), "a call that went through is not listed"
 
 
 # ---------------------------------------------------------------- in the browser
@@ -304,7 +309,9 @@ async def test_a_build_deployed_during_the_prepass_holds_the_plan_gate(
     assert changed.payload == {"from": "a", "to": "b", "continued": True}
     checked = [e.page_id or 0 for e in events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)]
     assert checked[0] == first.page_id and sorted(checked[1:]) == sorted(
-        p.page_id for p in run_pages.for_run(conn, run_id)
+        p.page_id
+        for p in run_pages.for_run(conn, run_id)
+        if not p.step  # a criterion step has no pre-pass
     )
     moves = [e.payload["transition"] for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)]
     assert moves[-3:] == ["T7", "T5", "T6"]
