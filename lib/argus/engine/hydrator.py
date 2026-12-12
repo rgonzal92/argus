@@ -11,18 +11,17 @@ from typing import NamedTuple
 
 import msgspec
 
-from argus.core.enums import BugStatus, ObligationKind, ObligationStatus, ResolvedBy, RunMode, RunStatus
+from argus.core.enums import BugStatus, RunMode, RunStatus
 from argus.core.fingerprint import content_hash
 from argus.core.models import Bug, Decision, JsonValue, RawTicket, RunRecord, Struct, encode_json
 from argus.core.sanitize import est_tokens, fence, for_model
-from argus.engine import fsm
+from argus.engine import fsm, obligations
 from argus.engine.ports import CodeFacts
-from argus.store import bugs, coverage, db, decisions, events, pages, runs
+from argus.store import bugs, db, decisions, events, pages, runs
 from argus.store.cas import CAS
 
 ACTOR = "coordinator"
 RENDER_CAP = 800
-DRIFT_REF = "ticket"
 UNSETTLED = "is not settled"  # how the blocking question of a TBD or '?' criterion reads after its id
 SEARCH_ALONE, SEARCH_SUPPLEMENT = 10, 3  # code-search pages: without a commit's impact, and added to one
 _FENCE_TOKENS = est_tokens(fence("")) + 1
@@ -373,7 +372,5 @@ def check_drift(conn: sqlite3.Connection, cas: CAS, run_id: str, ticket: Ticket)
     what = "text" if before is not None and before.acs == ticket.acs else "criteria"
     text = f"{ticket.key} changed since planned ({now[:12]})" + ("; its criteria did not" if what == "text" else "")
     with nullcontext(conn) if conn.in_transaction else db.write(conn):
-        oid = coverage.add(conn, run_id, ObligationKind.DRIFT, DRIFT_REF, text)
-        if what == "text":
-            coverage.resolve(conn, oid, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
+        obligations.ticket_drifted(conn, run_id, text, criteria=what == "criteria")
     return what
