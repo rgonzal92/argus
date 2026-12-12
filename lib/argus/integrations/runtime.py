@@ -8,34 +8,31 @@ import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from sqlite3 import Connection
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from msgspec import structs
-from playwright.async_api import Error, Page, StorageState, ViewportSize
+from playwright.async_api import Error, StorageState, ViewportSize
 
 from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, Persona, SeedRecipe, WorkspaceSettings
-from argus.core.enums import FixtureStatus, PrepassResult
+from argus.core.enums import FixtureStatus
 from argus.core.jsondoc import SeedError
 from argus.core.models import (
     BROWSER_EVIDENCE,
     BROWSER_STEP,
-    BugObservation,
     EnvReport,
     Fixture,
     JsonValue,
     PageOutcome,
     PageTask,
     ReproPlan,
-    ac_macro_id,
-    sample_path,
 )
-from argus.integrations import audits, env_seed, locators, macros, monitors, probes, reach, watch
+from argus.integrations import env_seed, locators, macros, monitors, page_check, probes, watch
 from argus.integrations.auth import Auth
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
-from argus.store import events, fixtures, navigation, observed, pages, route_values, run_pages, runs
+from argus.store import events, fixtures, observed, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
@@ -231,10 +228,9 @@ class BrowserRuntime:
         return outcome
 
     async def _page_check(self, task: PageTask) -> PageOutcome:
-        """Pre-pass check of one page: reach it, compare visual baseline, scan, audit layout/WCAG, replay AC macros,
-        and run PREPASS_PROBES with monitors attached. A Section skips nav_resilience. A route whose ':name' parts
-        have no value in [app] route_params is opened only by its macro: without one it is an error, never clean."""
-        base = self._settings.config.app.base_url
+        """Pre-pass check of one page (page_check.check) on a fresh lease with its monitors attached, then reach it,
+        compare its visual baseline, scan, audit layout and WCAG, replay its AC macros and run PREPASS_PROBES."""
+        cfg = self._settings.config
         mon: monitors.Monitor | None = None
         async with self.fresh(task.persona) as lease:
             try:
@@ -243,108 +239,24 @@ class BrowserRuntime:
                 )
                 page = await lease.page()
                 await page.set_viewport_size(ViewportSize(width=1440, height=900))
-                macro = navigation.macro_by_name(self.conn, task.macro) if task.macro else None
-                path, unset = sample_path(
-                    task.route, route_values.known(self.conn, self._settings.config.app.route_params)
+                browser = page_check.LeasePage(
+                    self.conn,
+                    lease,
+                    page,
+                    mon,
+                    task,
+                    base_url=cfg.app.base_url,
+                    writes=self._writes(lease.network.cfg.policy, task.run_id, tenant=task.tenant),
+                    oracles=self._oracles(task.page_id),
+                    look_key=look_key(task),
                 )
-                reached, cfg, up = False, lease.network.cfg, route_values.above(self.conn, task.route)
-                response = None
-                if macro is not None:
-                    replayed = await macros.replay(
-                        self.conn, lease, macro, base_url=base, build=task.build, run_id=task.run_id
-                    )
-                    reached = replayed.ok
-                    if not reached and pages.is_section(self.conn, task.page_id):
-                        return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {replayed.error}")
-                if not reached and unset and up is not None:  # a link on the page above may hold the values
-                    await page.goto(urljoin(base, up))
-                    await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-                    await reach.learn(self.conn, page, cfg, persona=task.persona)
-                    path, unset = sample_path(
-                        task.route, route_values.known(self.conn, self._settings.config.app.route_params)
-                    )
-                if not reached:
-                    if unset:  # never a made-up id: a page that loads for it would pass as this one
-                        names, where = ", ".join(f":{n}" for n in unset), f"no link on {up}" if up else "no page above"
-                        why = f"no value for {names}: no URL visited, {where} and no URL in the ticket names one"
-                        return PageOutcome(PrepassResult.ERROR, error=f"{why}; set it under [app.route_params]")
-                    response = await page.goto(urljoin(base, path))
-                await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-                if not reached and (missing := await reach.not_found(page, response)):
-                    return await self._not_found(lease, page, task, path, missing, up)
-                await reach.learn(self.conn, page, cfg, persona=task.persona)
-                shot = await audits.screenshot(page)
-                if task.persona != ANON and is_auth_call(lease.network.cfg.policy, page.url):
-                    why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
-                    return PageOutcome(
-                        PrepassResult.ERROR, evidence_cas=(self.cas.put(shot),), error=why, auth_expired=True
-                    )
-                look = await mon.audit_page(page, task.page_id, shot, tenant=look_key(task))
-                passed = [
-                    ac_macro_id(name)
-                    for name in task.ac_macros
-                    if (found := navigation.macro_by_name(self.conn, name))
-                    and (
-                        await macros.replay(
-                            self.conn, lease, found, base_url=base, build=task.build, run_id=task.run_id
-                        )
-                    ).ok
-                ]
-                bad: list[BugObservation] = []
-                if not unset and not pages.is_section(self.conn, task.page_id):
-                    bad += (await probes.nav_resilience(lease, base_url=base, route=path)).findings
-                writes = self._writes(lease.network.cfg.policy, task.run_id, tenant=task.tenant)
-                bad += (
-                    await probes.auth_matrix(writes, lease, oracles=self._oracles(task.page_id), page_id=task.page_id)
-                ).findings
-                hits = tuple(await mon.collect())
-                traces = tuple(dict.fromkeys(c.trace_id for c in lease.network.calls if c.trace_id))
-                failed = tuple(  # not one argus failed on purpose: a probe's fault is no finding of the page's
-                    (c.trace_id, f"{c.call_key} -> {c.status or c.error or 'failed'}")
-                    for c in lease.network.calls
-                    if c.trace_id and not c.faulted and (c.status is None or c.status >= 400)
-                )
-                evidence = tuple(dict.fromkeys(c for h in hits for c in h.evidence_cas))
-                if look.drifted:
-                    evidence += (look.image_cas,)
-                result = PrepassResult.ANOMALY if hits else PrepassResult.CLEAN
-                return PageOutcome(
-                    result,
-                    hits,
-                    tuple(bad),
-                    ac_passed=tuple(passed),
-                    trace_ids=traces,
-                    evidence_cas=evidence,
-                    failed_calls=failed,
+                return await page_check.check(
+                    self.conn, self.cas, browser, task, base_url=cfg.app.base_url, route_params=cfg.app.route_params
                 )
             finally:  # an early return, an error or a time limit still waits for the hits being recorded
                 if mon is not None:
                     with contextlib.suppress(Exception):
                         await mon.settle()
-
-    async def _not_found(
-        self, lease: Lease, page: Page, task: PageTask, path: str, missing: str, up: str | None
-    ) -> PageOutcome:
-        """A planned URL the app says is not found: an error with the reason, never clean (its obligation stays
-        open), the route's learned values forgotten, and the page reached through a link on the page above when one
-        leads there, said in the error so the explorer starts from there."""
-        shot = (self.cas.put(await audits.screenshot(page)),)
-        async with awrite(self.conn):
-            route_values.forget(self.conn, task.route)
-        why = f"{path} was not found ({missing})"
-        if up is None:
-            return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no page above to reach it from")
-        await page.goto(urljoin(self._settings.config.app.base_url, up))
-        await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-        hrefs = await reach.learn(self.conn, page, lease.network.cfg, persona=task.persona)
-        if (href := reach.by_link(task.route, hrefs)) is None:
-            return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no link to it on {up}")
-        await page.goto(href)
-        await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-        if again := await reach.not_found(page, None):
-            return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; its link on {up} too ({again})")
-        reached = f"{why}; reached through a link on {up}: {urlsplit(href).path}"
-        return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=reached)
 
     async def seed(self, run_id: str, kind: str) -> Fixture:
         recipe = next((r for r in self._recipes(self._settings.policy) if r.kind == kind), None)
