@@ -24,7 +24,7 @@ from argus.core.enums import (
 )
 from argus.core.models import JsonValue
 from argus.engine import leases, triage
-from argus.engine.ports import BROWSER_STEP
+from argus.engine.ports import BROWSER_EVIDENCE, BROWSER_STEP
 from argus.integrations.macros import path_of
 from argus.integrations.runtime import BrowserRuntime
 from argus.integrations.session import Session
@@ -281,7 +281,8 @@ class _Session(SimpleNamespace):
         return "true"
 
     async def screenshot(self, scope: str | None) -> str:
-        return f"evidence {'ab' * 32}\npage /units/u-7"
+        self.evidence.append("ab" * 32)  # the runtime takes it from here, not from the text
+        return "evidence (named elsewhere)\npage /units/u-7"
 
 
 class _Pool:
@@ -301,14 +302,21 @@ def test_the_runtime_says_where_a_lease_is_and_logs_an_eval_as_a_check(conn: sql
     assert rt.reached(lease) == (None, "")  # a session with no output yet is on no page
     rt.sessions[lease] = cast(Any, _Session(page_id=None, path="/units/u-7/odd"))
     assert rt.reached(lease) == (None, "/units/u-7/odd")  # a session on a page the store does not know
-    said = cast(Any, _Session(page_id=page, path="/units/u-7", last_steps=[], run_id=run_id, actor=f"explorer:{lease}"))
+    said = cast(
+        Any,
+        _Session(page_id=page, path="/units/u-7", last_steps=[], evidence=[], run_id=run_id, actor=f"explorer:{lease}"),
+    )
     rt.sessions[lease] = said
     assert rt.reached(lease) == (page, "/units/u-7")
     assert asyncio.run(rt.command(lease, "eval", "document.title.length > 0")) == "true"
     (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (step.page_id, step.payload) == (page, {"lease_id": lease, "op": "eval", "target": "", "value": ""})
     asyncio.run(rt.command(lease, "screenshot"))  # its blob is the Run's from now on: gc keeps it while the Run is
-    assert "ab" * 32 in cas_store.referenced(conn, cutoff_ms=0)
+    assert "ab" * 32 in cas_store.referenced(conn, cutoff_ms=0) and said.evidence == []
+    said.evidence = ["cd" * 32, "cd" * 32]  # a Monitor hit's flush, seen twice
+    assert asyncio.run(rt.command(lease, "eval", "1")) == "true"
+    logged = [e.payload["cas"] for e in events.of_type(conn, BROWSER_EVIDENCE, run_id=run_id)]
+    assert logged == [["ab" * 32], ["cd" * 32]]
 
 
 @pytest.mark.parametrize(
