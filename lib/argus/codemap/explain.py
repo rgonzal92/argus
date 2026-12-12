@@ -156,7 +156,10 @@ def _scope(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[int, str]:
 
 def _rules(conn: sqlite3.Connection, nodes: dict[int, Node]) -> list[Rule]:
     rules = [Rule(nodes[nid], f, r, v) for nid, _, f, r, v in imp.constraints_for_nodes(conn, nodes)]
-    return sorted(rules, key=lambda c: (RULE_RANK.get(c.rule, 1), c.node.depth, c.node.name, c.field, c.rule))
+    # a form's own rules (on a component) after the API's: the API's are the ones a write must pass
+    return sorted(
+        rules, key=lambda c: (RULE_RANK.get(c.rule, 1), c.node.kind == "component", c.node.depth, c.node.name, c.field)
+    )
 
 
 def _dark(conn: sqlite3.Connection, nodes: dict[int, Node]) -> list[Node]:

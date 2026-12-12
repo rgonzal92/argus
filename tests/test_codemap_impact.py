@@ -20,6 +20,7 @@ from argus.core.config import RepoConfig, parse_config
 from argus.core.enums import Severity
 from argus.core.models import BugObservation
 from argus.store import db
+from argus.views import dossier
 from conftest import ROOT
 from synthetic_twin.app.server import ROUTES
 
@@ -198,10 +199,28 @@ def test_constraints_reach_from_the_page_to_the_backend_validator(twin: sqlite3.
 def test_evidence_is_the_one_rule_a_criterion_names_a_field_of(twin: sqlite3.Connection) -> None:
     facts, unit = impact.MapFacts(twin), _page(twin, UNIT)
     assert facts.evidence(unit, "the airflow limit takes values up to TBD") == (
-        "AirflowLimit: max 200, min 20 (UpdateUnitSettingsValidator)"
+        "airflowLimit: max 200, min 20 (UnitSettingsTab, UpdateUnitSettingsValidator)"  # the form and the API agree
     )
     assert facts.evidence(unit, "the page shows a banner?") == ""  # no field named
     assert facts.evidence(unit, "airflow limit and fan speed are TBD") == ""  # two fields fit: no guess
+
+
+def test_zod_form_rules_are_constraints_and_their_drift_from_the_back_end_is_noted(twin: sqlite3.Connection) -> None:
+    unit = _page(twin, UNIT)
+    got = {(c.node, c.field, c.rule, c.value) for c in impact.constraints(twin, unit) if c.node == "UnitSettingsTab"}
+    assert {
+        ("UnitSettingsTab", "airflowLimit", "max", "200"),
+        ("UnitSettingsTab", "alias", "max_length", "12"),  # min/max on a string is a length
+        ("UnitSettingsTab", "fanSpeed", "min", "0"),
+        ("UnitSettingsTab", "notes", "max_length", "500"),
+    } <= got
+    assert not any(c[2] == "regex" for c in got)  # a pattern in a constant is not followed
+    assert impact.drift(twin, unit) == [
+        "fanSpeed min: front end 0, back end >0"
+    ]  # the form takes 0, the API refuses it
+    assert "front end and back end disagree" in dossier.page_dossier(twin, unit)
+    probed = {(c.node, c.field) for c in impact.MapFacts(twin).constraints(unit)}  # what a write probe sends
+    assert ("UpdateUnitSettingsValidator", "FanSpeed") in probed and not any(n == "UnitSettingsTab" for n, _ in probed)
 
 
 def test_services_behind_a_page(twin: sqlite3.Connection) -> None:
@@ -213,7 +232,7 @@ def test_services_behind_a_page(twin: sqlite3.Connection) -> None:
 def test_types_become_enum_constraints(twin: sqlite3.Connection) -> None:
     rows = twin.execute(
         "SELECT n.name, c.value FROM schema_constraints c JOIN code_nodes n USING (node_id)"
-        " WHERE n.repo_id = 'web' AND c.rule = 'enum'"
+        " WHERE n.repo_id = 'web' AND c.rule = 'enum' AND n.kind = 'validator'"
     ).fetchall()
     assert {tuple(r) for r in rows} == {
         (
@@ -1845,4 +1864,37 @@ def test_map_facts_give_the_contract_of_a_rest_call_whatever_its_id_looks_like(t
     assert facts.contract("GET", "/api/items/:id") == ["id", "name"]
     assert facts.contract("GET", "/api/items/first_item") == ["id", "name"]
     assert facts.contract("PUT", "/api/items/:id") == [] and facts.contract("GET", "/api/items") == []
+    conn.close()
+
+
+def test_zod_chains_read_like_the_back_ends_rules(tmp_path: Path) -> None:
+    form = (
+        "import { z } from 'zod';\nimport { useForm } from 'react-hook-form';\n"
+        "const schema = z.object({\n  name: z.string().trim().min(1).max(40),\n  code: z.string().regex(/^[A-Z]+$/i),\n"
+        "  mail: z.string().email('bad'),\n  mode: z.enum(['Auto', 'Off']),\n  note: z.string().optional(),\n"
+        "  rows: z.array(z.object({ level: z.number().min(-5).max(9) })),\n  [dyn]: z.string(),\n});\n"
+        "export function Form() {\n  useForm({ resolver: zodResolver(schema) });\n  return <form />;\n}\n"
+        "export function Other() {\n  return <p />;\n}\n"
+    )
+    loose = "import { z } from 'zod';\nexport const loose = { size: z.number().nonnegative().max(3) };\n"
+    conn = _sync_files(
+        tmp_path,
+        {"src/Form.tsx": form, "src/loose.ts": loose, "src/NotZod.tsx": "const s = { a: x.string().max(1) };\n"},
+    )
+    rows = {
+        tuple(r)
+        for r in conn.execute(
+            "SELECT n.name, c.field, c.rule, c.value FROM schema_constraints c JOIN code_nodes n USING (node_id)"
+        )
+    }
+    assert rows == {
+        ("Form", "name", "min_length", "1"),
+        ("Form", "name", "max_length", "40"),
+        ("Form", "code", "regex", "^[A-Z]+$"),
+        ("Form", "mail", "type", "email"),
+        ("Form", "mode", "enum", "Auto|Off"),
+        ("Form", "note", "nullable", ""),
+        ("Form", "level", "min", "-5"),
+        ("Form", "level", "max", "9"),
+    }  # `loose` is named by no component: recorded nowhere
     conn.close()

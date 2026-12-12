@@ -462,7 +462,8 @@ def test_sync_keeps_the_counts_per_repo_and_rule_counts_sums_them(tmp_path: Path
         assert counts[f"rule.{rule}.matches"] > 0, rule
     for rule in ("cs-resolver", "cs-controller", "cs-rest-client", "cs-mediator", "cs-fluent", "gql-input"):
         assert counts[f"rule.{rule}.matches"] > 0, rule
-    assert all(counts[f"rule.{r}.matches"] == 0 for r in ("store-zustand", "store-redux", "schema-zod"))
+    assert all(counts[f"rule.{r}.matches"] == 0 for r in ("store-zustand", "store-redux"))
+    assert counts["rule.schema-zod.matches"] > 0  # the twin's forms validate with zod
     keys = {r[0] for r in conn.execute("SELECT key FROM meta WHERE key GLOB 'rule_counts:*'")}
     assert keys == {f"rule_counts:{r.id}" for r in REPOS}
 
