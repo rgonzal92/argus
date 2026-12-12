@@ -115,6 +115,14 @@ def test_admin_setup_discover_writes_the_file_prints_the_diff_and_never_reviews(
         assert {(x.id, x.role) for x in cfg.source_repos} == {(x.id, x.role) for x in TWIN_CONFIG.source_repos}
         assert cfg.codemap.names == TWIN_CONFIG.codemap.names
         assert ctx.db().execute("SELECT count(*) FROM code_nodes WHERE kind = 'guard'").fetchone()[0] > 0
+        assert cfg.seed.found == () and '"found": [' in r.out  # no persona is configured: the recipe waits
         assert "nothing new" in invoke(admin.admin_setup, ctx, ["--discover"]).out
+        toml = ctx.argus_dir / "config.toml"
+        toml.write_text(toml.read_text() + '[auth]\npersonas = [{name = "admin"}]\n')
+        (unit,) = ctx.config.seed.found
+        assert (unit.kind, unit.persona, unit.id_path, unit.teardown.url) == ("unit", "admin", "id", "/api/units/{id}")
+        assert unit.create.body == {"name": "E2E unit", "zone": "Z1", "airflowLimit": 120}
+        toml.write_text(toml.read_text() + '[deny]\nhttp = [{method = "DELETE", path = "/api/units/*"}]\n')
+        assert '-    "found": [' in invoke(admin.admin_setup, ctx, ["--discover"]).out and not ctx.config.seed.found
     finally:
         ctx.close()
