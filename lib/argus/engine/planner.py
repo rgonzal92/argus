@@ -17,14 +17,15 @@ import msgspec
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageReason, ResolvedBy, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
 from argus.engine import fsm, hydrator
-from argus.engine.hydrator import ACTOR, AcceptanceCriterion, Dossier, Ticket
+from argus.engine.hydrator import ACTOR, UNSETTLED, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
-from argus.store import coverage, db, events, pages, run_pages, runs
+from argus.store import coverage, db, decisions, events, pages, run_pages, runs
 from argus.store.cas import CAS
 
 K = ObligationKind
 OBLIGATION_DELETED = "obligation.deleted"
 BACKEND_REF = "backend"
+NOT_SETTLED = "not settled in the ticket and nobody answered its question: nothing to check it against"
 GATES = (RunStatus.AWAITING_PLAN_APPROVAL, RunStatus.AWAITING_CLOSE_DECISION)
 _PATH = re.compile(r"(?<![\w/])/[\w:/#.-]*")
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
@@ -39,6 +40,7 @@ class Plan(NamedTuple):
     pages: dict[int, tuple[PageReason, float]]  # page id -> reason, priority
     obligations: list[tuple[ObligationKind, str, str, int | None]]  # kind, ref, text, page id
     steps: list[tuple[str, int]]  # a criterion's own step: AC id, the page it is checked on
+    unsettled: Sequence[str] = ()  # criteria recorded UNVERIFIED at plan time: an open question, no --review
 
 
 class _Page(NamedTuple):
@@ -89,12 +91,16 @@ def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: Cod
     acs = dossier.ticket.acs if dossier.ticket else ()
     obligations: list[tuple[ObligationKind, str, str, int | None]] = []
     steps: list[tuple[str, int]] = []
+    # without --review a criterion whose blocking question nobody answered is not explored: there is nothing
+    # settled to check it against. It is recorded UNVERIFIED at once, and the Run goes on to end BLOCKED.
+    asked = [] if run.review else [d.question for d in decisions.open_blocking(conn, run.ticket_key, run.run_id)]
+    unsettled = [ac.id for ac in acs if any(q.startswith(f"{run.ticket_key} {ac.id} {UNSETTLED}") for q in asked)]
     for ac in acs:
         page_id = _ac_page(conn, ac, table, ranked or list(named))
         obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
-            steps.append((ac.id, page_id))
+            steps += [(ac.id, page_id)] if ac.id not in unsettled else []
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")
@@ -109,7 +115,7 @@ def build(conn: sqlite3.Connection, run: RunRecord, dossier: Dossier, facts: Cod
             for kind, names in sorted(facts.dark_features(p).items()):
                 obligations += [(K.DARK_FEATURE, f"{route} {kind}:{n}", f"{kind} '{n}' on {route}", p) for n in names]
     obligations.append((K.BACKEND_SWEEP, BACKEND_REF, "No backend errors on the Run's traces", None))
-    return Plan(pages=plan_pages, obligations=obligations, steps=steps)
+    return Plan(pages=plan_pages, obligations=obligations, steps=steps, unsettled=unsettled)
 
 
 def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
@@ -118,7 +124,11 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
     for ref, page_id in plan.steps:  # each criterion its own step, at its page's (the ticket's) priority
         run_pages.add(conn, run_id, page_id, PageReason.TICKET, plan.pages[page_id][1], step=ref)
     for kind, ref, text, on_page in plan.obligations:
-        coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
+        added = coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
+        if kind is K.ACCEPTANCE_CRITERION and ref in plan.unsettled:
+            coverage.resolve(
+                conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=NOT_SETTLED
+            )
 
 
 def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:

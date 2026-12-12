@@ -12,6 +12,7 @@ from argus.core.enums import (
     ObligationKind,
     ObligationStatus,
     PageReason,
+    QAStatus,
     ResolvedBy,
     RunMode,
     RunStatus,
@@ -19,7 +20,7 @@ from argus.core.enums import (
 from argus.core.models import BugObservation, RunRecord
 from argus.engine import fsm, hydrator, leases, planner
 from argus.engine.planner import PlanError
-from argus.store import coverage, db, events, run_pages, runs
+from argus.store import coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 
@@ -73,10 +74,17 @@ def _hit(page_id: int, route: str, score: float) -> ImpactHit:
 
 
 def _hydrated(
-    conn: sqlite3.Connection, cas: CAS, facts: FakeFacts, text: str, budget: BudgetMode = BudgetMode.STANDARD
+    conn: sqlite3.Connection,
+    cas: CAS,
+    facts: FakeFacts,
+    text: str,
+    budget: BudgetMode = BudgetMode.STANDARD,
+    review: bool = False,
 ) -> RunRecord:
     with db.write(conn):
-        run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, ts_ms=1)
+        run = runs.create(
+            conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, review=review, ts_ms=1
+        )
     t = hydrator.ticket_from_paste(text, KEY)
     return hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"])
 
@@ -198,13 +206,43 @@ def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -
     assert coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION) == []
 
 
-def test_a_blocking_ambiguity_holds_the_plan_gate(conn: sqlite3.Connection, cas: CAS) -> None:
+def test_a_blocking_ambiguity_holds_the_plan_gate_only_with_review(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
-    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD")
+    text = "Badge\nAC1: the limit is TBD\nAC2: shows the count"
+    run = _hydrated(conn, cas, facts, text, review=True)
     after = planner.plan(conn, cas, run.run_id, facts)
     assert after.status is RunStatus.AWAITING_PLAN_APPROVAL
     assert _transitions(conn, run.run_id) == ["T2", "T3", "T4"]
+    assert _obligations(conn, run.run_id, K.ACCEPTANCE_CRITERION)[AC[1]][1] == "OPEN"  # the human is asked
+
+
+def test_without_review_an_unsettled_criterion_is_unverified_at_plan_time_and_the_run_goes_on(
+    conn: sqlite3.Connection, cas: CAS
+) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD\nAC2: shows the count")
+    after = planner.plan(conn, cas, run.run_id, facts)
+    assert after.status is RunStatus.PREPASS_RUNNING and _transitions(conn, run.run_id) == ["T2", "T3", "T4", "T5"]
+    found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    assert (found[AC[1]].status, found[AC[2]].status) == (ObligationStatus.UNVERIFIED, ObligationStatus.OPEN)
+    assert found[AC[1]].waiver_reason == planner.NOT_SETTLED
+    assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[2]]  # nothing to explore for AC1
+    assert decisions.open_blocking(conn, KEY, run.run_id)  # the question stays for the human
+    assert fsm.qa_status(conn, after) is QAStatus.BLOCKED
+
+
+def test_an_answered_question_gives_its_criterion_a_normal_obligation(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD")
+    with db.write(conn):
+        for d in decisions.open_blocking(conn, KEY, run.run_id):
+            decisions.answer(conn, d.decision_id, "the limit is 50")
+    planner.plan(conn, cas, run.run_id, facts)
+    assert _obligations(conn, run.run_id, K.ACCEPTANCE_CRITERION)[AC[1]][1] == "OPEN"
+    assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]
 
 
 # ---------------------------------------------------------------- replan (T15)
