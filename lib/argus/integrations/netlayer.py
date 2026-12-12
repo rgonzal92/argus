@@ -290,14 +290,17 @@ class StoreSink:
         build: str | None = None,
     ) -> None:
         self.conn, self.cas, self.run_id, self.actor, self.build = conn, cas, run_id, actor, build
-        self._pages: dict[str, int | None] = {}  # normalized route -> page, misses included
+        self._pages: dict[str, int] = {}  # normalized route -> known page
         self._traces: set[tuple[int | None, str]] = set()
         self.writes = WriteQueue(conn)
 
     def page_id(self, page_url: str) -> int | None:
         path = urlsplit(page_url).path or "/"
         if (route := normalize_route(path)) not in self._pages:
-            self._pages[route] = page_for_path(self.conn, path)
+            found = page_for_path(self.conn, path)
+            if found is None:
+                return None
+            self._pages[route] = found
         return self._pages[route]
 
     def record_call(self, call: ApiCall, sample: bytes | None) -> None:

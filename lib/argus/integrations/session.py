@@ -14,10 +14,11 @@ Probes are run through the `run_probe` callback passed to `Session`; with none g
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Error, Frame, Page
+from playwright.async_api import Error, Frame, Page, Response
 from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
@@ -25,7 +26,17 @@ from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, encode_j
 from argus.core.sanitize import MASK
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
-from argus.integrations.macros import Taken, act, first_line, harvest, page_id_of, path_of, replay, wait_for_text
+from argus.integrations.macros import (
+    Replay,
+    Taken,
+    act,
+    first_line,
+    harvest,
+    page_id_of,
+    path_of,
+    replay,
+    wait_for_text,
+)
 from argus.integrations.netlayer import origin_of
 from argus.integrations.reach import learn, not_found
 from argus.integrations.snapshot import diff, render, snapshot
@@ -89,6 +100,119 @@ class SessionError(Exception):
     """A command that could not run: an unknown ref or intent, a failed action, an unknown probe."""
 
 
+Collected = tuple[Sequence[MonitorHit], int | None, str]
+
+
+class Browser(Protocol):
+    async def open(self, page: Page, url: str) -> Response | None: ...
+    async def missing(self, page: Page, response: Response | None) -> str: ...
+    async def replay(self, macro: NavMacro) -> Replay: ...
+    async def press(self, page: Page, key: str) -> None: ...
+    async def wait_text(self, page: Page, what: str) -> None: ...
+    async def screenshot(self, page: Page, target: Target | None) -> bytes: ...
+
+    async def snapshot(self, page: Page, target: Target | None = None, depth: int | None = None) -> str: ...
+    async def resolve(self, page: Page, element: str, text: str, offer: bool) -> Found: ...
+    async def act(self, target: Target, op: MacroOp, element: str, value: str) -> tuple[str, bool]: ...
+    async def settle(self, quiet_ms: int | None = SETTLE_QUIET_MS) -> bool: ...
+    async def collect(self, page: Page) -> Collected: ...
+
+
+@dataclass(frozen=True)
+class LeaseBrowser:
+    """Playwright operations for one Session on its current page."""
+
+    lease: Lease
+    conn: sqlite3.Connection
+    base_url: str
+    run_id: str | None
+    build: str | None
+    actor: str
+    monitor: PageMonitor | None
+    timeout_ms: int
+
+    async def snapshot(self, page: Page, target: Target | None = None, depth: int | None = None) -> str:
+        try:
+            return await snapshot(page, target, depth)
+        except Error:  # the page navigated under the snapshot: wait for the new document once
+            if target is not None or depth is not None:
+                raise
+            await page.wait_for_load_state(timeout=self.timeout_ms)
+            return await snapshot(page, target, depth)
+
+    async def resolve(self, page: Page, element: str, text: str, offer: bool) -> Found:
+        """The element, and either the resolved intent or (when `offer`) the anchors offered for a ref."""
+        page_id = page_id_of(self.conn, page)
+        if REF.fullmatch(element):
+            target = page.get_by_ref(element)
+            try:
+                found = await target.count() == 1
+            except Error:
+                found = False
+            if not found:
+                raise SessionError(f"ref {element} is not in the latest snapshot; take a new snapshot")
+            offered = await anchors_from_ref(page, page_id, element, text) if offer and page_id is not None else None
+            return target, None, offered
+        if page_id is None:
+            raise SessionError(f"intent {element!r}: this page is not a stored page; name the element by ref")
+        try:
+            found_intent = await resolve(
+                self.conn,
+                page,
+                page_id,
+                element,
+                build=self.build,
+                run_id=self.run_id,
+                actor=self.actor,
+            )
+        except LocatorMiss as e:
+            raise SessionError(str(e)) from None
+        return found_intent.target, found_intent, None
+
+    async def act(self, target: Target, op: MacroOp, element: str, value: str) -> tuple[str, bool]:
+        secret = False
+        if op is MacroOp.FILL:
+            try:
+                secret = bool(await target.evaluate(_MASKED_INPUT_JS))
+            except Error:
+                secret = True  # unknown: treat as a password
+        try:
+            await act(target, op, value, self.timeout_ms)
+        except Error as e:
+            why = "secret input failed" if secret else first_line(e)
+            raise SessionError(f"{op} {element}: {why}") from None
+        return (MASK if secret else value), secret
+
+    async def settle(self, quiet_ms: int | None = SETTLE_QUIET_MS) -> bool:
+        if quiet_ms is None:
+            return await self.lease.network.idle(timeout_ms=self.timeout_ms)
+        return await self.lease.network.idle(quiet_ms, self.timeout_ms)
+
+    async def collect(self, page: Page) -> Collected:
+        hits = await self.monitor.collect(page) if self.monitor is not None else ()
+        pid, path = page_id_of(self.conn, page), path_of(page)
+        await learn(self.conn, page, self.lease.network.cfg, persona=self.lease.persona)
+        return hits, pid, path
+
+    async def open(self, page: Page, url: str) -> Response | None:
+        return await page.goto(url, timeout=self.timeout_ms)
+
+    async def missing(self, page: Page, response: Response | None) -> str:
+        return await not_found(page, response)
+
+    async def replay(self, macro: NavMacro) -> Replay:
+        return await replay(self.conn, self.lease, macro, base_url=self.base_url, build=self.build, run_id=self.run_id)
+
+    async def press(self, page: Page, key: str) -> None:
+        await page.keyboard.press(key)
+
+    async def wait_text(self, page: Page, what: str) -> None:
+        await wait_for_text(page, what, self.timeout_ms)
+
+    async def screenshot(self, page: Page, target: Target | None) -> bytes:
+        return await target.screenshot(timeout=self.timeout_ms) if target else await page.screenshot()
+
+
 class Session:
     def __init__(
         self,
@@ -103,10 +227,14 @@ class Session:
         monitor: PageMonitor | None = None,
         run_probe: ProbeRunner | None = None,
         timeout_ms: int = ACTION_TIMEOUT_MS,
+        browser: Browser | None = None,
     ) -> None:
         self.lease, self.conn, self.cas, self.base_url = lease, conn, cas, base_url
         self.run_id, self.build, self.actor = run_id, build, actor
         self.monitor, self.run_probe, self.timeout_ms = monitor, run_probe, timeout_ms
+        self.browser: Browser = browser or LeaseBrowser(
+            lease, conn, base_url, run_id, build, actor, monitor, timeout_ms
+        )
         self.steps: list[Taken] = []  # since the last goto
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
@@ -130,25 +258,23 @@ class Session:
         response = None
         try:
             if macro is not None:
-                r = await replay(
-                    self.conn, self.lease, macro, base_url=self.base_url, build=self.build, run_id=self.run_id
-                )
+                r = await self.browser.replay(macro)
                 if r.ok:
                     notes.append(f"replayed macro {macro.name}")
                     steps = list(macro.steps)
                 else:
                     notes.append(f"macro {macro.name} failed after {r.steps_done} steps ({r.error}); opened the route")
-                    response = await page.goto(url, timeout=self.timeout_ms)
+                    response = await self.browser.open(page, url)
             else:
-                response = await page.goto(url, timeout=self.timeout_ms)
+                response = await self.browser.open(page, url)
         except Error as e:
             if self._quiet is not None:  # in a batch: a failed goto stops it, before a step acts on the old page
                 raise SessionError(f"goto {target}: {first_line(e)}") from None
             notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
         self.last_steps = [MacroStep(op=MacroOp.GOTO, target=target)]
-        await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
-        if why := await not_found(page, response):
+        await self.browser.settle()
+        if why := await self.browser.missing(page, response):
             notes.append(
                 f"{target} reads as not found ({why}): reach the page through the app's links and test it there"
             )
@@ -163,7 +289,7 @@ class Session:
             return await self._output(page, await self._full(page), [])
         target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
-            self._scoped = await snapshot(page, target, depth)
+            self._scoped = await self.browser.snapshot(page, target, depth)
         except Error as e:
             raise SessionError(f"snapshot: {first_line(e)}") from None
         return await self._output(page, self._scoped, [])
@@ -182,7 +308,7 @@ class Session:
         page = await self.lease.page()
         before, started = self._shown or await self._full(page), now_ms()
         try:
-            await page.keyboard.press(key)
+            await self.browser.press(page, key)
         except Error as e:
             raise SessionError(f"press {key}: {first_line(e)}") from None
         step = MacroStep(op=MacroOp.PRESS, value=key)
@@ -196,11 +322,11 @@ class Session:
         page = await self.lease.page()
         started, notes = now_ms(), []
         if what == "idle":
-            if not await self.lease.network.idle(timeout_ms=self.timeout_ms):
+            if not await self.browser.settle(quiet_ms=None):
                 notes.append(f"the network did not settle within {self.timeout_ms} ms")
         else:
             try:
-                await wait_for_text(page, what, self.timeout_ms)
+                await self.browser.wait_text(page, what)
             except TimeoutError as e:
                 raise SessionError(str(e)) from None
         step = MacroStep(op=MacroOp.WAIT, value=what)
@@ -229,7 +355,7 @@ class Session:
             self._quiet, self.last_steps = None, taken
         notes.insert(0, f"batch: {done} of {len(steps)} steps ran")
         page = await self.lease.page()
-        await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
+        await self.browser.settle()
         if done < len(steps) or any(op in ("goto", "wait") for op, _, _ in steps[:done]):
             return await self._output(page, await self._full(page), notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
@@ -260,7 +386,7 @@ class Session:
         page = await self.lease.page()
         target = (await self._target(page, scope, offer=False))[0] if scope is not None else None
         try:
-            data = await (target.screenshot(timeout=self.timeout_ms) if target else page.screenshot())
+            data = await self.browser.screenshot(page, target)
         except Error as e:
             raise SessionError(f"screenshot: {first_line(e)}") from None
         self.evidence.append(blob := self.cas.put(data))
@@ -304,53 +430,19 @@ class Session:
 
     async def _full(self, page: Page) -> str:
         self._scoped = ""  # its refs may name other elements now (a new page numbers from e1 again)
-        try:
-            self._shown = await snapshot(page)
-        except Error:  # the page navigated under the snapshot: wait for the new document once
-            await page.wait_for_load_state(timeout=self.timeout_ms)
-            self._shown = await snapshot(page)
+        self._shown = await self.browser.snapshot(page)
         return self._shown
 
     async def _target(self, page: Page, element: str, offer: bool = True) -> Found:
-        """The element, and either the resolved intent or (when `offer`) the anchors offered for a ref."""
-        page_id = page_id_of(self.conn, page)
-        if REF.fullmatch(element):
-            target = page.get_by_ref(element)
-            try:
-                found = await target.count() == 1
-            except Error:
-                found = False
-            if not found:
-                raise SessionError(f"ref {element} is not in the latest snapshot; take a new snapshot")
-            text = f"{self._scoped}\n{self._shown}"  # the scoped snapshot is the later one: its refs win
-            offered = await anchors_from_ref(page, page_id, element, text) if offer and page_id is not None else None
-            return target, None, offered
-        if page_id is None:
-            raise SessionError(f"intent {element!r}: this page is not a stored page; name the element by ref")
-        try:
-            found_intent = await resolve(
-                self.conn, page, page_id, element, build=self.build, run_id=self.run_id, actor=self.actor
-            )
-        except LocatorMiss as e:
-            raise SessionError(str(e)) from None
-        return found_intent.target, found_intent, None
+        return await self.browser.resolve(page, element, f"{self._scoped}\n{self._shown}", offer)
 
     async def _act(self, op: MacroOp, element: str, value: str = "") -> str:
         self.last_steps = []
         page = await self.lease.page()
         before = self._shown or await self._full(page)
         target, found, offered = await self._target(page, element)
-        secret = False
-        if op is MacroOp.FILL:
-            try:
-                secret = bool(await target.evaluate(_MASKED_INPUT_JS))
-            except Error:
-                secret = True  # unknown: treat as a password
         started = now_ms()
-        try:
-            await act(target, op, value, self.timeout_ms)
-        except Error as e:
-            raise SessionError(f"{op} {element}: {first_line(e)}") from None
+        safe, secret = await self.browser.act(target, op, element, value)
         notes: list[str] = []
         intent: str | None = element
         async with awrite(self.conn):
@@ -368,14 +460,14 @@ class Session:
                 notes.append(f"ref {element} was not saved as an intent (no unique anchor or no stored page)")
                 intent = None
         if intent is not None:
-            self.steps.append(Taken(MacroStep(op=op, target=intent, value=value), started, secret))
-        shown = MASK if op is MacroOp.FILL and (intent is None or secret) else value
+            self.steps.append(Taken(MacroStep(op=op, target=intent, value=safe), started, secret))
+        shown = MASK if op is MacroOp.FILL and intent is None else safe
         self.last_steps = [MacroStep(op=op, target=intent or element, value=shown)]
         return await self._changes(page, before, notes)
 
     async def _changes(self, page: Page, before: str, notes: list[str]) -> str:
         """What changed since `before`; snapshot() has masked every password value."""
-        await self.lease.network.idle(SETTLE_QUIET_MS, self.timeout_ms)
+        await self.browser.settle()
         if self._quiet is not None:  # in a batch: no snapshot until its end
             return await self._output(page, "", notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
@@ -386,10 +478,8 @@ class Session:
         if self._quiet is not None:  # in a batch: the notes wait for its one output
             self._quiet += notes
             return ""
-        hits = await self.monitor.collect(page) if self.monitor is not None else ()
+        hits, self.page_id, self.path = await self.browser.collect(page)
         self.evidence += [c for h in hits for c in h.evidence_cas]
-        self.page_id, self.path = page_id_of(self.conn, page), path_of(page)
-        await learn(self.conn, page, self.lease.network.cfg, persona=self.lease.persona)  # route values (6.6)
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         for b in self.lease.network.drain_blocks():  # a deny rule's block every time; a host that is no staging
             if b.rule != "staging_hosts":  # host once, since a page's telemetry retries on every command

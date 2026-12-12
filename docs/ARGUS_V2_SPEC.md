@@ -806,6 +806,8 @@ Rules:
 
 ### 8.3 The `browser` command family
 
+A Session delegates snapshots, reference and intent lookup, actions, network settling and finding collection to its browser adapter. Navigation, keyboard and screenshot commands use that adapter too. The Session keeps the successful part of an interrupted batch. A secret fill is masked even in its in-memory step. Arbitrary JavaScript stays outside the adapter.
+
 New in argus (decision 12). Every command takes `--lease <id>`, which selects the context and renews the lease.
 
 | Command | Does | Returns |
@@ -829,6 +831,8 @@ New in argus (decision 12). Every command takes `--lease <id>`, which selects th
 ### 8.4 The network layer
 
 Applied to every context by route interception, for the pre-pass and for explorers alike.
+
+Page lookups cache successful matches only. A later request or monitor finding can see a page added since the previous lookup.
 
 | Rule | Behaviour |
 |---|---|

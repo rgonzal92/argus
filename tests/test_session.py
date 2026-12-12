@@ -3,21 +3,29 @@ snapshot, click, fill, select, press, wait, eval and screenshot. Elements are na
 worked is offered back as an intent; every output is fenced, capped and booked, and lists the monitor hits and the
 network refusals since the previous command. goto replays a page's verified macro."""
 
+import asyncio
 import re
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.async_api import Page
+from playwright.async_api import Locator as Target
+from playwright.async_api import Page, Response
 
 from argus.core.enums import MacroOp, SignalKind, TokenKind
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro
-from argus.core.sanitize import est_tokens
+from argus.core.sanitize import MASK, est_tokens
 from argus.integrations import session as session_module
 from argus.integrations.browser_pool import Lease
-from argus.integrations.macros import replay
+from argus.integrations.macros import Replay, replay
 from argus.integrations.session import MAX_BATCH, PageMonitor, ProbeRunner, Session, SessionError, batch_steps
 from argus.integrations.snapshot import MAX_TOKENS
 from argus.store import db
+from argus.store.cas import CAS
 from argus.store.events import token_totals
 from argus.store.navigation import get_locator, save_locator, save_macro
 from argus.store.pages import page_for_path
@@ -499,3 +507,140 @@ async def test_a_full_snapshot_drops_an_older_scoped_one_across_navigation(
     assert pid is not None and get_locator(twin_store.conn, pid, "stay button") is None
     loc = get_locator(twin_store.conn, pid, "leave button")
     assert loc is not None and (loc.aria_role, loc.aria_name) == ("button", "Leave"), (old, ref, loc)
+
+
+class MemoryBrowser:
+    def __init__(self) -> None:
+        self.snapshots: list[str] = []
+        self.hits: list[MonitorHit] = []
+        self.waits = 0
+
+    async def open(self, page: Page, url: str) -> Response | None:
+        return None
+
+    async def missing(self, page: Page, response: Response | None) -> str:
+        return ""
+
+    async def replay(self, macro: NavMacro) -> Replay:
+        return Replay(False, 0, "missing")
+
+    async def press(self, page: Page, key: str) -> None:
+        return
+
+    async def wait_text(self, page: Page, what: str) -> None:
+        return
+
+    async def screenshot(self, page: Page, target: Target | None) -> bytes:
+        return b"image"
+
+    async def snapshot(self, page: Page, target: Target | None = None, depth: int | None = None) -> str:
+        return "scoped e2" if target is not None else "full e1"
+
+    async def resolve(self, page: Page, element: str, text: str, offer: bool) -> session_module.Found:
+        self.snapshots.append(text)
+        if element == "missing" or (element == "e2" and "scoped" not in text):
+            raise SessionError("missing or stale")
+        return Mock(), None, None
+
+    async def act(self, target: Target, op: MacroOp, element: str, value: str) -> tuple[str, bool]:
+        if element == "cancel":
+            raise asyncio.CancelledError
+        return (MASK, True) if op is MacroOp.FILL else (value, False)
+
+    async def settle(self, quiet_ms: int | None = 100) -> bool:
+        self.waits += 1
+        return True
+
+    async def collect(self, page: Page) -> session_module.Collected:
+        hits, self.hits = self.hits, []
+        return hits, None, "/items"
+
+
+@pytest.mark.asyncio
+async def test_memory_session_partial_batch_and_cancel(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    browser = MemoryBrowser()
+    lease = cast(
+        Lease,
+        SimpleNamespace(
+            page=AsyncMock(return_value=Mock()), network=SimpleNamespace(allowed_writes=0, drain_blocks=list)
+        ),
+    )
+    session = Session(lease, conn, CAS(tmp_path / "cas"), base_url="https://app.example.com", browser=browser)
+    await session.snapshot()
+    await session.snapshot("e1")
+    browser.hits.append(
+        MonitorHit(
+            kind=SignalKind.JS_ERROR, sig_key="err", message="bad view", url="", ts_ms=1, evidence_cas=("proof",)
+        )
+    )
+    out = await session.batch([("fill", "e2", "secret-one"), ("click", "missing", "")])
+    assert browser.snapshots[1].startswith("scoped e2") and "batch stopped at step 2" in out
+    assert "bad view" in out and session.evidence == ["proof"] and browser.waits == 2
+    assert "secret-one" not in out and [s.value for s in session.last_steps] == [MASK]
+    with pytest.raises(SessionError, match="stale"):
+        await session.click("e2")
+    with pytest.raises(asyncio.CancelledError):
+        await session.batch([("click", "e1", ""), ("click", "cancel", "")])
+    assert [s.target for s in session.last_steps] == ["e1"]
+    assert "full e1" in await session.snapshot()
+
+
+@pytest.mark.asyncio
+async def test_session_adapter_records_only_safe_input_and_recovers_snapshot(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from playwright.async_api import Error
+
+    from argus.integrations.locators import LocatorMiss, Resolved
+    from argus.store.pages import ensure_page
+
+    page = Mock(url="https://app.example.com/form", wait_for_load_state=AsyncMock())
+    target = Mock(count=AsyncMock(return_value=1), evaluate=AsyncMock(return_value=True))
+    page.get_by_ref.return_value = target
+    net = Mock(allowed_writes=0, drain_blocks=Mock(return_value=[]), idle=AsyncMock(return_value=True))
+    lease = cast(Lease, SimpleNamespace(page=AsyncMock(return_value=page), network=net, persona="admin"))
+    session = Session(lease, conn, CAS(tmp_path / "cas"), base_url="https://app.example.com", monitor=_FakeMonitor())
+    with db.write(conn):
+        pid = ensure_page(conn, "/form")
+    saved = Locator(page_id=pid, intent="password", test_id="password")
+    monkeypatch.setattr(session_module, "learn", AsyncMock())
+    monkeypatch.setattr(
+        session_module, "snapshot", AsyncMock(side_effect=[Error("navigation"), "full e1", "scoped e1", "done", "done"])
+    )
+    monkeypatch.setattr(session_module, "anchors_from_ref", AsyncMock(return_value=saved))
+    monkeypatch.setattr(
+        session_module, "resolve", AsyncMock(side_effect=[Resolved(target, "test_id", saved), LocatorMiss("missing")])
+    )
+    action = AsyncMock()
+    monkeypatch.setattr(session_module, "act", action)
+    await session.snapshot()
+    page.wait_for_load_state.assert_awaited_once()
+    await session.snapshot("e1")
+    await session.fill("e1", "sentinel-one")
+    await session.fill("password", "sentinel-two")
+    assert all(t.secret and t.step.value == MASK for t in session.steps) and len(session.steps) == 2
+    assert session.last_steps[0].value == MASK
+    with pytest.raises(SessionError, match="missing"):
+        await session.click("unknown")
+    target.count.return_value = 0
+    with pytest.raises(SessionError, match="new snapshot"):
+        await session.click("e1")
+    target.count.return_value = 1
+    target.evaluate.side_effect = Error("changed")
+    action.side_effect = Error("sentinel-three")
+    with pytest.raises(SessionError, match="secret input failed"):
+        await session.fill("e1", "sentinel-three")
+    assert await session.browser.settle(None)
+    page.goto = AsyncMock(return_value=None)
+    page.keyboard.press = AsyncMock()
+    page.screenshot = AsyncMock(return_value=b"image")
+    monkeypatch.setattr(session_module, "snapshot", AsyncMock(return_value="ready"))
+    monkeypatch.setattr(session_module, "not_found", AsyncMock(return_value=""))
+    monkeypatch.setattr(session_module, "wait_for_text", AsyncMock())
+    monkeypatch.setattr(session_module, "replay", AsyncMock(return_value=Replay(False, 0, "missing")))
+    await session.goto("/form")
+    await session.press("Tab")
+    await session.wait("ready")
+    await session.screenshot()
+    assert session.cas.get(session.evidence[-1]) == b"image"
+    assert not (await session.browser.replay(NavMacro("form", pid, ()))).ok

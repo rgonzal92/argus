@@ -170,7 +170,7 @@ _Avoid_: dossier (alone)
 ### Checks and findings
 
 **Monitor**:
-A passive watcher that records problems while pages are used: script errors, failed or slow requests, broken images, bad text, accessibility and layout faults. A monitor never changes the app.
+A passive watcher that records problems while pages are used: script errors, failed or slow requests, broken images, bad text, accessibility and layout faults. A monitor never changes the app. It retries an unknown page on the next observation.
 _Avoid_: listener, invariant
 
 **Probe**:
