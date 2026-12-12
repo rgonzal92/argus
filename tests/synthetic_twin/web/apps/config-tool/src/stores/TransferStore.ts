@@ -1,5 +1,6 @@
 import { makeAutoObservable, runInAction } from 'mobx';
-import { createTransfer, deleteTransfer, listTransfers, type ConfigTransfer, type CreateTransferInput } from '../api';
+import type { ConfigTransfer, CreateTransferInput } from '../api';
+import { http } from '../http';
 
 /** Config transfers of every org the user can see; the page shows the active org's. */
 export class TransferStore {
@@ -19,7 +20,7 @@ export class TransferStore {
     this.loading = true;
     this.error = null;
     try {
-      const transfers = await listTransfers();
+      const transfers = (await http.get('/api/config-transfers')) as ConfigTransfer[];
       runInAction(() => {
         this.transfers = transfers;
       });
@@ -35,12 +36,12 @@ export class TransferStore {
   }
 
   async create(input: CreateTransferInput): Promise<void> {
-    await createTransfer(input);
+    await http.post('/api/config-transfers', input);
     await this.load();
   }
 
   async remove(id: string): Promise<void> {
-    await deleteTransfer(id);
+    await http.delete(`/api/config-transfers/${id}`);
     runInAction(() => {
       this.transfers = this.transfers.filter((t) => t.id !== id);
     });

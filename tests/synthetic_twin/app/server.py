@@ -126,7 +126,6 @@ REST_ENDPOINTS = (
     "GET /me",
     "GET /api/token",
     "GET /api/config-transfers",
-    "GET /api/config-transfers/:p",
     "POST /api/config-transfers",
     "DELETE /api/config-transfers/:p",
     "GET /api/config-presets",

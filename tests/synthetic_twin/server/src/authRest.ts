@@ -1,5 +1,5 @@
 /** Sign-in (the login origin's identity provider and each app origin's callback), /me, and the REST endpoints. */
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { escapeHtml, html, json, readBody, readJson, redirect, send, cookies, traceIdOf } from './http';
 import { makePdf } from './pdf';
@@ -248,7 +248,7 @@ export async function handleRest(role: AppRole, req: IncomingMessage, res: Serve
           ? body.organizationId
           : userOf(auth.persona).organizationId;
       const transfer: ConfigTransfer = {
-        id: nextId('ct'),
+        id: randomUUID(), // a Guid, as the service's controller would mint
         organizationId,
         name,
         presetId,
