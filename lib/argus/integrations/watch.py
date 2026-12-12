@@ -15,7 +15,7 @@ import base64
 import contextlib
 import json
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
 from argus.core.enums import SignalKind
 from argus.core.models import JsonValue
@@ -62,6 +62,39 @@ def records(doc: JsonValue, depth: int = 0) -> Iterator[tuple[str, Fields]]:
         doc = list(doc.values())
     for value in doc if isinstance(doc, list) and depth < DEPTH else ():
         yield from records(value, depth + 1)
+
+
+def _named(doc: JsonValue, depth: int = 0) -> Iterator[tuple[str, str, bool]]:
+    """(key, value, is a record's id) of each scalar field, and of each key that holds a record or a list of them
+    (the first one's id). Keys are compared without case, '_' and '-'."""
+    for key, value in doc.items() if isinstance(doc, dict) and depth < DEPTH else ():
+        first = value[0] if isinstance(value, list) and value else value
+        rid = first.get("id") if isinstance(first, dict) else first
+        if isinstance(rid, (str, int)) and not isinstance(rid, bool):
+            yield re.sub(r"[_-]", "", key.lower()), str(rid), isinstance(first, dict)
+        yield from _named(first, depth + 1)
+
+
+def paths(routes: Iterable[str], doc: JsonValue) -> dict[str, str]:
+    """route -> a real path, for each route with exactly one ':name' part that `doc` holds a value for: a field
+    called as the name ('unitId' for ':unitId'; never a bare 'id', which any record has), else the id of a record
+    kept under a key that ends as the segment before it does ('units' or 'adminUnits' for '/units/:id') or that
+    the name is called after ('unit' for ':unitId'). A value that is not one plain path
+    segment is no value. Nothing is made up: the id comes from the app's own reply."""
+    scalars, listed, out = dict[str, str](), dict[str, str](), dict[str, str]()
+    for key, value, record in _named(doc):
+        (listed if record else scalars).setdefault(key, value)
+    for route in routes:
+        segs = route.split("/")
+        at = [i for i, s in enumerate(segs) if s.startswith(":")]
+        if len(at) != 1:
+            continue
+        name, before = (re.sub(r"[_-]", "", segs[i].lower().lstrip(":")) for i in (at[0], at[0] - 1))
+        mine = (v for k, v in listed.items() if (before and k.endswith(before)) or k + "id" == name)
+        found = (scalars.get(name) if name != "id" else None) or next(mine, None)
+        if found and re.fullmatch(r"[\w.~-]+", found):
+            out[route] = "/".join([*segs[: at[0]], found, *segs[at[0] + 1 :]])
+    return out
 
 
 class Watch:

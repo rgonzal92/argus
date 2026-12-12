@@ -11,7 +11,7 @@ from argus.core.models import PageOutcome, PageTask
 from argus.integrations import runtime
 from argus.integrations.auth import Auth
 from argus.integrations.runtime import BrowserRuntime
-from argus.integrations.watch import Watch, claims, identity, records
+from argus.integrations.watch import Watch, claims, identity, paths, records
 
 RULES = [
     {"id": "r1", "name": "High drift", "threshold": 5, "enabled": True, "notify": ["ops"]},
@@ -117,3 +117,27 @@ def test_a_page_on_a_sign_in_screen_is_checked_once_more_only_after_a_refresh_th
     assert outcome == clean and asked == ["admin"] and "admin" not in cached  # the stale state is read again
     assert run(True, expired, expired)[:2] == (expired, ["admin"])  # one refresh, one more check, never a loop
     assert run(False, expired)[:2] == (expired, ["admin"])  # the refresh failed: the engine holds
+
+
+def test_paths_fill_a_single_name_route_from_a_named_field_or_the_records_of_the_segment_before_it() -> None:
+    routes = ["/devices/units/:id", "/zones/:zoneId/edit", "/a/:x/b/:y", "/plain", "/alert-rules/:id", "/files/:id"]
+    doc = {
+        "data": {
+            "units": [{"id": "u-7", "name": "A"}, {"id": "u-8"}],
+            "zone_id": 12,
+            "alertRules": {"id": "r1"},
+            "files": 3,  # a count, not a record
+            "id": "never-used",
+        }
+    }
+    assert paths(routes, doc) == {
+        "/devices/units/:id": "/devices/units/u-7",
+        "/zones/:zoneId/edit": "/zones/12/edit",
+        "/alert-rules/:id": "/alert-rules/r1",
+    }
+    assert paths(["/units/:id"], {"units": [{"id": "a/b"}]}) == {}  # not one plain segment
+    assert paths(["/admin/users/:userId"], {"data": {"adminUsers": [{"id": "u1"}]}}) == {
+        "/admin/users/:userId": "/admin/users/u1"
+    }
+    assert paths(["/people/:userId", "/:id"], {"user": {"id": "u2"}}) == {"/people/:userId": "/people/u2"}
+    assert paths(["/units/:id"], {"units": []}) == {} and paths(["/units/:id"], [1]) == {}

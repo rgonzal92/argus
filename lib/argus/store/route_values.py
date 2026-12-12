@@ -70,6 +70,15 @@ def learn_text(conn: sqlite3.Connection, text: str, base_url: str, *, detail: st
     return learn(conn, found, "ticket", detail=detail)
 
 
+def unset(conn: sqlite3.Connection) -> list[str]:
+    """The routes with a ':name' part that no source has a value for yet."""
+    sql = (
+        "SELECT route_pattern FROM pages WHERE host_route IS NULL AND route_pattern LIKE '%/:%'"
+        " AND route_pattern NOT IN (SELECT route_pattern FROM route_values)"
+    )
+    return [str(r[0]) for r in conn.execute(sql)]
+
+
 def forget(conn: sqlite3.Connection, route: str) -> None:
     """Drop a route's learned values (a page they opened said not found); the caller holds the write."""
     conn.execute("DELETE FROM route_values WHERE route_pattern = ?", (route,))
