@@ -41,9 +41,12 @@ class Finding(msgspec.Struct, frozen=True, kw_only=True):
 
     @property
     def sig_key(self) -> str:
-        """Rule, frame route, viewport and selector: stable across ids, query strings and runs. A WCAG key goes
-        through `wcag_key`, so unnamed siblings share one signal; `selector` stays exact."""
-        key = " ".join(p for p in (self.rule, normalize_route(self.frame_url), self.viewport, self.selector) if p)
+        """Rule, frame route, viewport and selector: stable across ids, query strings and runs. The route drops the
+        URL's '#' part, so a Section's findings key as its host page's do. A WCAG key goes through `wcag_key`, so
+        unnamed siblings share one signal; `selector` stays exact."""
+        key = " ".join(
+            p for p in (self.rule, normalize_route(self.frame_url.split("#", 1)[0]), self.viewport, self.selector) if p
+        )
         return wcag_key(key) if self.kind is SignalKind.WCAG else key
 
 
