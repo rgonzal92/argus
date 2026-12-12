@@ -508,6 +508,16 @@ def test_of_type_and_trace_spans(conn: sqlite3.Connection, run_id: str) -> None:
     first = events.of_type(conn, "net.trace", run_id=run_id)[0]
     assert [e.ts_ms for e in events.of_type(conn, "net.trace", run_id=run_id, after_seq=first.seq)] == [20, 30]
     assert events.of_type(conn, "browser.step", run_id=run_id)[0].payload == {"op": "goto"}
+    with db.write(conn):  # many Runs' events of one type: one Run's few are found through run_events_run
+        for n in range(300):
+            events.append(conn, f"run_{n % 60}", "prepass", "net.trace", {}, ts_ms=60 + n)
+    conn.execute("ANALYZE")
+    sent: list[str] = []
+    conn.set_trace_callback(sent.append)  # the SQL as run, with its values
+    events.of_type(conn, "net.trace", run_id=run_id)
+    conn.set_trace_callback(None)
+    plan = " ".join(str(r[3]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sent[-1]}"))
+    assert "run_events_run" in plan, plan  # one Run's events through its index, not a scan of every Run's
 
 
 def test_explorer_page_costs_cover_explored_pages_of_recent_runs(conn: sqlite3.Connection) -> None:
