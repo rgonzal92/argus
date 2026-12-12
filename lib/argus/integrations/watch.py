@@ -140,11 +140,11 @@ class Watch:
         for rid, fields, under in records(got, under=tail):
             if under and (kept := traits(fields)) and len(self.seen) < SEEN_CAP:
                 self.seen[under, rid] = kept
-            sender, changed = self._sent.pop(rid, ("", {}))
-            if changed and all(k in fields and fields[k] == old for k, old in changed.items()):
+            sender, changed = self._sent.get(rid, ("", {}))
+            shown = changed and changed.keys() <= fields.keys() and self._sent.pop(rid)  # else the read tells nothing
+            if shown and all(fields[k] == old for k, old in changed.items()):
                 names = ", ".join(sorted(changed))
-                out.append(
-                    (SignalKind.SILENT_WRITE, f"{sender}: {names}", f"{sender} answered 2xx but did not save {names}")
-                )
+                why = f"{sender} answered 2xx but did not save {names}"
+                out.append((SignalKind.SILENT_WRITE, f"{sender}: {names}", why))
             self._read.setdefault(rid, {}).update(fields)
         return out
