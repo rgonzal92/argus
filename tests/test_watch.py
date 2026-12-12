@@ -16,7 +16,6 @@ from argus.core.enums import PrepassResult, SignalKind
 from argus.core.models import EnvReport, PageOutcome, PageTask
 from argus.integrations import monitors, runtime
 from argus.integrations.auth import Auth
-from argus.integrations.envcheck import SIGNED_OUT
 from argus.integrations.monitors import Monitor
 from argus.integrations.netlayer import Shape
 from argus.integrations.runtime import BrowserRuntime
@@ -232,7 +231,9 @@ def test_the_monitor_feeds_each_json_reply_once_and_queues_what_it_learns(tmp_pa
 
 
 def test_an_env_check_sent_to_sign_in_is_asked_again_after_a_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    out = EnvReport(build=None, healthy=False, detail=f"https://app.staging.example.com/health: HTTP 302 {SIGNED_OUT}")
+    out = EnvReport(
+        build=None, healthy=False, detail="https://app.staging.example.com/health: HTTP 302", signed_out=True
+    )
     fine, reports, leased = EnvReport(build="b1", healthy=True), list[EnvReport](), list[str]()
 
     async def env_via(*_a: object) -> EnvReport:
