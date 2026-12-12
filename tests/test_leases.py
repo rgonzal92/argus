@@ -19,9 +19,9 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, JsonValue
-from argus.engine import fsm, leases, unverified
+from argus.engine import fsm, leases, prepass, unverified
 from argus.engine.leases import StaleLease
-from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, EnvReport, ac_macro_name
 from argus.store import bugs, coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
@@ -600,6 +600,35 @@ def test_no_match_on_a_hinted_criterion_keeps_the_hint_in_its_reason(conn: sqlit
     lease = _claim(conn, run_id, 1_000).lease_id
     rec = leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC1], now=1_001)
     assert rec.downgraded == {ac: "not settled. A hint: Limit max 200; recorded no matching item"}
+
+
+def test_a_build_change_does_not_lift_the_cap_on_a_hinted_criterion(conn: sqlite3.Connection) -> None:
+    """Explored and capped on Build a; the pre-pass starts over on b; what the next explorer records is capped too."""
+    run_id, ids = _run(conn, {"/a": 1.0})
+    conn.execute("UPDATE runs SET mode = 'VERIFY', ticket_key = 'DEMO-7', build = 'a' WHERE run_id = ?", (run_id,))
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "The limit is TBD", page_id=ids["/a"])
+    coverage.note(conn, ac, "not settled. A hint: Limit max 200")
+    run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
+
+    def explore(now: int) -> tuple[leases.Claim, leases.Recorded]:
+        claim = _claim(conn, run_id, now)
+        _did(conn, run_id, claim.lease_id, ids["/a"])
+        res: leases.Resolutions = {ac: (ObligationStatus.VERIFIED, None, None)}
+        return claim, leases.record_page(
+            conn, claim.lease_id, outcome="done", resolutions=res, checked="200", no_preconditions=[AC1], now=now + 1
+        )
+
+    assert explore(1_000)[1].downgraded == {ac: "not settled. A hint: Limit max 200; recorded VERIFIED"}
+    conn.execute("UPDATE runs SET status = 'PREPASS_RUNNING' WHERE run_id = ?", (run_id,))  # a re-plan since then
+    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
+    with db.write(conn):  # the pre-pass ran again and dispatched
+        run_pages.set_prepass(conn, run_id, ids["/a"], PrepassResult.ANOMALY)
+        conn.execute("UPDATE runs SET status = 'DISPATCHED' WHERE run_id = ?", (run_id,))
+    claim, rec = explore(2_000)
+    assert "Unsettled: not settled. A hint: Limit max 200." in claim.brief
+    assert rec.downgraded == {ac: "not settled. A hint: Limit max 200; recorded VERIFIED"}
+    (ob,) = [o for o in coverage.for_run(conn, run_id) if o.obligation_id == ac]
+    assert ob.status is ObligationStatus.UNVERIFIED
 
 
 def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) -> None:
