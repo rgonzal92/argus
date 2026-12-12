@@ -75,6 +75,13 @@ def test_call_matches_operations_and_routes() -> None:
     assert call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members/12", "")
     assert not call_matches("DELETE /api/members/:memberId", "GET", "http://app.example.com/api/members/12", "")
     assert not call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members", "")
+    for member in ("ct-1001", "u_8f3k2", "ord_2024_00017"):  # a ':param' takes any one segment, not just an id shape
+        assert call_matches(
+            "DELETE /api/members/:memberId", "DELETE", f"http://app.example.com/api/members/{member}", ""
+        )
+    assert not call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/members/ct-1/x", "")
+    assert not call_matches("DELETE /api/members/:memberId", "DELETE", "http://app.example.com/api/teams/ct-1001", "")
+    assert call_matches("GET /api/members/12", "GET", "http://app.example.com/api/members/13", "")  # ids as before
 
 
 def test_leaf_keys_counts_scalar_lists_and_empty_containers_as_values() -> None:
