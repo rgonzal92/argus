@@ -262,6 +262,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
         for ref in (AC[1], AC[2], AC[4]):
             coverage.resolve(conn, ids[ref], ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
         conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (waiting.value, run.run_id))
+        conn.execute("UPDATE run_pages SET status = 'DONE', attempts = 2 WHERE run_id = ?", (run.run_id,))
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides when empty\nAC5: is round", KEY)
     assert hydrator.check_drift(conn, cas, run.run_id, new)
 
@@ -284,6 +285,9 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     assert not hydrator.check_drift(conn, cas, run.run_id, new)
     d = hydrator.load(cas, after)
     assert d.ticket == new
+    # nobody re-queues at the close Gate without --review: the changed and the new criterion are explored again
+    steps = {pg.step: (pg.status.value, pg.attempts) for pg in run_pages.for_run(conn, run.run_id) if pg.step}
+    assert steps == {AC[1]: ("DONE", 2), AC[2]: ("QUEUED", 0), AC[5]: ("QUEUED", 0)}
 
 
 def test_replan_is_refused_outside_a_gate(conn: sqlite3.Connection, cas: CAS) -> None:

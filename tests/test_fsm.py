@@ -942,6 +942,18 @@ def test_next_step_answers_an_open_question_first(conn: sqlite3.Connection) -> N
     assert fsm.next_step(conn, close) == f"argus run plan {close} --answer {cause} <answer>"
 
 
+def test_next_step_replans_once_for_changed_criteria_and_then_asks_the_human(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    drift = _ob(conn, run_id, K.DRIFT, "ticket")
+    assert fsm.next_step(conn, run_id) == f"argus run plan {run_id} --replan"
+    with db.write(conn):
+        events.append(conn, run_id, "coordinator", fsm.TRANSITION_EVENT, {"transition": "T15"})
+    assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {drift} <reason>"  # a second drift
+    review = _run_at(conn, S.AWAITING_CLOSE_DECISION, review=True)
+    held = _ob(conn, review, K.DRIFT, "ticket")
+    assert fsm.next_step(conn, review) == f"argus run close {review} --waive {held} <reason>"
+
+
 def test_next_step_while_exploring(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.EXPLORING)
     page = _page(conn, run_id, "/dashboard")

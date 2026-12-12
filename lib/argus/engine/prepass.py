@@ -140,7 +140,8 @@ def _changed(conn: sqlite3.Connection, run: RunRecord, new: str, continued: bool
 def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int | None = None) -> bool:
     """Take `env check` in one write; True when the pre-pass may check pages. Outside PREPASS_RUNNING a Build
     change is only logged. Unhealthy: T7, unless a human said yes to the last hold on the same failure and Build.
-    Another Build than the Run's: T7 until a human answers yes, then the pre-pass starts over on it. Else the Build
+    Another Build than the Run's: T7 until a human answers yes, then the pre-pass starts over on it; without
+    --review the first such change of a Run starts over with no question. Else the Build
     is set (an unknown one leaves the Run's as it is) and prepass_started_ms stamped, once; a warning is logged."""
     now = now or now_ms()
     with db.write(conn):
@@ -154,11 +155,13 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
                 _changed(conn, run, new, False, now)
             return False
         if new:
-            asked = _build_decision(conn, run_id, new)
-            if not (asked and asked.answer):
+            # without --review the first Build change of a Run starts the pre-pass over by itself; a second one holds
+            went_on = [e for e in events.of_type(conn, BUILD_CHANGED, run_id=run_id) if e.payload.get("continued")]
+            asked = _build_decision(conn, run_id, new) if run.review or went_on else None
+            if (run.review or went_on) and not (asked and asked.answer):
                 _hold(conn, run, build_question(run_id, str(run.build), new), new, now)
                 return False
-            if not fsm.affirmative(asked.answer):
+            if asked and not fsm.affirmative(asked.answer or ""):
                 raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
             run_pages.reset_prepass(conn, run_id)
             coverage.reopen_verified(conn, run_id, ts_ms=now)

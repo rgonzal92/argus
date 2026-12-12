@@ -158,8 +158,8 @@ def replan(
     """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket and its
     ambiguities, found against `personas` as hydrate's were; an obligation whose text is unchanged keeps its
     state, a changed one reopens, an OPEN criterion that left the ticket is deleted (and logged), the drift
-    obligation is VERIFIED, and the new ticket hash is stored. Pre-pass results stay: new pages get checked, and
-    a reopened criterion's page is re-queued at the close Gate."""
+    obligation is VERIFIED, and the new ticket hash is stored. Pre-pass results stay: new pages get checked. A
+    reopened criterion's step is re-queued here; with --review the human re-queues it at the close Gate."""
     run = _run(conn, run_id)
     if ticket.key != run.ticket_key:
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
@@ -177,6 +177,9 @@ def replan(
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})
         _apply(conn, run_id, p)
         run_pages.drop_steps(conn, run_id, keep=p.steps)
+        if not run.review:  # nobody re-queues at the close Gate: a criterion left OPEN here is explored again
+            owed = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.ACCEPTANCE_CRITERION)
+            run_pages.requeue(conn, run_id, [(o.page_id, o.ref) for o in owed if o.page_id is not None])
         for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.DRIFT):
             coverage.resolve(conn, o.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)
         return fsm.advance(conn, run_id)
