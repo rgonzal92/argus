@@ -461,7 +461,14 @@ def test_no_ids_or_no_lines_verify_the_sweep(conn: sqlite3.Connection, results: 
         None,
     )
     [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
-    assert e.payload == {"outcome": "VERIFIED", "queries": len(results), "lines": 0, "left_out": 0, "bug_ids": []}
+    assert e.payload == {
+        "outcome": "VERIFIED",
+        "queries": len(results),
+        "lines": 0,
+        "left_out": 0,
+        "swept": 0,
+        "bug_ids": [],
+    }
 
 
 def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.Connection) -> None:
@@ -479,7 +486,14 @@ def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.
     [s] = bugs.run_sightings(conn, run.run_id)
     assert s.trace_id == TRACE_A
     [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
-    assert e.payload == {"outcome": "FAILED", "queries": 2, "lines": 1, "left_out": 0, "bug_ids": [bug.bug_id]}
+    assert e.payload == {
+        "outcome": "FAILED",
+        "queries": 2,
+        "lines": 1,
+        "left_out": 0,
+        "swept": 2,
+        "bug_ids": [bug.bug_id],
+    }
 
 
 def test_two_failures_on_one_route_are_two_bugs_when_their_endpoints_differ(conn: sqlite3.Connection) -> None:

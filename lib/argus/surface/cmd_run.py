@@ -298,7 +298,7 @@ def run_close(ctx: Ctx, args: Args) -> str:
         note = drift_note(ctx, view.run_of(conn, run_id))
         if sweep:
             outcome = triage.record_sweep(conn, run_id, lines, facts=facts, left_out=len(left))
-            note += f"\nsweep {outcome}" + view.left_out(len(left))
+            note += "\n" + (view.partial(conn, run_id) or f"sweep {outcome}" + view.left_out(len(left)))
         elif waive:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:

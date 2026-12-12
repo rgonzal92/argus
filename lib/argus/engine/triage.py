@@ -347,7 +347,8 @@ def record_sweep(
 ) -> ObligationStatus:
     """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
     answer in its own write transaction, and advance the Run's FSM. Returns the outcome. `left_out`: how many ids the
-    call cap kept out of the sweep, recorded so the report says so."""
+    call cap kept out of the sweep: clean replies then make it UNVERIFIED (PARTIAL), never VERIFIED; error lines
+    still FAIL it. The payload holds how many ids were swept and left out."""
     lines = _lines(results)
     if findings is None:
         if lines and facts is None:
@@ -360,7 +361,7 @@ def record_sweep(
         if lines is None:
             outcome = ObligationStatus.OPEN
         elif not lines:
-            outcome = ObligationStatus.VERIFIED
+            outcome = ObligationStatus.UNVERIFIED if left_out else ObligationStatus.VERIFIED
         else:
             outcome = ObligationStatus.FAILED
             for page_id, obs, own, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own first
@@ -377,6 +378,8 @@ def record_sweep(
             "queries": len(results or ()),
             "lines": len(lines or ()),
             "left_out": left_out,
+            "swept": len({i for i, _, _ in events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id) if i})
+            - left_out,
         }
         events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
         fsm.advance(conn, run_id)
