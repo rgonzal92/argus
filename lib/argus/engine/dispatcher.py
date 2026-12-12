@@ -119,7 +119,9 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
         f"Preconditions: {pre}",
         f"Target: {page.route}",
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
-        " and filters); finish on the target page; record what you used.",
+        " and filters); finish on the target page; record what you used: --data"
+        f' {page.step}=<item id or path> --found-by {page.step}="<list or filter used>", or --no-match {page.step}'
+        " when nothing matched.",
     ]
 
 

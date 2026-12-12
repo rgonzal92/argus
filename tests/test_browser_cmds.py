@@ -46,6 +46,7 @@ from argus.core.enums import (
     BugStatus,
     FixtureStatus,
     MacroOp,
+    ObligationStatus,
     PrepassResult,
     RunStatus,
     Severity,
@@ -61,11 +62,23 @@ from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, 
 from argus.integrations import audits, env_seed, jira, monitors, probes, reach, runtime
 from argus.integrations.auth import KEEP_ALIVE_S
 from argus.integrations.browser_pool import Pool, profile_dir
-from argus.store import bugs, db, events, fixtures, navigation, pages, route_values, runs, signals
+from argus.store import (
+    bugs,
+    coverage,
+    db,
+    events,
+    fixtures,
+    navigation,
+    pages,
+    route_values,
+    run_pages,
+    runs,
+    signals,
+)
 from argus.store.db import now_ms
 from argus.store.signals import get_baseline
-from argus.surface import browser, cli
-from argus.surface.context import EXIT_FAILED, EXIT_USAGE, AsyncHandler, Ctx, Reply, ainvoke
+from argus.surface import browser, cli, cmd_run
+from argus.surface.context import EXIT_FAILED, EXIT_USAGE, AsyncHandler, Ctx, Reply, ainvoke, invoke
 from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, Twin
 from twin_browser import (
@@ -1406,3 +1419,35 @@ async def test_a_command_that_unwinds_after_its_lease_is_dropped_leaves_no_failu
     assert lease not in rt.fails
     rt.fails["lease_gone"] = 1  # a count with no session or lock left
     assert await rt.drop_dead(now_ms()) == ["lease_gone"] and not rt.fails
+
+
+@BROWSER
+async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: Ctx, acli: Path) -> None:
+    """No test data was searched for. A criterion that needs a unit in Fault status: the explorer filters the units
+    list by status, finds the Fault unit, verifies on the target page, and records the unit and how it found it;
+    the unit's path is learned so a later step can open it."""
+    ticket = json.loads(json.dumps(tw.TICKET))
+    ac3 = f"AC-{3}"
+    ticket["fields"]["description"] += f"\n{ac3[:2]}3: a unit with status Fault is listed on {UNITS}"
+    (acli / f"{tw.KEY}.json").write_text(json.dumps(ticket), encoding="utf-8")
+    conn = ctx.db()
+    run_id, _ = await _dispatched(ctx)
+    lease = next(p.lease_id for p in run_pages.for_run(conn, run_id) if p.step == ac3)
+    assert lease is not None
+    await _ok(browser.browser_goto, ctx, lease, UNITS)
+    await _ok(browser.browser_click, ctx, lease, tw.ref(await _frame_snapshot(ctx, lease), r'button "Fault"'))
+    await _ok(browser.browser_wait, ctx, lease, "1 shown")  # the check: the filter left one unit
+    shown = await _frame_snapshot(ctx, lease)
+    found = re.search(r"/url: (/devices/units/[^/\s]+/overview)", shown)
+    assert found and found[1] == "/devices/units/unit-fault-07/overview", shown
+    (ac,) = [o for o in coverage.for_run(conn, run_id) if o.ref == ac3]
+    record = [lease, "--done", "--verified", str(ac.obligation_id), "--checked", "the Fault filter lists one unit"]
+    assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err  # its preconditions name a Fault unit
+    used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
+    r = invoke(cmd_run.run_record_page, ctx, [*record, *used])
+    assert r.exit == 0 and "recorded UNVERIFIED" not in r.out, r.out + r.err
+    assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.VERIFIED
+    (ev,) = [e for e in events.of_type(conn, leases.RECORDED, run_id=run_id) if e.payload["lease_id"] == lease]
+    assert ev.payload["data"] == {ac3: {"item": found[1], "found_by": "units list, status filter Fault"}}
+    path, source, _ = route_values.learned(conn)[UNIT_PAGE]
+    assert (path, source) == (found[1], "discovered")

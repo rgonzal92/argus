@@ -105,6 +105,10 @@ class Args:
         """Every value given for the option; a value may also list several, comma-separated."""
         return [v for value in self._values(name) for v in value.split(",") if v]
 
+    def values(self, name: str) -> list[str]:
+        """Every value given for the option, each whole (a text may hold commas)."""
+        return self._values(name)
+
     def opt(self, name: str, default: str | None = None) -> str | None:
         values = self._values(name)
         if len(values) > 1:

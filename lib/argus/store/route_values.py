@@ -1,7 +1,8 @@
-"""Values for a route's ':name' parts learned from the app (spec 6.6), never invented: a path the persona's browser
-ended on (`visited`), the href of a link on a page argus loaded (`link`), or a URL or path the ticket names
-(`ticket`). One path is kept per route and source, the newest, so the values of a route with several parts come
-from one real URL. [app.route_params] always wins; then visited, link, ticket."""
+"""Values for a route's ':name' parts learned from the app (spec 6.6), never invented: the item an explorer found for
+a criterion's preconditions (`discovered`), a path the persona's browser ended on (`visited`), the href of a link on a
+page argus loaded (`link`), or a URL or path the ticket names (`ticket`). One path is kept per route and source, the
+newest, so the values of a route with several parts come from one real URL. [app.route_params] always wins; then
+discovered, visited, link, ticket."""
 
 import re
 import sqlite3
@@ -12,7 +13,7 @@ from argus.core.models import RouteParams
 from argus.store.db import now_ms
 from argus.store.pages import best_route
 
-SOURCES = ("visited", "link", "ticket")  # the order a value is chosen in
+SOURCES = ("discovered", "visited", "link", "ticket")  # the order a value is chosen in
 _PATH = re.compile(r"(?<![\w/.:-])/[\w\-.~%!$&'()*+,;=:@/]+")
 _URL = re.compile(r"https?://[^\s<>\"'\]]+")
 
