@@ -469,3 +469,34 @@ def test_search_text_keeps_line_breaks_out_of_the_jql(monkeypatch: pytest.Monkey
 def test_a_negative_batch_size_is_an_error(size: int) -> None:
     with pytest.raises(ValueError, match="batch"):
         jira.lookup_keys(["DEMO-1"], batch_size=size)
+
+
+@pytest.mark.parametrize(
+    ("reply", "want"),
+    [
+        ('[{"body": "one"}, {"body": ""}, 3, {"id": 1}]', ["one"]),
+        ('{"comments": [{"body": {"type": "doc"}}], "total": 1}', [{"type": "doc"}]),
+        ('{"total": 0}', []),
+        ("not json", []),
+    ],
+)
+def test_comments_are_the_bodies_of_whatever_list_the_reply_holds(
+    monkeypatch: pytest.MonkeyPatch, reply: str, want: list[JsonValue]
+) -> None:
+    ran: list[list[str]] = []
+
+    def run(argv: list[str], timeout_s: float) -> str:
+        ran.append(argv)
+        return reply
+
+    monkeypatch.setattr(jira, "_run", run)
+    assert jira.comments("DEMO-7") == want
+    assert ran == [["jira", "workitem", "comment", "list", "--key", "DEMO-7", "--json"]]
+
+
+def test_a_failed_comment_read_gives_no_comments(monkeypatch: pytest.MonkeyPatch) -> None:
+    def down(argv: list[str], timeout_s: float) -> str:
+        raise jira.JiraError("acli is down")
+
+    monkeypatch.setattr(jira, "_run", down)
+    assert jira.comments("DEMO-7") == [] and jira.comments("not a key") == []

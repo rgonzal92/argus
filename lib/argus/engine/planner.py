@@ -16,6 +16,7 @@ import msgspec
 
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageReason, ResolvedBy, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
+from argus.core.sanitize import clean, mask
 from argus.engine import fsm, hydrator
 from argus.engine.hydrator import ACTOR, UNSETTLED, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
@@ -25,6 +26,8 @@ from argus.store.cas import CAS
 K = ObligationKind
 OBLIGATION_DELETED = "obligation.deleted"
 BACKEND_REF = "backend"
+COMMENTED = ". A Jira comment names it (a hint, checked by nobody): "
+COMMENT_CAP = 200  # characters of a quoted comment
 HINTED = ". A hint from the code, matched by field name and checked by nobody: "
 Hint = Callable[[int, str], str]  # (page, criterion text) -> what the code says about it, or ''
 
@@ -123,8 +126,12 @@ def build(
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
             steps += [(ac.id, page_id)] if ac.id not in unsettled else []
-            if ac.id in unsettled and (said := hint(page_id, ac.text)):
-                unsettled[ac.id] += f"{HINTED}{said}"
+        if ac.id in unsettled:  # a comment that names the criterion comes before what the code says
+            its_id = re.compile(rf"(?i)\b{re.sub(r'\W', r'\\W?', ac.id)}\b")
+            quoted = next((c for c in dossier.ticket.comments if its_id.search(c)), "") if dossier.ticket else ""
+            said = hint(page_id, ac.text) if page_id is not None and not quoted else ""
+            quote = f'{COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
+            unsettled[ac.id] += quote if quoted else f"{HINTED}{said}" * bool(said)
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")

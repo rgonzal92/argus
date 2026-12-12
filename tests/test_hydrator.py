@@ -599,3 +599,14 @@ def test_acceptance_parsing_is_linear_on_adversarial_lines(line: str) -> None:
 )
 def test_preconditions_are_the_given_clause_and_the_restricted_noun_phrases(text: str, expected: list[str]) -> None:
     assert hydrator.preconditions(text) == expected
+
+
+def test_comment_bodies_become_the_tickets_comment_texts() -> None:
+    raw: JsonValue = {"key": KEY, "fields": {"summary": "Badge"}}
+    adf: JsonValue = {
+        "type": "doc",
+        "content": [{"type": "paragraph", "content": [{"type": "text", "text": "AC1: 200"}]}],
+    }
+    ticket = hydrator.ticket_from_json(raw, comments=["plain text", adf, {"unknown": 1}, None])
+    assert ticket.comments == ("plain text", "AC1: 200")
+    assert hydrator.ticket_from_json(raw).comments == ()

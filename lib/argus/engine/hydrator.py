@@ -69,6 +69,7 @@ class Ticket(Struct, frozen=True):
     acs: tuple[AcceptanceCriterion, ...] = ()
     acs_inferred: bool = False  # the ticket states none: the summary stands in as the one criterion
     details: tuple[tuple[str, str], ...] = ()  # (role, text) of the other [jira.fields] roles it has, e.g. 'build'
+    comments: tuple[str, ...] = ()  # comment texts: a hint for an unsettled criterion, never part of the ticket hash
 
 
 class Ambiguity(NamedTuple):
@@ -188,7 +189,9 @@ def _ticket(
     return Ticket(key=key, summary=summary, description=description, acs=only, acs_inferred=True, details=details)
 
 
-def ticket_from_json(raw: JsonValue | RawTicket, fields: Mapping[str, str] | None = None) -> Ticket:
+def ticket_from_json(
+    raw: JsonValue | RawTicket, fields: Mapping[str, str] | None = None, comments: Sequence[JsonValue] = ()
+) -> Ticket:
     """A ticket from the issue JSON `acli jira workitem view` prints (or a `RawTicket` carrying `[jira.fields]`).
     An error body is refused. `fields` is [jira.fields] (role -> field id): the acceptance_criteria field's criteria
     join the description's, and the other mapped roles are kept as the ticket's details."""
@@ -201,7 +204,8 @@ def ticket_from_json(raw: JsonValue | RawTicket, fields: Mapping[str, str] | Non
     summary, text = got.get("summary"), {r: field_text(got.get(f)) for r, f in (fields or {}).items()}
     criteria, description = text.pop("acceptance_criteria", ""), flatten_adf(got.get("description"))
     details = tuple((r, t) for r, t in text.items() if t)
-    return _ticket(raw["key"], summary if isinstance(summary, str) else "", description, criteria, details)
+    ticket = _ticket(raw["key"], summary if isinstance(summary, str) else "", description, criteria, details)
+    return msgspec.structs.replace(ticket, comments=tuple(t for c in comments if (t := field_text(c))))
 
 
 def ticket_from_paste(text: str, key: str) -> Ticket:
