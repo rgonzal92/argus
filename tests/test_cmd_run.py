@@ -592,7 +592,8 @@ def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says
     out = ok(ctx, cmd_run.run_record_page, *argv)
     assert f"#{first} recorded UNVERIFIED, not VERIFIED: reached no page, leased {route}" in out
     assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.UNVERIFIED}
-    assert f"#{first} UNVERIFIED" in ok(ctx, cmd_run.run_status, run_id)
+    said = f"#{first} UNVERIFIED acceptance_criterion AC-{1}: reached no page, leased {route}"
+    assert said in ok(ctx, cmd_run.run_status, run_id)
 
 
 def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
@@ -773,6 +774,29 @@ def test_sweep_lines_fail_the_sweep_with_a_bug(ctx: Ctx) -> None:
     assert sweep.status is ObligationStatus.FAILED and sweep.bug_id
     assert sweep.bug_id in {s.bug_id for s in bugs.run_sightings(conn, run_id)}
     assert last(out) == f"next: argus bug reverify {sweep.bug_id}"
+
+
+def test_a_sweep_past_the_call_cap_with_clean_replies_is_partial_and_the_run_closes_blocked(ctx: Ctx) -> None:
+    """A sweep that skipped 285 ids reported as passed: the close line and the report said only 'VERIFIED'."""
+    run_id, conn = explored(ctx), ctx.db()
+    page = run_pages.for_run(conn, run_id)[0].page_id
+    with db.write(conn):
+        grafana.put_sources(conn, [GrafanaSource(kind="loki", datasource_uid=UID, service_label="service_name")])
+        have = len(events.trace_spans(conn, run_id))
+        for i in range(485 - have):  # in all, 485 ids in one hour: 4 calls of 50 sweep 200
+            events.append(conn, run_id, "prepass", "net.trace", {}, page_id=page, trace_id=f"{0xE000 + i:032x}")
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep")
+    calls = [line for line in out.splitlines() if line.startswith("mcp__grafana__query_loki_logs ")]
+    assert len(calls) == 4 and "285 id(s) left out" in out
+    results = json.dumps([[] for _ in calls]).encode()
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
+    partial = "backend sweep PARTIAL: 200 of 485 ids swept, 285 left out past the 4-call cap"
+    assert partial in out and "sweep VERIFIED" not in out
+    run = runs.get(conn, run_id)
+    assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
+    ok(ctx, cmd_run.run_report, run_id)
+    text = (ctx.views_dir / f"REPORT-{run_id}.md").read_text()
+    assert "QA Status: BLOCKED" in text and partial in text
 
 
 def test_close_waives_requeues_and_refuses(ctx: Ctx) -> None:

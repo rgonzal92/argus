@@ -991,6 +991,35 @@ def test_a_sweep_with_no_log_source_ends_exploring_and_the_close_gate_offers_the
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
 
 
+def _traced(conn: sqlite3.Connection, run_id: str, n: int) -> None:
+    with db.write(conn):
+        for i in range(n):
+            events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}", ts_ms=1_000 + i)
+
+
+def test_a_sweep_the_call_cap_cut_short_is_partial_and_the_run_closes_blocked(conn: sqlite3.Connection) -> None:
+    """A sweep that skipped 285 ids reported as passed."""
+    run_id = _run_at(conn, S.EXPLORING)
+    _page(conn, run_id, "/dashboard", Q.DONE)
+    _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    _traced(conn, run_id, 485)
+    assert triage.record_sweep(conn, run_id, [[], [], [], []], left_out=285) is OB.UNVERIFIED
+    (ev,) = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)
+    assert (ev.payload["outcome"], ev.payload["swept"], ev.payload["left_out"]) == ("UNVERIFIED", 200, 285)
+    run = runs.get(conn, run_id)
+    assert run is not None and (run.status, run.qa_status) == (S.CLOSED, QAStatus.BLOCKED)
+
+
+def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.EXPLORING)
+    page = _page(conn, run_id, "/dashboard", Q.DONE)
+    _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
+    _traced(conn, run_id, 10)
+    obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
+    found = [triage.Finding(page, obs, None, None)]
+    assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=found, left_out=5) is OB.FAILED
+
+
 def test_a_sweep_reopened_after_it_was_verified_is_run_again(conn: sqlite3.Connection) -> None:
     """A Build change reopens a VERIFIED sweep: the earlier answer no longer counts."""
     run_id = _run_at(conn, S.EXPLORING)

@@ -7,8 +7,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from argus.core.config import GrafanaConfig
-from argus.core.enums import RunStatus
-from argus.core.models import Bug, Draft, GrafanaSource, RunPage, RunRecord, encode_json
+from argus.core.enums import ObligationKind, RunStatus
+from argus.core.models import Bug, Draft, GrafanaSource, JsonValue, RunPage, RunRecord, encode_json
 from argus.core.observability import MAX_SWEEP_CALLS, LogQuery, bind_loki
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
@@ -71,8 +71,14 @@ def status(
     said = [f"- {r}: {path} ({src}: {how})" for r, (path, src, how) in got.items()]
     lines += ["route values learned:", fence("\n".join(said))] if said else []
     lines.append(f"obligations ({sum(o.status == 'OPEN' for o in owed)} open of {len(owed)}):")
+    unsure = doubts(conn, run_id)
     lines += _rows(
-        [f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}" + f" bug {o.bug_id}" * bool(o.bug_id) for o in owed]
+        [
+            f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}"
+            + f" bug {o.bug_id}" * bool(o.bug_id)
+            + f": {unsure.get(o.obligation_id)}" * (o.status == "UNVERIFIED" and o.obligation_id in unsure)
+            for o in owed
+        ]
     )
     if with_events:
         shown = events.for_run(conn, run_id)[-EVENTS:]
@@ -130,6 +136,30 @@ def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: st
     return ended("\n".join([*head, claim.brief]), fsm.next_step(conn, run_id, max_explorers=most))
 
 
+def doubts(conn: sqlite3.Connection, run_id: str) -> dict[int, str]:
+    """Why each UNVERIFIED obligation is not verified, as its record-page or the sweep said."""
+    said = {int(i): str(w) for e in events.of_type(conn, RECORDED, run_id=run_id) for i, w in _notes(e.payload)}
+    sweep = [o.obligation_id for o in coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)]
+    return said | (dict.fromkeys(sweep, why) if (why := partial(conn, run_id)) else {})
+
+
+def _notes(payload: Mapping[str, JsonValue]) -> list[tuple[str, JsonValue]]:
+    notes = payload.get("unverified")
+    return list(notes.items()) if isinstance(notes, dict) else []
+
+
+def partial(conn: sqlite3.Connection, run_id: str) -> str:
+    """The last sweep's PARTIAL line when the call cap cut it short and nothing failed; else ''."""
+    swept = events.of_type(conn, SWEEP_RECORDED, run_id=run_id)
+    p = swept[-1].payload if swept else {}
+    left, done = p.get("left_out"), p.get("swept")
+    if p.get("outcome") != "UNVERIFIED" or not isinstance(left, int) or not isinstance(done, int):
+        return ""
+    return (
+        f"backend sweep PARTIAL: {done} of {done + left} ids swept, {left} left out past the {MAX_SWEEP_CALLS}-call cap"
+    )
+
+
 def left_out(n: int) -> str:
     """What the sweep's call cap kept out, said wherever the sweep is: never dropped silently."""
     return f"; {n} id(s) left out past the {MAX_SWEEP_CALLS}-call cap were not swept" if n else ""
@@ -172,12 +202,14 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     lines += [f"- Env warning: {fence(w)}"] if (w := env_warning(conn, run.run_id)) else []
     swept = events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id)
     left = swept[-1].payload.get("left_out") if swept else 0
-    lines += [f"- Backend sweep{left_out(left)}"] if isinstance(left, int) and left else []
+    said = partial(conn, run.run_id) or (f"Backend sweep{left_out(left)}" if isinstance(left, int) and left else "")
+    lines += [f"- {said}"] if said else []
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
-    rows = []
+    rows, why = [], doubts(conn, run.run_id)
     for o in coverage.for_run(conn, run.run_id):
         note = f" (waived: {o.waiver_reason})" if o.waiver_reason else f" (bug {o.bug_id})" if o.bug_id else ""
+        note += f" (unverified: {why[o.obligation_id]})" if o.status == "UNVERIFIED" and o.obligation_id in why else ""
         rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
     lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
     rows = []
