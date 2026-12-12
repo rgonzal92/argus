@@ -271,6 +271,7 @@ def test_a_declined_build_change_changes_nothing(conn: sqlite3.Connection) -> No
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
     fsm.answer(conn, run_id, asked.decision_id, "no")
     fsm.approve(conn, run_id, "human")
+    assert fsm.next_step(conn, run_id) == f"argus run close --abort {run_id} <reason>"  # not a pre-pass it refuses
     before = _log(conn, run_id)
     with pytest.raises(prepass.PrepassError, match="abort"):
         prepass.apply_env(conn, run_id, b)
