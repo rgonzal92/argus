@@ -42,8 +42,18 @@ from argus.integrations.recorder import Recorder
 from argus.store import db
 from argus.store.pages import ensure_page, page_for_path
 from redirect_server import Server, serving
-from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_HTTP, DENY_OPERATION, DENY_ROUTE, TwinStore, app_url, members_frame
+from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, Twin
+from twin_browser import (
+    BROWSER,
+    DENY_HTTP,
+    DENY_OPERATION,
+    DENY_ROUTE,
+    TwinStore,
+    app_url,
+    click_sign_in,
+    config_tool_frame,
+    main_frame,
+)
 
 POLICY = GuardPolicy(
     version=1,
@@ -372,9 +382,22 @@ async def test_noise_and_blocked_requests_never_hold_up_idle() -> None:
 
 # ---------------------------------------------------------------- in the browser, against the twin
 
+UNITS, TRANSFERS = "/devices/units", "/config-tool/transfer"
+TRANSFERS_API = "/api/config-transfers"
+
 
 async def _settle(net: Net) -> None:
     assert await net.idle(quiet_ms=300, timeout_ms=10_000), "the page never went quiet"
+
+
+async def _units_listed(page: Page) -> None:
+    """The units grid shows its rows (the main module's `Units` GraphQL call answered)."""
+    await main_frame(page).get_by_test_id("UnitsGrid-container").get_by_text("Test Bench AHU").first.wait_for()
+
+
+async def _transfers_listed(page: Page) -> None:
+    """The config-tool lists its transfers (its bearer REST call `GET /api/config-transfers` answered)."""
+    await config_tool_frame(page).locator("[data-testid=ConfigTransfer-row][data-itemid=ct-01]").wait_for()
 
 
 @BROWSER
@@ -382,7 +405,7 @@ async def test_each_deny_kind_aborts_in_the_browser_and_names_its_rule(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
+    await page.goto(app_url(twin, UNITS))
     await _settle(admin.network)
     admin.network.drain_blocks()
     count = "SELECT count(*) FROM run_events WHERE event_type = 'net.blocked'"
@@ -413,7 +436,7 @@ async def test_each_deny_kind_aborts_in_the_browser_and_names_its_rule(
         (twin_store.run_id,),
     ).fetchall()
     assert twin_store.conn.execute(count).fetchone()[0] - before == 4
-    assert {r[1] for r in rows[-4:]} == {"/catalog"}
+    assert {r[1] for r in rows[-4:]} == {UNITS}
     assert {json.loads(r[0])["rule"] for r in rows[-4:]} == {b.rule for b in blocks}
 
 
@@ -423,11 +446,13 @@ async def test_a_login_post_goes_out_only_while_signing_in(pool: Pool, twin: Twi
         ctx, net = await pool.context(signing_in=signing_in)
         try:
             page = await ctx.new_page()
-            await page.goto(app_url(twin, "/catalog"))  # not signed in: sent to the sign-in page
+            await page.goto(app_url(twin, UNITS))  # not signed in: sent to the sign-in page
             sessions = len(twin.idp_sessions)
             with contextlib.suppress(PlaywrightError):  # the blocked form post fails the navigation
-                await page.get_by_test_id("login-readonly").click()
-                await page.wait_for_url(re.compile(r"/catalog$"), timeout=5_000)
+                await page.get_by_test_id("LoginForm-username-input").fill("readonly")
+                await page.get_by_test_id("LoginForm-password-input").fill(PASSWORDS["readonly"])
+                await page.get_by_test_id("LoginForm-submit-button").click()
+                await page.wait_for_url(re.compile(r"/devices/units$"), timeout=5_000)
             await _settle(net)
             blocks = net.drain_blocks()
             if signing_in:
@@ -442,21 +467,21 @@ async def test_a_login_post_goes_out_only_while_signing_in(pool: Pool, twin: Twi
 @BROWSER
 async def test_traceparent_is_added_on_rest_and_never_replaced_on_graphql(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+    await page.goto(app_url(twin, TRANSFERS))
+    await _transfers_listed(page)
     await _settle(admin.network)
-    rest = [c for c in admin.network.calls if c.method == "GET" and c.url.endswith("/api/members")]
+    rest = [c for c in admin.network.calls if c.method == "GET" and c.url.endswith(TRANSFERS_API)]
     assert rest and rest[-1].injected and rest[-1].trace_id and rest[-1].status == 200
     lines = [str(r["line"]) for r in twin.logs]
-    assert f"INFO rest GET /api/members trace_id={rest[-1].trace_id}" in lines  # the twin saw argus's header
+    assert f"INFO rest GET {TRANSFERS_API} trace_id={rest[-1].trace_id}" in lines  # the twin saw argus's header
 
-    await page.goto(app_url(twin, "/catalog"))
-    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await page.goto(app_url(twin, UNITS))
+    await _units_listed(page)
     await _settle(admin.network)
-    gql = [c for c in admin.network.calls if c.operation == "CatalogItems"]
+    gql = [c for c in admin.network.calls if c.operation == "Units"]
     assert gql and not gql[-1].injected and gql[-1].trace_id
     lines = [str(r["line"]) for r in twin.logs]
-    assert f"INFO graphql CatalogItems persona=admin trace_id={gql[-1].trace_id}" in lines  # the page's own id
+    assert f"INFO graphql Units persona=admin trace_id={gql[-1].trace_id}" in lines  # the page's own id
 
 
 @BROWSER
@@ -475,8 +500,8 @@ async def test_every_fetched_response_is_disposed(admin: Lease, twin: Twin, monk
     monkeypatch.setattr(Route, "fetch", fetch)
     monkeypatch.setattr(APIResponse, "dispose", dispose)
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+    await page.goto(app_url(twin, TRANSFERS))
+    await _transfers_listed(page)
     await _settle(admin.network)
     assert fetched and sorted(disposed) == sorted(fetched), "a fulfilled response is disposed too"
 
@@ -484,18 +509,17 @@ async def test_every_fetched_response_is_disposed(admin: Lease, twin: Twin, monk
 @BROWSER
 async def test_direct_requests_reuse_the_bearer_and_capture_correlation_headers(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+    await page.goto(app_url(twin, TRANSFERS))
+    await _transfers_listed(page)
     await _settle(admin.network)
-    page_calls = [c for c in admin.network.calls if c.url == twin.origin("members") + "/api/members"]
+    api = twin.origin("config_tool") + TRANSFERS_API
+    page_calls = [c for c in admin.network.calls if c.url == api]
     assert page_calls and page_calls[-1].status == 200  # the page sent its bearer header
-    resp = await admin.network.request(
-        "GET", twin.origin("members") + "/api/members", headers={"X-Request-Id": "argus-check-1"}
-    )
+    resp = await admin.network.request("GET", api, headers={"X-Request-Id": "argus-check-1"})
     assert resp.status == 200  # the page's bearer token, kept in memory, was sent
     call = admin.network.calls[-1]
     assert call.correlation.get("x-request-id") == "argus-check-1" and call.injected
-    assert f"INFO rest GET /api/members trace_id={call.trace_id}" in [str(r["line"]) for r in twin.logs]
+    assert f"INFO rest GET {TRANSFERS_API} trace_id={call.trace_id}" in [str(r["line"]) for r in twin.logs]
     with pytest.raises(Blocked, match=r"deny\.http"):
         await admin.network.request("POST", app_url(twin, "/api/commands/x"), body=b"{}")
 
@@ -503,51 +527,52 @@ async def test_direct_requests_reuse_the_bearer_and_capture_correlation_headers(
 @BROWSER
 async def test_calls_are_classified_into_api_calls(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog/items/1/settings"))
-    frame = members_frame(page)
-    await frame.locator("#maxLoans").fill("5")  # the value it already has
-    await frame.get_by_test_id("save-limits").click()
-    await frame.get_by_role("status").filter(has_text="Saved").wait_for()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+    await page.goto(app_url(twin, f"/devices/units/{LIVE_UNIT}/settings"))
+    frame = main_frame(page)
+    await frame.get_by_test_id("UnitSettings-edit-button").click()
+    await frame.get_by_test_id("UnitSettings-save-button").click()  # unchanged: the values it already has
+    await frame.get_by_test_id("Toast-message-display").filter(has_text="Settings saved").wait_for()
+    await page.goto(app_url(twin, TRANSFERS))
+    await _transfers_listed(page)
     await _settle(admin.network)
     rows = {
         (r["route_pattern"], r["method"], r["path_pattern"], r["operation"]): r
         for r in twin_store.conn.execute("SELECT p.route_pattern, a.* FROM api_calls a JOIN pages p USING (page_id)")
     }
-    save = rows[("/catalog/items/:itemId/settings", "POST", "/graphql", "UpdateLoanLimits")]
+    save = rows[("/devices/units/:unitId/:tabId", "POST", "/graphql", "UpdateUnitSettings")]
     assert (save["is_write"], save["sensitive"], save["last_status"]) == (1, 1, 200)
     sample = json.loads(twin_store.cas.get(save["request_cas"]))
-    assert sample["method"] == "POST" and "UpdateLoanLimits" in sample["body"]
-    listing = rows[("/members", "GET", "/api/members", "")]
+    assert sample["method"] == "POST" and "UpdateUnitSettings" in sample["body"]
+    listing = rows[(TRANSFERS, "GET", TRANSFERS_API, "")]
     assert (listing["is_write"], listing["sensitive"], listing["request_cas"]) == (0, 0, None)
-    assert rows[("/members", "GET", "/api/token", "")]["sensitive"] == 0
+    assert rows[(TRANSFERS, "GET", "/api/token", "")]["sensitive"] == 0
 
 
 @BROWSER
 async def test_faults_hit_first_party_api_calls_only(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
-    fault = admin.network.arm_fault("CatalogItems", 500)
-    await page.goto(app_url(twin, "/catalog"))
+    fault = admin.network.arm_fault("Units", 500)
+    await page.goto(app_url(twin, UNITS))
     await _settle(admin.network)
-    assert fault.hits == 1  # the page asks twice (on load and on the shell's branch message); one fails
-    assert 500 in [c.status for c in admin.network.calls if c.operation == "CatalogItems"]
+    assert fault.hits == 1
+    assert 500 in [c.status for c in admin.network.calls if c.operation == "Units"]
 
-    timeout = admin.network.arm_fault("GET /api/members", "timeout")
-    await page.goto(app_url(twin, "/members"))
+    timeout = admin.network.arm_fault(f"GET {TRANSFERS_API}", "timeout")
+    await page.goto(app_url(twin, TRANSFERS))
     await _settle(admin.network)
-    failed = [c for c in admin.network.calls if c.url.endswith("/api/members")][-1]
+    failed = [c for c in admin.network.calls if c.url.endswith(TRANSFERS_API)][-1]
     assert timeout.hits == 1 and failed.status is None and failed.error
 
     everything = admin.network.arm_fault("* /*", 429, times=100)
-    resp = await page.goto(app_url(twin, "/dashboard"))
+    resp = await page.goto(app_url(twin, "/zone-reports"))
     await _settle(admin.network)
     assert resp is not None and resp.status == 200  # documents are never faulted
-    assert [c.status for c in admin.network.calls if c.operation == "DashboardStats"][-1] == 429
+    me = twin.origin("app") + "/me"  # the shell's first API call: with it refused, no module asks further
+    assert [c.status for c in admin.network.calls if c.url == me][-1] == 429
     assert everything.hits >= 1
     admin.network.disarm()
     with pytest.raises(ValueError):
-        admin.network.arm_fault("CatalogItems", 503)  # type: ignore[arg-type]
+        admin.network.arm_fault("Units", 503)  # type: ignore[arg-type]
 
 
 @BROWSER
@@ -556,9 +581,9 @@ async def test_the_recorder_keeps_no_credential(pool: Pool, twin: Twin, twin_sto
     try:
         rec = Recorder(net).attach()
         page = await ctx.new_page()
-        await page.goto(app_url(twin, "/members"))
-        await page.get_by_test_id("login-admin").click()
-        await members_frame(page).get_by_role("link", name="Member 1").wait_for()
+        await page.goto(app_url(twin, TRANSFERS))
+        await click_sign_in("admin")(page)
+        await _transfers_listed(page)
         await _settle(net)
         await page.evaluate("console.log('Authorization: Bearer abcdefghijklmnop')")
         hashes = await rec.flush(twin_store.cas, page, "test flush")
@@ -568,15 +593,15 @@ async def test_the_recorder_keeps_no_credential(pool: Pool, twin: Twin, twin_sto
     blob = twin_store.cas.get(hashes[0]).decode()
     secrets = [*twin.tokens, *twin.sessions, *twin.idp_sessions]
     assert secrets and not [s for s in secrets if s in blob], "a token or session id reached the recorder"
-    assert "abcdefghijklmnop" not in blob and "persona=admin" not in blob  # the sign-in form body
+    assert "abcdefghijklmnop" not in blob and PASSWORDS["admin"] not in blob  # the sign-in form body
     assert not re.search(r"code=[0-9a-f]{16}", blob)
     entries = json.loads(blob)["entries"]
     for marker in ("/login", "/api/token"):
         hits = [e for e in entries if marker in e["url"]]
         assert hits and all("body" not in e and "headers" not in e for e in hits), marker
-    listing = [e for e in entries if e["kind"] == "response" and e["url"].endswith("/api/members")]
-    assert listing and "Member 1" in listing[-1]["body"]  # first-party JSON bodies are kept
-    requests = [e for e in entries if e["kind"] == "request" and e["url"].endswith("/api/members")]
+    listing = [e for e in entries if e["kind"] == "response" and e["url"].endswith(TRANSFERS_API)]
+    assert listing and "Copy office comfort to tower floors" in listing[-1]["body"]  # first-party JSON is kept
+    requests = [e for e in entries if e["kind"] == "request" and e["url"].endswith(TRANSFERS_API)]
     assert requests and requests[-1]["headers"]["authorization"] == MASK
 
 
@@ -587,22 +612,22 @@ async def test_credential_fields_are_masked_in_the_request_sample_and_the_record
     secrets = {"currentPassword": "cur-pw-1", "newPassword": "new-pw-2", "clientSecret": "cs-3"}
     secrets |= {"sessionToken": "st-4", "otp": "123456", "pin": "9876"}
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
+    await page.goto(app_url(twin, UNITS))
     await _settle(admin.network)
     await page.evaluate(
         """vars => fetch('/graphql', {method: 'POST', headers: {'content-type': 'application/json'},
-             body: JSON.stringify({operationName: 'UpdateLoanLimits', variables: vars})}).then(r => r.text())""",
-        {**secrets, "itemId": "1"},
+             body: JSON.stringify({operationName: 'UpdateUnitSettings', variables: vars})}).then(r => r.text())""",
+        {**secrets, "unitId": LIVE_UNIT},
     )  # the body is read: a fetch whose body is never read does not finish, so the page would not go quiet
     await _settle(admin.network)
     await admin.network.flush()
     (cas_hash,) = twin_store.conn.execute(
         "SELECT a.request_cas FROM api_calls a JOIN pages p USING (page_id)"
-        " WHERE p.route_pattern = '/catalog' AND a.operation = 'UpdateLoanLimits'"
+        f" WHERE p.route_pattern = '{UNITS}' AND a.operation = 'UpdateUnitSettings'"
     ).fetchone()
     sample = twin_store.cas.get(cas_hash).decode()
     recorded = json.dumps(admin.recorder.entries())
-    assert '"itemId' in sample and "UpdateLoanLimits" in recorded
+    assert '"unitId' in sample and "UpdateUnitSettings" in recorded
     for value in secrets.values():
         assert value not in sample and value not in recorded, value
 
@@ -647,18 +672,18 @@ async def test_a_failing_store_does_not_stall_the_page(
     ctx, net = await pool.context(personas["admin"], sink=StoreSink(broken, run_id="run_x"))
     try:
         page = await ctx.new_page()
-        await page.goto(app_url(twin, "/catalog"))
-        await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+        await page.goto(app_url(twin, UNITS))
+        await _units_listed(page)
         await _settle(net)
         assert "ProgrammingError" in net.sink_error
-        assert [c.status for c in net.calls if c.operation == "CatalogItems"][-1] == 200
+        assert [c.status for c in net.calls if c.operation == "Units"][-1] == 200
     finally:
         await ctx.close()
 
 
 @BROWSER
 async def test_a_direct_write_never_follows_a_redirect(anon: Lease, twin: Twin) -> None:
-    resp = await anon.network.request("POST", app_url(twin, "/catalog"), body=b"{}")  # signed out: sent to sign in
+    resp = await anon.network.request("POST", app_url(twin, UNITS), body=b"{}")  # signed out: sent to sign in
     assert resp.status == 302 and "/authorize" in resp.headers["location"]
 
 

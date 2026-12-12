@@ -1,5 +1,5 @@
-"""The code map against the synthetic twin's parse-only source: every rule family, cross-repo
-resolution, impact ranking and its in-process budget, dark features and constraints."""
+"""The code map against the synthetic twin's source repos (Atlas Ops: web, gateway, services, e2e): every rule family,
+cross-repo resolution, impact ranking and its in-process budget, dark features and constraints."""
 
 import json
 import math
@@ -21,12 +21,16 @@ from argus.core.enums import Severity
 from argus.core.models import BugObservation
 from argus.store import db
 from conftest import ROOT
+from synthetic_twin.app.server import ROUTES
 
 TWIN = ROOT / "tests" / "synthetic_twin"
-TWIN_SRC = TWIN / "src"
 CONFIG = parse_config((TWIN / "config.toml").read_text())
 NAMES = CONFIG.codemap.names
 REPOS = list(CONFIG.source_repos)
+UNIT = "/devices/units/:unitId/:tabId"  # the unit page: its settings tab sends UpdateUnitSettings
+DETACHED = "/detached/devices/:deviceId/:tabId"  # the same unit page, opened on its own
+ZONES = "/zone-reports"
+SKIP = shutil.ignore_patterns("node_modules", "dist")  # build output, never source
 
 
 @pytest.fixture(scope="module")
@@ -56,48 +60,41 @@ def _edge(conn: sqlite3.Connection, src: str, dst: str, kind: str) -> bool:
 
 def test_every_route_style_becomes_a_page(twin: sqlite3.Connection) -> None:
     routes = {r[0] for r in twin.execute("SELECT route_pattern FROM pages")}
-    assert routes == {
-        "/",
-        "/catalog",
-        "/catalog/items/:itemId",
-        "/catalog/items/:itemId/settings",
-        "/dashboard",
-        "/members",
-        "/members/:memberId",
-    }
+    assert routes == set(ROUTES)  # JSX routes, pathless layout and guard routes, useRoutes objects, splat mounts
 
 
 @pytest.mark.parametrize(
     ("src", "dst", "kind"),
     [
-        ("/catalog/items/:itemId/settings", "SettingsPage", "imports"),  # through lazy()
-        ("/catalog", "CatalogPage", "renders"),  # default export wrapped in observer()
-        ("/members", "MembersPage", "renders"),  # object routes for useRoutes
-        ("/members", "/members/*", "renders"),  # descendant of a splat route
-        ("/dashboard", "/", "renders"),  # nested page inside the layout route
-        ("CatalogPage", "CatalogStore", "reads_store"),
-        ("MemberPage", "MemberStore", "reads_store"),
-        ("MemberStore", "GET /api/members/:p", "calls_operation"),  # an HTTP call in a store's arrow property
-        ("MemberStore", "GET /api/members", "calls_operation"),  # and in a method
-        ("GET /api/members/:p", "MembersController.Get", "served_by"),
-        ("ItemPage", "CatalogItem", "calls_operation"),  # useQuery(imported gql const)
-        ("ItemPage", "ReserveItem", "calls_operation"),  # generated hook
-        ("MembersPage", "DELETE /api/members/:p", "calls_operation"),  # REST via an imported function
-        ("DELETE /api/members/:p", "MembersController.Delete", "served_by"),  # frontend repo -> services repo
-        ("UpdateLoanLimits", "CatalogMutations.UpdateLoanLimitsAsync", "served_by"),  # -> gateway resolver
-        ("UpdateLoanLimits", "UpdateLoanLimitsInput", "validates"),  # SDL input type
-        ("CatalogMutations.UpdateLoanLimitsAsync", "PUT /api/items/:p/limits", "invokes"),  # typed C# client
-        ("PUT /api/items/:p/limits", "ItemsController.UpdateLimits", "served_by"),  # gateway -> services
-        ("ItemsController.UpdateLimits", "UpdateLoanLimitsHandler", "invokes"),  # mediator
-        ("UpdateLoanLimitsHandler", "UpdateLoanLimitsValidator", "validates"),  # FluentValidation
-        ("SettingsPage", "canEditLimits", "guards"),
-        ("ItemPage", "RequirePermission:items:reserve", "guards"),
-        ("MembersController.Delete", "Authorize:admin", "guards"),
-        ("MembersController.Delete", "DeleteMember.Handler", "invokes"),  # a nested vertical slice
-        ("ReservationsController.Delete", "CancelReservation.Handler", "invokes"),
-        ("CancelReservation.Handler", "CancelReservation.Validator", "validates"),
-        ("StatsController.Get", "GetStats.Handler", "invokes"),  # Send(new GetStats.Query(branch))
-        ("GetStats.Handler", "GetStats.Validator", "validates"),
+        # Atlas Ops has no lazy() route and no component calling an imported REST function, and no store sends from
+        # an arrow property: those rules are pinned on small sources below (lazy and higher-order exports, an imported
+        # REST function, a store's arrow property).
+        (UNIT, "UnitDetailPage", "renders"),  # a named export wrapped in observer()
+        ("/admin/users/:userId", "/", "renders"),  # nested inside a pathless guard route (RequirePermission)
+        ("/config-tool/transfer", "ConfigTransferPage", "renders"),  # object routes for useRoutes
+        ("/config-tool/transfer", "/config-tool/*", "renders"),  # descendant of the shell's splat route
+        ("/logout", "/", "renders"),  # nested page inside the shell's layout route
+        ("UnitsListPage", "FleetStore", "reads_store"),
+        ("UnitDetailPage", "SessionStore", "reads_store"),
+        ("SessionStore", "GET /me", "calls_operation"),  # an HTTP call in a store's method
+        ("POST /api/config-transfers", "ConfigTransfersController.Create", "served_by"),
+        ("UnitDetailPage", "UnitDetail", "calls_operation"),  # a wrapper hook around useQuery(imported gql const)
+        ("UnitOverviewTab", "CreateUnitCheck", "calls_operation"),  # a generated-style mutation hook
+        ("DELETE /api/config-transfers/:p", "ConfigTransfersController.Delete", "served_by"),  # web -> services
+        ("UpdateUnitSettings", "UnitMutations.UpdateUnitSettingsAsync", "served_by"),  # -> gateway resolver
+        ("UpdateUnitSettings", "UnitSettingsInput", "validates"),  # SDL input type
+        ("UnitMutations.UpdateUnitSettingsAsync", "PUT /api/units/:p/settings", "invokes"),  # typed C# client
+        ("PUT /api/units/:p/settings", "UnitsController.UpdateSettings", "served_by"),  # gateway -> services
+        ("UnitsController.UpdateSettings", "UpdateUnitSettingsHandler", "invokes"),  # mediator
+        ("UpdateUnitSettingsHandler", "UpdateUnitSettingsValidator", "validates"),  # FluentValidation
+        ("UnitSettingsTab", "canEditAirflow", "guards"),
+        ("App", "RequirePermission:admin", "guards"),
+        ("ConfigTransfersController.Delete", "Authorize:admin", "guards"),
+        ("ConfigTransfersController.Delete", "DeleteConfigTransfer.Handler", "invokes"),  # a nested vertical slice
+        ("UnitChecksController.Delete", "CancelUnitCheck.Handler", "invokes"),
+        ("CancelUnitCheck.Handler", "CancelUnitCheck.Validator", "validates"),
+        ("ZoneReportsController.Get", "GetZoneReportStats.Handler", "invokes"),  # Send(new X.Query(org))
+        ("GetZoneReportStats.Handler", "GetZoneReportStats.Validator", "validates"),
     ],
 )
 def test_edges_across_files_and_repos(twin: sqlite3.Connection, src: str, dst: str, kind: str) -> None:
@@ -110,26 +107,28 @@ def test_each_mediator_handler_validates_only_its_own_message(twin: sqlite3.Conn
         " JOIN code_nodes d ON d.node_id = e.dst WHERE e.kind = 'validates' AND s.kind = 'handler'"
     ).fetchall()
     assert {tuple(r) for r in rows} == {
-        ("UpdateLoanLimitsHandler", "UpdateLoanLimitsValidator"),
-        ("RequestRepairHandler", "RequestRepairValidator"),
-        ("CancelReservation.Handler", "CancelReservation.Validator"),
-        ("GetStats.Handler", "GetStats.Validator"),
-    }  # DeleteMember's slice has no validator, and no other slice's Command validator stands in for it
+        ("UpdateUnitSettingsHandler", "UpdateUnitSettingsValidator"),
+        ("RunUnitDiagnosticsHandler", "RunUnitDiagnosticsValidator"),
+        ("CancelUnitCheck.Handler", "CancelUnitCheck.Validator"),
+        ("GetZoneReportStats.Handler", "GetZoneReportStats.Validator"),
+    }  # DeleteConfigTransfer's slice has no validator, and no other slice's Command validator stands in for it
 
 
 def test_prop_variants_are_recorded(twin: sqlite3.Connection) -> None:
     variants = {
         r[0]
         for r in twin.execute(
-            "SELECT e.variant FROM code_edges e JOIN code_nodes d ON d.node_id = e.dst WHERE d.name = 'Button'"
+            "SELECT e.variant FROM code_edges e JOIN code_nodes d ON d.node_id = e.dst"
+            " WHERE d.name = 'PermissionButton'"
         )
     }
-    assert "onClick,testId=save-limits,variant=danger" in variants and "onClick,variant=ghost" in variants
+    assert "data-testid=UnitSettings-edit-button,onClick,permission,variant=contained" in variants
+    assert "data-testid,onClick,permission,variant=contained" in variants  # a test id built at run time
 
 
 def test_only_the_planted_import_is_unresolved(twin: sqlite3.Connection) -> None:
     rows = twin.execute("SELECT target_text, reason FROM unresolved_edges").fetchall()
-    assert [tuple(r) for r in rows] == [("@toolshed/legacy/RetiredWidget", "unknown_alias")]
+    assert [tuple(r) for r in rows] == [("@atlas/legacy/RetiredThermostatWidget", "unknown_alias")]
     edges = twin.execute("SELECT count(*) FROM code_edges").fetchone()[0]
     assert len(rows) / edges < 0.05  # under the mapper threshold
 
@@ -139,26 +138,27 @@ def test_unresolved_rows_name_their_source_for_the_mapper(twin: sqlite3.Connecti
     src = twin.execute(
         "SELECT n.repo_id, n.rel_path, n.line FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
     ).fetchone()
-    assert row[1:] == (f"{src[0]}:{src[1]}:{src[2] or 0}", "imports", "@toolshed/legacy/RetiredWidget", "unknown_alias")
+    want = (f"{src[0]}:{src[1]}:{src[2] or 0}", "imports", "@atlas/legacy/RetiredThermostatWidget", "unknown_alias")
+    assert row[1:] == want
     assert status.unresolved_rows(twin, limit=0) == []
 
 
 def test_a_backend_validator_change_reaches_the_settings_page(twin: sqlite3.Connection) -> None:
-    hits = impact.impact(twin, _ids(twin, "UpdateLoanLimitsValidator"))
-    assert [h.route for h in hits] == ["/catalog/items/:itemId/settings"]
-    assert hits[0].depth == 7
+    hits = impact.impact(twin, _ids(twin, "UpdateUnitSettingsValidator"))
+    assert [h.route for h in hits] == [DETACHED, UNIT]  # both routes render the unit page and its settings tab
+    assert [h.depth for h in hits] == [8, 8]
 
 
 def test_a_shared_primitive_scores_lower_than_a_specific_component(twin: sqlite3.Connection) -> None:
-    shared = impact.impact(twin, _ids(twin, "Button"))
-    specific = impact.impact(twin, _ids(twin, "CatalogStore"))
-    assert len(shared) == 7 and [h.route for h in specific] == ["/catalog"]
+    shared = impact.impact(twin, _ids(twin, "StatusChip"))
+    specific = impact.impact(twin, _ids(twin, "FleetStore"))
+    assert len(shared) == 5 and [h.route for h in specific] == ["/devices/units"]
     assert specific[0].score > max(h.score for h in shared)
 
 
 def test_impact_budget(twin: sqlite3.Connection) -> None:
     """Spec budget 5 ms in-process; best of 20 so parallel tests do not make it flaky."""
-    seeds = _ids(twin, "Button") + _ids(twin, "UpdateLoanLimitsValidator")
+    seeds = _ids(twin, "PermissionButton") + _ids(twin, "UpdateUnitSettingsValidator")
     runs = []
     for _ in range(20):
         t = time.perf_counter()
@@ -174,27 +174,31 @@ def test_a_sync_with_nothing_changed_stays_in_budget(twin: sqlite3.Connection) -
 
 
 def test_dark_features_of_the_settings_page(twin: sqlite3.Connection) -> None:
-    dark = impact.dark_features(twin, _page(twin, "/catalog/items/:itemId/settings"))
-    assert dark["flag"] == ["canEditLimits"]
+    dark = impact.dark_features(twin, _page(twin, UNIT))
+    tabs = ["canEditAirflow", "canEditUnits", "canRunDiagnostics", "canScheduleChecks", "canUsePanel"]
+    assert dark["flag"] == [*tabs, "readOnlyReason", "readOnlyReason"]  # read in the overview and settings tabs
     assert dark["query_param"] == ["section"]
-    assert dark["overlay"] == ["SettingsPage.Drawer"]
-    assert "local:toolshed.branch" in dark["storage_key"]  # from the shell layout the page renders in
-    assert impact.dark_features(twin, _page(twin, "/dashboard"))["guard"] == ["usePermission:reports:view"]
+    shell = ["ProfileMenu.Menu", "TopNav.Menu", "UnsavedChangesDialog.Dialog"]  # from the shell the page renders in
+    assert dark["overlay"] == sorted(["ConfirmDialog.Dialog", "UnitSettingsTab.Drawer", *shell])
+    assert "storage_key" not in dark  # Atlas Ops reads no literal storage key in a component (see the report)
+    guards = impact.dark_features(twin, _page(twin, ZONES))["guard"]
+    assert guards == ["RequirePermission:admin", "usePermission:reports:view"]  # main's App guards admin routes
 
 
 def test_constraints_reach_from_the_page_to_the_backend_validator(twin: sqlite3.Connection) -> None:
-    page = _page(twin, "/catalog/items/:itemId/settings")
-    got = {(c.node, c.field, c.rule, c.value) for c in impact.constraints(twin, page)}
-    assert ("UpdateLoanLimitsValidator", "MaxLoans", "max", "10") in got
-    assert ("UpdateLoanLimitsValidator", "LoanDays", "min", ">0") in got
-    assert ("UpdateLoanLimitsInput", "visibility", "enum", "PUBLIC|STAFF") in got
-    assert ("SettingsPage", "", "guard_branch", "maxLoans < 0") in got
+    got = {(c.node, c.field, c.rule, c.value) for c in impact.constraints(twin, _page(twin, UNIT))}
+    assert ("UpdateUnitSettingsValidator", "AirflowLimit", "max", "200") in got
+    assert ("UpdateUnitSettingsValidator", "FanSpeed", "min", ">0") in got
+    assert ("UnitSettingsInput", "unitId", "required", "") in got  # no Atlas Ops input has an enum-typed field
+    assert ("UnitMutations.CreateUnitCheckAsync", "", "guard_branch", "string.IsNullOrWhiteSpace(input.Note)") in got
+    reports = {(c.node, c.field, c.rule, c.value) for c in impact.constraints(twin, _page(twin, "/reports"))}
+    assert ("PdfPreviewDialog", "", "guard_branch", "!res.ok") in reports  # a guard branch in a component
 
 
 def test_services_behind_a_page(twin: sqlite3.Connection) -> None:
-    assert impact.services(twin, _page(twin, "/members")) == ["toolshed-lending"]
-    settings = _page(twin, "/catalog/items/:itemId/settings")
-    assert impact.services(twin, settings) == ["toolshed-gateway", "toolshed-lending"]
+    assert impact.services(twin, _page(twin, UNIT)) == ["atlas-device-service", "atlas-gateway"]
+    assert impact.services(twin, _page(twin, ZONES)) == ["atlas-device-service", "atlas-gateway"]
+    assert impact.services(twin, _page(twin, "/reports")) == []  # its GraphQL and PDF calls have no C# behind them
 
 
 def test_types_become_enum_constraints(twin: sqlite3.Connection) -> None:
@@ -202,7 +206,24 @@ def test_types_become_enum_constraints(twin: sqlite3.Connection) -> None:
         "SELECT n.name, c.value FROM schema_constraints c JOIN code_nodes n USING (node_id)"
         " WHERE n.repo_id = 'web' AND c.rule = 'enum'"
     ).fetchall()
-    assert {tuple(r) for r in rows} == {("LoanState", "active|overdue|returned"), ("Visibility", "PUBLIC|STAFF")}
+    assert {tuple(r) for r in rows} == {
+        (
+            "AtlasMessage",
+            "accessToken|frameVisibility|organizationSwitch|organizationChange|link|_self|_blank|detach"
+            "|setWindowTitle|blockClose|blockReleased|colorScheme|sharedSessionStorage|cacheRevalidation",
+        ),
+        ("CalendarMode", "day|week|month"),
+        ("ColorSchemeMode", "system|light|dark"),
+        ("CommandStatus", "Queued|Running|Done|Failed"),
+        ("Editing", "create|rename"),
+        ("FieldName", "name|address|contactEmail|alarmDelayMinutes|timezone"),
+        ("GroupMode", "Auto|Manual|Off"),
+        ("ModuleId", "main|config-tool|analytics"),
+        ("OriginKey", "main|config_tool|analytics"),
+        ("Persona", "admin|readonly"),
+        ("UnitStatus", "Online|Offline|Fault"),
+        ("UnitStatusValue", "Online|Offline|Fault"),
+    }
 
 
 def test_covering_set_keeps_the_riskiest_page_per_variant() -> None:
@@ -412,7 +433,7 @@ def _git(root: Path, *args: str) -> None:
 
 def test_incremental_sync_reparses_only_changed_files(tmp_path: Path) -> None:
     repo = tmp_path / "web"
-    shutil.copytree(TWIN_SRC / "web", repo)
+    shutil.copytree(TWIN / "web", repo, ignore=SKIP)
     _git(repo, "init", "-q")
     _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qam", "init", "--allow-empty")
     _git(repo, "add", ".")
@@ -422,15 +443,15 @@ def test_incremental_sync_reparses_only_changed_files(tmp_path: Path) -> None:
     first = sync.sync(conn, cfg, tmp_path, NAMES)
     assert first.parsed == len(sync._walk(repo)) and sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
 
-    page = repo / "src/dashboard/DashboardPage.tsx"
+    page = repo / tw.ZONE_REPORTS
     page.write_text(page.read_text().replace("'reports:view'", "'reports:read'"))
-    (repo / "src/members/http.ts").unlink()
+    (repo / "apps/config-tool/src/http.ts").unlink()
     again = sync.sync(conn, cfg, tmp_path, NAMES)
     assert (again.parsed, again.removed) == (1, 1)
     guards = {r[0] for r in conn.execute("SELECT name FROM code_nodes WHERE kind = 'guard'")}
     assert "usePermission:reports:read" in guards and "usePermission:reports:view" not in guards
 
-    assert impact.files_for_ticket(repo, "DEMO-1") >= {"src/App.tsx"}
+    assert impact.files_for_ticket(repo, "DEMO-1") >= {"apps/main/src/App.tsx"}
     assert impact.files_for_ticket(repo, "DEMO-12") == set()
     assert conn.execute("SELECT max(churn_30d) FROM pages").fetchone()[0] > 0
 
@@ -439,7 +460,7 @@ def test_a_full_sync_or_a_change_of_rules_reads_every_file_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "web"
-    shutil.copytree(TWIN_SRC / "web", repo)
+    shutil.copytree(TWIN / "web", repo, ignore=SKIP)
     _git(repo, "init", "-q")
     _commit(repo, "init")
     cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
@@ -544,95 +565,102 @@ def _indexed(conn: sqlite3.Connection) -> set[str]:
 
 def test_incremental_sync_matches_a_full_sync_after_every_kind_of_change(tmp_path: Path) -> None:
     repo = tmp_path / "web"
-    shutil.copytree(TWIN_SRC / "web", repo)
+    shutil.copytree(TWIN / "web", repo, ignore=SKIP)
     _git(repo, "init", "-q")
     _commit(repo, "init")
     cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
     conn = db.connect(tmp_path / "s.db")
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "initial.db")
-    src = repo / "src"
+    lib = repo / "libs/components/src"
+    main = repo / "apps/main/src"
 
-    _git(repo, "mv", "src/shared/Badge.tsx", "src/shared/Pill.tsx")
+    _git(repo, "mv", "libs/components/src/StatusChip.tsx", "libs/components/src/Pill.tsx")
     _commit(repo)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "rename.db")  # git would report only the new path
-    assert "src/shared/Badge.tsx" not in _indexed(conn)
-    _git(repo, "mv", "src/shared/Pill.tsx", "src/shared/Badge.tsx")
+    assert "libs/components/src/StatusChip.tsx" not in _indexed(conn)
+    _git(repo, "mv", "libs/components/src/Pill.tsx", "libs/components/src/StatusChip.tsx")
     _commit(repo)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "rename-back.db")
 
-    page = src / "dashboard/DashboardPage.tsx"
+    page = repo / tw.ZONE_REPORTS
     page.write_text(page.read_text().replace("'reports:view'", "'reports:read'"))
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "edit.db")
-    _git(repo, "checkout", "--", "src/dashboard/DashboardPage.tsx")
+    _git(repo, "checkout", "--", tw.ZONE_REPORTS)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "revert.db")  # head_sha did not move
     assert _ids(conn, "usePermission:reports:view") and not _ids(conn, "usePermission:reports:read")
 
-    (src / "extra").mkdir()
-    (src / "extra/Draft.tsx").write_text("export function Draft() { return <p />; }\n")
+    (main / "extra").mkdir()
+    (main / "extra/Draft.tsx").write_text("export function Draft() { return <p />; }\n")
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "untracked.db")
-    (src / "extra/Draft.tsx").unlink()
+    (main / "extra/Draft.tsx").unlink()
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "untracked-deleted.db")
     assert not _ids(conn, "Draft")
 
-    text = page.read_text().replace("<Badge count", "<Later />\n      <Badge count")
-    page.write_text("import { Later } from '@toolshed/shared/Later';\n" + text)
+    text = page.read_text().replace("<PageTitle", "<Later />\n      <PageTitle", 1)
+    page.write_text("import { Later } from '@atlas/main/shared/Later';\n" + text)
     _commit(repo)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-waits.db")
-    assert ("@toolshed/shared/Later", "unknown_alias") in _unresolved(conn)
-    (src / "shared/Later.tsx").write_text("export function Later() { return <i />; }\n")
+    assert ("@atlas/main/shared/Later", "unknown_alias") in _unresolved(conn)
+    (main / "shared").mkdir()
+    (main / "shared/Later.tsx").write_text("export function Later() { return <i />; }\n")
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-target-added.db")  # the importer itself did not change
-    assert _edge(conn, "DashboardPage", "Later", "renders")
-    assert _unresolved(conn) == {("@toolshed/legacy/RetiredWidget", "unknown_alias")}
+    assert _edge(conn, "ZoneReportsPage", "Later", "renders")
+    assert _unresolved(conn) == {("@atlas/legacy/RetiredThermostatWidget", "unknown_alias")}
 
-    (src / "shared/Badge").mkdir()
-    _git(repo, "mv", "src/shared/Badge.tsx", "src/shared/Badge/index.tsx")
+    (lib / "PermissionButton").mkdir()
+    _git(repo, "mv", "libs/components/src/PermissionButton.tsx", "libs/components/src/PermissionButton/index.tsx")
     _commit(repo)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "moved-to-index.db")
-    assert _edge(conn, "DashboardPage", "Badge", "renders")
+    assert _edge(conn, "ZoneReportsPage", "PermissionButton", "renders")
 
-    (src / "members/http.ts").unlink()
+    (repo / "apps/config-tool/src/http.ts").unlink()
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-target-deleted.db")
-    assert ("./http", "missing_file") in _unresolved(conn)
-    _git(repo, "checkout", "--", "src/members/http.ts")
+    assert ("../http", "missing_file") in _unresolved(conn)  # the stores import it
+    _git(repo, "checkout", "--", "apps/config-tool/src/http.ts")
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "import-target-restored.db")
 
-    (src / "extra/UsesUi.tsx").write_text(
-        "import { Button } from '@ui/Button';\nexport function UsesUi() { return <Button variant=\"ghost\" />; }\n"
+    (main / "extra/UsesUi.tsx").write_text(
+        "import { StatusChip } from '@ui/StatusChip';\n"
+        'export function UsesUi() { return <StatusChip status="Online" />; }\n'
     )
     _commit(repo)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "alias-unknown.db")
     tsconfig = repo / "tsconfig.json"
-    tsconfig.write_text(tsconfig.read_text().replace('"@toolshed/*"', '"@ui/*": ["src/shared/*"], "@toolshed/*"'))
+    paths = '"@ui/*": ["libs/components/src/*"], "@atlas/components"'
+    tsconfig.write_text(tsconfig.read_text().replace('"@atlas/components"', paths, 1))
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "tsconfig-paths.db")  # no source file changed
-    assert _edge(conn, "UsesUi", "Button", "renders")
+    assert _edge(conn, "UsesUi", "StatusChip", "renders")
 
-    (src / "shared/index.ts").write_text(
-        "export { Badge } from './Badge';\nexport { Badge as Tag } from './Badge';\nexport * from './Button';\n"
+    (lib / "kit").mkdir()
+    (lib / "kit/index.ts").write_text(
+        "export { StatusChip } from '../StatusChip';\nexport { StatusChip as Tag } from '../StatusChip';\n"
+        "export * from '../PermissionButton';\n"
     )
-    (src / "extra/Barrel.tsx").write_text(
-        "import { Badge, Button, Tag } from '../shared';\n"
-        "export function Barrel() { return <div><Badge /><Tag /><Button /></div>; }\n"
+    (lib / "extra").mkdir()
+    (lib / "extra/Barrel.tsx").write_text(
+        "import { PermissionButton, StatusChip, Tag } from '../kit';\n"
+        "export function Barrel() { return <div><StatusChip /><Tag /><PermissionButton /></div>; }\n"
     )
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "barrel.db")
-    assert _edge(conn, "Barrel", "Badge", "renders") and _edge(conn, "Barrel", "Button", "renders")
+    assert _edge(conn, "Barrel", "StatusChip", "renders") and _edge(conn, "Barrel", "PermissionButton", "renders")
 
-    (src / "build").mkdir()
-    (src / "build/BuildPage.tsx").write_text("export function BuildPage() { return <p />; }\n")
-    (src / "Café.tsx").write_text("export function Cafe() { return <p />; }\n")
+    (main / "build").mkdir()
+    (main / "build/BuildPage.tsx").write_text("export function BuildPage() { return <p />; }\n")
+    (main / "Café.tsx").write_text("export function Cafe() { return <p />; }\n")
     (repo / ".gitignore").write_text("ignored/\n")
-    (src / "ignored").mkdir()
-    (src / "ignored/Hidden.tsx").write_text("export function Hidden() { return <p />; }\n")
+    (main / "ignored").mkdir()
+    (main / "ignored/Hidden.tsx").write_text("export function Hidden() { return <p />; }\n")
     _commit(repo)
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "skipped-dirs.db")
     files = _indexed(conn)
-    assert "src/Café.tsx" in files and "src/build/BuildPage.tsx" not in files
-    assert "src/ignored/Hidden.tsx" not in files
+    assert "apps/main/src/Café.tsx" in files and "apps/main/src/build/BuildPage.tsx" not in files
+    assert "apps/main/src/ignored/Hidden.tsx" not in files
 
-    (src / "extra/Scratch.tsx").write_text("export function Scratch() { return <p />; }\n")
+    (main / "extra/Scratch.tsx").write_text("export function Scratch() { return <p />; }\n")
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "scratch.db")
     (repo / ".gitignore").write_text("ignored/\nScratch.tsx\n")  # still on disk, now ignored
     _matches_a_full_sync(conn, cfg, tmp_path, tmp_path / "scratch-ignored.db")
-    assert "src/extra/Scratch.tsx" not in _indexed(conn)
+    assert "apps/main/src/extra/Scratch.tsx" not in _indexed(conn)
 
 
 def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
@@ -1377,35 +1405,35 @@ def _file_of(conn: sqlite3.Connection, name: str) -> str:
 
 def test_map_facts_answer_from_the_map(twin: sqlite3.Connection) -> None:
     facts = impact.MapFacts(twin)
-    assert [h.route for h in facts.impact_of_files({_file_of(twin, "CatalogStore")})] == ["/catalog"]
+    assert [h.route for h in facts.impact_of_files({_file_of(twin, "FleetStore")})] == ["/devices/units"]
     assert facts.impact_of_files(set()) == [] and facts.impact_of_files({"web:src/nowhere.ts"}) == []
-    settings = _page(twin, "/catalog/items/:itemId/settings")
-    assert "/catalog/items/:itemId/settings" in [h.route for h in facts.impact_of_pages([settings])]
+    settings = _page(twin, UNIT)
+    assert UNIT in [h.route for h in facts.impact_of_pages([settings])]
     assert facts.dark_features(settings) == impact.dark_features(twin, settings)
-    assert facts.services(settings) == ["toolshed-gateway", "toolshed-lending"]
-    obs = BugObservation(route_pattern="/dashboard", title="t", symptom="s", severity=Severity.LOW)
-    placed = facts.place(_page(twin, "/dashboard"), obs)
-    assert placed is not None and _file_of(twin, "DashboardPage") in placed
+    assert facts.services(settings) == ["atlas-device-service", "atlas-gateway"]
+    obs = BugObservation(route_pattern=ZONES, title="t", symptom="s", severity=Severity.LOW)
+    placed = facts.place(_page(twin, ZONES), obs)
+    assert placed is not None and _file_of(twin, "ZoneReportsPage") in placed
     assert all(f.startswith("web:") for f in placed)
     assert facts.place(9999, obs) is None
 
 
 def test_code_search_reaches_the_pages_built_from_the_matching_code(twin: sqlite3.Connection) -> None:
     facts = impact.MapFacts(twin)
-    hits = facts.search_code("Staff can update the loan limits of an item")
-    assert hits and hits[0].route == "/catalog/items/:itemId/settings"
+    hits = facts.search_code("Staff can update the airflow limit of a unit")
+    assert {h.route for h in hits[:2]} == {DETACHED, UNIT}  # the two routes of the unit page and its settings tab
     assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
     assert len({h.page_id for h in hits}) == len(hits)
-    assert len(facts.search_code("Staff can update the loan limits of an item", limit=1)) == 1
-    by_fragment = facts.search_code("the overdue count from DashboardStat is wrong")  # a trigram: part of a name
-    assert by_fragment and by_fragment[0].route == "/dashboard"
+    assert len(facts.search_code("Staff can update the airflow limit of a unit", limit=1)) == 1
+    by_fragment = facts.search_code("the drift minutes from ZoneReportStat are wrong")  # a trigram: part of a name
+    assert by_fragment and by_fragment[0].route == ZONES
     assert facts.search_code("") == [] and facts.search_code("zzqx wvvy") == []
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        'AND OR NOT NEAR(loan limits, 2) "unbalanced',
+        'AND OR NOT NEAR(airflow limit, 2) "unbalanced',
         "terms: col:value ^start * -minus +plus {a b} (x OR",
         "\"\" '' ` ;-- DROP TABLE code_nodes; \\ \x00 é ü 漢字 🙂",
         "a b c _ __ snake_case_name",
@@ -1456,8 +1484,8 @@ def test_map_facts_touched_files_come_from_commits_naming_the_ticket(
 
 
 def test_recompute_risk_incorporates_bugs_and_locator_heals(twin: sqlite3.Connection) -> None:
-    dash = _page(twin, "/dashboard")
-    catalog = _page(twin, "/catalog")
+    dash = _page(twin, ZONES)
+    catalog = _page(twin, "/devices/units")
     twin.execute(
         "INSERT INTO bugs(bug_id, fingerprint, page_id, title, symptom, severity, status, first_seen_ms, last_seen_ms)"
         " VALUES ('b1', 'fp1', ?, 'Broken', '500', 'HIGH', 'CONFIRMED', 1, 1),"
@@ -1483,16 +1511,16 @@ def _copy(conn: sqlite3.Connection, path: Path) -> sqlite3.Connection:
 def test_resolve_pairs_turn_unresolved_rows_into_edges(twin: sqlite3.Connection, tmp_path: Path) -> None:
     conn = _copy(twin, tmp_path / "s.db")
     (row,) = conn.execute("SELECT id, src, kind FROM unresolved_edges").fetchall()
-    target = _file_of(conn, "CatalogStore")
+    target = _file_of(conn, "FleetStore")
     pairs = [
-        status.ResolvePair(id=row["id"], file=target, name="CatalogStore"),
-        status.ResolvePair(id=row["id"], file=target, name="CatalogStore"),  # already resolved
+        status.ResolvePair(id=row["id"], file=target, name="FleetStore"),
+        status.ResolvePair(id=row["id"], file=target, name="FleetStore"),  # already resolved
         status.ResolvePair(id=999, file=target),  # no such row
     ]
     with db.write(conn):
         assert status.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
-    dst = conn.execute("SELECT node_id FROM code_nodes WHERE name = 'CatalogStore'").fetchone()[0]
+    dst = conn.execute("SELECT node_id FROM code_nodes WHERE name = 'FleetStore'").fetchone()[0]
     edge = conn.execute(
         "SELECT 1 FROM code_edges WHERE src = ? AND dst = ? AND kind = ?", (row["src"], dst, row["kind"])
     ).fetchone()
@@ -1503,7 +1531,7 @@ def test_resolve_pairs_turn_unresolved_rows_into_edges(twin: sqlite3.Connection,
 def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path: Path) -> None:
     conn = _copy(twin, tmp_path / "s.db")
     (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
-    target = _file_of(conn, "CatalogStore")
+    target = _file_of(conn, "FleetStore")
     bad = [
         status.ResolvePair(id=uid, file=target, name="NoSuchNode"),
         status.ResolvePair(id=uid, file="web:src/nowhere.ts"),
@@ -1520,29 +1548,30 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
 
 
 def _mapped_copy(tmp_path: Path) -> tuple[sqlite3.Connection, Path]:
-    shutil.copytree(TWIN_SRC, tmp_path / "src")  # outside git: every sync hashes the whole tree
+    for repo in REPOS:  # outside git: every sync hashes the whole tree
+        shutil.copytree(TWIN / repo.root, tmp_path / repo.root, ignore=SKIP)
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, REPOS, tmp_path, NAMES)
-    return conn, tmp_path / "src" / "web"
+    return conn, tmp_path / "web"
 
 
 def _resolve_the_retired_widget(conn: sqlite3.Connection) -> int:
-    """The twin's one unresolved row (ItemPage.tsx imports a retired alias), paired with CatalogStore."""
+    """The twin's one unresolved row (UnitOverviewTab.tsx imports a retired alias), paired with FleetStore."""
     (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
     with db.write(conn):
-        added, refused = status.resolve_pairs(conn, [status.ResolvePair(id=uid, file=_file_of(conn, "CatalogStore"))])
+        added, refused = status.resolve_pairs(conn, [status.ResolvePair(id=uid, file=_file_of(conn, "FleetStore"))])
     assert (added, refused) == (1, [])
     return int(added)
 
 
 def _mapper_edge(conn: sqlite3.Connection) -> bool:
-    return _edge(conn, "ItemPage", "CatalogStore", "imports")
+    return _edge(conn, "UnitOverviewTab", "FleetStore", "imports")
 
 
 def test_a_mapper_pair_survives_a_resync_that_leaves_its_source_alone(tmp_path: Path) -> None:
     conn, web = _mapped_copy(tmp_path)
     _resolve_the_retired_widget(conn)
-    with (web / "src/shared/Badge.tsx").open("a") as f:
+    with (web / "libs/components/src/StatusChip.tsx").open("a") as f:
         f.write("// unrelated\n")
     assert sync.sync(conn, REPOS, tmp_path, NAMES).parsed == 1  # a re-resolve rebuilt every edge
     assert _mapper_edge(conn)
@@ -1555,7 +1584,7 @@ def test_a_mapper_pair_survives_a_resync_that_leaves_its_source_alone(tmp_path: 
 def test_a_mapper_pair_is_dropped_when_its_source_file_changes(tmp_path: Path) -> None:
     conn, web = _mapped_copy(tmp_path)
     _resolve_the_retired_widget(conn)
-    with (web / "src/catalog/ItemPage.tsx").open("a") as f:
+    with (web / "apps/main/src/devices/UnitOverviewTab.tsx").open("a") as f:
         f.write("// the import may have changed\n")
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
@@ -1567,11 +1596,11 @@ def test_a_mapper_pair_is_dropped_when_its_source_file_changes(tmp_path: Path) -
 def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
     conn, web = _mapped_copy(tmp_path)
     _resolve_the_retired_widget(conn)
-    (web / "src/stores/CatalogStore.ts").unlink()
+    (web / "apps/main/src/stores/FleetStore.ts").unlink()
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
     assert conn.execute("SELECT value FROM meta WHERE key = ?", (status.PAIRS_KEY,)).fetchone()[0] == "[]"
-    (web / "src/stores/CatalogStore.ts").write_text("export class CatalogStore {}\n")  # back: the pair stays gone
+    (web / "apps/main/src/stores/FleetStore.ts").write_text("export class FleetStore {}\n")  # back: the pair stays gone
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
     conn.close()
@@ -1596,43 +1625,45 @@ def _place(
 
 
 def test_a_graphql_endpoint_places_the_bug_on_its_operation_chain_and_its_caller(placed: sqlite3.Connection) -> None:
-    found = _place(placed, "/catalog/items/:itemId/settings", endpoint="POST /graphql UpdateLoanLimits")
+    found = _place(placed, UNIT, endpoint="POST /graphql UpdateUnitSettings")
     assert found is not None
     assert {
-        "web:src/catalog/ItemSettingsPage.tsx",  # the page code that sends it
-        "web:src/graphql/catalog.graphql",
-        "gateway:Resolvers/CatalogMutations.cs",
-        "gateway:Clients/LendingClient.cs",
-        "services:Controllers/ItemsController.cs",
-        "services:Handlers/UpdateLoanLimitsHandler.cs",
+        "web:apps/main/src/devices/UnitSettingsTab.tsx",  # the page code that sends it
+        "web:apps/main/src/graphql/units.graphql",
+        "gateway:Resolvers/UnitMutations.cs",
+        "gateway:Clients/DeviceServiceClient.cs",
+        "services:Controllers/UnitsController.cs",
+        "services:Handlers/UpdateUnitSettingsHandler.cs",
     } <= found
-    assert not {"web:src/shared/Button.tsx", "web:src/App.tsx", "web:src/shell/Shell.tsx"} & found
+    shared = {"web:libs/components/src/PermissionButton.tsx", "web:apps/main/src/App.tsx"}
+    assert not {*shared, "web:apps/shell/src/ShellLayout.tsx"} & found
 
 
 def test_a_rest_endpoint_places_the_bug_on_its_client_and_controller(placed: sqlite3.Connection) -> None:
-    found = _place(placed, "/members", endpoint="DELETE /api/members/:id")
+    found = _place(placed, "/config-tool/transfer", endpoint="DELETE /api/config-transfers/:id")
     assert found == {
-        "web:src/members/MembersPage.tsx",
-        "web:src/members/api.ts",
-        "services:Controllers/MembersController.cs",
-        "services:Features/DeleteMember.cs",  # the slice the controller sends to
+        "web:apps/config-tool/src/stores/TransferStore.ts",  # the client: the page reaches the call through its store
+        "services:Controllers/ConfigTransfersController.cs",
+        "services:Features/DeleteConfigTransfer.cs",  # the slice the controller sends to
     }
 
 
 def test_a_top_frame_places_the_bug_on_its_file_among_the_pages(placed: sqlite3.Connection) -> None:
-    frame = "at Badge (https://app.example.com/assets/Badge-3f9a1c2b.js:5:3)"
-    assert _place(placed, "/dashboard", top_frame=frame) == {"web:src/shared/Badge.tsx"}
-    by_name = _place(placed, "/dashboard", top_frame="DashboardPage@https://app.example.com/assets/index.js:1:9")
-    assert by_name == {"web:src/dashboard/DashboardPage.tsx"}
-    both = _place(placed, "/dashboard", top_frame=frame, endpoint="POST /graphql DashboardStats")
-    assert both and {"web:src/shared/Badge.tsx", "web:src/graphql/catalog.graphql"} <= both
+    frame = "at PermissionButton (https://app.example.com/assets/PermissionButton-3f9a1c2b.js:5:3)"
+    assert _place(placed, ZONES, top_frame=frame) == {"web:libs/components/src/PermissionButton.tsx"}
+    by_name = _place(placed, ZONES, top_frame="ZoneReportsPage@https://app.example.com/assets/index.js:1:9")
+    assert by_name == {f"web:{tw.ZONE_REPORTS}"}
+    both = _place(placed, ZONES, top_frame=frame, endpoint="POST /graphql ZoneReportStats")
+    assert (
+        both and {"web:libs/components/src/PermissionButton.tsx", "web:apps/main/src/graphql/reports.graphql"} <= both
+    )
 
 
 def test_an_endpoint_or_frame_the_map_does_not_know_cannot_be_placed(placed: sqlite3.Connection) -> None:
-    assert _place(placed, "/dashboard", endpoint="GET /favicon.ico") is None
-    assert _place(placed, "/dashboard", top_frame="at vendorFn (https://cdn.example.com/lib.js:1:2)") is None
-    without = _place(placed, "/dashboard")  # neither: the components the page is built from
-    assert without and {"web:src/dashboard/DashboardPage.tsx", "web:src/shared/Badge.tsx"} <= without
+    assert _place(placed, ZONES, endpoint="GET /favicon.ico") is None
+    assert _place(placed, ZONES, top_frame="at vendorFn (https://cdn.example.com/lib.js:1:2)") is None
+    without = _place(placed, ZONES)  # neither: the components the page is built from
+    assert without and {f"web:{tw.ZONE_REPORTS}", "web:libs/components/src/PermissionButton.tsx"} <= without
 
 
 DEPS: impact.Deps = [(1, "web", "src/Foo.tsx", "", "Foo"), (2, "web", "src/Dashboard.tsx", "", "DashboardPage")]

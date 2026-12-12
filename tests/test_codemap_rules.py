@@ -446,7 +446,8 @@ export function Banner() {
 
 
 def _copy(tmp_path: Path) -> sqlite3.Connection:
-    shutil.copytree(TWIN / "src", tmp_path / "src")
+    for repo in REPOS:  # each source repo's root, without its build output
+        shutil.copytree(TWIN / repo.root, tmp_path / repo.root, ignore=shutil.ignore_patterns("node_modules", "dist"))
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, REPOS, tmp_path, NAMES)
     return conn
@@ -465,7 +466,7 @@ def test_sync_keeps_the_counts_per_repo_and_rule_counts_sums_them(tmp_path: Path
     keys = {r[0] for r in conn.execute("SELECT key FROM meta WHERE key GLOB 'rule_counts:*'")}
     assert keys == {f"rule_counts:{r.id}" for r in REPOS}
 
-    extra = tmp_path / "src" / "web" / "src" / "Extra.tsx"
+    extra = tmp_path / "web" / "apps" / "main" / "src" / "Extra.tsx"
     extra.write_text("export function Extra() { fetch(url); return <p />; }\n")
     sync.sync(conn, REPOS, tmp_path, NAMES)
     after = sync.rule_counts(conn)

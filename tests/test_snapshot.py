@@ -11,7 +11,7 @@ from argus.integrations.browser_pool import Lease
 from argus.integrations.snapshot import CUT, MAX_TOKENS, MIN_TOKENS, diff, render, snapshot, strip_refs
 from argus.store.events import token_totals
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, app_url, members_frame
+from twin_browser import BROWSER, app_url, main_frame
 
 BEFORE = """- main [ref=e1]:
   - heading "Item" [level=1] [ref=e2]
@@ -26,7 +26,7 @@ AFTER = """- main [ref=e1]:
 
 
 def test_strip_refs_handles_frame_refs() -> None:
-    assert strip_refs('- link "Member 2" [ref=f3e12]') == '- link "Member 2"'
+    assert strip_refs('- link "Fan Coil South 1" [ref=f3e12]') == '- link "Fan Coil South 1"'
     assert strip_refs("- main [ref=e1]:") == "- main:"
 
 
@@ -89,12 +89,12 @@ def test_render_clamps_the_cap_into_its_range(conn: sqlite3.Connection) -> None:
 @BROWSER
 async def test_snapshot_reaches_the_iframe_and_scopes(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 2").wait_for()
+    await page.goto(app_url(twin, "/devices/units"))
+    await main_frame(page).get_by_role("link", name="Fan Coil South 1").wait_for()
     full = await snapshot(page)
-    assert re.search(r'link "Member 2" \[ref=f\d+e\d+\]', full), full
+    assert re.search(r'link "Fan Coil South 1" \[ref=f\d+e\d+\]', full), full
     scoped = await snapshot(page, page.locator("header"))
-    assert "Member 2" not in scoped and 'link "Members"' in scoped
+    assert "Fan Coil South 1" not in scoped and 'link "Config Tool"' in scoped
     shallow = await snapshot(page, depth=1)
     assert len(shallow.splitlines()) < len(full.splitlines())
 

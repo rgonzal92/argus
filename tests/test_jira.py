@@ -53,7 +53,7 @@ def _stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, name: st
     monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ['PATH']}")
 
 
-def _staged(conn: sqlite3.Connection, tmp_path: Path, route: str = "/dashboard") -> tuple[Draft, Path, str]:
+def _staged(conn: sqlite3.Connection, tmp_path: Path, route: str = "/zone-reports") -> tuple[Draft, Path, str]:
     obs = BugObservation(route_pattern=route, title="Badge shows NaN", symptom="NaN", severity=Severity.MEDIUM)
     with db.write(conn):
         bug_id = bugs.insert_bug(conn, obs)
@@ -353,7 +353,7 @@ def test_a_tampered_payload_is_refused_and_the_token_stays(
 
 def test_a_token_for_another_draft_is_refused(conn: sqlite3.Connection, tmp_path: Path, fake_dir: Path) -> None:
     draft, directory, token_id = _staged(conn, tmp_path)
-    _, _, other_token = _staged(conn, tmp_path, "/members")
+    _, _, other_token = _staged(conn, tmp_path, "/config-tool/transfer")
     with pytest.raises(approvals.ApprovalError):
         jira.publish(conn, directory, draft.draft_id, other_token)
     assert _writes(fake_dir) == []

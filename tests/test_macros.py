@@ -12,10 +12,11 @@ from argus.integrations.macros import Taken, harvest, replay
 from argus.store import db, events
 from argus.store.navigation import macro_for_page, save_locator, save_macro
 from argus.store.pages import ensure_page, page_for_path
-from synthetic_twin.app.server import Twin
+from synthetic_twin.app.server import LIVE_UNIT, Twin
 from twin_browser import BROWSER, TwinStore
 
 GOTO, CLICK, FILL, PRESS = MacroOp.GOTO, MacroOp.CLICK, MacroOp.FILL, MacroOp.PRESS
+SETTINGS = f"/devices/units/{LIVE_UNIT}/settings"
 
 
 def _macro_row(conn: sqlite3.Connection, name: str) -> dict[str, object]:
@@ -27,33 +28,33 @@ def _macro_row(conn: sqlite3.Connection, name: str) -> dict[str, object]:
 
 def test_harvest_keeps_the_steps_since_the_last_goto_without_secrets(conn: sqlite3.Connection) -> None:
     with db.write(conn):
-        pid = ensure_page(conn, "/catalog/items/:itemId")
+        pid = ensure_page(conn, "/devices/units/:unitId/:tabId")
     taken = [
-        Taken(MacroStep(op=GOTO, target="/catalog"), 100),
-        Taken(MacroStep(op=CLICK, target="open item link"), 110),
-        Taken(MacroStep(op=GOTO, target="/catalog/items/1"), 200),
+        Taken(MacroStep(op=GOTO, target="/devices/units"), 100),
+        Taken(MacroStep(op=CLICK, target="open unit link"), 110),
+        Taken(MacroStep(op=GOTO, target=f"/devices/units/{LIVE_UNIT}/overview"), 200),
         Taken(MacroStep(op=FILL, target="password textbox", value="hunter2"), 210, secret=True),
         Taken(MacroStep(op=FILL, target="api key textbox", value="api_key=abcdef123456"), 220),
-        Taken(MacroStep(op=FILL, target="note textbox", value="loose handle"), 230),
-        Taken(MacroStep(op=CLICK, target="reserve button"), 240),
+        Taken(MacroStep(op=FILL, target="note textbox", value="routine check"), 230),
+        Taken(MacroStep(op=CLICK, target="schedule check button"), 240),
         Taken(MacroStep(op=PRESS, value="Enter"), 250),
     ]
-    macro = harvest(conn, taken, writes=False, name="reserve item", target_page_id=pid, source_run="r1")
+    macro = harvest(conn, taken, writes=False, name="schedule check", target_page_id=pid, source_run="r1")
     assert macro is not None
     assert [(s.op, s.target, s.value) for s in macro.steps] == [
-        (GOTO, "/catalog/items/1", ""),
-        (FILL, "note textbox", "loose handle"),
-        (CLICK, "reserve button", ""),
+        (GOTO, f"/devices/units/{LIVE_UNIT}/overview", ""),
+        (FILL, "note textbox", "routine check"),
+        (CLICK, "schedule check button", ""),
         (PRESS, "", "Enter"),
     ]
     assert macro.writes is False
-    row = _macro_row(conn, "reserve item")
+    row = _macro_row(conn, "schedule check")
     assert row["verified_build"] is None and row["source_run"] == "r1" and row["writes"] == 0
     assert "hunter2" not in str(row["steps"]) and "abcdef" not in str(row["steps"])
 
-    writing = harvest(conn, taken, writes=True, name="reserve item", target_page_id=pid)
+    writing = harvest(conn, taken, writes=True, name="schedule check", target_page_id=pid)
     assert writing is not None and writing.writes is True
-    assert _macro_row(conn, "reserve item")["writes"] == 1
+    assert _macro_row(conn, "schedule check")["writes"] == 1
     assert harvest(conn, [], writes=False, name="empty", target_page_id=pid) is None
 
 
@@ -61,17 +62,17 @@ def test_harvest_keeps_the_steps_since_the_last_goto_without_secrets(conn: sqlit
 
 
 async def _settings_macro(store: TwinStore, name: str) -> NavMacro:
-    pid = page_for_path(store.conn, "/catalog/items/1/settings")
+    pid = page_for_path(store.conn, SETTINGS)
     assert pid is not None
     with db.write(store.conn):
-        for label in ("Fees", "Limits"):
+        for label in ("Overview", "Settings"):
             save_locator(
                 store.conn,
                 Locator(
                     page_id=pid,
-                    intent=f"{label.lower()} button",
-                    frame_chain="#module",
-                    aria_role="button",
+                    intent=f"{label.lower()} tab",
+                    frame_chain="#module-main",
+                    aria_role="tab",
                     aria_name=label,
                 ),
                 "a",
@@ -80,9 +81,9 @@ async def _settings_macro(store: TwinStore, name: str) -> NavMacro:
         name=name,
         target_page_id=pid,
         steps=(
-            MacroStep(op=GOTO, target="/catalog/items/1/settings"),
-            MacroStep(op=CLICK, target="fees button"),
-            MacroStep(op=CLICK, target="limits button"),
+            MacroStep(op=GOTO, target=SETTINGS),
+            MacroStep(op=CLICK, target="overview tab"),
+            MacroStep(op=CLICK, target="settings tab"),
         ),
     )
     with db.write(store.conn):
@@ -92,7 +93,7 @@ async def _settings_macro(store: TwinStore, name: str) -> NavMacro:
 
 @BROWSER
 async def test_warm_replays_land_on_the_target_and_are_counted(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
-    """Its speed (a warm 3-step replay under 400 ms) is held in test_latency_budgets.py, which runs on its own: a
+    """Its speed (a warm 3-step replay under 600 ms) is held in test_latency_budgets.py, which runs on its own: a
     wall-clock budget does not hold while every core runs other tests."""
     macro = await _settings_macro(twin_store, "settings limits")
     base = twin.origin("app")
@@ -102,7 +103,7 @@ async def test_warm_replays_land_on_the_target_and_are_counted(admin: Lease, twi
         r = await replay(twin_store.conn, admin, macro, base_url=base, build="a")
         assert r.ok, r
     page = await admin.page()
-    assert page.url.endswith("/catalog/items/1/settings")
+    await page.wait_for_url(f"**{SETTINGS}", timeout=5000)  # the shell copies the module's path in a moment later
     row = _macro_row(twin_store.conn, "settings limits")
     assert (row["ok_count"], row["fail_count"], row["verified_build"]) == (6, 0, "a")
     assert macro_for_page(twin_store.conn, macro.target_page_id, verified_only=True) is not None

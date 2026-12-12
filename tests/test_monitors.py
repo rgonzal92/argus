@@ -1,4 +1,4 @@
-"""Passive monitors (spec section 8.6) against the twin: the dashboard's hydration warning becomes a `hydration`
+"""Passive monitors (spec section 8.6) against the twin: the zone reports' hydration warning becomes a `hydration`
 signal and not also a console error, its NaN badge is found by scanning the module iframe, a forbidden mutation
 is a GraphQL error, a 2xx GraphQL answer that breaks the contract is schema drift, deny-list aborts are not
 request failures, and every hit is deduplicated, carries recorder evidence and has a signals row. An IGNORED
@@ -26,8 +26,11 @@ from argus.integrations.netlayer import Block, Net
 from argus.store import db, signals
 from argus.store.cas import CAS
 from argus.store.pages import page_for_path
-from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_ROUTE, TwinStore, app_url, members_frame
+from synthetic_twin.app.server import LIVE_UNIT, Twin
+from twin_browser import BROWSER, DENY_ROUTE, TwinStore, app_url, config_tool_frame, main_frame
+
+UNITS, ZONE_REPORTS, TRANSFER = "/devices/units", "/zone-reports", "/config-tool/transfer"
+UNIT_PAGE = "/devices/units/:unitId/:tabId"
 
 # ---------------------------------------------------------------- without a browser
 
@@ -78,19 +81,24 @@ def _of(
     return [h for h in hits if h.kind == kind and pred(h)]
 
 
-async def _open_dashboard(page: Page, twin: Twin, net: Net) -> None:
-    await page.goto(app_url(twin, "/dashboard"))
-    await members_frame(page).locator("#overdue").filter(has_text="NaN").wait_for()
+async def _open_zone_reports(page: Page, twin: Twin, net: Net) -> None:
+    await page.goto(app_url(twin, ZONE_REPORTS))
+    await main_frame(page).get_by_test_id("ZoneReports-drift-badge").filter(has_text="NaN").wait_for()
     await _settle(net)
 
 
+async def _open_units(page: Page, twin: Twin) -> None:
+    await page.goto(app_url(twin, UNITS))
+    await main_frame(page).get_by_test_id("UnitsGrid-name-link").first.wait_for()
+
+
 @BROWSER
-async def test_the_dashboard_yields_hydration_and_a_nan_found_in_the_module_iframe(
+async def test_the_zone_reports_yield_hydration_and_a_nan_found_in_the_module_iframe(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    await _open_dashboard(page, twin, admin.network)
+    await _open_zone_reports(page, twin, admin.network)
     await mon.settle()
     hits = mon.drain()
     hydration = _of(hits, SignalKind.HYDRATION)
@@ -103,12 +111,12 @@ async def test_the_dashboard_yields_hydration_and_a_nan_found_in_the_module_ifra
 
     scanned = await mon.scan(page)
     nan = _of(scanned, SignalKind.BAD_TEXT, lambda h: "NaN" in h.sig_key)
-    assert len(nan) == 1 and "/modules/catalog/dashboard" in nan[0].frame_url
-    assert "#overdue" in nan[0].sig_key and nan[0].url.endswith("/dashboard")
+    assert len(nan) == 1 and nan[0].frame_url == twin.origin("main") + ZONE_REPORTS
+    assert "#drift-badge" in nan[0].sig_key and nan[0].url.endswith(ZONE_REPORTS)
     assert mon.drain() == scanned
     assert await mon.scan(page) == [] and mon.drain() == []  # the same hit again is deduplicated
 
-    rows = _signals(twin_store, "/dashboard")
+    rows = _signals(twin_store, ZONE_REPORTS)
     assert ("hydration", hydration[0].sig_key) in rows and ("bad_text", nan[0].sig_key) in rows
     assert not [k for k in rows if k[0] == "console_error" and "did not match" in (rows[k] or "")]
 
@@ -117,20 +125,32 @@ async def test_the_dashboard_yields_hydration_and_a_nan_found_in_the_module_ifra
 async def test_a_forbidden_mutation_is_a_graphql_error_with_its_status(
     readonly: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
+    """readonly's settings form keeps Edit disabled, so the module frame sends the mutation the form would."""
     mon = _monitor(readonly, twin_store)
     page = await readonly.page()
-    await page.goto(app_url(twin, "/catalog/items/1/settings"))
-    frame = members_frame(page)
-    await frame.get_by_test_id("save-limits").click()
-    await frame.get_by_role("status").filter(has_text="forbidden").wait_for()
+    await page.goto(app_url(twin, f"/devices/units/{LIVE_UNIT}/settings"))
+    await main_frame(page).get_by_test_id("UnitSettings-edit-button").wait_for()
+    frame = next(f for f in page.frames if f.url.startswith(twin.origin("main")))
+    saved = await frame.evaluate(
+        """async (unitId) => {
+             const query = 'mutation UpdateUnitSettings($input: UnitSettingsInput!)'
+               + ' { updateUnitSettings(input: $input) { id } }';
+             const body = JSON.stringify({operationName: 'UpdateUnitSettings', query,
+                                          variables: {input: {unitId, airflowLimit: 150}}});
+             const r = await fetch('/graphql', {method: 'POST', headers: {'content-type': 'application/json'}, body});
+             return [r.status, await r.text()];
+           }""",
+        LIVE_UNIT,
+    )
+    assert saved[0] == 403 and "forbidden" in saved[1], saved
     await _settle(readonly.network)
     await mon.settle()
     hits = mon.drain()
     gql = _of(hits, SignalKind.GRAPHQL_ERROR)
-    assert len(gql) == 1 and "UpdateLoanLimits" in gql[0].sig_key and "403" in gql[0].sig_key
+    assert len(gql) == 1 and "UpdateUnitSettings" in gql[0].sig_key and "403" in gql[0].sig_key
     assert "forbidden" in gql[0].message
     assert not _of(hits, SignalKind.HTTP_ERROR)  # one hit per failing call
-    assert ("graphql_error", gql[0].sig_key) in _signals(twin_store, "/catalog/items/:itemId/settings")
+    assert ("graphql_error", gql[0].sig_key) in _signals(twin_store, UNIT_PAGE)
 
 
 @BROWSER
@@ -139,13 +159,12 @@ async def test_failures_and_errors_are_caught_but_deny_list_aborts_are_not(
 ) -> None:
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
-    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await _open_units(page, twin)
     await _settle(admin.network)
     await mon.settle()
     mon.drain()
     denied = app_url(twin, DENY_ROUTE.replace("*", "reset"))
-    missing = app_url(twin, "/graphql-nope/7")
+    missing = app_url(twin, "/api/nope/7")
     flaky = app_url(twin, "/flaky")
     await page.route(flaky, lambda route: route.abort("connectionrefused"))  # a failure argus did not cause
     await page.evaluate(
@@ -167,13 +186,13 @@ async def test_failures_and_errors_are_caught_but_deny_list_aborts_are_not(
     assert not [h for h in hits if "danger" in h.sig_key or "BLOCKED" in h.message]
     http = _of(hits, SignalKind.HTTP_ERROR)
     assert sorted(h.sig_key for h in http) == [
-        "404 GET /graphql-nope/:id",
+        "404 GET /api/nope/:id",
         "failed GET /flaky net::ERR_CONNECTION_REFUSED",
     ]
     assert len(_of(hits, SignalKind.CONSOLE_ERROR, lambda h: "boom" in h.message)) == 1  # numbers stripped
     errors = sorted(h.sig_key.split(" @ ")[0] for h in _of(hits, SignalKind.JS_ERROR))
     assert errors == ["RangeError: rejected #", "TypeError: kaput #"]
-    assert {k for k, _ in _signals(twin_store, "/catalog")} >= {"http_error", "console_error", "js_error"}
+    assert {k for k, _ in _signals(twin_store, UNITS)} >= {"http_error", "console_error", "js_error"}
 
 
 @BROWSER
@@ -182,22 +201,21 @@ async def test_scan_finds_bad_text_keys_and_broken_images_in_every_frame(
 ) -> None:
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    frame = members_frame(page)
-    await frame.get_by_role("link", name="Member 1").wait_for()
+    await page.goto(app_url(twin, TRANSFER))
+    await config_tool_frame(page).get_by_test_id("ConfigTransfer-row").first.wait_for()
     await _settle(admin.network)
-    members = next(f for f in page.frames if f.url.startswith(twin.origin("members")))
-    await members.evaluate(
+    module = next(f for f in page.frames if f.url.startswith(twin.origin("config_tool")))
+    await module.evaluate(
         """() => document.body.insertAdjacentHTML('beforeend',
-             '<p id="u">Due undefined</p><p id="o">[object Object]</p><p id="k">members.list.empty_title</p>' +
+             '<p id="u">Due undefined</p><p id="o">[object Object]</p><p id="k">configTool.list.empty_title</p>' +
              '<p>see app.staging.example.com</p><p hidden>NaN</p><code>a.b.c</code>' +
              '<img id="img" alt="avatar" src="/no-such-image.png">')"""
     )
-    await members.locator("#img").evaluate("img => img.complete || new Promise(r => img.onerror = r)")
+    await module.locator("#img").evaluate("img => img.complete || new Promise(r => img.onerror = r)")
     hits = await mon.scan(page)
     keys = sorted(h.sig_key.split(" ")[0] for h in hits)
     assert keys == ["broken-image", "i18n-key", "object-object", "undefined"]
-    assert all(h.frame_url.startswith(twin.origin("members")) for h in hits)
+    assert all(h.frame_url.startswith(twin.origin("config_tool")) for h in hits)
     assert {h.kind for h in hits} == {SignalKind.BAD_TEXT, SignalKind.BROKEN_IMAGE}
 
 
@@ -205,12 +223,19 @@ async def test_scan_finds_bad_text_keys_and_broken_images_in_every_frame(
 async def test_slow_calls_use_the_threshold(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     mon = _monitor(admin, twin_store, slow_ms=0)
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
-    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await _open_units(page, twin)
     await _settle(admin.network)
     await mon.settle()
-    slow = _of(mon.drain(), SignalKind.SLOW_CALL)
-    assert [h.sig_key for h in slow] == ["POST /graphql CatalogItems"]  # the second call deduplicates
+    slow = sorted(h.sig_key for h in _of(mon.drain(), SignalKind.SLOW_CALL))
+    assert slow == [  # each call the shell and the module make, once: a call made again deduplicates
+        "GET /api/token",
+        "GET /me",
+        "POST /graphql ActiveBanners",
+        "POST /graphql Me",
+        "POST /graphql Organizations",
+        "POST /graphql SharedViews",
+        "POST /graphql Units",
+    ]
     default = _monitor(admin, twin_store)
     await page.reload()
     await _settle(admin.network)
@@ -222,15 +247,15 @@ async def test_slow_calls_use_the_threshold(admin: Lease, twin: Twin, twin_store
 async def test_faults_argus_injected_are_not_the_apps_errors(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    admin.network.arm_fault("DashboardStats", 500)
-    admin.network.arm_fault("GET /api/members", "timeout")
-    await page.goto(app_url(twin, "/dashboard"))
+    admin.network.arm_fault("ZoneReportStats", 500)
+    admin.network.arm_fault("GET /api/config-transfers", "timeout")
+    await page.goto(app_url(twin, ZONE_REPORTS))
     await _settle(admin.network)
-    await page.goto(app_url(twin, "/members"))
+    await page.goto(app_url(twin, TRANSFER))
     await _settle(admin.network)
     await mon.settle()
     faulted = [c for c in admin.network.calls if c.faulted]
-    assert [(c.operation, c.status) for c in faulted] == [("DashboardStats", 500), ("", None)]
+    assert [(c.operation, c.status) for c in faulted] == [("ZoneReportStats", 500), ("", None)]
     hits = mon.drain()
     assert not _of(hits, SignalKind.HTTP_ERROR) and not _of(hits, SignalKind.GRAPHQL_ERROR), hits
     assert _of(hits, SignalKind.JS_ERROR), "the page's own reaction to the fault is still the app's error"
@@ -251,7 +276,7 @@ async def test_a_write_lock_held_elsewhere_never_stalls_the_page(
     other.execute("BEGIN IMMEDIATE")  # another process holds the write lock for longer than the busy timeout
     try:
         start = time.monotonic()
-        await _open_dashboard(page, twin, admin.network)
+        await _open_zone_reports(page, twin, admin.network)
         took = time.monotonic() - start
         await asyncio.sleep(0.5)
         assert twin_store.conn.execute(fresh, {"t": since}).fetchone()[0] == 0  # queued, not written
@@ -278,20 +303,21 @@ async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     monkeypatch.setattr(netlayer, "page_for_path", counted)
     mon = _monitor(admin, twin_store)
     assert admin.network.sink is not None and mon.writes is admin.network.sink.writes
-    # Pre-populate route via sink, then verify Monitor reuses the cache with zero extra DB lookups
-    assert admin.network.sink.page_id(app_url(twin, "/catalog/items/1")) is not None
-    assert lookups == ["/catalog/items/1"]
-    for path in ("/catalog/items/2", "/nowhere/1", "/nowhere/2"):
+    # Pre-populate route via sink, then verify Monitor reuses the cache with zero extra DB lookups. Numeric ids:
+    # the cache holds normalized routes, and a word id such as unit-02 is no id segment, so each unit has its own
+    assert admin.network.sink.page_id(app_url(twin, "/devices/units/1/overview")) is not None
+    assert lookups == ["/devices/units/1/overview"]
+    for path in ("/devices/units/2/overview", "/nowhere/1", "/nowhere/2"):
         mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
-    assert lookups == ["/catalog/items/1", "/nowhere/1"]
+    assert lookups == ["/devices/units/1/overview", "/nowhere/1"]
 
     # When sink is None, Monitor creates its own StoreSink and still caches once per route
     monkeypatch.setattr(admin.network, "sink", None)
     solo = _monitor(admin, twin_store)
     lookups.clear()
-    for path in ("/catalog/items/1", "/catalog/items/2", "/missing/1", "/missing/2"):
+    for path in ("/devices/units/1/overview", "/devices/units/2/overview", "/missing/1", "/missing/2"):
         solo._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
-    assert lookups == ["/catalog/items/1", "/missing/1"]
+    assert lookups == ["/devices/units/1/overview", "/missing/1"]
 
 
 @BROWSER
@@ -300,9 +326,7 @@ async def test_monitor_collect_scans_settles_drains_and_suppresses_closed_page_s
 ) -> None:
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    await page.goto(app_url(twin, "/dashboard"))
-    await members_frame(page).locator("#overdue").filter(has_text="NaN").wait_for()
-    await _settle(admin.network)
+    await _open_zone_reports(page, twin, admin.network)
     hits = await mon.collect(page)
     assert _of(hits, SignalKind.BAD_TEXT) and await mon.collect() == []
 
@@ -323,7 +347,7 @@ async def test_a_console_error_that_names_a_refused_host_is_no_hit_even_after_a_
 ) -> None:
     """A telemetry client logs its failed send, often on a later retry: every page showed a console_error hit."""
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
+    await page.goto(app_url(twin, UNITS))
     mon = _monitor(admin, twin_store)
     url = "https://beacon.example.com:443/collect"
     admin.network._record_block(
@@ -342,7 +366,7 @@ async def test_blocked_suppression_uses_request_identity_not_masked_url(
     """Two distinct requests sharing a masked URL: blocking the first (even after drain_blocks) never suppresses a
     real failure on the second."""
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
+    await page.goto(app_url(twin, UNITS))
     mon = _monitor(admin, twin_store)
 
     class _Req:
@@ -355,10 +379,10 @@ async def test_blocked_suppression_uses_request_identity_not_masked_url(
         def is_navigation_request(self) -> bool:
             return False
 
-    url = app_url(twin, "/api/items?token=secret1")
+    url = app_url(twin, "/api/units?token=secret1")
     req_a = cast(Request, _Req(url, "net::ERR_FAILED"))
     req_b = cast(Request, _Req(url, "net::ERR_CONNECTION_REFUSED"))
-    admin.network._record_block(Block(rule="deny.http", entry="GET /api/items", method="GET", url=url), req_a)
+    admin.network._record_block(Block(rule="deny.http", entry="GET /api/units", method="GET", url=url), req_a)
     admin.network.drain_blocks()  # blocks deque is now empty, yet req_a stays blocked by identity
     mon._on_failed(req_a)
     await mon.settle()
@@ -388,13 +412,13 @@ def _rows(store: TwinStore, page_id: int, kind: SignalKind) -> dict[str, tuple[s
 async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
     admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    old_wcag = "control-name /catalog body > nav > button:nth-of-type(3)"  # stored before positions collapsed
+    old_wcag = f"control-name {UNITS} body > nav > button:nth-of-type(3)"  # stored before positions collapsed
     page_id = _plant_ignored(
         twin_store,
-        "/catalog",
+        UNITS,
         [
             (SignalKind.WCAG, old_wcag),
-            (SignalKind.BAD_TEXT, "NaN /catalog #quiet"),
+            (SignalKind.BAD_TEXT, f"NaN {UNITS} #quiet"),
             (SignalKind.CONSOLE_ERROR, "quiet #"),
         ],
     )
@@ -407,8 +431,7 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
     monkeypatch.setattr(monitors, "known_keys", counted)
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
-    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await _open_units(page, twin)
     await _settle(admin.network)
     await mon.settle()
     mon.drain()
@@ -451,7 +474,7 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
     wcag_rows = _rows(twin_store, page_id, SignalKind.WCAG)
     assert wcag_rows[old_wcag][0] == "IGNORED" and wcag_rows[old_wcag][1] > 1  # refreshed under its stored key
     assert found(SignalKind.WCAG, "control-name", "body > nav > button:nth-of-type(1)").sig_key not in wcag_rows
-    for kind, key in ((SignalKind.BAD_TEXT, "NaN /catalog #quiet"), (SignalKind.CONSOLE_ERROR, "quiet #")):
+    for kind, key in ((SignalKind.BAD_TEXT, f"NaN {UNITS} #quiet"), (SignalKind.CONSOLE_ERROR, "quiet #")):
         status, last_seen = _rows(twin_store, page_id, kind)[key]
         assert status == "IGNORED" and last_seen > 1
     assert (
@@ -464,11 +487,12 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
 async def test_audit_page_baselines_wcag_quietly_and_refreshes_legacy_rows(
     admin: Lease, twin: Twin, twin_store: TwinStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    overview = f"/devices/units/{LIVE_UNIT}/overview"
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog/items/1"))
+    await page.goto(app_url(twin, overview))
     await _settle(admin.network)
     url = page.url
-    page_id = page_for_path(twin_store.conn, "/catalog/items/1")
+    page_id = page_for_path(twin_store.conn, overview)
     assert page_id is not None
 
     def found(rule: str, selector: str) -> Finding:
@@ -480,7 +504,7 @@ async def test_audit_page_baselines_wcag_quietly_and_refreshes_legacy_rows(
     old_ign = baseline[0].sig_key.replace("(*)", "(4)")
     old_act = baseline[0].sig_key.replace("(*)", "(5)")
     old_legacy = found("control-name", "body > s:nth-of-type(2)").sig_key.replace("(*)", "(2)")
-    _plant_ignored(twin_store, "/catalog/items/1", [(SignalKind.WCAG, old_ign)])
+    _plant_ignored(twin_store, overview, [(SignalKind.WCAG, old_ign)])
     with db.write(twin_store.conn):
         signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_act, ts_ms=1)
         signals.record_signal(twin_store.conn, page_id, SignalKind.WCAG, old_legacy, ts_ms=1)
@@ -556,8 +580,7 @@ async def test_a_2xx_graphql_answer_that_breaks_the_contract_is_schema_drift(
 ) -> None:
     mon = _monitor(admin, twin_store)
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
-    await members_frame(page).get_by_test_id("catalog-list").get_by_role("listitem").first.wait_for()
+    await _open_units(page, twin)
     await _settle(admin.network)
     await mon.settle()
     mon.drain()
@@ -594,7 +617,7 @@ async def test_a_2xx_graphql_answer_that_breaks_the_contract_is_schema_drift(
         "returned non-json (HTTP 200)" in _of(hits, SignalKind.SCHEMA_DRIFT, lambda h: "Html" in h.sig_key)[0].message
     )
     assert not _of(hits, SignalKind.HTTP_ERROR) and not _of(hits, SignalKind.GRAPHQL_ERROR), hits
-    stored = {k for kind, k in _signals(twin_store, "/catalog") if kind == "schema_drift"}
+    stored = {k for kind, k in _signals(twin_store, UNITS) if kind == "schema_drift"}
     assert set(drift) <= stored
 
 

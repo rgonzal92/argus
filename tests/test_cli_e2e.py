@@ -9,7 +9,7 @@ records every Jira write in writes.jsonl. The first command starts the real daem
 stops it with `admin daemon-stop` and checks that no daemon process is left.
 
 The Run: start, hydrate, plan, pre-pass, then each page claimed and explored with browser goto, snapshot and click
-under the lease; the dashboard's NaN badge is recorded as a failed check with a bug, `bug reverify` confirms it,
+under the lease; the zone reports' NaN drift badge is recorded as a failed check with a bug, `bug reverify` confirms it,
 the sweep's MCP calls are answered by grafana_stub over the twin's logs, the Run closes FAILED, the report stages
 the verification comment, and preview, mint and publish post it: the one Jira write. Skips without Chrome or Edge,
 and fails instead under ARGUS_REQUIRE_BROWSER=1. A browser-free variant runs the store ops with --no-daemon."""
@@ -111,7 +111,8 @@ def _workspace(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, cfg
     """`cfg`: the config, or the config.toml text as a user would write it."""
     root = tmp_path / "ws"
     (root / ".argus").mkdir(parents=True)
-    shutil.copytree(mapped.base / "src", root / "src")  # the git repos, with the commit naming KEY
+    for repo in mapped.repos:  # the git repos, with the commit naming KEY
+        shutil.copytree(mapped.base / repo.root, root / repo.root)
     text = cfg if isinstance(cfg, str) else tw.config_toml(cfg)
     (root / ".argus" / "config.toml").write_text(text, encoding="utf-8")
     (tmp_path / "home").mkdir()
@@ -136,20 +137,20 @@ name = "admin"
 
 [[source_repos]]
 id = "web"
-root = "src/web"
+root = "web"
 role = "frontend"
 
 [[source_repos]]
 id = "gateway"
-root = "src/gateway"
+root = "gateway"
 role = "backend"
-service_name = "toolshed-gateway"
+service_name = "atlas-gateway"
 
 [[source_repos]]
 id = "services"
-root = "src/services"
+root = "services"
 role = "backend"
-service_name = "toolshed-lending"
+service_name = "atlas-device-service"
 """
 
 
@@ -209,7 +210,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     assert next_step(ws.out("plan", "hydrate", run_id)) == f"argus run plan {run_id}"
     assert next_step(ws.out("run", "plan", run_id)) == f"argus run prepass {run_id}"
     out = ws.out("run", "prepass", run_id)
-    assert f"run {run_id} DISPATCHED" in out and "/dashboard QUEUED prepass anomaly" in out, out
+    assert f"run {run_id} DISPATCHED" in out and "/zone-reports QUEUED prepass anomaly" in out, out
     step = next_step(out)
 
     bug_id = ""
@@ -217,20 +218,22 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         out = ws.out("run", "claim-page", run_id)
         lease, route = re.search(r"claimed lease (\S+): page (\S+)", out).groups()  # type: ignore[union-attr]
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
-        assert ids or route == "/catalog/items/:itemId", out  # the code search's page: verified by the pre-pass
+        assert ids or route == "/devices/groups", out  # the code search's page: verified by the pre-pass
         assert next_step(out) in (f"argus run claim-page {run_id}", f"argus run record-page {lease}")
         ws.out("browser", "goto", route, "--lease", lease)
-        snap = ws.out("browser", "snapshot", "--lease", lease)
-        if route == "/dashboard":
-            assert "Overdue NaN" in snap, snap
-            ws.out("browser", "click", tw.ref(snap, r'heading "Dashboard"'), "--lease", lease)
-            fail = ["--failed", ids, "--bug", "Overdue badge shows NaN", "--severity", "high"]
-            fail += ["--symptom", "The overdue badge shows NaN, expected a number", "--expect-text", "NaN"]
+        # the shell's navs fill a capped snapshot: the module's page is read in its iframe, by the iframe's ref
+        frame = tw.ref(ws.out("browser", "snapshot", "--depth", "3", "--lease", lease), "iframe")
+        snap = ws.out("browser", "snapshot", "--scope", frame, "--lease", lease)
+        if route == "/zone-reports":
+            assert re.search(r": Sensor drift\n\s*- paragraph \[ref=\w+\]: NaN\n", snap), snap
+            ws.out("browser", "click", tw.ref(snap, r'heading "Zone reports"'), "--lease", lease)
+            fail = ["--failed", ids, "--bug", "Drift badge shows NaN", "--severity", "high"]
+            fail += ["--symptom", "The sensor drift badge shows NaN, expected a number", "--expect-text", "NaN"]
             out = ws.out("run", "record-page", "--lease", lease, "--done", *fail)
             bug_id = re.search(r"bug (\S+) SUSPECTED", out)[1]  # type: ignore[index]
         else:
-            if route == "/catalog":
-                ws.out("browser", "click", tw.ref(snap, r'textbox "Search"'), "--lease", lease)
+            if route == "/devices/units":
+                ws.out("browser", "click", tw.ref(snap, r'searchbox "Search units"'), "--lease", lease)
             out = ws.out("run", "record-page", "--lease", lease, "--done", *(["--verified", ids] if ids else []))
         step = next_step(out)
 
@@ -238,7 +241,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:  # the daemon kept the verified lease's steps
         (ac2,) = [o for o in coverage.for_run(conn, run_id) if o.ref == f"AC-{2}"]
         macro = navigation.macro_by_name(conn, ac_macro_name(KEY, ac2.ref, ac2.text))
-        assert macro is not None and [s.target for s in macro.steps][:1] == ["/catalog"]
+        assert macro is not None and [s.target for s in macro.steps][:1] == ["/devices/units"]
     out = ws.out("bug", "reverify", bug_id)
     assert f"bug {bug_id}: CONFIRMED, reproduced\n" in out, out
     assert next_step(out) == f"argus run close --sweep {run_id}"
@@ -278,11 +281,14 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
 
 @BROWSER
 async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
-    minimal: Workspace, twin: Twin, personas: dict[str, StorageState], tmp_path: Path
+    minimal: Workspace, twin: Twin, personas: dict[str, StorageState], tmp_path: Path, acli: Path
 ) -> None:
     """Acceptance: only base_url, one signed-in persona and the source checkouts. The Run reaches its report with
-    no config edit, no sandbox retry and no route value typed in, its ':itemId' page opened on a learned value."""
+    no config edit, no sandbox retry and no route value typed in, its ':groupId' page opened on a learned value."""
     ws = minimal
+    ticket = json.loads(json.dumps(tw.TICKET))  # DEMO-7 names no page with a route parameter: AC3 adds one
+    ticket["fields"]["description"] += "\nAC3: the overview tab on /devices/groups/:groupId/overview lists its units"
+    (acli / f"{KEY}.json").write_text(json.dumps(ticket), encoding="utf-8")
     vault = Vault(ws.root / ".argus" / "vault", Path(ws.env["XDG_DATA_HOME"]) / "argus")
     vault.put("admin", json.dumps(personas["admin"]).encode())
     before = (ws.root / ".argus" / "config.toml").read_text(encoding="utf-8")
@@ -311,7 +317,7 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
         out = ws.out("run", "record-page", "--lease", lease, "--done", *(["--verified", ids] if ids else []))
         step = next_step(out)
-    assert any(re.fullmatch(r"/catalog/items/\d+", p) for p in opened), opened
+    assert any(re.fullmatch(r"/devices/groups/[^/:]+/[^/:]+", p) for p in opened), opened
 
     calls = ws.out("run", "close", "--sweep", run_id)
     replies = tmp_path / "replies.json"

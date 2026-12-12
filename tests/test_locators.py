@@ -25,11 +25,14 @@ from argus.integrations.snapshot import snapshot
 from argus.store import db, events
 from argus.store.navigation import get_locator, save_locator
 from argus.store.pages import ensure_page, page_for_path
-from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, TwinStore, app_url, members_frame
+from synthetic_twin.app.server import LIVE_UNIT, Twin
+from twin_browser import BROWSER, TwinStore, app_url, config_tool_frame, main_frame
 
 V1 = '<main><h1>Form</h1><button data-testid="save-v1" id="save" data-component="SaveButton">Save</button></main>'
 V2 = '<main><h1>Form</h1><div data-testid="save-v2" id="save" onclick="1">Save</div></main>'
+OVERVIEW = f"/devices/units/{LIVE_UNIT}/overview"
+TRANSFER = "/config-tool/transfer"
+CT_01 = "Copy office comfort to tower floors"  # config transfer ct-01, org-central's only one
 
 
 def _page_id(store: TwinStore, route: str) -> int:
@@ -45,11 +48,9 @@ def _row(store: TwinStore, page_id: int, intent: str) -> dict[str, object]:
 
 
 def test_ref_role_name_reads_the_snapshot_line() -> None:
-    text = (
-        '- generic [ref=e1]:\n  - button "Say \\"hi\\"" [ref=e2]\n  - link "Member 2" [ref=f1e3]:\n  - textbox [ref=e4]'
-    )
+    text = '- generic [ref=e1]:\n  - button "Say \\"hi\\"" [ref=e2]\n  - link "Units" [ref=f1e3]:\n  - textbox [ref=e4]'
     assert ref_role_name(text, "e2") == ("button", 'Say "hi"')
-    assert ref_role_name(text, "f1e3") == ("link", "Member 2")
+    assert ref_role_name(text, "f1e3") == ("link", "Units")
     assert ref_role_name(text, "e4") is None  # no name, no role-and-name anchor
     assert ref_role_name(text, "e9") is None
 
@@ -184,40 +185,47 @@ async def test_a_miss_waits_for_the_higher_anchors_before_settling_for_a_lower_o
 async def test_a_renamed_test_id_heals_through_role_and_name_across_builds(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
-    """Build a has data-testid reserve-btn, build b reserve-button. The intent is confirmed on build a from a
-    ref, then a click by intent on build b heals through role and name: no accessibility regression."""
+    """Build a has data-testid UnitOverview-scheduleCheck-button, build b UnitOverview-scheduleCheckAction-button.
+    The intent is confirmed on build a from a ref, then a click by intent on build b heals through role and name:
+    no accessibility regression."""
+    old_id, new_id = "UnitOverview-scheduleCheck-button", "UnitOverview-scheduleCheckAction-button"
     session = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id)
-    pid = page_for_path(twin_store.conn, "/catalog/items/1")
+    pid = page_for_path(twin_store.conn, OVERVIEW)
     assert pid is not None
-    await session.goto("/catalog/items/1")
+    await session.goto(OVERVIEW)
     page = await admin.page()
-    await members_frame(page).get_by_role("button", name="Reserve").wait_for()
-    snap = await session.snapshot()
-    ref = re.search(r'button "Reserve" \[ref=(f\d+e\d+)\]', snap)
+    await main_frame(page).get_by_role("button", name="Schedule check").wait_for()
+    # the admin shell fills a capped full snapshot: the button is reached through the frame's ref, a few levels deep
+    frame = re.search(r"iframe \[ref=(e\d+)\]", await session.snapshot(depth=3))
+    assert frame
+    snap = await session.snapshot(scope=frame.group(1), depth=4)
+    ref = re.search(r'button "Schedule check" \[ref=(f\d+e\d+)\]', snap)
     assert ref, snap
     out = await session.click(ref.group(1))
-    assert 'intent "reserve button"' in out
-    saved = get_locator(twin_store.conn, pid, "reserve button")
+    assert 'intent "schedule check button"' in out
+    saved = get_locator(twin_store.conn, pid, "schedule check button")
     assert saved is not None and (saved.test_id, saved.aria_role, saved.aria_name) == (
-        "reserve-btn",
+        old_id,
         "button",
-        "Reserve",
+        "Schedule check",
     )
-    assert saved.frame_chain == "#module"
+    assert saved.frame_chain == "#module-main"
 
     twin.build = "b"
     try:
-        await session.goto("/catalog/items/1")
-        out = await session.click("reserve button")
-        assert "healed" in out and "Confirm" in out
+        await session.goto(OVERVIEW)  # a reload: the page picks up build b
+        out = await session.click("schedule check button")
+        assert "healed" in out, out
+        # the confirmation dialog opened (past the shell, so outside the click's capped snapshot)
+        await main_frame(page).get_by_role("dialog", name=re.compile("Schedule a check of")).wait_for()
     finally:
         twin.build = "a"
-    row = _row(twin_store, pid, "reserve button")
-    assert (row["heal_count"], row["a11y_regressed"], row["test_id"]) == (1, 0, "reserve-button")
+    row = _row(twin_store, pid, "schedule check button")
+    assert (row["heal_count"], row["a11y_regressed"], row["test_id"]) == (1, 0, new_id)
     healed = [e for e in events.for_run(twin_store.conn, twin_store.run_id) if e.event_type == "locator.healed"]
-    assert any(e.page_id == pid and e.payload["intent"] == "reserve button" for e in healed)
+    assert any(e.page_id == pid and e.payload["intent"] == "schedule check button" for e in healed)
     pairs = {(e.payload["old_test_id"], e.payload["new_test_id"]) for e in healed if e.page_id == pid}
-    assert pairs == {("reserve-btn", "reserve-button")}
+    assert pairs == {(old_id, new_id)}
 
 
 # ---------------------------------------------------------------- refs
@@ -228,36 +236,36 @@ async def test_resolving_an_intent_keeps_the_models_refs(admin: Lease, twin: Twi
     """The refs of the last user snapshot still resolve after argus resolves (and heals) an intent and turns a
     ref into anchors, in the shell and in the cross-origin iframe."""
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 3").wait_for()
-    pid = page_for_path(twin_store.conn, "/members")
+    await page.goto(app_url(twin, TRANSFER))
+    await config_tool_frame(page).get_by_role("button", name=f"Delete {CT_01}").wait_for()
+    pid = page_for_path(twin_store.conn, TRANSFER)
     assert pid is not None
     with db.write(twin_store.conn):
         save_locator(  # its test id is stale, so resolving it heals through role and name
             twin_store.conn,
             Locator(
                 page_id=pid,
-                intent="member 1 link",
-                frame_chain="#module",
+                intent="new transfer button",
+                frame_chain="#module-config-tool",
                 test_id="old",
-                aria_role="link",
-                aria_name="Member 1",
+                aria_role="button",
+                aria_name="New transfer",
             ),
             "a",
         )
     snap = await snapshot(page)
-    member = re.search(r'link "Member 3" \[ref=(f\d+e\d+)\]', snap)
-    shell = re.search(r'link "Catalog" \[ref=(e\d+)\]', snap)
-    assert member and shell, snap
+    delete = re.search(rf'button "Delete {CT_01}" \[ref=(f\d+e\d+)\]', snap)
+    shell = re.search(r'link "Main" \[ref=(e\d+)\]', snap)
+    assert delete and shell, snap
 
-    r = await resolve(twin_store.conn, page, pid, "member 1 link", settle_ms=200)
+    r = await resolve(twin_store.conn, page, pid, "new transfer button", settle_ms=200)
     assert r.healed and r.anchor == "role"
-    assert await anchors_from_ref(page, pid, member.group(1), snap) is not None
+    assert await anchors_from_ref(page, pid, delete.group(1), snap) is not None
 
     assert await page.get_by_ref(shell.group(1)).count() == 1
-    assert await page.get_by_ref(member.group(1)).count() == 1
-    await page.get_by_ref(member.group(1)).click()
-    await members_frame(page).get_by_role("heading", name="Member 3").wait_for()
+    assert await page.get_by_ref(delete.group(1)).count() == 1
+    await page.get_by_ref(delete.group(1)).click()  # opens the delete dialog; nothing is deleted
+    await config_tool_frame(page).get_by_role("heading", name="Delete transfer?").wait_for()
 
 
 @BROWSER
@@ -279,22 +287,22 @@ async def test_a_ref_in_the_iframe_becomes_an_intent_with_its_frame_chain(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 2").wait_for()
-    pid = page_for_path(twin_store.conn, "/members")
+    await page.goto(app_url(twin, "/devices/units"))
+    await main_frame(page).get_by_role("link", name="Fan Coil South 1").wait_for()
+    pid = page_for_path(twin_store.conn, "/devices/units")
     assert pid is not None
     snap = await snapshot(page)
-    link = re.search(r'link "Member 2" \[ref=(f\d+e\d+)\]', snap)
+    link = re.search(r'link "Fan Coil South 1" \[ref=(f\d+e\d+)\]', snap)
     assert link, snap
     loc = await anchors_from_ref(page, pid, link.group(1), snap)
     assert loc is not None
     assert (loc.intent, loc.frame_chain, loc.aria_role, loc.aria_name) == (
-        "member 2 link",
-        "#module",
+        "fan coil south 1 link",
+        "#module-main",
         "link",
-        "Member 2",
+        "Fan Coil South 1",
     )
-    assert loc.test_id is None  # no data-testid on the link
+    assert loc.test_id is None  # its data-testid repeats on every row: no unique anchor
     root = frame_root(page, loc.frame_chain)
-    assert await root.get_by_role("link", name="Member 2", exact=True).count() == 1
+    assert await root.get_by_role("link", name="Fan Coil South 1", exact=True).count() == 1
     assert FRAME_SEP not in loc.frame_chain  # one level deep

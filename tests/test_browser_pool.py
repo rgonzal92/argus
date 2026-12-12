@@ -22,7 +22,7 @@ from argus.integrations.browser_pool import Lease, Pool, launch_args
 from argus.integrations.netlayer import NetConfig
 from redirect_server import serving
 from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, app_url, click_sign_in, members_frame
+from twin_browser import BROWSER, app_url, click_sign_in, main_frame
 
 # ---------------------------------------------------------------- without a browser
 
@@ -100,20 +100,20 @@ def test_the_playwright_wheel_carries_no_browser() -> None:
 @BROWSER
 async def test_ai_snapshot_reaches_into_the_cross_origin_iframe(admin: browser_pool.Lease, twin: Twin) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/members"))
-    await members_frame(page).get_by_role("link", name="Member 2").wait_for()
-    frame = next(f for f in page.frames if f.url.startswith(twin.origin("members")))
+    await page.goto(app_url(twin, "/devices/units"))
+    await main_frame(page).get_by_role("link", name="Fan Coil South 1").wait_for()
+    frame = next(f for f in page.frames if f.url.startswith(twin.origin("main")))
     session = await admin.context.new_cdp_session(frame)  # only an out-of-process frame has a session of its own
     await session.detach()
 
     snap = await page.aria_snapshot(mode="ai")
-    shell = re.search(r'link "Members" \[ref=((?:f\d+)?)e\d+\]', snap)  # in the shell's own frame
-    member = re.search(r'link "Member 2" \[ref=((f\d+)e\d+)\]', snap)  # in the iframe: an f...e... ref
-    assert shell and member, snap
-    assert member.group(2) != shell.group(1), "the iframe's refs carry their own frame prefix"
-    await page.get_by_ref(member.group(1)).click()
-    await members_frame(page).get_by_role("heading", name="Member 2").wait_for()
-    assert frame.url.endswith("/modules/members/members/2")
+    shell = re.search(r'link "Main" \[ref=((?:f\d+)?)e\d+\]', snap)  # in the shell's own frame
+    unit = re.search(r'link "Fan Coil South 1" \[ref=((f\d+)e\d+)\]', snap)  # in the iframe: an f...e... ref
+    assert shell and unit, snap
+    assert unit.group(2) != shell.group(1), "the iframe's refs carry their own frame prefix"
+    await page.get_by_ref(unit.group(1)).click()
+    await main_frame(page).get_by_role("heading", name="Fan Coil South 1").wait_for()
+    assert frame.url.endswith("/devices/units/unit-02/overview")
 
 
 @BROWSER
@@ -176,7 +176,9 @@ async def test_sign_in_exports_a_session_per_origin_and_hands_it_over(
     saved: dict[str, StorageState] = {}
     state = await sign_in(pool, "readonly", twin_ws.auth.origins, click_sign_in("readonly"), saved.__setitem__)
     assert saved == {"readonly": state}
-    assert {"idp_sid", "app_sid", "members_sid"} <= {c["name"] for c in state["cookies"]}
+    assert {"idp_sid", "app_sid", "main_sid", "config_tool_sid", "analytics_sid"} <= {
+        c["name"] for c in state["cookies"]
+    }
     with pytest.raises(ValueError):
         await sign_in(pool, "anon", twin_ws.auth.origins, click_sign_in("admin"))
 
@@ -185,9 +187,11 @@ async def test_sign_in_exports_a_session_per_origin_and_hands_it_over(
 async def test_check_sign_in(admin: Lease, anon: Lease, twin_ws: WorkspaceConfig) -> None:
     signed = await check_sign_in(admin, twin_ws.auth)
     assert [c.origin for c in signed] == list(twin_ws.auth.origins)
-    assert [(c.status, c.verdict) for c in signed] == [(200, SIGNED_IN), (200, SIGNED_IN)], signed
+    assert [(c.status, c.verdict) for c in signed] == [(200, SIGNED_IN)] * 4, (
+        signed
+    )  # app, main, config_tool, analytics
     out = await check_sign_in(anon, twin_ws.auth)
-    assert [(c.status, c.verdict) for c in out] == [(302, SIGNED_OUT), (302, SIGNED_OUT)]
+    assert [(c.status, c.verdict) for c in out] == [(302, SIGNED_OUT)] * 4
 
 
 @BROWSER

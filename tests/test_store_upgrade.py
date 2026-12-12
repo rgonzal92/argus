@@ -27,7 +27,7 @@ def _old_store(path: Path, schema: str) -> None:
     conn.execute("BEGIN")
     for statement in db._statements(schema):
         conn.execute(statement)
-    conn.execute("INSERT INTO repos(repo_id, root, role, head_sha) VALUES ('web', 'src/web', 'frontend', 'abc')")
+    conn.execute("INSERT INTO repos(repo_id, root, role, head_sha) VALUES ('web', 'web', 'frontend', 'abc')")
     conn.execute("INSERT INTO pages(route_pattern) VALUES ('/kept')")
     conn.execute("INSERT INTO meta(key, value) VALUES ('rules:web', 'old'), ('current_build', 'b7')")
     conn.execute("COMMIT")
@@ -36,7 +36,8 @@ def _old_store(path: Path, schema: str) -> None:
 
 @pytest.fixture
 def ws(mapped: tw.Mapped, tmp_path: Path) -> Path:
-    (tmp_path / "src").symlink_to(mapped.base / "src")
+    for repo in mapped.repos:
+        (tmp_path / repo.root).symlink_to(mapped.base / repo.root)
     (tmp_path / ".argus").mkdir()
     (tmp_path / ".argus" / "config.toml").write_text((TWIN / "config.toml").read_text(encoding="utf-8"))
     return tmp_path
