@@ -300,19 +300,25 @@ def test_resolve_only_moves_open_obligations(conn: sqlite3.Connection, run_id: s
     assert (by_id[b].resolved_by, by_id[b].waiver_reason) == (ResolvedBy.HUMAN, "out of scope")
 
 
-def test_reopen_verified_and_delete_dropped(conn: sqlite3.Connection, run_id: str) -> None:
+def test_reopen_for_build_and_delete_dropped(conn: sqlite3.Connection, run_id: str) -> None:
     kind = ObligationKind.ACCEPTANCE_CRITERION
     a, b, c = (coverage.add(conn, run_id, kind, f"AC-{n}", f"text {n}") for n in (1, 2, 3))
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
     coverage.resolve(conn, b, ObligationStatus.FAILED, ResolvedBy.EXPLORER, bug_id="bug_1")
     drift = coverage.add(conn, run_id, ObligationKind.DRIFT, "ticket", "changed")
     coverage.resolve(conn, drift, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)  # re-planned: stays so
-    assert coverage.reopen_verified(conn, run_id) == 1
+    d, e = (coverage.add(conn, run_id, kind, f"AC-{n}", f"text {n}") for n in (4, 5))
+    coverage.resolve(conn, d, ObligationStatus.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason="hinted")  # tested
+    coverage.resolve(conn, e, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason="not settled")
+    assert coverage.reopen_for_build(conn, run_id) == 3  # what the old Build showed: a, b and d, never e
     by_id = {o.obligation_id: o for o in coverage.for_run(conn, run_id)}
     assert (by_id[a].status, by_id[a].resolved_by) == (ObligationStatus.OPEN, None)
-    assert by_id[b].status is ObligationStatus.FAILED
+    assert (by_id[b].status, by_id[b].bug_id, by_id[d].status) == (ObligationStatus.OPEN, None, ObligationStatus.OPEN)
+    assert by_id[e].status is ObligationStatus.UNVERIFIED  # set at plan time: a new Build does not settle it
+    for ob in (b, d):
+        coverage.resolve(conn, ob, ObligationStatus.FAILED, ResolvedBy.EXPLORER)
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
-    assert coverage.delete_dropped(conn, run_id, kind, keep={AC1}) == ["AC-2", "AC-3"]  # a is VERIFIED: kept
+    assert coverage.delete_dropped(conn, run_id, kind, keep={AC1}) == ["AC-2", "AC-3", "AC-4", "AC-5"]  # a: VERIFIED
     assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, drift}
     assert c not in {o.obligation_id for o in coverage.for_run(conn, run_id)}
 

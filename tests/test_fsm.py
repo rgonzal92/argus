@@ -1049,7 +1049,7 @@ def test_a_sweep_reopened_after_it_was_verified_is_run_again(conn: sqlite3.Conne
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     triage.record_sweep(conn, run_id, [])
     with db.write(conn):
-        coverage.reopen_verified(conn, run_id, ts_ms=5)
+        coverage.reopen_for_build(conn, run_id, ts_ms=5)
         run_pages.set_status_many(conn, run_id, {other: Q.DONE})
     assert _reasons(conn, "exploration_done", run_id) == ["the backend sweep obligation is OPEN"]
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"

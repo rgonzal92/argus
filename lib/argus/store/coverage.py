@@ -80,7 +80,7 @@ def resolve(
     """Move an OPEN obligation to VERIFIED, FAILED, UNVERIFIED (checked, but not truly) or WAIVED (a human). An
     UNVERIFIED or WAIVED one takes its reason in `waiver_reason`: every report reads it there. False when not OPEN."""
     if status is ObligationStatus.OPEN:
-        raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_verified or a new text")
+        raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_for_build or a new text")
     if (status in (ObligationStatus.UNVERIFIED, ObligationStatus.WAIVED) and not waiver_reason) or (
         status is ObligationStatus.WAIVED and resolved_by is not ResolvedBy.HUMAN
     ):
@@ -102,12 +102,15 @@ def note(conn: sqlite3.Connection, obligation_id: int, reason: str) -> None:
     )
 
 
-def reopen_verified(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
-    """Every VERIFIED obligation of the Run back to OPEN (the Build changed), except a drift one: that records a
-    re-plan, which a new Build does not undo. Returns how many."""
+def reopen_for_build(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
+    """The Build changed: every obligation the old Build's app decided back to OPEN. That is VERIFIED and FAILED,
+    and UNVERIFIED as the pre-pass, an explorer or the sweep left it. Kept: a drift one (it records a re-plan,
+    which a new Build does not undo) and an UNVERIFIED set from the ticket or the map (not settled, unplaced),
+    which no Build settles. Returns how many."""
     cur = conn.execute(
-        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND status = 'VERIFIED'"
-        " AND kind != 'drift'",
+        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND kind != 'drift'"
+        " AND (status IN ('VERIFIED', 'FAILED') OR status = 'UNVERIFIED'"
+        " AND (resolved_by IN ('prepass', 'explorer') OR kind = 'backend_sweep'))",
         (ts_ms or now_ms(), run_id),
     )
     return cur.rowcount
