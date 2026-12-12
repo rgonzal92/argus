@@ -4,6 +4,7 @@ saved state, two leases of one persona share its context but not their pages, ev
 reloads the origins and exports the state, and sign-in names the hosts it refused writes to. Also the POST check
 against the twin's GraphQL endpoint (`[auth] check_method`). Skips without Chrome or Edge, like twin_browser."""
 
+import json
 import secrets
 from asyncio import Event, create_task, gather, sleep
 from collections.abc import AsyncIterator
@@ -20,6 +21,7 @@ from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
 from argus.integrations.auth import check_sign_in, sign_in, summarize
 from argus.integrations.browser_pool import Lease, Pool, ProfileError, profile_dir
 from argus.integrations.netlayer import Block, NetConfig
+from argus.integrations.vault import Vault
 from synthetic_twin.app.server import PASSWORDS, Twin
 from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, require_channel
 
@@ -364,3 +366,62 @@ async def test_stop_closes_a_profile_a_lease_is_opening(
     await stopping
     await gather(leasing, return_exceptions=True)
     assert live == [] and pool.warm() == []
+
+
+IDB_PUT = """() => new Promise((ok, no) => {
+  const open = indexedDB.open('argus-probe', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('kv');
+  open.onerror = () => no(open.error);
+  open.onsuccess = () => {
+    const tx = open.result.transaction('kv', 'readwrite');
+    tx.objectStore('kv').put('kept', 'k');
+    tx.oncomplete = () => { open.result.close(); ok(true); };
+    tx.onerror = () => no(tx.error);
+  };
+})"""
+IDB_GET = """() => new Promise((ok) => {
+  const open = indexedDB.open('argus-probe', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('kv');
+  open.onsuccess = () => {
+    const get = open.result.transaction('kv').objectStore('kv').get('k');
+    get.onsuccess = () => ok(get.result ?? null);
+    get.onerror = () => ok(null);
+  };
+  open.onerror = () => ok(null);
+})"""
+
+
+@BROWSER
+async def test_indexed_db_survives_the_vault_and_comes_back_in_a_new_context(
+    shared: Pool, twin: Twin, net_cfg: NetConfig, tmp_path: Path
+) -> None:
+    """A persona with no profile keeps only what its saved state holds: IndexedDB rides in it (indexed_db=True, as
+    auth and the pool save it), through the vault and split_state, into the next context."""
+    where = app_url(twin, "/version")
+    async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
+        ctx, _ = await pool.context()
+        try:
+            page = await ctx.new_page()
+            await page.goto(where)
+            assert await page.evaluate(IDB_PUT) is True
+            state = await ctx.storage_state(indexed_db=True)
+        finally:
+            await ctx.close()
+        vault = Vault(tmp_path / "vault", tmp_path / "key")
+        vault.put("admin", json.dumps(state).encode())
+        back = json.loads(vault.get("admin"))
+        assert any(o.get("indexedDB") for o in back["origins"]), "the saved state holds the database"
+        ctx, _ = await pool.context(back)
+        try:
+            page = await ctx.new_page()
+            await page.goto(where)
+            assert await page.evaluate(IDB_GET) == "kept"
+        finally:
+            await ctx.close()
+        bare, _ = await pool.context()  # and a context without the state has none: the check means something
+        try:
+            page = await bare.new_page()
+            await page.goto(where)
+            assert await page.evaluate(IDB_GET) is None
+        finally:
+            await bare.close()
