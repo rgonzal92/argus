@@ -144,7 +144,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.triage`: Triage: bug identity and ownership (spec 5.3, 6.5), the two strikes (6.6), the pre-close backend sweep (10) and the create_bug Draft (7).
   - public: `EXPLORER_ACTOR`, `NEAR_MATCH`, `NEAR_CANDIDATES`, `SWEEP_ERROR_CLASS`, `SYMPTOM_TOKENS`, `SUMMARY_CHARS`, `DESCRIPTION_TOKENS`, `own_change`, `observe`, `SWEEP_ACTOR`, `latest_sighting`, `repro_plan`, `record_reverify`, `sweep_plan`, `sweep_plan_for_run`, `Finding`, `parse_loki_results`, `sweep_findings`, `record_sweep`, `filed`, `fixed_in_jira`, `stage`
 - `argus.engine.unverified`: The Unverified reason: why an obligation ended Unverified, in words a person reads.
-  - public: `NOT_SETTLED`, `HINTED`, `COMMENTED`, `NOT_RESOLVED`, `UNPLACED_TEXT`, `UNPLACED`, `NO_LOG_SOURCE`, `NOTHING_TO_QUERY`, `NO_LOG_CHECK`, `recorded`, `hint_of`, `build_moved`, `partial`
+  - public: `NOT_SETTLED`, `HINTED`, `COMMENTED`, `NOT_RESOLVED`, `UNPLACED_TEXT`, `UNPLACED`, `NO_LOG_SOURCE`, `NOTHING_TO_QUERY`, `NO_LOG_CHECK`, `recorded`, `build_moved`, `partial`
 
 ### integrations (level 2)
 
