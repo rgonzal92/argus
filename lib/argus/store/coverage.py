@@ -112,13 +112,13 @@ def note(conn: sqlite3.Connection, obligation_id: int, hint: str) -> None:
 
 def reopen_for_build(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
     """The Build changed: every obligation the old Build's app decided back to OPEN. That is VERIFIED and FAILED,
-    and UNVERIFIED as the pre-pass, an explorer or the sweep left it. Kept: a drift one (it records a re-plan,
-    which a new Build does not undo) and an UNVERIFIED set from the ticket or the map (not settled, unplaced),
-    which no Build settles. Returns how many."""
+    and UNVERIFIED as somebody left it: the pre-pass, an explorer, the sweep, or the close Gate for want of an
+    explorer. Kept: a WAIVED one (a human's choice), a drift one (it records a re-plan, which a new Build does not
+    undo) and one UNVERIFIED from the start (set from the ticket or the map, so it names no resolver), which no
+    Build settles. Returns how many."""
     cur = conn.execute(
         f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND kind != 'drift'"
-        " AND (status IN ('VERIFIED', 'FAILED') OR status = 'UNVERIFIED'"
-        " AND (resolved_by IN ('prepass', 'explorer') OR kind = 'backend_sweep'))",
+        " AND (status IN ('VERIFIED', 'FAILED') OR status = 'UNVERIFIED' AND resolved_by IS NOT NULL)",
         (ts_ms or now_ms(), run_id),
     )
     return cur.rowcount

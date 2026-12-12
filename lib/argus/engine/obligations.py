@@ -158,8 +158,10 @@ def builds_mixed(conn: Conn, run_id: str, old: str, new: str) -> None:
 
 
 def build_changed(conn: Conn, run_id: str, *, now: int | None = None) -> None:
-    """The pre-pass starts over on a new Build: every obligation the old Build's app decided is OPEN again, a
-    criterion explored for its hint with that hint, and no result is from two Builds any more."""
+    """The pre-pass starts over on a new Build: every obligation somebody resolved on the old one is OPEN again (a
+    criterion explored for its hint still with that hint, and what the close Gate settled for want of an explorer
+    too), and no result is from two Builds any more. Kept: a waiver, a drift obligation for the ticket, and what was
+    UNVERIFIED from the start, which no Build settles."""
     coverage.reopen_for_build(conn, run_id, ts_ms=now)
     coverage.delete_dropped(conn, run_id, K.DRIFT, keep=[_TICKET])
 

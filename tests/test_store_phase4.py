@@ -320,18 +320,21 @@ def test_reopen_for_build_and_delete_dropped(conn: sqlite3.Connection, run_id: s
     coverage.resolve(conn, b, ObligationStatus.FAILED, ResolvedBy.EXPLORER, bug_id="bug_1")
     drift = coverage.add(conn, run_id, ObligationKind.DRIFT, "ticket", "changed")
     coverage.resolve(conn, drift, ObligationStatus.VERIFIED, ResolvedBy.COORDINATOR)  # re-planned: stays so
-    d, e = (coverage.add(conn, run_id, kind, f"AC-{n}", f"text {n}") for n in (4, 5))
+    d, e, f = (coverage.add(conn, run_id, kind, f"AC-{n}", f"text {n}") for n in (4, 5, 6))
     coverage.resolve(conn, d, ObligationStatus.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason="hinted")  # tested
-    coverage.resolve(conn, e, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason="not settled")
-    assert coverage.reopen_for_build(conn, run_id) == 3  # what the old Build showed: a, b and d, never e
+    coverage.resolve(conn, e, ObligationStatus.UNVERIFIED, None, waiver_reason="not settled")  # from the start
+    coverage.resolve(conn, f, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason="open at close")
+    assert coverage.reopen_for_build(conn, run_id) == 4  # what somebody resolved: a, b, d and f, never e
     by_id = {o.obligation_id: o for o in coverage.for_run(conn, run_id)}
     assert (by_id[a].status, by_id[a].resolved_by) == (ObligationStatus.OPEN, None)
-    assert (by_id[b].status, by_id[b].bug_id, by_id[d].status) == (ObligationStatus.OPEN, None, ObligationStatus.OPEN)
+    assert (by_id[b].status, by_id[b].bug_id) == (ObligationStatus.OPEN, None)
+    assert (by_id[d].status, by_id[f].status, by_id[f].waiver_reason) == (ObligationStatus.OPEN,) * 2 + (None,)
     assert by_id[e].status is ObligationStatus.UNVERIFIED  # set at plan time: a new Build does not settle it
-    for ob in (b, d):
+    for ob in (b, d, f):
         coverage.resolve(conn, ob, ObligationStatus.FAILED, ResolvedBy.EXPLORER)
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
-    assert coverage.delete_dropped(conn, run_id, kind, keep={AC1}) == [f"AC-{n}" for n in (2, 3, 4, 5)]  # a: VERIFIED
+    dropped = coverage.delete_dropped(conn, run_id, kind, keep={AC1})
+    assert dropped == [f"AC-{n}" for n in (2, 3, 4, 5, 6)]  # a: VERIFIED
     assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, drift}
     assert c not in {o.obligation_id for o in coverage.for_run(conn, run_id)}
 

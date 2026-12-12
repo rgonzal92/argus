@@ -310,6 +310,22 @@ def test_a_build_change_owes_again_what_the_old_build_decided(conn: sqlite3.Conn
     assert got["ticket"].status is O.VERIFIED  # it records a ticket change, which a new Build does not undo
 
 
+def test_a_build_change_owes_again_what_the_close_gate_settled(conn: sqlite3.Connection, run_id: str) -> None:
+    """The Gate settled them because nobody explored them on the old Build; the new Build is explored afresh."""
+    page = ensure_page(conn, "/units")
+    owed = [*_criteria((AC1, AC2, AC3), page), (K.IMPACTED_PAGE, "/units", "/units works", page)]
+    obligations.planned(conn, run_id, owed, {AC2: HINT, AC3: unverified.NOT_SETTLED}, [(AC1, page), (AC2, page)])
+    obligations.closing(conn, run_id)
+    assert _statuses(conn, run_id, AC1, AC2, AC3, "/units") == [O.UNVERIFIED] * 4
+    obligations.build_changed(conn, run_id, now=9)
+    got = _owed(conn, run_id)
+    assert [got[r].status for r in (AC1, AC2, AC3, "/units")] == [O.OPEN, O.OPEN, O.UNVERIFIED, O.OPEN]
+    assert (got[AC1].waiver_reason, got[AC2].waiver_reason, got[AC2].hint) == (None, None, HINT)
+    said = {got[AC1].obligation_id: (O.VERIFIED, None, None), got[AC2].obligation_id: (O.VERIFIED, None, None)}
+    obligations.explored(conn, [got[AC1], got[AC2]], said)  # the next explorer's record lands
+    assert _statuses(conn, run_id, AC1, AC2) == [O.VERIFIED, O.UNVERIFIED]
+
+
 def test_a_build_change_keeps_a_waiver(conn: sqlite3.Connection, run_id: str) -> None:
     (a,) = _plan(conn, run_id, AC1)
     assert obligations.waive(conn, run_id, a, "out of scope")
