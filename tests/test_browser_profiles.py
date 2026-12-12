@@ -20,10 +20,12 @@ from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig
 from argus.integrations.auth import check_sign_in, sign_in, summarize
 from argus.integrations.browser_pool import Lease, Pool, ProfileError, profile_dir
 from argus.integrations.netlayer import Block, NetConfig
-from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, members_frame, require_channel
+from synthetic_twin.app.server import PASSWORDS, Twin
+from twin_browser import BROWSER, DENY_OPERATION, BorrowedPool, app_url, click_sign_in, require_channel
 
-GQL = '{"operationName": "CatalogItems", "query": "query CatalogItems { items { id } }", "variables": {}}'
+GQL = '{"operationName": "Organizations", "query": "query Organizations { organizations { id } }", "variables": {}}'
+SESSION_COOKIES = {"idp_sid", "app_sid", "main_sid", "config_tool_sid", "analytics_sid"}
+TOKEN_KEY = "configTool.token"  # the config-tool module's bearer token, in its sessionStorage
 
 
 @pytest.fixture
@@ -66,7 +68,7 @@ async def test_a_sign_in_into_a_profile_survives_a_fresh_pool(
     async with started(shared, net_cfg, tmp_path, profiles) as second:  # a restarted daemon opens it on first use
         assert second.warm() == []
         lease = await second.lease("after-restart", None, persona="admin")  # no saved state: the profile alone
-        assert await verdicts(lease, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
+        assert await verdicts(lease, twin_ws.auth) == [SIGNED_IN] * 4
         assert second.warm() == ["admin"]
 
 
@@ -79,11 +81,11 @@ async def test_session_cookies_come_back_from_the_saved_state_when_the_profile_r
         state = await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
     async with started(shared, net_cfg, tmp_path, profiles) as second:
         bare = await second.lease("bare", None, persona="admin")
-        assert await verdicts(bare, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]  # the closed browser dropped them
+        assert await verdicts(bare, twin_ws.auth) == [SIGNED_OUT] * 4  # the closed browser dropped them
         await second.release("bare")
         await second.close_profile("admin")
         restored = await second.lease("restored", state, persona="admin")
-        assert await verdicts(restored, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
+        assert await verdicts(restored, twin_ws.auth) == [SIGNED_IN] * 4
 
 
 @BROWSER
@@ -99,8 +101,8 @@ async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_
         heard: dict[str, list[str]] = {"a": [], "b": []}
         a.context.on("console", lambda m: heard["a"].append(m.text))
         b.context.on("console", lambda m: heard["b"].append(m.text))
-        await pa.goto(app_url(twin, "/catalog"))
-        await pb.goto(app_url(twin, "/dashboard"))
+        await pa.goto(app_url(twin, "/devices/units/TEST-UNIT-01/overview"))
+        await pb.goto(app_url(twin, "/zone-reports"))
         await pa.evaluate("console.log('said in a')")
         await pb.evaluate("console.log('said in b')")
         await a.network.idle()
@@ -108,16 +110,15 @@ async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_
         assert "said in a" in heard["a"] and "said in a" not in heard["b"]
         assert "said in b" in heard["b"] and "said in b" not in heard["a"]
         ops_a, ops_b = {c.operation for c in a.network.calls}, {c.operation for c in b.network.calls}
-        assert "CatalogItems" in ops_a and "DashboardStats" in ops_b
-        assert "DashboardStats" not in ops_a and "CatalogItems" not in ops_b
-        assert "/dashboard" in pb.url and "/sign" not in pb.url  # signed in through the shared cookies
+        assert "UnitDetail" in ops_a and "ZoneReportStats" in ops_b
+        assert "ZoneReportStats" not in ops_a and "UnitDetail" not in ops_b
+        assert pb.url == app_url(twin, "/zone-reports")  # signed in through the shared cookies: no sign-in page
         await pool.release("a")
         assert pa.is_closed() and not pb.is_closed() and pool.warm() == ["admin"]
 
 
-async def _token_in(page: Page, origin: str) -> str | None:
-    frame = next(f for f in page.frames if f.url.startswith(origin))
-    token: str | None = await frame.evaluate("() => sessionStorage.getItem('members.token')")
+async def _token_in(page: Page) -> str | None:
+    token: str | None = await page.evaluate(f"() => sessionStorage.getItem('{TOKEN_KEY}')")
     return token
 
 
@@ -125,35 +126,41 @@ async def _token_in(page: Page, origin: str) -> str | None:
 async def test_a_sign_in_keeps_the_apps_session_storage_and_bearer_and_new_tabs_get_them_back(
     shared: Pool, twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
-    members = twin.origin("members")
+    """The config-tool keeps its bearer in sessionStorage. Inside the shell, every shell load fetches a new token and
+    hands it to the module, which stores it over any other; so the new tabs open the module alone (no shell, no
+    handover), where the token in sessionStorage is the only one the module uses."""
+    config_tool = twin.origin("config_tool")
+    alone = config_tool + "/config-tool/transfer"
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        state = await sign_in(pool, "admin", [*twin_ws.auth.origins, app_url(twin, "/members")], click_sign_in("admin"))
+        state = await sign_in(
+            pool, "admin", [*twin_ws.auth.origins, app_url(twin, "/config-tool/transfer")], click_sign_in("admin")
+        )
         saved = cast(dict[str, Any], state)
-        token = saved["sessionStorage"][members]["members.token"]
-        assert twin.tokens[token] == "admin" and saved["bearer"][members] == f"Bearer {token}"
+        token = saved["sessionStorage"][config_tool][TOKEN_KEY]
+        assert twin.tokens[token]["persona"] == "admin" and saved["bearer"][config_tool] == f"Bearer {token}"
         shown = session_text(summarize(state), 0) + repr(summarize(state))
         assert token not in shown, "the session summary argusd logs names no token"
         ctx, _ = await pool.context(state)  # an isolated context: a storage state alone has no sessionStorage
         try:
             page = await ctx.new_page()
             minted = len(twin.tokens)
-            await page.goto(app_url(twin, "/members"))
-            await members_frame(page).get_by_role("link", name="Member 1").wait_for()
-            assert await _token_in(page, members) == token and len(twin.tokens) == minted  # no new token asked for
-            frame = next(f for f in page.frames if f.url.startswith(members))
-            await frame.evaluate("() => sessionStorage.setItem('members.token', 'live')")
-            await page.reload()  # the app now sends 'live' and lists nothing: only the value matters here
-            await members_frame(page).locator("body").wait_for(state="attached")
-            assert await _token_in(page, members) == "live", "a tab's own value is never overwritten"
+            await page.goto(alone)
+            await page.get_by_test_id("ConfigTransfer-row").first.wait_for()
+            assert await _token_in(page) == token and len(twin.tokens) == minted  # no new token asked for
+            live = await page.evaluate("() => fetch('/api/token').then((r) => r.json()).then((j) => j.token)")
+            await page.evaluate(f"t => sessionStorage.setItem('{TOKEN_KEY}', t)", live)  # a valid token of its own
+            await page.reload()
+            await page.get_by_test_id("ConfigTransfer-row").first.wait_for()
+            assert live != token and await _token_in(page) == live, "a tab's own value is never overwritten"
         finally:
             await ctx.close()
         lease = await pool.lease("tab", state, persona="admin")  # a new tab of the profile
         page = await lease.page()
-        await page.goto(app_url(twin, "/members"))
-        await members_frame(page).get_by_role("link", name="Member 1").wait_for()
-        assert await _token_in(page, members) == token
+        await page.goto(alone)
+        await page.get_by_test_id("ConfigTransfer-row").first.wait_for()
+        assert await _token_in(page) == token
         fresh = await pool.lease("bare", state, persona="admin")  # no page has called the API yet
-        resp = await fresh.network.request("GET", members + "/api/members")
+        resp = await fresh.network.request("GET", config_tool + "/api/config-transfers")
         assert resp.status == 200, "the saved bearer goes with a direct call"
         await resp.dispose()
 
@@ -188,7 +195,7 @@ async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
         used = pool.used["admin"]
         state, _, urls = await pool.keep_alive("admin", twin_ws.auth.origins)
         assert [o for o, _ in urls] == list(twin_ws.auth.origins) and all(u.startswith(o) for o, u in urls)
-        assert {"idp_sid", "app_sid", "members_sid"} <= {c["name"] for c in state["cookies"]}
+        assert {c["name"] for c in state["cookies"]} >= SESSION_COOKIES
         again, _, _ = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
         assert {c["name"] for c in again["cookies"]} == {c["name"] for c in state["cookies"]}
         assert pool.used["admin"] == used  # a keep-alive is not a use: the persona still cools down
@@ -205,7 +212,9 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
 
     async def tries(page: Page) -> None:
         await page.evaluate("fetch('http://127.0.0.1:9/collect', {method: 'POST', mode: 'no-cors'}).catch(() => 0)")
-        await page.get_by_test_id("login-admin").click()
+        await page.get_by_test_id("LoginForm-username-input").fill("admin")
+        await page.get_by_test_id("LoginForm-password-input").fill(PASSWORDS["admin"])
+        await page.get_by_test_id("LoginForm-submit-button").click()
         await page.wait_for_timeout(300)
 
     blocked: list[Block] = []
@@ -227,7 +236,9 @@ async def test_a_learning_sign_in_lets_its_form_reach_the_new_host_and_records_i
 
     async def tries(page: Page) -> None:
         await page.evaluate("fetch('http://127.0.0.1:9/collect', {method: 'POST', mode: 'no-cors'}).catch(() => 0)")
-        await page.get_by_test_id("login-admin").click()
+        await page.get_by_test_id("LoginForm-username-input").fill("admin")
+        await page.get_by_test_id("LoginForm-password-input").fill(PASSWORDS["admin"])
+        await page.get_by_test_id("LoginForm-submit-button").click()
         await page.wait_for_timeout(300)
 
     blocked: list[Block] = []
@@ -248,7 +259,8 @@ async def test_sign_in_records_the_same_origin_gets_that_answered_2xx_path_only(
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"), seen=seen)
     app = twin_ws.auth.origins[0]
-    assert seen[0] == f"{app}/catalog"  # the shell the person landed on
+    # the shell's own API call first (fetch and xhr come first: the better check), then the page the person landed on
+    assert seen[:2] == [f"{app}/me", f"{app}/"], seen
     assert not [u for u in seen if "?" in u or "/auth/" in u or not u.startswith(app)]  # no query, no sign-in call
 
 
@@ -256,7 +268,7 @@ async def test_sign_in_records_the_same_origin_gets_that_answered_2xx_path_only(
 
 
 def _gql(twin: Twin, **kw: str) -> AuthConfig:
-    fields = {"check_path": "/graphql", "check_method": "POST", "check_body": GQL, "check_expect": "data.items"}
+    fields = {"check_path": "/graphql", "check_method": "POST", "check_body": GQL, "check_expect": "data.organizations"}
     return AuthConfig(origins=(twin.origin("app"),), **(fields | kw))  # type: ignore[arg-type]
 
 
@@ -266,13 +278,13 @@ async def test_a_post_check_reads_the_twins_graphql_reply(twin: Twin, admin: Lea
     assert (signed.verdict, signed.status) == (SIGNED_IN, 200)
     (out,) = await check_sign_in(anon, _gql(twin))
     assert (out.verdict, out.status, out.detail) == (CHECK_FAILED, 401, "401")  # not a redirect to sign-in
-    (shape,) = await check_sign_in(admin, _gql(twin, check_expect="data.member"))
-    assert shape.verdict == CHECK_FAILED and "data.member" in shape.detail
+    (shape,) = await check_sign_in(admin, _gql(twin, check_expect="data.unit"))
+    assert shape.verdict == CHECK_FAILED and "data.unit" in shape.detail
 
 
 @BROWSER
 async def test_a_post_check_stays_under_the_deny_list(twin: Twin, admin: Lease) -> None:
-    body = GQL.replace("CatalogItems", DENY_OPERATION)
+    body = GQL.replace("Organizations", DENY_OPERATION)
     (denied,) = await check_sign_in(admin, _gql(twin, check_body=body))
     assert (denied.verdict, denied.status) == (CHECK_FAILED, None) and "deny.graphql_operations" in denied.detail
 
@@ -281,8 +293,8 @@ async def test_a_post_check_stays_under_the_deny_list(twin: Twin, admin: Lease) 
 async def test_a_get_check_reads_a_redirect_to_the_sign_in_host_as_signed_out(
     twin_ws: WorkspaceConfig, admin: Lease, anon: Lease
 ) -> None:
-    assert await verdicts(admin, twin_ws.auth) == [SIGNED_IN, SIGNED_IN]
-    assert await verdicts(anon, twin_ws.auth) == [SIGNED_OUT, SIGNED_OUT]
+    assert await verdicts(admin, twin_ws.auth) == [SIGNED_IN] * 4
+    assert await verdicts(anon, twin_ws.auth) == [SIGNED_OUT] * 4
 
 
 @BROWSER
@@ -290,9 +302,9 @@ async def test_with_no_check_path_a_page_load_is_the_check(twin_ws: WorkspaceCon
     """The app loads for a signed-in persona; without a session it lands on the sign-in host's page."""
     auth = msgspec.structs.replace(twin_ws.auth, check_path="")
     signed = await check_sign_in(admin, auth)
-    assert [(c.verdict, c.detail) for c in signed] == [(SIGNED_IN, "the app loaded")] * 2
+    assert [(c.verdict, c.detail) for c in signed] == [(SIGNED_IN, "the app loaded")] * 4
     out = await check_sign_in(anon, auth)
-    assert [c.verdict for c in out] == [SIGNED_OUT, SIGNED_OUT] and "loaded a sign-in page" in out[0].detail
+    assert [c.verdict for c in out] == [SIGNED_OUT] * 4 and "loaded a sign-in page" in out[0].detail
     assert len(admin.context.pages) <= 1  # the check's own page is closed
 
 

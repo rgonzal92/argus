@@ -1,9 +1,9 @@
 """A VERIFY Run end to end on the synthetic twin, through the real engine, code map and integrations: temp git
-copies of the twin's sources with a commit naming the ticket that touches the dashboard, `map sync`, the fake
+copies of the twin's sources with a commit naming the ticket that touches the zone reports page, `map sync`, the fake
 `acli` serving the ticket, and the adapters a surface would wire (CodeFacts over codemap.impact, ReadTicket =
 jira.view, PageCheck = surface.browser.page_check, EnvReport from /version).
 
-The Run goes CREATED -> ... -> CLOSED with QA Status FAILED (the dashboard's NaN badge is the ticket's own bug,
+The Run goes CREATED -> ... -> CLOSED with QA Status FAILED (the zone reports' NaN drift badge is the ticket's own bug,
 confirmed on its second strike), then to REPORTED with the verification comment staged. A second case deploys
 build b in the middle of the pre-pass: the plan Gate waits until a human says to continue. A variant with a fake
 PageCheck and no browser always runs; the browser cases skip without Chrome or Edge, like twin_browser, and fail
@@ -44,17 +44,17 @@ from argus.integrations.browser_pool import Pool
 from argus.integrations.vault import Vault
 from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
-from synthetic_twin.app.server import Twin
+from synthetic_twin.app.server import LIVE_UNIT, Twin
 from synthetic_twin.grafana_stub import query_loki
-from twin_browser import BROWSER, app_url, members_frame
+from twin_browser import BROWSER, app_url, main_frame
 
 KEY = tw.KEY
 SERVICE_LABEL = "service_name"
 acli = tw.acli  # the fake acli, serving the ticket KEY
 NAN = BugObservation(
-    route_pattern="/dashboard",
-    title="Overdue badge shows NaN",
-    symptom="The overdue badge on the dashboard renders NaN",
+    route_pattern="/zone-reports",
+    title="Drift badge shows NaN",
+    symptom="The sensor drift badge on the zone reports renders NaN",
     severity=Severity.HIGH,
 )
 Look = Callable[[str], Awaitable[bool]]  # an explorer's look at a route: True when the badge shows NaN
@@ -141,16 +141,16 @@ def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, br
     by_ref = {o.ref: o for o in coverage.for_run(conn, run_id)}
     assert (by_ref[f"AC-{1}"].status, by_ref[f"AC-{1}"].bug_id) == (ObligationStatus.FAILED, sighting.bug_id)
     assert by_ref[f"AC-{2}"].status is ObligationStatus.VERIFIED
-    assert by_ref["/dashboard"].status is ObligationStatus.FAILED
+    assert by_ref["/zone-reports"].status is ObligationStatus.FAILED
     traces = events.of_type(conn, NET_TRACE, run_id=run_id)
-    assert traces and all(e.payload["service"] == "toolshed-gateway" for e in traces)
-    dash = next(b for b in briefs if "page /dashboard" in b)
-    assert "\nPre-pass found (" in dash and "Overdue badge" not in dash  # the bug was not known yet at the claim
+    assert traces and all(e.payload["service"] == "atlas-device-service" for e in traces)
+    zones = next(b for b in briefs if "page /zone-reports" in b)
+    assert "\nPre-pass found (" in zones and "Drift badge" not in zones  # the bug was not known yet at the claim
 
     reported, draft = fsm.report(conn, run_id, "human")
     assert reported.status is RunStatus.REPORTED and draft is not None
     body = str(draft.payload["body"])
-    assert body.startswith("QA Status: FAILED (build a") and "Overdue badge shows NaN [this change]" in body
+    assert body.startswith("QA Status: FAILED (build a") and "Drift badge shows NaN [this change]" in body
 
 
 # ---------------------------------------------------------------- without a browser
@@ -167,14 +167,14 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
     async def check(task: PageTask) -> PageOutcome:
         assert not conn.in_transaction and task.build == "a"
         seen.append(task.route)
-        if task.route != "/dashboard":
+        if task.route != "/zone-reports":
             return PageOutcome(result=PrepassResult.CLEAN, trace_ids=(f"{len(seen):032x}",))
-        hit = MonitorHit(kind=SignalKind.BAD_TEXT, sig_key="NaN #overdue", message="NaN", url=task.route, ts_ms=1)
-        failed = ((f"{0xD0:032x}", "GET /api/stats -> 500"),)
+        hit = MonitorHit(kind=SignalKind.BAD_TEXT, sig_key="NaN #drift-badge", message="NaN", url=task.route, ts_ms=1)
+        failed = ((f"{0xD0:032x}", "POST /graphql ZoneReportStats -> 500"),)
         return PageOutcome(PrepassResult.ANOMALY, hits=(hit,), trace_ids=(f"{0xD0:032x}",), failed_calls=failed)
 
     async def look(route: str) -> bool:
-        return route == "/dashboard"
+        return route == "/zone-reports"
 
     async def drive() -> list[str]:
         run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=facts)
@@ -184,11 +184,11 @@ def test_a_verify_run_end_to_end_with_a_fake_page_check(
         return briefs
 
     briefs = asyncio.run(drive())
-    assert sorted(seen) == ["/catalog", "/catalog/items/:itemId", "/dashboard"]  # the code search adds one
+    assert sorted(seen) == ["/devices/groups", "/devices/units", "/zone-reports"]  # the code search adds one
     _assert_closed_failed_and_reported(conn, run_id, briefs)
-    dash = next(b for b in briefs if "page /dashboard" in b)
-    assert f"- {0xD0:032x} GET /api/stats -> 500: query_loki_logs " in dash, "the failed call's logs"
-    assert not any("query_loki_logs" in b for b in briefs if b != dash), "a call that went through is not listed"
+    zones = next(b for b in briefs if "page /zone-reports" in b)
+    assert f"- {0xD0:032x} POST /graphql ZoneReportStats -> 500: query_loki_logs " in zones, "the failed call's logs"
+    assert not any("query_loki_logs" in b for b in briefs if b != zones), "a call that went through is not listed"
 
 
 # ---------------------------------------------------------------- in the browser
@@ -204,7 +204,7 @@ def _env(twin: Twin) -> EnvReport:
 
 
 def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Look:
-    """An explorer's look in a fresh context: open the route and read the overdue badge once the stats load."""
+    """An explorer's look in a fresh context: open the route and read the drift badge once the stats load."""
 
     async def look(route: str) -> bool:
         lease = await pool.lease(f"look-{secrets.token_hex(4)}", states["admin"], persona="admin")
@@ -212,7 +212,7 @@ def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Lo
             page = await lease.page()
             await page.goto(app_url(twin, route))
             await lease.network.idle(quiet_ms=300, timeout_ms=10_000)
-            badge = members_frame(page).locator("#overdue")
+            badge = main_frame(page).get_by_test_id("ZoneReports-drift-badge")
             return await badge.count() == 1 and (await badge.inner_text()) == "NaN"
         finally:
             await pool.release(lease.lease_id)
@@ -224,7 +224,7 @@ def _runtime(pool: Pool, conn: sqlite3.Connection, cas: CAS, twin: Twin, tmp_pat
     app = AppConfig(
         base_url=app_url(twin, ""),
         staging_hosts=pool.net_cfg.policy.staging_hosts,
-        route_params={"itemId": "1", "memberId": "1"},
+        route_params={"unitId": LIVE_UNIT, "tabId": "overview"},
     )
     cfg = WorkspaceConfig(app=app)
 
@@ -255,7 +255,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
         run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "a")
     results = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
-    assert results["/dashboard"] is PrepassResult.ANOMALY  # the NaN badge, the hydration warning, the overflow
+    assert results["/zone-reports"] is PrepassResult.ANOMALY  # the NaN badge, the hydration warning, the overflow
     briefs = await _explore(conn, run_id, facts, look)
     await _close(conn, run_id, facts, look, twin.logs)
     _assert_closed_failed_and_reported(conn, run_id, briefs)

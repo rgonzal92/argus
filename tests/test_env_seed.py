@@ -10,7 +10,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -37,20 +37,25 @@ from argus.integrations.netlayer import Block, Blocked, Net
 from argus.store import db, events, fixtures, pages, signals
 from argus.store.cas import CAS
 from argus.store.db import now_ms
-from synthetic_twin.app.server import Twin
+from synthetic_twin.app.server import LIVE_UNIT, Twin
 from twin_browser import (
     BROWSER,
     DENY_HTTP,
-    RESTORE_LIMITS,
+    RESTORE_UNIT_SETTINGS,
     TwinStore,
+    _gql,
     app_url,
-    members_frame,
+    main_frame,
     new_run,
     seed_recipes,
 )
 
 BASE = "http://app.example.com"
-ITEM = b'{"data": {"item": {"id": "1", "name": "drill", "maxLoans": 5, "loanDays": 14, "visibility": "PUBLIC"}}}'
+UNIT = (  # UnitDetail as the restore recipe reads it: the baseline is data.unit.settings
+    b'{"data": {"unit": {"id": "TEST-UNIT-01", "settings": {"airflowLimit": 120, "alias": "bench",'
+    b' "commissionedAt": "2026-01-01T00:00:00Z", "purgeDuration": "PT15M", "fanSpeed": 60, "enabledStages": [],'
+    b' "tags": [], "notes": "", "ecoMode": false}}}}'
+)
 REVIEWED = GuardPolicy(version=1, staging_hosts=("app.example.com",), deny=DenyPolicy(reviewed_ms=1))
 UNREVIEWED = GuardPolicy(version=1, staging_hosts=("app.example.com",), deny=DenyPolicy(reviewed_ms=0))
 
@@ -332,7 +337,7 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
 ) -> None:
     cas = CAS(tmp_path / "cas")
     gql = BASE + "/graphql"
-    item = _create_recipe("item", stands_in_for=("UpdateItem", "UpdateLoanLimits"))
+    item = _create_recipe("item", stands_in_for=("UpdateItem", "UpdateUnitSettings"))
     member = SeedRecipe(
         kind="member",
         create=SeedCall(method="POST", url="/api/members", body={"name": "f"}),
@@ -345,7 +350,7 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
     async def run() -> None:
         run_id = _new_run(conn, "run_aim")
         net = _FakeNet(200, b'{"data": {"createItem": {"id": "105"}}, "id": "105"}')
-        env = WriteEnv(conn, cas, REVIEWED, [item, member], BASE, run_id, restores=[RESTORE_LIMITS])
+        env = WriteEnv(conn, cas, REVIEWED, [item, member], BASE, run_id, restores=[RESTORE_UNIT_SETTINGS])
         primary = _lease(net)
 
         _record_captured(
@@ -397,7 +402,7 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
 
         # Designated record (RestoreRecipe) requires a bound id position; matching value alone is not enough
         restore_env = WriteEnv(
-            conn, cas, REVIEWED, [], BASE, _new_run(conn, "run_aim_restore"), restores=[RESTORE_LIMITS]
+            conn, cas, REVIEWED, [], BASE, _new_run(conn, "run_aim_restore"), restores=[RESTORE_UNIT_SETTINGS]
         )
         _record_captured(
             conn,
@@ -405,11 +410,11 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
             method="POST",
             url=gql,
             path_pattern="/graphql",
-            body={"operationName": "UpdateLoanLimits", "variables": {"input": {"maxLoans": 1}}},
-            operation="UpdateLoanLimits",
+            body={"operationName": "UpdateUnitSettings", "variables": {"input": {"airflowLimit": 150}}},
+            operation="UpdateUnitSettings",
         )
         with pytest.raises(WriteRefused, match="cannot replace"):
-            async with restore_env.provision(_lease(_FakeNet(200, ITEM)), "UpdateLoanLimits"):
+            async with restore_env.provision(_lease(_FakeNet(200, UNIT)), "UpdateUnitSettings"):
                 pass
 
     asyncio.run(run())
@@ -427,37 +432,37 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
         url=gql,
         path_pattern="/graphql",
         body={
-            "operationName": "UpdateLoanLimits",
-            "variables": {"branch": "south", "input": {"itemId": "2", "maxLoans": 3}},
+            "operationName": "UpdateUnitSettings",
+            "variables": {"input": {"unitId": "unit-02", "airflowLimit": 150}},
         },
-        operation="UpdateLoanLimits",
+        operation="UpdateUnitSettings",
     )
 
     def restore_env(run_id: str, restore_s: float = 30.0) -> WriteEnv:
-        return WriteEnv(conn, cas, REVIEWED, [], BASE, run_id, restores=[RESTORE_LIMITS], restore_s=restore_s)
+        return WriteEnv(conn, cas, REVIEWED, [], BASE, run_id, restores=[RESTORE_UNIT_SETTINGS], restore_s=restore_s)
 
     async def run() -> None:
         # 1. Baseline ledgered LIVE during probe, TORN_DOWN on exit, and LIVE/ORPHANED rivals rejected without reading
         run_id = _new_run(conn, "run_r1")
-        net = _FakeNet(200, ITEM)
-        async with restore_env(run_id).provision(_lease(net), "UpdateLoanLimits") as aimed:
+        net = _FakeNet(200, UNIT)
+        async with restore_env(run_id).provision(_lease(net), "UpdateUnitSettings") as aimed:
             assert aimed.created_ids == ()
             assert aimed.body == {
-                "operationName": "UpdateLoanLimits",
-                "variables": {"branch": "north", "input": {"itemId": "1", "maxLoans": 3}},
+                "operationName": "UpdateUnitSettings",
+                "variables": {"input": {"unitId": LIVE_UNIT, "airflowLimit": 150}},
             }
             [live_fx] = fixtures.live(conn, run_id)
             assert live_fx.teardown_args["restore"] is True and live_fx.teardown_args["persona"] == "admin"
             assert fixtures.remote_spans(conn, run_id) == []  # designated record stays out of sweep terms
-            assert fixtures.live_target(conn, "item_limits", "1")
+            assert fixtures.live_target(conn, "unit_settings", LIVE_UNIT)
         assert not fixtures.live(conn, run_id) and net.sent == 2  # 1 read + 1 restore
 
         # Another process/Run holding the record LIVE is rejected before reading Staging
         with db.write(conn):
-            fixtures.register(conn, Fixture(run_id, "item_limits", "1", "POST /graphql", {"restore": True}))
-        rival_net = _FakeNet(200, ITEM)
+            fixtures.register(conn, Fixture(run_id, "unit_settings", LIVE_UNIT, "POST /graphql", {"restore": True}))
+        rival_net = _FakeNet(200, UNIT)
         with pytest.raises(WriteRefused, match="LIVE"):
-            async with restore_env(_new_run(conn, "run_r_rival")).provision(_lease(rival_net), "UpdateLoanLimits"):
+            async with restore_env(_new_run(conn, "run_r_rival")).provision(_lease(rival_net), "UpdateUnitSettings"):
                 pass
         assert rival_net.sent == 0
         with db.write(conn):
@@ -465,15 +470,15 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
 
         # 2. Failed restore retries once, marks ORPHANED, logs fixture.orphaned, appends warning, blocks next capture
         run_fail = _new_run(conn, "run_r_fail")
-        replies = iter([_Reply(200, ITEM), _Reply(500, b""), _Reply(500, b"")])
+        replies = iter([_Reply(200, UNIT), _Reply(500, b""), _Reply(500, b"")])
         fail_net = _FakeNet(on_request=lambda *_: next(replies))
-        async with restore_env(run_fail).provision(_lease(fail_net), "UpdateLoanLimits") as aimed:
+        async with restore_env(run_fail).provision(_lease(fail_net), "UpdateUnitSettings") as aimed:
             pass
         assert fail_net.sent == 3 and aimed.warnings and "ORPHANED" in aimed.warnings[0]
         assert any(e.event_type == "fixture.orphaned" for e in events.for_run(conn, run_fail))
         with pytest.raises(WriteRefused, match="ORPHANED"):
             async with restore_env(_new_run(conn, "run_after_orphan")).provision(
-                _lease(_FakeNet(200, ITEM)), "UpdateLoanLimits"
+                _lease(_FakeNet(200, UNIT)), "UpdateUnitSettings"
             ):
                 pass
         with db.write(conn):
@@ -484,11 +489,11 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
 
         def race_read(*_: object) -> _Reply:
             with db.write(conn):
-                fixtures.register(conn, Fixture(rival, "item_limits", "1", "POST /graphql", {"restore": True}))
-            return _Reply(200, ITEM)
+                fixtures.register(conn, Fixture(rival, "unit_settings", LIVE_UNIT, "POST /graphql", {"restore": True}))
+            return _Reply(200, UNIT)
 
         with pytest.raises(WriteRefused, match="LIVE"):
-            async with restore_env(run_race).provision(_lease(_FakeNet(on_request=race_read)), "UpdateLoanLimits"):
+            async with restore_env(run_race).provision(_lease(_FakeNet(on_request=race_read)), "UpdateUnitSettings"):
                 pass
         assert not fixtures.live(conn, run_race)
         with db.write(conn):
@@ -503,12 +508,12 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
             if calls[0] == 2:
                 await asyncio.sleep(0.15)
                 return _Reply(200, b'{"data": {}}')
-            return _Reply(200, ITEM)
+            return _Reply(200, UNIT)
 
         cancel_net = _FakeNet(on_request=slow_restore)
 
         async def body() -> None:
-            async with restore_env(run_cancel).provision(_lease(cancel_net), "UpdateLoanLimits"):
+            async with restore_env(run_cancel).provision(_lease(cancel_net), "UpdateUnitSettings"):
                 await asyncio.sleep(5.0)
 
         task = asyncio.get_running_loop().create_task(body())
@@ -526,10 +531,10 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
             stuck_calls[0] += 1
             if stuck_calls[0] == 2:
                 await asyncio.sleep(5.0)
-            return _Reply(200, ITEM)
+            return _Reply(200, UNIT)
 
         async with restore_env(run_stuck, restore_s=0.05).provision(
-            _lease(_FakeNet(on_request=hung_restore)), "UpdateLoanLimits"
+            _lease(_FakeNet(on_request=hung_restore)), "UpdateUnitSettings"
         ) as aimed:
             pass
         assert len(fixtures.live(conn, run_stuck)) == 1 and aimed.warnings and "LIVE" in aimed.warnings[0]
@@ -545,14 +550,17 @@ def test_provision_serializes_concurrent_restores_across_event_loops(conn: sqlit
         method="POST",
         url=BASE + "/graphql",
         path_pattern="/graphql",
-        body={"operationName": "UpdateLoanLimits", "variables": {"input": {"itemId": "1", "maxLoans": 3}}},
-        operation="UpdateLoanLimits",
+        body={
+            "operationName": "UpdateUnitSettings",
+            "variables": {"input": {"unitId": LIVE_UNIT, "airflowLimit": 150}},
+        },
+        operation="UpdateUnitSettings",
     )
     order: list[str] = []
 
     async def probe(name: str, run_id: str) -> None:
-        env = WriteEnv(conn, cas, REVIEWED, [], BASE, run_id, restores=[RESTORE_LIMITS])
-        async with env.provision(_lease(_FakeNet(200, ITEM)), "UpdateLoanLimits"):
+        env = WriteEnv(conn, cas, REVIEWED, [], BASE, run_id, restores=[RESTORE_UNIT_SETTINGS])
+        async with env.provision(_lease(_FakeNet(200, UNIT)), "UpdateUnitSettings"):
             order.append(f"{name} in")
             await asyncio.sleep(0.02)
             order.append(f"{name} out")
@@ -660,27 +668,27 @@ async def test_seed_registers_the_resolved_teardown_and_teardown_is_lifo(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
     run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
-    item = await seed(twin_store.conn, admin, recipes["item"], base_url=base, run_id=run_id)
-    member = await seed(twin_store.conn, admin, recipes["member"], base_url=base, run_id=run_id)
-    assert item.remote_id in twin.items["north"] and member.remote_id in twin.members
-    assert item.teardown_args["body"] == {
-        "operationName": "DeleteItem",
-        "variables": {"branch": "north", "id": item.remote_id},
-    }
-    assert member.teardown_op == f"DELETE {twin.origin('members')}/api/members/{member.remote_id}"
-    assert [f.fixture_id for f in fixtures.live(twin_store.conn, run_id)] == [member.fixture_id, item.fixture_id]
+    unit = await seed(twin_store.conn, admin, recipes["unit"], base_url=base, run_id=run_id)
+    transfer = await seed(twin_store.conn, admin, recipes["config_transfer"], base_url=base, run_id=run_id)
+    assert unit.remote_id in twin.units and transfer.remote_id in twin.config_transfers
+    assert unit.teardown_args["body"] == _gql("DeleteUnit", id=unit.remote_id).body
+    assert transfer.teardown_op == f"DELETE {twin.origin('config_tool')}/api/config-transfers/{transfer.remote_id}"
+    assert [f.fixture_id for f in fixtures.live(twin_store.conn, run_id)] == [transfer.fixture_id, unit.fixture_id]
 
-    twin.members.pop(member.remote_id)  # already gone: a 404 still counts as torn down
+    twin.patch("configTransfers", transfer.remote_id, None)  # already gone: a 404 still counts as torn down
     done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
-    assert [(f.kind, s) for f, s in done] == [("member", FixtureStatus.TORN_DOWN), ("item", FixtureStatus.TORN_DOWN)]
-    assert item.remote_id not in twin.items["north"] and not fixtures.live(twin_store.conn, run_id)
+    assert [(f.kind, s) for f, s in done] == [
+        ("config_transfer", FixtureStatus.TORN_DOWN),
+        ("unit", FixtureStatus.TORN_DOWN),
+    ]
+    assert unit.remote_id not in twin.units and not fixtures.live(twin_store.conn, run_id)
 
 
 @BROWSER
 async def test_a_teardown_that_keeps_failing_is_orphaned_after_one_retry(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
-    run_id, recipe = new_run(twin_store), seed_recipes(twin)["reservation"]
+    run_id, recipe = new_run(twin_store), seed_recipes(twin)["unit_check"]
     denied = DENY_HTTP.path.replace("*", "undo")
     blocked = msgspec.structs.replace(recipe, teardown=SeedCall(method="POST", url=denied + "/{id}"))
     fx = await seed(twin_store.conn, admin, blocked, base_url=twin.origin("app"), run_id=run_id)
@@ -688,72 +696,84 @@ async def test_a_teardown_that_keeps_failing_is_orphaned_after_one_retry(
     done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert done == [(fx, FixtureStatus.ORPHANED)]
     assert len(admin.network.drain_blocks()) == 2  # the first try and one retry
-    twin.reservations.pop(fx.remote_id)
+    twin.patch("unitChecks", fx.remote_id, None)
 
 
 @BROWSER
 async def test_watch_creates_ledgers_what_the_page_creates(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     run_id, recipes = new_run(twin_store), list(seed_recipes(twin).values())
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog/items/1"))
-    frame = members_frame(page)
+    await page.goto(app_url(twin, f"/devices/units/{LIVE_UNIT}/overview"))
+    frame = main_frame(page)
     async with watch_creates(twin_store.conn, admin, recipes, base_url=twin.origin("app"), run_id=run_id) as w:
-        await frame.get_by_test_id("reserve-btn").click()
-        await frame.get_by_test_id("confirm-reserve").click()
-        await frame.get_by_role("status").filter(has_text="Reserved").wait_for()
-    assert [(f.kind, f.remote_id in twin.reservations) for f in w.created] == [("reservation", True)]
+        await frame.get_by_test_id("UnitOverview-scheduleCheck-button").click()
+        await frame.get_by_test_id("ConfirmCheckDialog-confirm-button").click()
+        await frame.get_by_test_id("Toast-message-display").filter(has_text="Check scheduled").wait_for()
+    assert [(f.kind, f.remote_id in twin.unit_checks) for f in w.created] == [("unit_check", True)]
     await teardown(twin_store.conn, lambda _: admin.network, run_id)
-    assert w.created[0].remote_id not in twin.reservations
+    assert w.created[0].remote_id not in twin.unit_checks
 
 
 @BROWSER
 async def test_seed_refuses_a_response_without_an_id(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
-    recipe = seed_recipes(twin)["item"]
-    wrong = msgspec.structs.replace(recipe, id_path="data.createItem.nope")
-    before = set(twin.items["north"])
+    recipe = seed_recipes(twin)["unit"]
+    wrong = msgspec.structs.replace(recipe, id_path="data.createUnit.nope")
+    before = set(twin.units)
     with pytest.raises(SeedError, match="no id at"):
         await seed(twin_store.conn, admin, wrong, base_url=twin.origin("app"), run_id=new_run(twin_store))
-    for stray in set(twin.items["north"]) - before:
-        twin.items["north"].pop(stray)
+    for stray in set(twin.units) - before:
+        twin.patch("units", stray, None)
 
 
 @BROWSER
 async def test_a_captured_baseline_is_written_back_and_survives_a_crash(
     admin: Lease, twin: Twin, twin_store: TwinStore
 ) -> None:
-    base, item = twin.origin("app"), twin.items["north"]["1"]
+    base = twin.origin("app")
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog/items/1/settings"))
-    await members_frame(page).get_by_test_id("save-limits").click()
-    await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
+    await page.goto(app_url(twin, f"/devices/units/{LIVE_UNIT}/settings"))
+    frame = main_frame(page)
+    await frame.get_by_test_id("UnitSettings-edit-button").click()
+    await frame.get_by_test_id("UnitSettings-save-button").click()
+    await frame.get_by_test_id("Toast-message-display").filter(has_text="Settings saved").wait_for()
     await admin.network.idle()
+    baseline: dict[str, Any] = twin.units[LIVE_UNIT]["settings"]
 
-    async def set_max_loans(n: int) -> None:
-        inp = {"itemId": "1", "maxLoans": n}
-        change = {"operationName": "UpdateLoanLimits", "variables": {"branch": "north", "input": inp}}
-        assert (await send(admin.network, "POST", base + "/graphql", change))[0] == 200 and item["maxLoans"] == n
+    def airflow() -> int:
+        return int(twin.units[LIVE_UNIT]["settings"]["airflowLimit"])
 
-    run_id = new_run(twin_store)
+    async def set_airflow(n: int) -> None:
+        change = _gql("UpdateUnitSettings", input={"unitId": LIVE_UNIT, "airflowLimit": n}).body
+        assert (await send(admin.network, "POST", base + "/graphql", change))[0] == 200 and airflow() == n
+
+    run_id, other = new_run(twin_store), 199 if baseline["airflowLimit"] != 199 else 198
     try:
-        env = WriteEnv(twin_store.conn, twin_store.cas, REVIEWED, [], base, run_id, restores=[RESTORE_LIMITS])
-        async with env.provision(admin, "UpdateLoanLimits"):
+        env = WriteEnv(twin_store.conn, twin_store.cas, REVIEWED, [], base, run_id, restores=[RESTORE_UNIT_SETTINGS])
+        async with env.provision(admin, "UpdateUnitSettings"):
             assert len(fixtures.live(twin_store.conn, run_id)) == 1
-            await set_max_loans(9)
-        assert item["maxLoans"] == 5 and not fixtures.live(twin_store.conn, run_id)
+            await set_airflow(other)
+        assert twin.units[LIVE_UNIT]["settings"] == baseline and not fixtures.live(twin_store.conn, run_id)
 
         # Simulate a crash during restore (timeout=0): LIVE row stays for `seed teardown`
         crashed = new_run(twin_store)
         crashed_env = WriteEnv(
-            twin_store.conn, twin_store.cas, REVIEWED, [], base, crashed, restores=[RESTORE_LIMITS], restore_s=0.0
+            twin_store.conn,
+            twin_store.cas,
+            REVIEWED,
+            [],
+            base,
+            crashed,
+            restores=[RESTORE_UNIT_SETTINGS],
+            restore_s=0.0,
         )
-        async with crashed_env.provision(admin, "UpdateLoanLimits"):
-            await set_max_loans(9)
+        async with crashed_env.provision(admin, "UpdateUnitSettings"):
+            await set_airflow(other)
         [row] = fixtures.live(twin_store.conn, crashed)
         assert row.teardown_args["persona"] == "admin" and row.teardown_args["restore"] is True
         done = await teardown(twin_store.conn, lambda _: admin.network, crashed)
-        assert [s for _, s in done] == [FixtureStatus.TORN_DOWN] and item["maxLoans"] == 5
+        assert [s for _, s in done] == [FixtureStatus.TORN_DOWN] and twin.units[LIVE_UNIT]["settings"] == baseline
     finally:
-        item["maxLoans"] = 5
+        twin.patch("units", LIVE_UNIT, {"settings": baseline})
 
 
 # ---------------------------------------------------------------- a GraphQL refusal creates nothing

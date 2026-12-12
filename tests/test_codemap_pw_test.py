@@ -319,13 +319,13 @@ def test_the_twin_declares_a_tests_repo() -> None:
 
 def test_twin_tests_cover_its_routes_and_operations(twin: sqlite3.Connection) -> None:
     covered = {d for _, d in _covers(twin)}
-    assert {"/catalog", "/catalog/items/:itemId", "/catalog/items/:itemId/settings", "/dashboard"} <= covered
-    assert {"/members/:memberId", "ReserveItem", "UpdateLoanLimits", "DashboardStats"} <= covered
-    settings = twin.execute("SELECT page_id FROM pages WHERE route_pattern = '/catalog/items/:itemId/settings'")
+    assert {"/devices/units", "/devices/units/:unitId/:tabId", "/zone-reports"} <= covered
+    assert {"/config-tool/transfer", "CreateUnitCheck", "UpdateUnitSettings", "ZoneReportStats"} <= covered
+    settings = twin.execute("SELECT page_id FROM pages WHERE route_pattern = '/devices/units/:unitId/:tabId'")
     titles = [t[0] for t in pwtest.e2e_tests_for(twin, page_ids=[settings.fetchone()[0]])]
-    assert "item settings › loans/limits section › saves the loan limits" in titles
-    by_id = pwtest.e2e_tests_for(twin, test_ids=["confirm-reserve"])
-    assert [t[0] for t in by_id] == ["catalog › reserves an item from its page"]
+    assert "unit settings › airflow section › saves the airflow limit" in titles
+    by_id = pwtest.e2e_tests_for(twin, test_ids=["ConfirmCheckDialog-confirm-button"])
+    assert [t[0] for t in by_id] == ["units › schedules a check from a unit page"]
     counts = sync.rule_counts(twin)
     assert counts["rule.pw-test.matches"] > 0 and counts["rule.pw-test.missed"] == 1  # one title built in a loop
 

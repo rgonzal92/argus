@@ -114,7 +114,7 @@ def _ticket(summary: str, description: str | None = None) -> dict[str, Any]:
     return changed
 
 
-NEW_CRITERIA = "AC1: the overdue badge on /dashboard shows a red number"
+NEW_CRITERIA = "AC1: the drift badge on /zone-reports shows a red number"
 
 
 def _run_id(out: str) -> str:
@@ -129,9 +129,12 @@ def planned(ctx: Ctx) -> str:
     return run_id
 
 
-def test_run_status_says_why_the_prepass_did_not_check_a_page(ctx: Ctx) -> None:
-    run_id, conn = planned(ctx), ctx.db()
-    why = "no value for :itemId, so the page was not opened: set them under [app.route_params] in .argus/config.toml"
+def test_run_status_says_why_the_prepass_did_not_check_a_page(ctx: Ctx, acli: Path) -> None:
+    ticket: dict[str, Any] = json.loads(json.dumps(TICKET))
+    ticket["fields"]["description"] += "\nAC3: the settings tab on /devices/units/:unitId/settings saves"
+    (acli / f"{KEY}.json").write_text(json.dumps(ticket), encoding="utf-8")
+    run_id, conn = planned(ctx), ctx.db()  # DEMO-7 names no page with a route parameter: AC3 adds one
+    why = "no value for :unitId, so the page was not opened: set them under [app.route_params] in .argus/config.toml"
 
     async def check(task: PageTask) -> PageOutcome:
         return PageOutcome(PrepassResult.ERROR, error=why) if ":" in task.route else PageOutcome(PrepassResult.CLEAN)
@@ -225,11 +228,11 @@ def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
     assert run and (run.status, run.budget, run.persona) == (RunStatus.CREATED, BudgetMode.LEAN, "admin")
 
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
-    assert "<untrusted_evidence" in out and f"{AC1}: the overdue badge on /dashboard" in out
+    assert "<untrusted_evidence" in out and f"{AC1}: the drift badge on /zone-reports" in out
     assert last(out) == f"next: argus run plan {run_id}"
 
     out = ok(ctx, cmd_run.run_plan, run_id)
-    assert f"run {run_id} PREPASS_RUNNING" in out and "/dashboard QUEUED" in out
+    assert f"run {run_id} PREPASS_RUNNING" in out and "/zone-reports QUEUED" in out
     assert f"acceptance_criterion {AC1}" in out and "backend_sweep backend" in out
 
 
@@ -245,7 +248,7 @@ def test_hydrate_reads_the_mapped_jira_fields_and_drift_watches_them(ctx: Ctx, a
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
     assert f"{AC1}: the badge is red when overdue" in out and "Steps to reproduce: Open it" in out
-    assert "the overdue badge on /dashboard shows a number" in out  # the description's criteria still count
+    assert "the drift badge on /zone-reports shows a number" in out  # the description's criteria still count
     ok(ctx, cmd_run.run_plan, run_id)
     issue["fields"]["customfield_10002"] = "Open it twice"
     (acli / f"{KEY}.json").write_text(json.dumps(issue), encoding="utf-8")
@@ -269,10 +272,10 @@ def test_run_start_refuses_what_is_not_a_ticket_key_before_writing(ctx: Ctx, key
 
 
 def test_an_explore_run_takes_targets_and_no_ticket(ctx: Ctx) -> None:
-    run_id = _run_id(ok(ctx, cmd_run.run_start, "--explore", "--target", "/catalog,/dashboard"))
+    run_id = _run_id(ok(ctx, cmd_run.run_start, "--explore", "--target", "/devices/units,/zone-reports"))
     run = runs.get(ctx.db(), run_id)
     assert run and run.ticket_key is None and run.persona == "admin"  # the first configured persona
-    assert "/catalog" in ok(ctx, cmd_run.plan_hydrate, run_id)
+    assert "/devices/units" in ok(ctx, cmd_run.plan_hydrate, run_id)
     assert call(ctx, cmd_run.run_start, "--explore", exit=1).err.startswith("argus: an EXPLORE run needs")
     assert "expected 1 arguments" in call(ctx, cmd_run.run_start, exit=2).err
 
@@ -280,9 +283,9 @@ def test_an_explore_run_takes_targets_and_no_ticket(ctx: Ctx) -> None:
 def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     (acli / f"{KEY}.json").unlink()
-    paste = b"Show the overdue count\nAC1: the overdue badge on /dashboard shows a number TBD\n"
+    paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
     out = ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
-    assert "Show the overdue count" in out
+    assert "Show the drift minutes" in out
     assert "--paste takes the ticket text" in call(ctx, cmd_run.plan_hydrate, run_id, "--paste", "x", exit=2).err
 
     out = ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
@@ -301,8 +304,8 @@ def _runs(ctx: Ctx) -> int:
 
 
 def test_ask_parks_a_standalone_question_without_a_run(ctx: Ctx) -> None:
-    page = pages.page_id(ctx.db(), "/dashboard")
-    argv = ["--ask", "Is the overdue count per tenant?", "--page", "/dashboard", "--ticket", KEY, "--tenant", "acme"]
+    page = pages.page_id(ctx.db(), "/zone-reports")
+    argv = ["--ask", "Is the overdue count per tenant?", "--page", "/zone-reports", "--ticket", KEY, "--tenant", "acme"]
     out = ok(ctx, cmd_run.run_plan, *argv, "--assumption", "yes, per tenant")
     asked = int(out.split()[1])
     assert out.splitlines()[0] == f"decision {asked} parked"
@@ -358,7 +361,7 @@ def test_answer_sets_a_standalone_decision_and_refuses_an_unknown_one(ctx: Ctx) 
 def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
     """The first positional decides: a run id (run_...) makes it the Run's --answer; anything else is answer text."""
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
-    paste = b"Show the overdue count\nAC1: the overdue badge on /dashboard shows a number TBD\n"
+    paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
     ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
     ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
     blocking = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
@@ -390,9 +393,9 @@ def test_a_standalone_answer_to_a_runs_own_question_is_refused_with_the_run_form
 
 def test_an_answered_standalone_decision_is_recalled_by_a_later_runs_dossier(ctx: Ctx) -> None:
     asks = {
-        "page": ["--ask", "Does the badge count archived items?", "--page", "/dashboard"],
+        "page": ["--ask", "Does the badge count archived items?", "--page", "/zone-reports"],
         "ticket": ["--ask", "Who owns the stats call?", "--ticket", KEY],
-        "words": ["--ask", "Does the overdue badge count weekends?"],  # no page, no ticket: shares 3 words
+        "words": ["--ask", "Does the drift badge count minutes?"],  # no page, no ticket: shares 3 words
         "mine": ["--ask", "Is the dashboard tenant aware?", "--ticket", KEY, "--tenant", "acme"],
         "other": ["--ask", "Is the dashboard cached?", "--ticket", KEY, "--tenant", "globex"],
         "open": ["--ask", "Is the badge animated?", "--ticket", KEY],
@@ -423,7 +426,7 @@ def test_a_jira_failure_is_refused_with_the_next_step(ctx: Ctx, acli: Path) -> N
 
 def test_claim_page_checks_drift_once_per_run(ctx: Ctx, acli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_id = dispatched(ctx)
-    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Show the overdue count, in red", NEW_CRITERIA)))
+    (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Show the drift minutes, in red", NEW_CRITERIA)))
     reads: list[str] = []
     real = jira.view
 
@@ -494,17 +497,22 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
     with db.write(conn):  # the explorer's browser goto, as the browser commands log it
-        step: dict[str, JsonValue] = {"lease_id": lease, "op": MacroOp.GOTO.value, "target": "/dashboard", "value": ""}
+        step: dict[str, JsonValue] = {
+            "lease_id": lease,
+            "op": MacroOp.GOTO.value,
+            "target": "/zone-reports",
+            "value": "",
+        }
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
     first, *rest = mine(conn, run_id, page_id)
-    argv = [lease, "--blocked", "--failed", str(first), "--bug", "Overdue badge shows NaN", "--severity", "high"]
+    argv = [lease, "--blocked", "--failed", str(first), "--bug", "Drift badge shows NaN", "--severity", "high"]
     out = ok(ctx, cmd_run.run_record_page, *argv, "--symptom", "The badge renders NaN", "--expect-text", "NaN")
     (seen,) = bugs.run_sightings(conn, run_id)
     bug = bugs.get(conn, seen.bug_id)
     assert bug and (bug.status, bug.severity, bug.title) == (
         BugStatus.SUSPECTED,
         Severity.HIGH,
-        "Overdue badge shows NaN",
+        "Drift badge shows NaN",
     )
     assert f"bug {bug.bug_id} SUSPECTED" in out
     failed = next(o for o in coverage.for_run(conn, run_id) if o.obligation_id == first)
@@ -614,7 +622,7 @@ def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ct
     calls = [line for line in out.splitlines() if line.startswith("mcp__grafana__query_loki_logs ")]
     assert calls, out
     first = json.loads(calls[0].split(" ", 1)[1])
-    assert first["datasourceUid"] == UID and first["limit"] == 40 and "toolshed" in first["logql"]
+    assert first["datasourceUid"] == UID and first["limit"] == 40 and "atlas" in first["logql"]
     assert f"argus run close --sweep {run_id} --results @<file>" in out
 
     bad = call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b'{"lines": 1}', exit=2)
@@ -739,16 +747,16 @@ def _inbox_work(ctx: Ctx, acli: Path) -> tuple[str, str, str, str]:
     (run id, the FILED bug, the staged bug's draft, the comment's draft)."""
     conn = ctx.db()
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
-    page = pages.page_for_path(conn, "/dashboard")
+    page = pages.page_for_path(conn, "/zone-reports")
     assert page is not None
-    obs = BugObservation(route_pattern="/dashboard", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
+    obs = BugObservation(route_pattern="/zone-reports", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
     with db.write(conn):
         bug_id = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
         bugs.set_status(conn, bug_id, BugStatus.CONFIRMED)
         filed = triage.stage(conn, bug_id, project_key="DEMO")
         drafts.mark_published(conn, filed, FILED_KEY)
         blank = BugObservation(
-            route_pattern="/dashboard", title="Chart blank", symptom="empty", severity=Severity.LOW, http_status=500
+            route_pattern="/zone-reports", title="Chart blank", symptom="empty", severity=Severity.LOW, http_status=500
         )
         other = triage.observe(conn, run_id, blank, own_change=False, page_id=page, actor="coordinator")
         bugs.set_status(conn, other, BugStatus.CONFIRMED)
@@ -775,7 +783,7 @@ def test_inbox_lists_work_and_marks_a_done_filed_bug_fixed(ctx: Ctx, acli: Path)
     assert bug and bug.status is BugStatus.FIXED
     text = path.read_text()
     assert text.startswith("# Inbox\n")
-    assert f"{KEY}: Show the overdue count on the dashboard" in text
+    assert f"{KEY}: Show the drift minutes on the zone reports" in text
     assert f"{run_id} CREATED: argus plan hydrate {run_id}" in text
     assert f"{staged} comment on {KEY}" in text and f"{AC9} is not settled" in text
     assert f"{new_bug} create_bug on DEMO" in text and "2 staged drafts" in out
@@ -827,13 +835,13 @@ def test_inbox_reports_filed_keys_missing_from_jira_and_still_marks_the_others(
     monkeypatch.setattr(jira, "KEY_BATCH", 3)
     run_id, first, _, _ = _inbox_work(ctx, acli)  # FILED_KEY, done in Jira
     gone, later, lost = (f"DEMO-{n}" for n in (101, 102, 103))  # batches [FILED_KEY, gone, later], [lost]
-    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
+    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/zone-reports")
     assert page is not None
     filed = {}
     with db.write(conn):
         for key, http in ((gone, 502), (later, 503), (lost, 504)):  # a status of its own: a bug of its own (tier 1)
             obs = BugObservation(
-                route_pattern="/dashboard", title=key, symptom="x", severity=Severity.LOW, http_status=http
+                route_pattern="/zone-reports", title=key, symptom="x", severity=Severity.LOW, http_status=http
             )
             filed[key] = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
             bugs.set_status(conn, filed[key], BugStatus.CONFIRMED)
@@ -855,11 +863,11 @@ def test_inbox_a_failing_batch_spares_the_others(ctx: Ctx, acli: Path, monkeypat
     monkeypatch.setattr(jira, "KEY_BATCH", 1)
     run_id, first, _, _ = _inbox_work(ctx, acli)
     later = "DEMO-102"
-    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/dashboard")
+    conn, page = ctx.db(), pages.page_for_path(ctx.db(), "/zone-reports")
     assert page is not None
     with db.write(conn):
         obs = BugObservation(
-            route_pattern="/dashboard", title=later, symptom="x", severity=Severity.LOW, http_status=503
+            route_pattern="/zone-reports", title=later, symptom="x", severity=Severity.LOW, http_status=503
         )
         bug = triage.observe(conn, run_id, obs, own_change=False, page_id=page, actor="coordinator")
         bugs.set_status(conn, bug, BugStatus.CONFIRMED)
@@ -1028,7 +1036,7 @@ def test_a_run_that_ended_is_never_resumed(ctx: Ctx, end: str) -> None:
 def test_another_persona_or_tenant_starts_a_new_run(ctx: Ctx) -> None:
     first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
     assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started ")
-    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "north").startswith("started ")
+    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "org-central").startswith("started ")
     assert len({r.run_id for r in runs.open_runs(ctx.db())} - {first}) == 2
 
 

@@ -19,8 +19,19 @@ from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.env_seed import WriteEnv, teardown
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.session import Session, SessionError
-from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, TwinStore, app_url, members_frame, new_run, seed_recipes
+from synthetic_twin.app.server import LIVE_UNIT, Twin
+from twin_browser import BROWSER, TwinStore, app_url, main_frame, new_run, seed_recipes
+
+SETTINGS = f"/devices/units/{LIVE_UNIT}/settings"
+
+
+async def _save_settings(lease: Lease) -> None:
+    """Save the unit settings form unchanged (Edit, then Save) on the page already open, and wait for the toast."""
+    frame = main_frame(await lease.page())
+    await frame.get_by_test_id("UnitSettings-edit-button").click()
+    await frame.get_by_test_id("UnitSettings-save-button").click()
+    await frame.get_by_test_id("Toast-message-display").filter(has_text="Settings saved").wait_for()
+    await lease.network.idle()
 
 
 def test_values_just_outside_each_constraint() -> None:
@@ -67,11 +78,12 @@ async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin
     s = Session(
         admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id, run_probe=runner
     )
-    await s.goto("/catalog")
+    await s.goto("/devices/units")
     assert "probe nav_resilience: ran (back, forward and reload held)" in await s.probe("nav_resilience")
     assert "probe network_fault: not run (name the call" in await s.probe("network_fault")
-    assert "unhandled" in await s.probe("network_fault", "CatalogItems")
-    refused = await s.probe("boundary_inputs", "UpdateLoanLimits")  # the pool's policy is not reviewed
+    await s.goto("/zone-reports")  # the page that does not handle a failed call (README "Planted defects")
+    assert "unhandled" in await s.probe("network_fault", "ZoneReportStats")
+    refused = await s.probe("boundary_inputs", "UpdateUnitSettings")  # the pool's policy is not reviewed
     assert "probe boundary_inputs: not run (the deny list has not been reviewed" in refused
     with pytest.raises(SessionError, match="unknown probe 'no_such_probe'"):
         await s.probe("no_such_probe")
@@ -109,7 +121,7 @@ async def test_auth_matrix_borrows_lazily_and_releases_every_borrowed_lease(
     )
     run_id = new_run(twin_store)
     s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=run_id, run_probe=runner)
-    await s.goto("/catalog")
+    await s.goto("/devices/units")
     assert "the deny list has not been reviewed" in await s.probe("auth_matrix")
     assert borrowed == []  # unreviewed deny list: zero extra Persona Leases opened
 
@@ -123,12 +135,9 @@ async def test_auth_matrix_borrows_lazily_and_releases_every_borrowed_lease(
         assert "probe auth_matrix: not run (no sensitive call" in await s.probe("auth_matrix")
         assert borrowed == []
 
-        # Capture a covered sensitive call on /catalog/items/1/settings -> extra Leases borrowed & released
-        page = await admin.page()
-        await s.goto("/catalog/items/1/settings")
-        await members_frame(page).get_by_test_id("save-limits").click()
-        await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
-        await admin.network.idle()
+        # Capture a covered sensitive call on the unit settings page -> extra Leases borrowed & released
+        await s.goto(SETTINGS)
+        await _save_settings(admin)
         assert "probe auth_matrix: ran" in await s.probe("auth_matrix")
     finally:
         admin.network.cfg = old_cfg
@@ -141,10 +150,8 @@ async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
     admin: Lease, readonly: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
 ) -> None:
     page = await admin.page()  # capture the settings form's call once, as admin
-    await page.goto(app_url(twin, "/catalog/items/1/settings"))
-    await members_frame(page).get_by_test_id("save-limits").click()
-    await members_frame(page).get_by_role("status").filter(has_text="Saved").wait_for()
-    await admin.network.idle()
+    await page.goto(app_url(twin, SETTINGS))
+    await _save_settings(admin)
     borrowed: list[Lease] = []
 
     @contextlib.asynccontextmanager
@@ -157,12 +164,12 @@ async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
             await pool.release(lease.lease_id)
 
     recipes = tuple(seed_recipes(twin).values())
-    max_loans = Constraint(node="UpdateLoanLimitsInput", field="maxLoans", rule="max", value="10")
+    airflow = Constraint(node="UnitSettingsInput", field="airflowLimit", rule="max", value="200")
     env = probes.ProbeEnv(
         writes=lambda s: WriteEnv(
             s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id, borrow=borrow
         ),
-        constraints=lambda _pid: [max_loans],
+        constraints=lambda _pid: [airflow],
     )
     run_id = new_run(twin_store)
     s = Session(
@@ -173,15 +180,15 @@ async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
         run_id=run_id,
         run_probe=probes.dispatcher(env),
     )
-    await s.goto("/catalog/items/1/settings")
+    await s.goto(SETTINGS)
     old_cfg: NetConfig = readonly.network.cfg
     reviewed = msgspec.structs.replace(old_cfg.policy, deny=msgspec.structs.replace(old_cfg.policy.deny, reviewed_ms=1))
     readonly.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed)
     try:
-        out = await s.probe("boundary_inputs", "UpdateLoanLimits")
+        out = await s.probe("boundary_inputs", "UpdateUnitSettings")
     finally:
         readonly.network.cfg = old_cfg
-    assert "probe boundary_inputs: ran" in out and "maxLoans=11 refused" in out, out
+    assert "probe boundary_inputs: ran" in out and "airflowLimit=201 refused" in out, out
     assert [b.persona for b in borrowed] == ["admin"] and borrowed[0].lease_id not in pool.leases()
     done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
-    assert [(f.kind, st) for f, st in done] == [("item", FixtureStatus.TORN_DOWN)]
+    assert [(f.kind, st) for f, st in done] == [("unit", FixtureStatus.TORN_DOWN)]

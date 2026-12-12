@@ -1,28 +1,45 @@
-"""The synthetic twin: its served app and its parse-only source must describe the same app (the pin),
-sign-in must work across its three origins, every planted defect must be reachable over HTTP, and the
-Jira and Grafana stand-ins must behave as argus will expect them to."""
+"""The synthetic twin (Atlas Ops): its served app and its source repos must describe the same app (the pin), sign-in
+must work across its origins, every planted defect must be reachable (over HTTP, or in a browser where the page
+itself is the defect), and the Jira and Grafana stand-ins must behave as argus will expect them to."""
 
+import asyncio
+import html
 import http.cookiejar
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from playwright.async_api import Route
 
 from argus.codemap import sync
 from argus.core import observability, traceparent
 from argus.core.config import parse_config
+from argus.integrations.browser_pool import Lease
 from argus.store import db
 from conftest import ROOT
-from synthetic_twin.app.server import GRAPHQL_OPERATIONS, REST_ENDPOINTS, ROUTES, Twin, route_of, running
+from synthetic_twin.app.server import (
+    GRAPHQL_OPERATIONS,
+    LIVE_UNIT,
+    PASSWORDS,
+    REST_ENDPOINTS,
+    ROUTES,
+    SERVICES,
+    Twin,
+    route_of,
+    running,
+)
 from synthetic_twin.grafana_stub import query_loki
+from twin_browser import _DOCUMENTS, BROWSER, app_url, build_twin_ws, main_frame
 
 TWIN = ROOT / "tests" / "synthetic_twin"
 CONFIG = parse_config((TWIN / "config.toml").read_text())
@@ -50,12 +67,12 @@ def test_served_operations_match_the_source(source: sqlite3.Connection) -> None:
 
 
 def test_route_of() -> None:
-    assert route_of("/catalog/items/7/settings") == "/catalog/items/:itemId/settings"
-    assert route_of("/members/3/") == "/members/:memberId"
+    assert route_of(f"/devices/units/{LIVE_UNIT}/settings") == "/devices/units/:unitId/:tabId"
+    assert route_of("/admin/users/usr-03/") == "/admin/users/:userId"
     assert route_of("/nope") is None
 
 
-# ---------------------------------------------------------------- the served app
+# ---------------------------------------------------------------- the served app over HTTP
 
 
 class Browser:
@@ -81,144 +98,228 @@ class Browser:
             return e.code, e.read().decode()
 
     def sign_in(self, twin: Twin, persona: str) -> None:
-        status, page = self.get(f"{twin.origin('app')}/catalog")
-        assert status == 200 and "Sign in as" in page
-        ret = page.split('name="return" value="')[1].split('"')[0].replace("&amp;", "&")
-        form = urllib.parse.urlencode({"persona": persona, "return": ret}).encode()
-        with self.opener.open(urllib.request.Request(f"{twin.origin('login')}/login", data=form), timeout=5) as r:
-            assert r.status == 200 and "Toolshed" in r.read().decode()
+        """Through the sign-in form, as a person would: the shell sends the browser to the login origin."""
+        status, page = self.get(f"{twin.origin('app')}/devices/units")
+        assert status == 200 and 'data-testid="LoginForm-username-input"' in page
+        ret = html.unescape(page.split('name="return" value="')[1].split('"')[0])
+        form = {"username": persona, "password": PASSWORDS[persona], "return": ret}
+        req = urllib.request.Request(f"{twin.origin('login')}/login", data=urllib.parse.urlencode(form).encode())
+        with self.opener.open(req, timeout=5) as r:  # back on the shell, signed in
+            assert r.status == 200 and r.url == f"{twin.origin('app')}/devices/units"
+            assert "<title>Atlas Ops</title>" in r.read().decode()
 
     def gql(
         self, twin: Twin, op: str, variables: dict[str, object], trace: str | None = None
     ) -> tuple[int, dict[str, Any]]:
         headers = {"traceparent": trace} if trace else {}
-        status, text = self.send(
-            f"{twin.origin('app')}/graphql", "POST", {"operationName": op, "variables": variables}, **headers
-        )
+        body = {"operationName": op, "query": _DOCUMENTS[op], "variables": variables}
+        status, text = self.send(f"{twin.origin('app')}/graphql", "POST", body, **headers)
         return status, json.loads(text)
 
     def rest(self, twin: Twin, method: str, path: str) -> int:
-        self.get(f"{twin.origin('members')}/modules/members/members")  # opens a session on that origin via SSO
-        _, token = self.get(f"{twin.origin('members')}/api/token")
+        self.get(f"{twin.origin('config_tool')}/config-tool/transfer")  # opens a session on that origin via SSO
+        _, token = self.get(f"{twin.origin('config_tool')}/api/token")
         status, _ = self.send(
-            f"{twin.origin('members')}{path}", method, Authorization=f"Bearer {json.loads(token)['token']}"
+            f"{twin.origin('config_tool')}{path}", method, Authorization=f"Bearer {json.loads(token)['token']}"
         )
         return status
 
 
 @pytest.fixture(scope="module")
-def twin() -> Iterator[Twin]:
+def served() -> Iterator[Twin]:
+    """A twin of this module's own: the tests below change its data."""
     with running("a") as t:
         yield t
 
 
 @pytest.fixture(scope="module")
-def admin(twin: Twin) -> Browser:
+def admin_http(served: Twin) -> Browser:
     b = Browser()
-    b.sign_in(twin, "admin")
+    b.sign_in(served, "admin")
     return b
 
 
 @pytest.fixture(scope="module")
-def readonly(twin: Twin) -> Browser:
+def readonly_http(served: Twin) -> Browser:
     b = Browser()
-    b.sign_in(twin, "readonly")
+    b.sign_in(served, "readonly")
     return b
 
 
-def test_every_route_is_served(twin: Twin, admin: Browser) -> None:
-    for route in ROUTES:
-        path = route.replace(":itemId", "1").replace(":memberId", "1")
-        status, page = admin.get(f"{twin.origin('app')}{path}")
-        assert status == 200, route
-        if route != "/":
-            module = "members" if path.startswith("/members") else "catalog"
-            origin = twin.origin("members") if module == "members" else ""
-            assert f'src="{origin}/modules/{module}{path}"' in page
+def test_each_origin_keeps_its_own_session(served: Twin, admin_http: Browser) -> None:
+    status, page = admin_http.get(f"{served.origin('config_tool')}/config-tool/transfer")
+    assert status == 200 and "<title>Atlas Ops Config Tool</title>" in page  # single sign-on: no second login
+    names = {c.name for c in admin_http.jar}
+    assert {"idp_sid", "app_sid", "config_tool_sid"} <= names
 
 
-def test_each_origin_keeps_its_own_session(twin: Twin, admin: Browser) -> None:
-    status, _ = admin.get(f"{twin.origin('members')}/modules/members/members")
-    assert status == 200  # signed in to the second origin through single sign-on, no second login
-    names = {c.name for c in admin.jar}
-    assert {"idp_sid", "app_sid", "members_sid"} <= names
-
-
-def test_anonymous_calls_are_refused(twin: Twin) -> None:
+def test_anonymous_calls_are_refused(served: Twin) -> None:
     anon = Browser()
-    assert anon.gql(twin, "CatalogItems", {})[0] == 401
-    assert anon.send(f"{twin.origin('members')}/api/members", "GET")[0] == 401
+    assert anon.gql(served, "Units", {"organizationId": "org-central"})[0] == 401
+    assert anon.send(f"{served.origin('config_tool')}/api/config-transfers", "GET")[0] == 401
 
 
-def test_tenants_have_their_own_data(twin: Twin, admin: Browser) -> None:
-    north = admin.gql(twin, "CatalogItems", {"branch": "north"})[1]["data"]["items"]
-    south = admin.gql(twin, "CatalogItems", {"branch": "south"})[1]["data"]["items"]
-    assert north[0]["name"].startswith("North") and south[0]["name"].startswith("South")
+def test_tenants_have_their_own_data(served: Twin, admin_http: Browser) -> None:
+    central = admin_http.gql(served, "Units", {"organizationId": "org-central"})[1]["data"]["units"]
+    utc = admin_http.gql(served, "Units", {"organizationId": "org-utc"})[1]["data"]["units"]
+    assert (len(central), len(utc)) == (16, 12)
+    assert {u["organizationId"] for u in central} == {"org-central"} and {u["organizationId"] for u in utc} == {
+        "org-utc"
+    }
+    assert LIVE_UNIT in {u["id"] for u in central} and LIVE_UNIT not in {u["id"] for u in utc}
 
 
-def test_defect_nan_badge(twin: Twin, admin: Browser) -> None:
-    stats = admin.gql(twin, "DashboardStats", {})[1]["data"]["stats"]
-    assert stats["overdue"] is None and "returned" not in stats  # the page computes NaN from these
-    _, page = admin.get(f"{twin.origin('app')}/modules/catalog/dashboard")
-    assert "hydration mismatch" in page and "wide-report" in page
+def test_defect_nan_badge_data(served: Twin, admin_http: Browser) -> None:
+    stats = admin_http.gql(served, "ZoneReportStats", {"organizationId": "org-central"})[1]["data"]["zoneReportStats"]
+    assert stats["faultSensorCount"] is None and "calibratedCount" not in stats  # the page computes NaN from these
 
 
-def test_defect_double_submit_books_twice(twin: Twin, admin: Browser) -> None:
-    before = len(twin.reservations)
+def test_defect_double_submit_books_twice(served: Twin, admin_http: Browser) -> None:
+    before = len(served.unit_checks)
     for _ in range(2):
-        admin.gql(twin, "ReserveItem", {"input": {"itemId": "1", "days": 7}})
-    assert len(twin.reservations) == before + 2
+        admin_http.gql(served, "CreateUnitCheck", {"input": {"unitId": LIVE_UNIT, "note": "twice"}})
+    assert len(served.unit_checks) == before + 2
 
 
-def test_defect_boundary_value_accepted(twin: Twin, admin: Browser, readonly: Browser) -> None:
-    ok = admin.gql(twin, "UpdateLoanLimits", {"input": {"itemId": "1", "maxLoans": 11, "loanDays": 14}})[1]
-    assert ok["data"]["updateLoanLimits"]["maxLoans"] == 11  # the source validator allows at most 10
-    bad = admin.gql(twin, "UpdateLoanLimits", {"input": {"itemId": "1", "maxLoans": 100, "loanDays": 14}})[1]
+def test_defect_boundary_value_accepted(served: Twin, admin_http: Browser, readonly_http: Browser) -> None:
+    ok = admin_http.gql(served, "UpdateUnitSettings", {"input": {"unitId": LIVE_UNIT, "airflowLimit": 250}})[1]
+    assert ok["data"]["updateUnitSettings"]["settings"]["airflowLimit"] == 250  # the validator allows at most 200
+    bad = admin_http.gql(served, "UpdateUnitSettings", {"input": {"unitId": LIVE_UNIT, "airflowLimit": 300}})[1]
     assert bad["errors"][0]["extensions"]["code"] == "BAD_USER_INPUT"
-    assert readonly.gql(twin, "UpdateLoanLimits", {"input": {"itemId": "1", "maxLoans": 3}})[0] == 403
+    assert (
+        readonly_http.gql(served, "UpdateUnitSettings", {"input": {"unitId": LIVE_UNIT, "airflowLimit": 50}})[0] == 403
+    )
 
 
-def test_only_admin_creates_and_deletes_items(twin: Twin, admin: Browser, readonly: Browser) -> None:
-    status, body = admin.gql(twin, "CreateItem", {"branch": "south", "input": {"name": "Seeded drill"}})
-    item = body["data"]["createItem"]
-    assert status == 200 and item["name"] == "Seeded drill" and item["maxLoans"] == 5
-    assert admin.gql(twin, "CatalogItem", {"branch": "south", "id": item["id"]})[1]["data"]["item"] == item
-    assert readonly.gql(twin, "CreateItem", {"input": {"name": "x"}})[0] == 403
-    assert readonly.gql(twin, "DeleteItem", {"branch": "south", "id": item["id"]})[0] == 403
-    assert admin.gql(twin, "DeleteItem", {"branch": "south", "id": item["id"]})[1]["data"]["deleteItem"] is True
-    assert admin.gql(twin, "DeleteItem", {"branch": "south", "id": item["id"]})[1]["data"]["deleteItem"] is False
+def test_only_admin_creates_and_deletes_units(served: Twin, admin_http: Browser, readonly_http: Browser) -> None:
+    status, body = admin_http.gql(served, "CreateUnit", {"input": {"organizationId": "org-utc", "name": "Seeded coil"}})
+    unit = body["data"]["createUnit"]
+    assert status == 200 and unit["name"] == "Seeded coil" and unit["organizationId"] == "org-utc"
+    detail = admin_http.gql(served, "UnitDetail", {"id": unit["id"]})[1]["data"]["unit"]
+    assert {k: detail[k] for k in unit} == unit and detail["settings"]["airflowLimit"] > 0  # the org's settings
+    assert readonly_http.gql(served, "CreateUnit", {"input": {"organizationId": "org-utc", "name": "x"}})[0] == 403
+    assert readonly_http.gql(served, "DeleteUnit", {"id": unit["id"]})[0] == 403
+    assert admin_http.gql(served, "DeleteUnit", {"id": unit["id"]})[1]["data"]["deleteUnit"] is True
+    assert admin_http.gql(served, "DeleteUnit", {"id": unit["id"]})[1]["data"]["deleteUnit"] is False
 
 
-def test_defect_readonly_can_delete_a_member(twin: Twin, readonly: Browser) -> None:
-    assert readonly.rest(twin, "POST", "/api/members") == 403  # creating is guarded...
-    assert readonly.rest(twin, "DELETE", "/api/members/3") == 204  # ...deleting is not
+def test_defect_readonly_can_delete_a_config_transfer(served: Twin, readonly_http: Browser) -> None:
+    assert readonly_http.rest(served, "POST", "/api/config-transfers") == 403  # creating is guarded...
+    assert readonly_http.rest(served, "DELETE", "/api/config-transfers/ct-03") == 204  # ...deleting is not
+    assert "ct-03" not in served.config_transfers
 
 
-def test_defect_async_failure_reaches_the_logs_with_the_trace_id(twin: Twin, admin: Browser) -> None:
+def test_defect_async_failure_reaches_the_logs_with_the_trace_id(served: Twin, admin_http: Browser) -> None:
     tp = traceparent.new()
     t0 = time.time_ns() // 1_000_000
-    status, body = admin.gql(twin, "RequestRepair", {"input": {"itemId": "2", "note": "x"}}, tp.header())
-    assert status == 200 and body["data"]["requestRepair"]["accepted"] is True
-    plan = observability.logs_for_trace("service_name", "toolshed-lending", tp.trace_id, at_ms=t0)
+    variables: dict[str, object] = {"input": {"unitId": "unit-02", "depth": 1}}
+    status, body = admin_http.gql(served, "RunUnitDiagnostics", variables, tp.header())
+    assert status == 200 and body["data"]["runUnitDiagnostics"]["accepted"] is True
+    plan = observability.logs_for_trace("service_name", "atlas-device-service", tp.trace_id, at_ms=t0)
     deadline = time.monotonic() + 3
-    while not (lines := query_loki(twin.logs, plan.logql, plan.start_ms, plan.end_ms, plan.limit)):
+    while not (lines := query_loki(served.logs, plan.logql, plan.start_ms, plan.end_ms, plan.limit)):
         assert time.monotonic() < deadline, "the background failure was never logged"
         time.sleep(0.05)
-    assert "ERROR repair job failed" in lines[0]
-    sweep, _ = observability.sweep(
-        "service_name", ["toolshed-gateway", "toolshed-lending"], [(tp.trace_id, t0, t0)], t0 + 60_000
-    )
-    assert any(query_loki(twin.logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in sweep)
+    assert "ERROR diagnostic job failed for unit unit-02: SensorBusTimeoutException" in lines[0]
+    sweep, _ = observability.sweep("service_name", list(SERVICES), [(tp.trace_id, t0, t0)], t0 + 60_000)
+    assert any(query_loki(served.logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in sweep)
 
 
-def test_build_b_renames_a_test_id(twin: Twin, admin: Browser) -> None:
-    _, page_a = admin.get(f"{twin.origin('app')}/modules/catalog/catalog/items/1")
+def test_build_b_is_served_on_request() -> None:
     with running("b") as twin_b:
         b = Browser()
         b.sign_in(twin_b, "admin")
-        _, page_b = b.get(f"{twin_b.origin('app')}/modules/catalog/catalog/items/1")
         assert json.loads(b.get(f"{twin_b.origin('app')}/version")[1]) == {"build": "b"}
-    assert 'data-testid="reserve-btn"' in page_a and 'data-testid="reserve-button"' in page_b
+        _, config = b.get(f"{twin_b.origin('main')}/runtime-config.js")
+        assert '"build":"b"' in config  # what the pages read their build from
+
+
+# ---------------------------------------------------------------- the served app in a browser (the session twin)
+
+
+def _module(path: str) -> str:
+    """The module iframe the shell shows a path in (web/libs/module-manager: moduleForPath)."""
+    for module in ("config-tool", "analytics"):
+        if path == f"/{module}" or path.startswith(f"/{module}/"):
+            return module
+    return "main"
+
+
+@BROWSER
+async def test_every_route_is_served_through_its_module(twin: Twin, admin: Lease) -> None:
+    params = build_twin_ws(twin).app.route_params
+    page = await admin.page()
+    for route in ROUTES:
+        path = re.sub(r":(\w+)", lambda m: str(params[m.group(1)]), route)
+        await page.goto(app_url(twin, path))
+        if route == "/logout":  # the shell's own page: it asks first
+            await page.get_by_test_id("LogoutConfirmPage-confirm-button").wait_for()
+            continue
+        module = _module(path)
+        frame = page.frame_locator(f"#module-{module}")
+        await frame.get_by_test_id("PageTitle-title-display").first.wait_for()
+        src = await page.locator(f"#module-{module}").get_attribute("src")
+        role = module.replace("-", "_")
+        assert src == twin.origin(role) + ("/devices/units" if route == "/" else path), route
+
+
+@BROWSER
+async def test_defects_on_the_zone_reports_page(twin: Twin, admin: Lease) -> None:
+    page = await admin.page()
+    console: list[str] = []
+    errors: list[str] = []
+    page.on("console", lambda m: console.append(m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errors.append(f"{e.name}: {e.message}"))
+    await page.set_viewport_size({"width": 390, "height": 844})
+    try:
+        await page.goto(app_url(twin, "/zone-reports"))
+        frame = main_frame(page)
+        badge = frame.get_by_test_id("ZoneReports-drift-badge")
+        await badge.wait_for()
+        assert await badge.inner_text() == "NaN"
+        table = await frame.locator("table.wide-report").bounding_box()
+        assert table is not None and table["width"] > 390  # wider than the phone it is shown on
+        assert any("hydration mismatch" in c for c in console)
+        assert not errors  # the stats call succeeded: no TypeError (that one needs it to fail, below)
+    finally:
+        await page.set_viewport_size({"width": 1280, "height": 720})
+
+
+@BROWSER
+async def test_defect_a_failed_stats_call_throws_an_uncaught_type_error(twin: Twin, admin: Lease) -> None:
+    page = await admin.page()
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(f"{e.name}: {e.message}"))
+
+    async def fail_stats(route: Route) -> None:
+        if (route.request.post_data_json or {}).get("operationName") == "ZoneReportStats":
+            await route.fulfill(status=500, json={"errors": [{"message": "stats are down"}]})
+        else:
+            await route.fallback()
+
+    await page.route("**/graphql", fail_stats)
+    try:
+        await page.goto(app_url(twin, "/zone-reports"))  # the page crashes: no title to wait for
+        async with asyncio.timeout(15):
+            while not any(e.startswith("TypeError") for e in errors):
+                await asyncio.sleep(0.05)
+    finally:
+        await page.unroute("**/graphql", fail_stats)
+
+
+@BROWSER
+async def test_build_b_renames_a_test_id(twin: Twin, admin: Lease) -> None:
+    page = await admin.page()
+    overview = app_url(twin, f"/devices/units/{LIVE_UNIT}/overview")
+    await page.goto(overview)
+    await main_frame(page).get_by_test_id("UnitOverview-scheduleCheck-button").wait_for()
+    twin.build = "b"
+    try:
+        await page.goto(overview)
+        await main_frame(page).get_by_test_id("UnitOverview-scheduleCheckAction-button").wait_for()
+        assert await main_frame(page).get_by_test_id("UnitOverview-scheduleCheck-button").count() == 0
+    finally:
+        twin.build = "a"
 
 
 # ---------------------------------------------------------------- stand-ins

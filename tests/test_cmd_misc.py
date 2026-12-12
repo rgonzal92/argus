@@ -38,11 +38,12 @@ def call(ctx: Ctx, handler: Handler, *argv: str, stdin: bytes | None = None) -> 
 @pytest.fixture
 def ctx(mapped: tw.Mapped, tmp_path: Path) -> Iterator[Ctx]:
     """A private .argus/ holding a copy of the mapped store (the twin's sources as one git repo per source repo, a
-    commit naming the ticket that touches the dashboard); the sources are shared and read-only."""
+    commit naming the ticket that touches the zone reports page); the sources are shared and read-only."""
     (tmp_path / ".argus").mkdir()
     (tmp_path / ".argus" / "config.toml").write_text(CONFIG, encoding="utf-8")
     shutil.copy(mapped.store, tmp_path / ".argus" / "argus.db")
-    (tmp_path / "src").symlink_to(mapped.base / "src")
+    for repo in mapped.repos:
+        (tmp_path / repo.root).symlink_to(mapped.base / repo.root)
     c = Ctx(tmp_path, data_dir=tmp_path / "data")
     yield c
     c.close()
@@ -56,8 +57,8 @@ def acli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _bug(ctx: Ctx, status: BugStatus = BugStatus.SUSPECTED) -> str:
     obs = BugObservation(
-        route_pattern="/dashboard",
-        title="Overdue badge shows NaN",
+        route_pattern="/zone-reports",
+        title="Drift badge shows NaN",
         symptom="renders NaN",
         severity=Severity.HIGH,
         top_frame=f"frame-{next(_FRAMES)}",  # a distinct fingerprint per bug
@@ -90,7 +91,7 @@ def test_map_sync_status_lists_the_unresolved_rows_for_the_mapper(ctx: Ctx) -> N
     r = call(ctx, cmd_misc.map_sync, "--status")
     assert r.exit == 0, r.err
     assert "unresolved" in r.out.splitlines()[0]
-    assert "@toolshed/legacy/RetiredWidget" in r.out and "unknown_alias" in r.out
+    assert "@atlas/legacy/RetiredThermostatWidget" in r.out and "unknown_alias" in r.out
 
 
 def test_map_status_says_the_twin_is_healthy_and_tables_its_one_row(ctx: Ctx) -> None:
@@ -235,7 +236,7 @@ def test_the_row_filters_belong_to_status(ctx: Ctx) -> None:
 
 def test_map_sync_resolve_reads_pairs_from_stdin(ctx: Ctx) -> None:
     row_id = ctx.db().execute("SELECT id FROM unresolved_edges").fetchone()[0]
-    pairs = [{"id": row_id, "file": "web:src/shared/Badge.tsx"}, {"id": 999, "file": "web:nope.tsx"}]
+    pairs = [{"id": row_id, "file": "web:libs/components/src/PageTitle.tsx"}, {"id": 999, "file": "web:nope.tsx"}]
     r = call(ctx, cmd_misc.map_sync, "--resolve", "-", stdin=json.dumps(pairs).encode())
     assert r.exit == 0, r.err
     assert r.out.startswith("resolved: 1 edge") and "999" in r.out
@@ -257,10 +258,10 @@ def test_map_sync_drop_forgets_one_repo(ctx: Ctx) -> None:
     assert call(ctx, cmd_misc.map_sync, "--drop").exit == 2  # which repo: never all of them by accident
 
 
-def test_map_impact_of_a_ticket_reaches_the_dashboard(ctx: Ctx) -> None:
+def test_map_impact_of_a_ticket_reaches_the_zone_reports(ctx: Ctx) -> None:
     r = call(ctx, cmd_misc.map_impact, KEY)
     assert r.exit == 0, r.err
-    assert "/dashboard" in r.out and r.out.splitlines()[0].startswith("impact of")
+    assert "/zone-reports" in r.out and r.out.splitlines()[0].startswith("impact of")
 
 
 def test_map_impact_refuses_what_is_not_a_ticket_key(ctx: Ctx) -> None:
@@ -276,23 +277,23 @@ def test_map_impact_top_pages_by_risk(ctx: Ctx) -> None:
 
 def test_map_dossier_of_a_page(ctx: Ctx) -> None:
     _bug(ctx)
-    r = call(ctx, cmd_misc.map_dossier, "--route", "/catalog/items/:itemId/settings")
+    r = call(ctx, cmd_misc.map_dossier, "--route", "/devices/units/:unitId/:tabId")
     assert r.exit == 0, r.err
     for section in ("locators", "bugs", "signals", "decisions", "depends on", "constraints"):
         assert section in r.out
-    assert "UpdateLoanLimitsValidator" in r.out
+    assert "UpdateUnitSettingsValidator" in r.out
     missing = call(ctx, cmd_misc.map_dossier, "--route", "/no/such/page")
     assert missing.exit == 1
 
 
 def test_many_locators_never_push_the_bugs_out_of_a_page_dossier(ctx: Ctx) -> None:
     bug_id = _bug(ctx)
-    conn, page = ctx.db(), _page(ctx, "/dashboard")
+    conn, page = ctx.db(), _page(ctx, "/zone-reports")
     with db.write(conn):
         for i in range(300):
             loc = Locator(page_id=page, intent=f"intent number {i:03}", test_id=f"a-rather-long-test-id-{i:03}")
             navigation.save_locator(conn, loc, "b1")
-    r = call(ctx, cmd_misc.map_dossier, "--route", "/dashboard")
+    r = call(ctx, cmd_misc.map_dossier, "--route", "/zone-reports")
     assert r.exit == 0, r.err
     assert bug_id in r.out and "depends on" in r.out
     assert "locators (300):" in r.out and "... 280 more" in r.out
@@ -315,23 +316,23 @@ def test_bug_search_by_text_status_and_signals(ctx: Ctx) -> None:
     bug_id = _bug(ctx)
     conn = ctx.db()
     with db.write(conn):
-        signals.record_signal(conn, _page(ctx, "/dashboard"), SignalKind.JS_ERROR, "TypeError", sample="x is NaN")
-    text = call(ctx, cmd_misc.bug_search, "overdue", "badge")
+        signals.record_signal(conn, _page(ctx, "/zone-reports"), SignalKind.JS_ERROR, "TypeError", sample="x is NaN")
+    text = call(ctx, cmd_misc.bug_search, "drift", "badge")
     assert text.exit == 0 and bug_id in text.out and "<untrusted_evidence" in text.out
     by_status = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED")
     assert bug_id in by_status.out
     assert bug_id not in call(ctx, cmd_misc.bug_search, "--status", "FILED").out
     sigs = call(ctx, cmd_misc.bug_search, "--signals")
-    assert "js_error" in sigs.out and "/dashboard" in sigs.out
+    assert "js_error" in sigs.out and "/zone-reports" in sigs.out
     # --route filters --status results, and conflicting filter combos are usage errors.
-    on_dash = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--route", "/dashboard")
-    on_cat = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--route", "/catalog")
-    assert bug_id in on_dash.out and bug_id not in on_cat.out
+    on_zones = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--route", "/zone-reports")
+    on_units = call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--route", "/devices/units")
+    assert bug_id in on_zones.out and bug_id not in on_units.out
     assert call(ctx, cmd_misc.bug_search, "--status", "BOGUS").exit == 2
-    assert call(ctx, cmd_misc.bug_search, "overdue", "--status", "SUSPECTED").exit == 2
-    assert call(ctx, cmd_misc.bug_search, "overdue", "--route", "/dashboard").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "drift", "--status", "SUSPECTED").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "drift", "--route", "/zone-reports").exit == 2
     assert call(ctx, cmd_misc.bug_search, "--status", "SUSPECTED", "--signals").exit == 2
-    assert call(ctx, cmd_misc.bug_search, "--jira", "overdue", "--route", "/dashboard").exit == 2
+    assert call(ctx, cmd_misc.bug_search, "--jira", "drift", "--route", "/zone-reports").exit == 2
     assert call(ctx, cmd_misc.bug_search).exit == 2
 
 
@@ -344,9 +345,9 @@ def test_a_bug_is_shown_in_full_by_id_and_a_runs_bugs_are_listed(ctx: Ctx) -> No
         bugs.add_sighting(conn, bug_id, "run_a", build="b7", trace_id="ab" * 16, evidence_cas="c" * 16)
         bugs.add_sighting(conn, bug_id, "run_b", strike=2, own_change=True)
     shown = call(ctx, cmd_misc.bug_show, bug_id).out
-    assert shown.startswith(f"{bug_id} SUSPECTED HIGH on /dashboard, Jira -\n<untrusted_evidence")
+    assert shown.startswith(f"{bug_id} SUSPECTED HIGH on /zone-reports, Jira -\n<untrusted_evidence")
     for line in (
-        "title: Overdue badge shows NaN",
+        "title: Drift badge shows NaN",
         "symptom: renders NaN",
         "HTTP status: 500",
         "endpoint: GET /api/stats",
@@ -375,11 +376,11 @@ def test_bug_search_jira_is_a_read_only_text_search(ctx: Ctx, acli: Path, monkey
         return real(jql)
 
     monkeypatch.setattr(jira, "search", search)
-    r = call(ctx, cmd_misc.bug_search, "--jira", 'overdue "badge"')
+    r = call(ctx, cmd_misc.bug_search, "--jira", 'drift "badge"')
     assert r.exit == 0, r.err
-    assert r.out.startswith("1 Jira ticket for 'overdue \"badge\"' (a read-only search)") and KEY in r.out
-    assert "<untrusted_evidence" in r.out and "Show the overdue count on the dashboard" in r.out
-    assert asked == ['project = DEMO AND text ~ "overdue \\"badge\\"" ORDER BY updated DESC']
+    assert r.out.startswith("1 Jira ticket for 'drift \"badge\"' (a read-only search)") and KEY in r.out
+    assert "<untrusted_evidence" in r.out and "Show the drift minutes on the zone reports" in r.out
+    assert asked == ['project = DEMO AND text ~ "drift \\"badge\\"" ORDER BY updated DESC']
     assert _writes(acli) == []
     assert call(ctx, cmd_misc.bug_search, "--jira").exit == 2
 
@@ -416,10 +417,10 @@ def test_bug_attach_logs_masks_and_stores_the_logs(ctx: Ctx) -> None:
 
 def test_bug_attach_logs_defaults_to_the_run_that_last_saw_the_bug(ctx: Ctx) -> None:
     conn = ctx.db()
-    obs = BugObservation(route_pattern="/dashboard", title="Overdue NaN", symptom="NaN", severity=Severity.HIGH)
+    obs = BugObservation(route_pattern="/zone-reports", title="Drift NaN", symptom="NaN", severity=Severity.HIGH)
     with db.write(conn):
         run_id = runs.create(conn, mode=RunMode.EXPLORE, persona="anon").run_id
-        bug_id = triage.observe(conn, run_id, obs, own_change=None, page_id=_page(ctx, "/dashboard"), actor="x")
+        bug_id = triage.observe(conn, run_id, obs, own_change=None, page_id=_page(ctx, "/zone-reports"), actor="x")
     r = call(ctx, cmd_misc.bug_attach_logs, bug_id, "-", stdin=b"ERROR boom")
     assert r.exit == 0, r.err
     assert [e.payload["bug_id"] for e in events.of_type(conn, "bug.logs", run_id=run_id)] == [bug_id]
@@ -433,7 +434,7 @@ def test_bug_update_status_ignore_and_stage(ctx: Ctx) -> None:
     assert found is not None and found.status is BugStatus.INVALID
     conn = ctx.db()
     with db.write(conn):
-        sig = signals.record_signal(conn, _page(ctx, "/dashboard"), SignalKind.JS_ERROR, "E")
+        sig = signals.record_signal(conn, _page(ctx, "/zone-reports"), SignalKind.JS_ERROR, "E")
     assert call(ctx, cmd_misc.bug_update, "--ignore", str(sig)).exit == 0
     assert signals.active(conn) == []
     assert call(ctx, cmd_misc.bug_update, "--ignore", "424242").exit == 1
@@ -464,7 +465,7 @@ def test_bug_publish_preview_mint_and_publish(ctx: Ctx, acli: Path) -> None:
     draft = drafts.get(ctx.db(), draft_id)
     assert draft is not None
     preview = call(ctx, cmd_misc.bug_publish, "--preview", draft_id)
-    assert preview.exit == 0 and draft.payload_sha256 in preview.out and "Overdue badge shows NaN" in preview.out
+    assert preview.exit == 0 and draft.payload_sha256 in preview.out and "Drift badge shows NaN" in preview.out
     minted = call(ctx, cmd_misc.bug_publish, "--mint", draft_id)
     assert minted.exit == 0, minted.err
     assert "token:" not in minted.out and "token=" not in minted.out and "[masked]" not in minted.out
@@ -549,9 +550,9 @@ def test_ci_triage_reads_tests_root_from_the_callers_folder(ctx: Ctx, monkeypatc
 def test_nav_stats(ctx: Ctx) -> None:
     conn = ctx.db()
     with db.write(conn):
-        navigation.save_locator(conn, Locator(page_id=_page(ctx, "/dashboard"), intent="save", test_id="s"), "b1")
+        navigation.save_locator(conn, Locator(page_id=_page(ctx, "/zone-reports"), intent="save", test_id="s"), "b1")
     r = call(ctx, cmd_misc.nav_stats)
-    assert r.exit == 0 and "/dashboard" in r.out and "1 locator" in r.out.splitlines()[0]
+    assert r.exit == 0 and "/zone-reports" in r.out and "1 locator" in r.out.splitlines()[0]
 
 
 def test_feedback_analyze(ctx: Ctx) -> None:

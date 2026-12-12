@@ -23,8 +23,8 @@ from argus.store import db
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 from argus.store.signals import add_baseline, get_baseline
-from synthetic_twin.app.server import Twin
-from twin_browser import BROWSER, app_url, members_frame
+from synthetic_twin.app.server import LIVE_UNIT, Twin
+from twin_browser import BROWSER, app_url, config_tool_frame, main_frame
 
 # ---------------------------------------------------------------- perceptual diff (no browser)
 
@@ -44,7 +44,7 @@ def test_perceptual_diff_stores_a_baseline_then_measures_drift(tmp_path: Path) -
     conn = db.connect(tmp_path / "argus.db")
     cas = CAS(tmp_path / "cas")
     with db.write(conn):
-        page_id = ensure_page(conn, "/dashboard")
+        page_id = ensure_page(conn, "/zone-reports")
     first = perceptual_diff(conn, cas, page_id, "1440x900", _png())
     assert first.baseline_created and first.ratio == 0.0 and not first.drifted
     assert get_baseline(conn, page_id, "1440x900") == first.image_cas
@@ -67,7 +67,7 @@ def test_a_baseline_another_process_stores_first_is_kept(tmp_path: Path, monkeyp
     conn, other = db.connect(tmp_path / "argus.db"), db.connect(tmp_path / "argus.db")
     cas = CAS(tmp_path / "cas")
     with db.write(conn):
-        page_id = ensure_page(conn, "/dashboard")
+        page_id = ensure_page(conn, "/zone-reports")
     theirs = cas.put(_png(boxes=3))
     read = get_baseline  # the function audits imported
 
@@ -243,15 +243,15 @@ def test_a_sections_findings_key_as_its_host_pages_do() -> None:
 @BROWSER
 async def test_the_twin_pages_pass_the_wcag_checks(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
-    for path, ready in (
-        ("/catalog", "#list li"),
-        ("/catalog/items/1", "#reserve"),
-        ("/catalog/items/1/settings", "#save"),
-        ("/dashboard", "#overdue"),
-        ("/members", "#list li"),
+    for path, frame, ready in (
+        ("/devices/units", main_frame, "UnitsGrid-name-link"),
+        (f"/devices/units/{LIVE_UNIT}/overview", main_frame, "UnitOverview-scheduleCheck-button"),
+        (f"/devices/units/{LIVE_UNIT}/settings", main_frame, "UnitSettings-edit-button"),
+        ("/zone-reports", main_frame, "ZoneReports-zone-row"),
+        ("/config-tool/transfer", config_tool_frame, "ConfigTransfer-row"),
     ):
         await page.goto(app_url(twin, path))
-        await members_frame(page).locator(ready).first.wait_for()
+        await frame(page).get_by_test_id(ready).first.wait_for()
         await _settle(admin.network)
         found = await wcag(page)
         assert found == [], (path, found)
@@ -263,17 +263,18 @@ async def test_the_twin_pages_pass_the_wcag_checks(admin: Lease, twin: Twin) -> 
 @BROWSER
 async def test_layout_flags_the_report_table_at_390_only(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
-    await page.goto(app_url(twin, "/dashboard"))
-    await members_frame(page).locator("#overdue").filter(has_text="NaN").wait_for()
+    await page.goto(app_url(twin, "/zone-reports"))
+    await main_frame(page).get_by_test_id("ZoneReports-drift-badge").filter(has_text="NaN").wait_for()
+    await main_frame(page).locator("table.wide-report").wait_for()
     await _settle(admin.network)
     before = page.viewport_size
     found = await layout(page)
     assert page.viewport_size == before, "the viewport is restored"
     assert {f.viewport for f in found} == {"390x844"}
     assert {f.kind for f in found} == {SignalKind.OVERFLOW}
-    table = [f for f in found if "table.wide-report" in f.selector]
-    assert table == found and len(table) == 1, found  # the shell itself fits at 390
-    assert "/modules/catalog/dashboard" in table[0].frame_url
+    table = [f for f in found if f.selector.endswith(" > table.MuiTable-root.wide-report")]  # the first two classes
+    assert table == found and len(table) == 1, [f.selector for f in found]  # the shell itself fits at 390
+    assert table[0].frame_url == twin.origin("main") + "/zone-reports"
     assert "390x844" in table[0].sig_key and table[0].rule == "overflow-x"
     assert await layout(page, viewports=("1440x900",)) == []
 
@@ -282,12 +283,12 @@ async def test_layout_flags_the_report_table_at_390_only(admin: Lease, twin: Twi
 async def test_layout_returns_with_a_hidden_cross_origin_iframe(admin: Lease, twin: Twin) -> None:
     """A display:none out-of-process frame never runs requestAnimationFrame: the check falls back to a timer."""
     page = await admin.page()
-    await page.goto(app_url(twin, "/catalog"))
-    await members_frame(page).locator("#list li").first.wait_for()
-    hidden = f'<iframe style="display:none" src="{twin.origin("members")}/modules/members/members"></iframe>'
+    await page.goto(app_url(twin, "/devices/units"))
+    await main_frame(page).get_by_test_id("UnitsGrid-name-link").first.wait_for()
+    hidden = f'<iframe style="display:none" src="{twin.origin("config_tool")}/config-tool/transfer"></iframe>'
     await page.evaluate("html => document.body.insertAdjacentHTML('beforeend', html)", hidden)
     frame = page.frames[-1]
     await frame.wait_for_load_state()
-    assert frame.url.startswith(twin.origin("members"))
+    assert frame.url.startswith(twin.origin("config_tool"))
     async with asyncio.timeout(10):
         assert await layout(page, viewports=("1440x900",)) == []
