@@ -26,6 +26,7 @@ from argus.engine import leases, triage
 from argus.engine.ports import BROWSER_STEP
 from argus.integrations.macros import path_of
 from argus.integrations.runtime import BrowserRuntime
+from argus.integrations.session import Session
 from argus.store import coverage, db, events, route_values, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.surface import cmd_run
@@ -255,6 +256,11 @@ def test_the_runtime_says_where_a_lease_is_and_logs_an_eval_as_a_check(conn: sql
     lease = _claim(conn, run_id)
     rt = BrowserRuntime(cast(Any, _Pool()), cast(Any, None), conn, cast(Any, None), cast(Any, None))
     assert rt.reached(lease) is None  # no session
+    fresh = Session(
+        cast(Any, SimpleNamespace(network=SimpleNamespace(allowed_writes=0))), conn, cast(Any, None), base_url=""
+    )
+    rt.sessions[lease] = fresh
+    assert rt.reached(lease) == (None, "")  # a session with no output yet is on no page
     rt.sessions[lease] = cast(Any, _Session(page_id=None, path="/units/u-7/odd"))
     assert rt.reached(lease) == (None, "/units/u-7/odd")  # a session on a page the store does not know
     said = cast(Any, _Session(page_id=page, path="/units/u-7", last_steps=[], run_id=run_id, actor=f"explorer:{lease}"))
