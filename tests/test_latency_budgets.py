@@ -38,6 +38,11 @@ from conftest import ROOT
 from synthetic_twin.app.server import Twin
 from twin_browser import BROWSER, TwinStore
 
+pytestmark = pytest.mark.skipif(
+    "PYTEST_XDIST_WORKER" in os.environ, reason="Run timing checks serially with scripts/test.sh"
+)
+
+
 BATCHES, CALLS = 3, 20
 ws = test_guard.ws  # a workspace with .argus/guard_policy.json and its own runtime folder (a fixture)
 CLI = Path(sys.executable).parent / "argus"  # the installed thin client script

@@ -189,6 +189,7 @@ def test_a_page_not_found_forgets_its_values_and_is_reached_through_a_link_when_
     links = {f"{BASE}/units": [f"{BASE}/units/u-7"]}
     for more, said in (
         ({}, "reached through a link on /units: /units/u-7"),
+        ({f"{BASE}/units/u-7": "HTTP 410"}, "its link on /units too (HTTP 410)"),
         ({f"{BASE}/units/u-7": "the title says Not found"}, "its link on /units too (the title says Not found)"),
     ):
         out = _check(conn, cas, Memory(conn, gone=gone | more, links=links), task, unitId="u-9")
@@ -303,3 +304,38 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
         "collect",
         "settle",
     ]
+
+
+@pytest.mark.asyncio
+async def test_failed_replay_does_not_restart_page_deadline(
+    conn: sqlite3.Connection, cas: CAS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import test_prepass as pre
+    from argus.engine import prepass
+    from argus.engine.ports import EnvReport
+    from argus.store import events
+
+    assert prepass.PAGE_CHECK_S == 60
+    monkeypatch.setattr(prepass, "PAGE_CHECK_S", 0.2)
+    run_id, ids = pre._run(conn, {"/orders": 1.0}, build="a")
+    _macro(conn, "to-orders", ids["/orders"])
+
+    class Late(Memory):
+        async def replay(self, macro: NavMacro, *, settle: bool) -> tuple[bool, str]:
+            await asyncio.sleep(0.13)
+            return False, "late"
+
+        async def open(self, url: str) -> str:
+            self.opened.append(url)
+            await asyncio.sleep(0.12)
+            return ""
+
+    browser = Late(conn)
+
+    async def visit(task: PageTask) -> PageOutcome:
+        return await check(conn, cas, browser, task, base_url=BASE, route_params={})
+
+    await prepass.run(conn, run_id, EnvReport(build="a", healthy=True), visit, facts=pre.FACTS)
+    assert browser.opened == [f"{BASE}/orders"]
+    (record,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
+    assert record.payload["error"] == "the page check took longer than 0.2 s"

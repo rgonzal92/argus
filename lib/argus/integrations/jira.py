@@ -87,9 +87,11 @@ def _all_argv(key: str) -> list[str]:
 
 def field_list(key: str, *, timeout_s: float = TIMEOUT_S) -> list[tuple[str, str, JsonValue]]:
     """(id, name, value) of every field one ticket shows: Jira's field list as far as acli gives it (it has no
-    field-list command). The name is the id when the reply names no fields; an unknown reply shape gives []."""
+    field-list command). The name is the id when the reply names no fields; an unknown reply shape raises JiraError."""
     _check_keys([key])
     raw = _obj(_parse_json(_run(_all_argv(key), timeout_s)))
+    if not isinstance(raw.get("fields"), dict):
+        raise JiraError("Unexpected Jira field list. Field discovery was incomplete.")
     names = _obj(raw.get("names"))
     return [(k, str(names.get(k) or k), v) for k, v in sorted(_obj(raw.get("fields")).items())]
 
@@ -98,6 +100,19 @@ def search(jql: str, *, timeout_s: float = TIMEOUT_S) -> JsonValue:
     if jql.lstrip().startswith("-"):  # no JQL starts so; acli could read it as a flag
         raise JiraError(f"JQL may not start with '-': {_clip(jql)!r}")
     return _parse_json(_run(_search_argv(jql), timeout_s))
+
+
+def _issues(found: JsonValue) -> list[JsonValue]:
+    items = found.get("issues") if isinstance(found, dict) else found
+    if not isinstance(items, list) or any(not isinstance(i, dict) or not isinstance(i.get("key"), str) for i in items):
+        raise JiraError("Unexpected Jira search reply. Results may be incomplete.")
+    if isinstance(found, dict) and (
+        found.get("isLast") is False
+        or found.get("nextPageToken")
+        or (isinstance(total := found.get("total"), int) and total > len(items))
+    ):
+        raise JiraError("Incomplete Jira search page. Check pagination.")
+    return items
 
 
 def search_keys(keys: Sequence[str], *, timeout_s: float = TIMEOUT_S) -> tuple[list[JsonValue], list[str]]:
@@ -113,8 +128,7 @@ def search_keys(keys: Sequence[str], *, timeout_s: float = TIMEOUT_S) -> tuple[l
         if not not_found(e):
             raise
         return [], list(keys)
-    items = found.get("issues", []) if isinstance(found, dict) else found
-    issues = items if isinstance(items, list) else []
+    issues = _issues(found)
     got = {i.get("key") for i in issues if isinstance(i, dict)}
     return issues, [k for k in keys if k not in got]
 
@@ -125,9 +139,8 @@ def _obj(value: object) -> dict[str, Any]:
 
 def decode_tickets(found: JsonValue) -> list[TicketSummary]:
     """The tickets `acli jira workitem search --json` printed: a list, or an object holding one under 'issues'."""
-    items = _obj(found).get("issues", []) if isinstance(found, dict) else found
     out: list[TicketSummary] = []
-    for item in items if isinstance(items, list) else []:
+    for item in _issues(found):
         fields, key = _obj(_obj(item).get("fields")), _obj(item).get("key")
         state = _obj(fields.get("status"))
         if isinstance(key, str):
@@ -273,8 +286,9 @@ def _run(argv: list[str], timeout_s: float) -> str:
     out, printed = done.stdout.strip(), f"{done.stdout}\n{done.stderr}"
     if done.returncode != 0:
         raise JiraError(f"acli exited {done.returncode}: {_clip(done.stderr.strip() or out)}", output=printed)
-    if out.removeprefix("✗").lstrip().startswith("Error"):
-        raise JiraError(f"acli reported an error: {_clip(out)}", output=printed)
+    for message in (out, done.stderr.strip()):
+        if message.removeprefix("✗").lstrip().startswith("Error"):
+            raise JiraError(f"acli reported an error: {_clip(message)}", output=printed)
     return out
 
 
@@ -282,7 +296,7 @@ def _parse_json(out: str) -> JsonValue:
     try:
         parsed: JsonValue = msgspec.json.decode(out)
     except msgspec.DecodeError:
-        raise JiraError(f"acli output is not JSON: {_clip(out)}") from None
+        raise JiraError("acli output is not JSON") from None
     return parsed
 
 

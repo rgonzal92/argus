@@ -56,7 +56,21 @@ def env_check(ctx: Ctx, args: Args) -> Reply:
 
 def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
     """The ticket read from Jira with the [jira.fields] the workspace maps."""
-    return hydrator.ticket_from_json(jira.view_for(key, ctx.config.jira))
+    reply = jira.view_for(key, ctx.config.jira)
+    ticket = hydrator.ticket_from_json(reply)
+    fields = reply.raw.get("fields") if isinstance(reply.raw, dict) else None
+    if isinstance(fields, dict):
+        if any(k not in fields for k in ("summary", "description", *reply.fields.values())):
+            ctx.notices.append("Jira omitted requested ticket fields. Check the field mapping.")
+        comment = fields.get("comment")
+        rows = comment.get("comments") if isinstance(comment, dict) else None
+        if (
+            not isinstance(rows, list)
+            or len(rows) != len(ticket.comments)
+            or (isinstance(comment, dict) and isinstance(total := comment.get("total"), int) and total > len(rows))
+        ):
+            ctx.notices.append("Jira comments may be incomplete. Check the ticket before relying on hints.")
+    return ticket
 
 
 _CRITERIA = re.compile(r"(?im)accept|^\s*(?:given|when|then)\b")
@@ -65,9 +79,9 @@ _CRITERIA = re.compile(r"(?im)accept|^\s*(?:given|when|then)\b")
 def _field_list(ctx: Ctx, key: str) -> None:
     """Once per workspace: save the field list this ticket shows as jira_fields.json (admin doctor checks
     [jira.fields] against it), and name the custom field that reads like acceptance criteria. It proposes; the
-    human sets [jira.fields]. A Jira failure changes nothing."""
+    human sets [jira.fields]. A failed discovery gives a notice and saves nothing."""
     path = ctx.argus_dir / FIELD_EXPORT
-    with suppress(jira.JiraError):
+    try:
         found = [] if path.exists() else jira.field_list(key)
         if found:
             write_file(path, json.dumps([{"id": i, "name": n} for i, n, _ in found], indent=1) + "\n")
@@ -77,6 +91,9 @@ def _field_list(ctx: Ctx, key: str) -> None:
             ctx.notices.append(
                 f'{looks} reads like acceptance criteria: set [jira.fields] acceptance_criteria = "{looks}"'
             )
+
+    except jira.JiraError:
+        ctx.notices.append("Jira field discovery failed. Check the field mapping.")
 
 
 def _learn(ctx: Ctx, conn: sqlite3.Connection, ticket: hydrator.Ticket | None) -> None:
@@ -91,7 +108,11 @@ def _learn(ctx: Ctx, conn: sqlite3.Connection, ticket: hydrator.Ticket | None) -
 
 def drift_note(ctx: Ctx, run: RunRecord) -> str:
     """The drift line for a Run's ticket read afresh; when Jira cannot read it, why drift was not checked."""
-    if run.ticket_key is None or run.ticket_hash is None:
+    if (
+        run.ticket_key is None
+        or run.ticket_hash is None
+        or run.status in (RunStatus.CLOSED, RunStatus.REPORTED, RunStatus.ABORTED)
+    ):
         return ""
     try:
         ticket = _ticket(ctx, run.ticket_key)

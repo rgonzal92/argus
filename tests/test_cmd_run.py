@@ -1410,3 +1410,20 @@ def test_a_jira_failure_on_the_field_list_changes_nothing(ctx: Ctx, monkeypatch:
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     assert last(ok(ctx, cmd_run.plan_hydrate, run_id)) == f"next: argus run plan {run_id}"
     assert not (ctx.argus_dir / "jira_fields.json").exists()
+
+
+@pytest.mark.parametrize(
+    "comment", [{"comments": [], "total": 0}, {"unexpected": "private text"}, {"comments": [], "total": 1}]
+)
+def test_incomplete_jira_comments_give_safe_notice(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, comment: dict[str, object]
+) -> None:
+    from argus.core.models import RawTicket
+
+    reply = RawTicket(
+        raw={"key": KEY, "fields": {"summary": "Badge", "description": "text", "comment": comment}}, fields={}
+    )
+    monkeypatch.setattr(jira, "view_for", lambda *_: reply)
+    cmd_run._ticket(ctx, KEY)
+    assert any("comments" in m for m in ctx.notices) == (comment.get("total") != 0)
+    assert "private text" not in str(ctx.notices)
