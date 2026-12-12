@@ -4,6 +4,7 @@ page checks, Bug reverification replay, session-backed `env check`, and Fixture 
 import asyncio
 import contextlib
 import contextvars
+import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from sqlite3 import Connection
@@ -17,6 +18,7 @@ from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy,
 from argus.core.enums import FixtureStatus, PrepassResult
 from argus.core.jsondoc import SeedError
 from argus.core.models import (
+    BROWSER_EVIDENCE,
     BROWSER_STEP,
     BugObservation,
     EnvReport,
@@ -425,8 +427,12 @@ class BrowserRuntime:
                 failed = e
             taken = [(st.op.value, st.target, st.value) for st in s.last_steps]
             taken += [("eval", "", "")] if op == "eval" and failed is None else []  # an assertion: no macro step
-            if taken:  # the steps taken, also by a command that failed after them
+            kept = re.findall(r"\bevidence ([0-9a-f]{64})\b", out) if failed is None else []
+            if taken or kept:  # the steps taken, also by a command that failed after them
                 async with awrite(self.conn):
+                    if kept:  # named in an event, so gc keeps the blob as long as the Run's other evidence
+                        ev: dict[str, JsonValue] = {"lease_id": lease_id, "cas": list(kept)}
+                        events.append(self.conn, str(s.run_id), s.actor, BROWSER_EVIDENCE, ev, page_id=s.page_id)
                     for o, target, value in taken:
                         body: dict[str, JsonValue] = {"lease_id": lease_id, "op": o, "target": target, "value": value}
                         events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=s.page_id)

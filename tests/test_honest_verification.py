@@ -28,6 +28,7 @@ from argus.engine.ports import BROWSER_STEP
 from argus.integrations.macros import path_of
 from argus.integrations.runtime import BrowserRuntime
 from argus.integrations.session import Session
+from argus.store import cas as cas_store
 from argus.store import coverage, db, events, route_values, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.surface import cmd_run
@@ -279,6 +280,9 @@ class _Session(SimpleNamespace):
     async def eval(self, expression: str, scope: str | None) -> str:
         return "true"
 
+    async def screenshot(self, scope: str | None) -> str:
+        return f"evidence {'ab' * 32}\npage /units/u-7"
+
 
 class _Pool:
     def refresh_net_cfg(self) -> None:
@@ -303,6 +307,8 @@ def test_the_runtime_says_where_a_lease_is_and_logs_an_eval_as_a_check(conn: sql
     assert asyncio.run(rt.command(lease, "eval", "document.title.length > 0")) == "true"
     (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (step.page_id, step.payload) == (page, {"lease_id": lease, "op": "eval", "target": "", "value": ""})
+    asyncio.run(rt.command(lease, "screenshot"))  # its blob is the Run's from now on: gc keeps it while the Run is
+    assert "ab" * 32 in cas_store.referenced(conn, cutoff_ms=0)
 
 
 @pytest.mark.parametrize(

@@ -326,6 +326,7 @@ class RawTicket(Struct, frozen=True):
 
 
 BROWSER_STEP = "browser.step"  # one browser command an explorer ran; bug reverify replays them
+BROWSER_EVIDENCE = "browser.evidence"  # {lease_id, cas}: what an explorer captured, so gc keeps it with the Run
 EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bug reverify waits for it
 NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sweep queries by it
 ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
