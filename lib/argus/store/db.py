@@ -171,6 +171,8 @@ CREATE TABLE observed_entities(
   PRIMARY KEY(kind, remote_id)
 ) STRICT, WITHOUT ROWID;
 """,
+    # every claim and status call reads the live leases of every Run: through the few CLAIMED rows, not a scan
+    "CREATE INDEX run_pages_live ON run_pages(lease_expires_ms) WHERE status = 'CLAIMED';",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
