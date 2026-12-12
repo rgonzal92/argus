@@ -115,12 +115,12 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     pre = "; ".join(hydrator.preconditions(goal)) or "none stated: read them from the goal"
     return [
         f"Goal: {goal}",
-        f"Preconditions: {pre}",
+        f"Preconditions (as read from the text): {pre}",
         f"Target: {page.route}",
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"
-        f' {page.step}=<item id or path> --found-by {page.step}="<list or filter used>", or --no-match {page.step}'
-        " when nothing matched.",
+        f' {page.step}=<item id or path> --found-by {page.step}="<list or filter used>", or --no-preconditions'
+        f" {page.step} when it needs no particular data, or --no-match {page.step} when nothing matched.",
     ]
 
 
@@ -197,7 +197,9 @@ def brief(
         *([] if unset else [f"If the goto fails or the page reads as not found, {start}"]),
         "Record --blocked only when that fails too, with --reason naming the step that failed.",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id;"
-        ' --verified <ids> takes --checked "<what you asserted, naming the content or interaction>"',
+        ' --verified <ids> takes --checked "<what you asserted, naming the content or interaction>"'
+        + '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
+        * (not page.step and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in obligations)),
         f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
         *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),

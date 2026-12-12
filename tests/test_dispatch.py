@@ -378,15 +378,29 @@ def test_a_criterion_steps_brief_carries_its_goal_preconditions_and_target_withi
         text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
     lines = text.splitlines()
     assert f"Goal: {goal}" in lines
-    assert "Preconditions: a unit in Fault status; a unit with an open alert" in lines
+    assert "Preconditions (as read from the text): a unit in Fault status; a unit with an open alert" in lines
     assert "Target: /devices/units/:unitId" in lines
     assert any("several steps to set up the preconditions" in x and "finish on the target page" in x for x in lines)
+    assert any(f"--found-by {AC1}=" in x and f"or --no-preconditions {AC1} when it needs no" in x for x in lines)
     assert "reach it through the app's links" in text and "Impacted page" not in text and "Works" not in text
     assert est_tokens(text) <= BRIEF_CAP[B.LEAN]
     with db.write(conn):
         coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "the count shows", page_id=page_id)
         bare = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
-    assert "Preconditions: none stated: read them from the goal" in bare.splitlines()
+    assert "Preconditions (as read from the text): none stated: read them from the goal" in bare.splitlines()
+
+
+def test_a_page_steps_brief_says_how_to_record_a_criterion_it_owes(conn: sqlite3.Connection) -> None:
+    run = _run(conn, B.STANDARD)
+    page_id = _page(conn, run.run_id, "/devices", PrepassResult.CLEAN, nav=True)
+    conn.execute("UPDATE run_pages SET status = 'CLAIMED', lease_id = 'lease_p', lease_expires_ms = 9")
+    (page,) = run_pages.for_run(conn, run.run_id)
+    with db.write(conn):
+        plain = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD])
+        coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "the list shows", page_id=page_id)
+        owing = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD])
+    said = '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
+    assert said not in plain and said in owing
 
 
 def test_dispatch_queues_a_criterion_step_while_its_criterion_is_open(conn: sqlite3.Connection) -> None:

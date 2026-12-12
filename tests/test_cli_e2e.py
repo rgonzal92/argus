@@ -45,6 +45,7 @@ acli = tw.acli  # the fake acli, serving the ticket KEY
 KEY = tw.KEY
 LOKI_UID = "loki-e2e"
 DATASOURCES = [{"uid": LOKI_UID, "type": "loki", "name": "Loki"}, {"uid": "prom", "type": "prometheus"}]
+BARE = r"^- #\d+ acceptance_criterion (\S+):"  # a criterion in a brief: the fixture ticket's need no particular data
 RUN_OPS = ("run ", "plan ")  # every op of these families ends its output with `next: <step>`
 
 
@@ -237,6 +238,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
                 ws.out("browser", "click", tw.ref(snap, r'searchbox "Search units"'), "--lease", lease)
             ws.out("browser", "eval", "document.title.length > 0", "--lease", lease, "--scope", frame)  # the check
             said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
+            said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
             out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
 
@@ -320,6 +322,7 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
         ws.out("browser", "eval", "document.title.length > 0", "--lease", lease)  # the check
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
         said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
+        said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
         out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
     assert any(re.fullmatch(r"/devices/groups/[^/:]+/[^/:]+", p) for p in opened), opened
