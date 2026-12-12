@@ -52,6 +52,10 @@ _Avoid_: AC page, criterion page
 An obligation status: looked at, but not truly checked (the explorer ended on another page, made no check, found no matching data, or the sweep was cut short). A check that did not stand is first tried again while its step has tries left; only the last try is recorded Unverified. It does not hold the close Gate, and the Run's QA Status is then BLOCKED, never PASSED.
 _Avoid_: partial pass, soft pass
 
+**Hint**:
+What a Jira comment or the code says about an acceptance criterion the ticket left unsettled: a comment that names the criterion, else the validation rules the code holds for the one field it names. The criterion is explored against its hint, but a hint decides nothing: whatever is recorded for the criterion ends Unverified, with the hint and what was found as its reason. The hint stays with the criterion until its text changes.
+_Avoid_: assumption, answer
+
 **Unverified reason**:
 Why an obligation ended Unverified: a hint nobody could settle, a check that did not stand, no matching data, an unplaced bug, no log source, a cut-short sweep, or an obligation still open at close. It is stored with the obligation when it is resolved, and the report, the Jira comment and `run status` all read it there.
 _Avoid_: note, doubt
