@@ -132,8 +132,10 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "ci triage": ("<file|-> [--tests-root <dir>]", "triage a CI log, JUnit XML or Xray JSON, from a file or stdin"),
     "admin doctor": ("[--bench]", "check the install and the workspace; changes nothing"),
     "admin setup": (
-        "--grafana <json|@path> [--uid <uid>] [--name <name>] | [--deny-reviewed] [--write-settings [--sandbox]]",
-        "store the Grafana datasources; or write the guard policy, the permission rules and the Bash sandbox",
+        "--grafana <json|@path> [--uid <uid>] [--name <name>] | --discover | [--deny-reviewed]"
+        " [--write-settings [--sandbox]]",
+        "store the Grafana datasources; or learn repos, names, deny and seed candidates from the source; or write"
+        " the guard policy, the permission rules and the Bash sandbox",
     ),
     "admin daemon-stop": ("", "stop the daemon once its requests in flight are done"),
 }

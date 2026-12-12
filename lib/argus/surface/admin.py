@@ -20,11 +20,12 @@ from typing import Any
 
 import msgspec
 
+from argus.codemap import discover
 from argus.codemap.impact import MapFacts
 from argus.core import policy as pol
 from argus.core import sandbox
 from argus.core.auth import PersonaAuthStatus
-from argus.core.config import WorkspaceConfig, channel_installed, parse_policy
+from argus.core.config import WorkspaceConfig, channel_installed, parse_config, parse_policy
 from argus.core.models import DoctorCheck, GrafanaSource
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, fs, grafana, navigation, pages
@@ -151,7 +152,12 @@ def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:
 def admin_setup(ctx: Ctx, args: Args) -> str:
     source, picks = args.opt("--grafana"), args.many("--uid") + args.many("--name")
     reviewed, write, boxed = args.flag("--deny-reviewed"), args.flag("--write-settings"), args.flag("--sandbox")
+    learn = args.flag("--discover")
     args.finish(0, 0)
+    cfg = ctx.config
+    if learn and (reviewed or source is not None):
+        raise Usage("--discover goes alone: read what it found, then run argus admin setup --deny-reviewed")
+    change = _discover(ctx) if learn else ""
     cfg = ctx.config
     if picks and source is None:
         raise Usage("--uid and --name pick a datasource for --grafana -")
@@ -192,9 +198,22 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
     exc = _exclude(ctx.workspace)
     done = "\nBash sandbox on: shell commands cannot reach the secrets" * boxed
     hosts = cfg.app.staging_hosts
-    return (
-        setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc, hosts=hosts) + done
-    )
+    report = setup.setup_report(path, reviewed_ms, rules, settings, write, stored=stored, excluded=exc, hosts=hosts)
+    return change + report + done
+
+
+def _discover(ctx: Ctx) -> str:
+    """Write .argus/discovered.json from the local source and return its diff. A discovery the config cannot take
+    is undone and refused."""
+    path = ctx.argus_dir / context.DISCOVERED
+    old = path.read_text(encoding="utf-8") if path.exists() else ""
+    mine = parse_config((ctx.argus_dir / "config.toml").read_text(encoding="utf-8"))
+    new, change = discover.diff(old, discover.learn(ctx.db(), ctx.workspace, mine))
+    write_file(path, new)
+    if ctx.config and ctx.discovered_error:
+        write_file(path, old) if old else path.unlink()
+        raise Refused(ctx.discovered_error)
+    return f"{change or 'discovered.json: nothing new'}\n"
 
 
 def _sqlite_ok() -> bool:

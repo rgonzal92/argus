@@ -441,7 +441,7 @@ def test_incremental_sync_reparses_only_changed_files(tmp_path: Path) -> None:
     conn = db.connect(tmp_path / "s.db")
     cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
     first = sync.sync(conn, cfg, tmp_path, NAMES)
-    assert first.parsed == len(sync._walk(repo)) and sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
+    assert first.parsed == len(sync.walk(repo)) and sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
 
     page = repo / tw.ZONE_REPORTS
     page.write_text(page.read_text().replace("'reports:view'", "'reports:read'"))
@@ -466,7 +466,7 @@ def test_a_full_sync_or_a_change_of_rules_reads_every_file_again(
     cfg = [RepoConfig(id="web", root=str(repo), role="frontend")]
     conn = db.connect(tmp_path / "s.db")
     every = sync.sync(conn, cfg, tmp_path, NAMES).parsed
-    assert every == len(sync._walk(repo)) and sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
+    assert every == len(sync.walk(repo)) and sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
     assert sync.sync(conn, cfg, tmp_path, NAMES, full=True).parsed == every
 
     guards = "SELECT count(*) FROM code_nodes WHERE kind = 'guard' AND name GLOB 'usePermission:*'"
