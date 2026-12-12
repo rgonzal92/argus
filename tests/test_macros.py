@@ -3,6 +3,7 @@ three-step replay takes under 400 ms (median of 5); harvest keeps the steps sinc
 macro, never a password or a value the masker would hide, and marks it as writing when the session says a write
 call went out (test_session.py tracks that)."""
 
+import asyncio
 import sqlite3
 
 from argus.core.enums import MacroOp
@@ -39,7 +40,7 @@ def test_harvest_keeps_the_steps_since_the_last_goto_without_secrets(conn: sqlit
         Taken(MacroStep(op=CLICK, target="schedule check button"), 240),
         Taken(MacroStep(op=PRESS, value="Enter"), 250),
     ]
-    macro = harvest(conn, taken, writes=False, name="schedule check", target_page_id=pid, source_run="r1")
+    macro = asyncio.run(harvest(conn, taken, writes=False, name="schedule check", target_page_id=pid, source_run="r1"))
     assert macro is not None
     assert [(s.op, s.target, s.value) for s in macro.steps] == [
         (GOTO, f"/devices/units/{LIVE_UNIT}/overview", ""),
@@ -52,10 +53,10 @@ def test_harvest_keeps_the_steps_since_the_last_goto_without_secrets(conn: sqlit
     assert row["verified_build"] is None and row["source_run"] == "r1" and row["writes"] == 0
     assert "hunter2" not in str(row["steps"]) and "abcdef" not in str(row["steps"])
 
-    writing = harvest(conn, taken, writes=True, name="schedule check", target_page_id=pid)
+    writing = asyncio.run(harvest(conn, taken, writes=True, name="schedule check", target_page_id=pid))
     assert writing is not None and writing.writes is True
     assert _macro_row(conn, "schedule check")["writes"] == 1
-    assert harvest(conn, [], writes=False, name="empty", target_page_id=pid) is None
+    assert asyncio.run(harvest(conn, [], writes=False, name="empty", target_page_id=pid)) is None
 
 
 # ---------------------------------------------------------------- replay
@@ -138,5 +139,5 @@ def test_harvest_stores_nothing_when_every_step_is_left_out(conn: sqlite3.Connec
         Taken(MacroStep(op=GOTO, target="/reset?api_key=abcdef123456"), 100),
         Taken(MacroStep(op=FILL, target="password textbox", value="hunter2"), 110, secret=True),
     ]
-    assert harvest(conn, taken, writes=False, name="all secret", target_page_id=pid) is None
+    assert asyncio.run(harvest(conn, taken, writes=False, name="all secret", target_page_id=pid)) is None
     assert conn.execute("SELECT COUNT(*) FROM nav_macros").fetchone()[0] == 0

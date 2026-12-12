@@ -22,7 +22,7 @@ from argus.core.models import JsonValue, MacroStep, NavMacro
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import LocatorMiss, resolve
-from argus.store import db, events
+from argus.store import events
 from argus.store.navigation import record_replay, save_macro
 from argus.store.pages import page_for_path
 from argus.store.write_queue import awrite
@@ -159,7 +159,7 @@ async def replay(
     return Replay(ok, done, error)
 
 
-def harvest(
+async def harvest(
     conn: sqlite3.Connection,
     taken: Sequence[Taken],
     *,
@@ -179,6 +179,6 @@ def harvest(
     if not steps:  # none, or every one left out: an empty macro would replay as a pass on about:blank
         return None
     macro = NavMacro(name=name, target_page_id=target_page_id, steps=steps, writes=writes)
-    with db.write(conn):
+    async with awrite(conn):
         save_macro(conn, macro, source_run=source_run)
     return macro

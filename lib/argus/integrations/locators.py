@@ -114,7 +114,8 @@ async def resolve(
     if not anchors:
         raise LocatorMiss(f"intent {intent!r} has no anchors")
     if await _count(anchors[0][1]) == 1:
-        record_hit(conn, page_id, intent)
+        async with awrite(conn):  # on the event loop: never wait for the lock blocking it
+            record_hit(conn, page_id, intent)
         return Resolved(anchors[0][1], anchors[0][0], loc)
     await _attached([t for _, t in anchors], settle_ms)
     counts = [await _count(t) for _, t in anchors]
@@ -126,7 +127,8 @@ async def resolve(
     pick = counts.index(1)
     name, target = anchors[pick]
     if pick == 0:  # the first anchor rendered while we waited
-        record_hit(conn, page_id, intent)
+        async with awrite(conn):
+            record_hit(conn, page_id, intent)
         return Resolved(target, name, loc)
     missed = [n for n, _ in anchors[:pick]]
     return await _heal(conn, page, loc, target, name, missed, build=build, run_id=run_id, actor=actor)

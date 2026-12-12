@@ -219,7 +219,7 @@ async def test_double_booking_is_found_by_double_submit_on_a_harvested_macro(
         await s.click(_ref(await _frame(s), r'button "Schedule check"'))
         await s.click(_ref(await _frame(s, r'dialog "[^"]*"'), r'button "Schedule"'))
         await s.wait("Check scheduled")
-    macro = s.harvest(f"schedule a check of {LIVE_UNIT}")
+    macro = await s.harvest(f"schedule a check of {LIVE_UNIT}")
     assert macro is not None and macro.writes and len(harvesting.created) == 1
 
     result = await probes.double_submit(_writes(twin_store, reviewed, recipes, base, run_id), admin, macro)

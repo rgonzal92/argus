@@ -271,12 +271,12 @@ class Session:
         body = await self.run_probe(self, name, form)
         return await self._output(await self.lease.page(), body, [], cut_note=False)
 
-    def harvest(self, name: str, *, source_run: str | None = None) -> NavMacro | None:
+    async def harvest(self, name: str, *, source_run: str | None = None) -> NavMacro | None:
         """Store the steps since the last goto as an unverified macro for the current page."""
         if self.page_id is None:
             return None
         pid, wrote = self.page_id, self.lease.network.allowed_writes > self._write_mark
-        return harvest(self.conn, self.steps, writes=wrote, name=name, target_page_id=pid, source_run=source_run)
+        return await harvest(self.conn, self.steps, writes=wrote, name=name, target_page_id=pid, source_run=source_run)
 
     # ---------------------------------------------------------------- plumbing
     def _macro_for(self, route: str) -> NavMacro | None:

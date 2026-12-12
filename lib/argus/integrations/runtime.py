@@ -529,7 +529,7 @@ class BrowserRuntime:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
             if (s := self.sessions.get(lease_id)) is not None:
                 for name in ac_macros:
-                    s.harvest(name, source_run=source_run)
+                    await s.harvest(name, source_run=source_run)
             await self.drop(lease_id)
 
     async def drop(self, lease_id: str) -> None:

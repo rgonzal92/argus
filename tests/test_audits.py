@@ -45,19 +45,19 @@ def test_perceptual_diff_stores_a_baseline_then_measures_drift(tmp_path: Path) -
     cas = CAS(tmp_path / "cas")
     with db.write(conn):
         page_id = ensure_page(conn, "/zone-reports")
-    first = perceptual_diff(conn, cas, page_id, "1440x900", _png())
+    first = asyncio.run(perceptual_diff(conn, cas, page_id, "1440x900", _png()))
     assert first.baseline_created and first.ratio == 0.0 and not first.drifted
     assert get_baseline(conn, page_id, "1440x900") == first.image_cas
     assert cas.get(first.image_cas) == _png()
 
-    same = perceptual_diff(conn, cas, page_id, "1440x900", _png())
+    same = asyncio.run(perceptual_diff(conn, cas, page_id, "1440x900", _png()))
     assert not same.baseline_created and same.ratio < 0.001 and not same.drifted
 
-    changed = perceptual_diff(conn, cas, page_id, "1440x900", _png(boxes=3))
+    changed = asyncio.run(perceptual_diff(conn, cas, page_id, "1440x900", _png(boxes=3)))
     assert changed.ratio > DRIFT_RATIO and changed.drifted
     assert get_baseline(conn, page_id, "1440x900") == first.image_cas  # a drift never replaces the baseline
 
-    taller = perceptual_diff(conn, cas, page_id, "1440x900", _png(size=(1440, 1800)))
+    taller = asyncio.run(perceptual_diff(conn, cas, page_id, "1440x900", _png(size=(1440, 1800))))
     assert taller.drifted  # a different size is compared after scaling, not refused
     assert get_baseline(conn, page_id, "390x844") is None
     conn.close()
@@ -78,7 +78,7 @@ def test_a_baseline_another_process_stores_first_is_kept(tmp_path: Path, monkeyp
         return found
 
     monkeypatch.setattr(audits, "get_baseline", racing)
-    result = perceptual_diff(conn, cas, page_id, "1440x900", _png())
+    result = asyncio.run(perceptual_diff(conn, cas, page_id, "1440x900", _png()))
     assert not result.baseline_created and result.drifted  # compared with the baseline that won
     assert get_baseline(conn, page_id, "1440x900") == theirs
     conn.close()
