@@ -20,6 +20,7 @@ handed to pom_refs; inherit_page_objects walks up to 3 import hops per spec, per
 its `e2e_test` nodes, and returns their inherited `covers` refs so e2e_tests_for matches both direct and inherited ids.
 """
 
+import contextlib
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -54,6 +55,8 @@ _ALIAS = re.compile(r"(?:\b(?:const|let)\s+|\bthis\.)(\w+)\s*=\s*([^;\n]+)")
 _CONST = re.compile(rf"\bconst\s+(\w+)\s*=\s*{_Q}")
 LOCATES = {"getByTestId", "getByRole", "getByText", "locator"}
 NARROWS = LOCATES | {"nth", "first", "last", "filter", "contentFrame", "frameLocator"}  # the anchor alone is not it
+_DATA = re.compile(r"\bdata\s*:\s*(\{.*\})\s*,?\s*\}$", re.S)
+_ID = re.compile(r"\.json\(\)\)\.([\w.]+)|\{\s*(\w+)\s*\}\s*=\s*await\s+\w+\.json\(\)")
 _HARVESTED = "SELECT rel_path, module ->> '$.pw_seed' FROM indexed_files WHERE module ->> '$.pw_seed' IS NOT NULL"
 
 Key = tuple[int, int]  # a node's span in the source: the same node however it was reached
@@ -103,16 +106,28 @@ def harvest(root: SgNode, text: str) -> dict[str, list[Any]]:
     ('opens', a template's substitutions as ':p'), those paths with their constants filled in ('paths'), and the
     anchors of its locators ('locators'), each behind the frames its receiver was built from (`this.frame`, a
     `const frame = …`). A locator narrowed further (`.nth(1)`, `.filter(…)`), one with a variable part, a
-    `getByLabel` and a `getByRole` with no name are left out: none is an anchor argus could resolve alone."""
+    `getByLabel` and a `getByRole` with no name are left out: none is an anchor argus could resolve alone.
+    'recipes' holds a seed recipe for each `request.post('/x', { data: {literal} })` the file pairs with a
+    `request.delete(`/x/${id}`)` and whose reply it reads the id from: complete, or not there at all."""
     consts = {m[1]: _q(m, 2) for m in _CONST.finditer(text)}
     alias = dict(_ALIAS.findall(text))
-    out: dict[str, list[Any]] = {"opens": [], "paths": [], "locators": []}
+    out: dict[str, list[Any]] = {"opens": [], "paths": [], "locators": [], "recipes": []}
+    posts: dict[str, Any] = {}
+    deletes, id_path = set(), _ID.search(text)
     for call in root.find_all(kind="call_expression"):
         method, args, up = _method(call), typescript.call_args(call), call.parent()
         if method == "goto" and args and (route := typescript.string_literal(args[0])) and route.startswith("/"):
             path = re.sub(r"\$\{(\w+)\}", lambda m: consts.get(m[1], m[0]), args[0].text()[1:-1])
             out["opens"].append(re.split(r"[?#]", route)[0])
             out["paths"] += [path] * ("${" not in path)
+        url = typescript.string_literal(args[0]) if args and method in ("post", "delete") else None
+        if url and url.startswith("/") and method == "delete" and url.endswith("/:p"):
+            deletes.add(url[:-3])
+        elif (
+            url and url.startswith("/") and ":p" not in url and len(args) > 1 and (data := _DATA.search(args[1].text()))
+        ):
+            with contextlib.suppress(ValueError):  # a body with a variable in it is no JSON: no recipe
+                posts[url] = msgspec.json.decode(re.sub(r"(\w+)\s*:", r'"\1":', data[1]).replace("'", '"'))
         if method not in LOCATES or (up is not None and _method(up.parent()) in NARROWS):
             continue
         expr = call.text().removeprefix("this.")
@@ -123,6 +138,13 @@ def harvest(root: SgNode, text: str) -> dict[str, list[Any]]:
         found = parse_locator(expr)
         if found and (found.get("aria_role") is None or "aria_name" in found) and found not in out["locators"]:
             out["locators"].append(found)
+    for url in sorted(posts.keys() & deletes) if id_path else ():
+        create, teardown = (
+            {"method": "POST", "url": url, "body": posts[url]},
+            {"method": "DELETE", "url": url + "/{id}"},
+        )
+        kind, where = url.rsplit("/", 1)[-1].removesuffix("s"), id_path.expand(r"\1\2") if id_path else ""
+        out["recipes"].append({"kind": kind, "create": create, "id_path": where, "teardown": teardown})
     return {k: v for k, v in out.items() if v}
 
 

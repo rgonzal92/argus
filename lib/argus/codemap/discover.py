@@ -12,13 +12,17 @@ accessor is a variable bound to a `use…()` hook whose declared return type has
 [deny] candidates, from the synced code map: purge, wipe, reset, billing, payment, charge, capture, refund and
 webhook calls, a delete of a whole collection, and a delete of an account, tenant, organization or user. A plain
 `DELETE /x/:id` is not one: a seed recipe's teardown needs it. They are proposals: nothing is denied, and no write
-runs, before a human has read them and run `admin setup --deny-reviewed`."""
+runs, before a human has read them and run `admin setup --deny-reviewed`.
+
+Seed recipes, from the tests repo's API helpers (pwtest.harvest). They land in `seed.found`, apart from the human's
+own recipes, and are used only after that same review (core.config.SeedConfig.found)."""
 
 import difflib
 import json
 import os
 import re
 from collections.abc import Iterator, Mapping
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +46,10 @@ _RISK = re.compile(r"(?i)purge|wipe|reset|billing|payment|charge|capture|refund|
 _WHOLE = re.compile(r"(?i)^(?:delete|remove|drop)(?:all|account|tenant|organi[sz]ation|user)")
 _OWNER = re.compile(r"(?i)/(?:accounts?|tenants?|organi[sz]ations?|users?)/:p$")
 _MUTATIONS = "SELECT DISTINCT name FROM code_nodes WHERE kind = 'operation' AND attrs ->> '$.op_type' = 'mutation'"
+_RECIPES = (
+    "SELECT module ->> '$.pw_seed.recipes' FROM indexed_files"
+    " WHERE module ->> '$.pw_seed.recipes' IS NOT NULL ORDER BY repo_id, rel_path"
+)
 _CALLS = (
     "SELECT attrs ->> '$.rest' FROM code_nodes WHERE kind = 'handler' AND attrs ->> '$.rest' IS NOT NULL"
     " UNION SELECT name FROM code_nodes WHERE kind = 'api_client'"
@@ -136,7 +144,17 @@ def learn(conn: Any, workspace: Path, mine: WorkspaceConfig) -> dict[str, Any]:
     )
     if denied := deny(conn):
         doc["deny"] = denied
+    stops = [*denied.get("http", ()), *msgspec.to_builtins(mine.deny.http)]
+    rows = conn.execute(_RECIPES).fetchall()
+    recipes = {r["kind"]: r for (raw,) in rows for r in json.loads(raw) if not _stopped(r["teardown"], stops)}
+    if recipes:
+        doc["seed"] = {"found": [recipes[k] for k in sorted(recipes)]}
     return doc
+
+
+def _stopped(call: Mapping[str, str], stops: list[dict[str, str]]) -> bool:
+    """A recipe whose teardown the deny list would refuse can never clean up: it is left out."""
+    return any(s["method"] in ("*", call["method"]) and fnmatchcase(call["url"], s["path"]) for s in stops)
 
 
 def diff(old: str, doc: Mapping[str, Any]) -> tuple[str, str]:
