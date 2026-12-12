@@ -178,7 +178,7 @@ async def test_fill_select_press_wait_eval_and_screenshot(admin: Lease, twin: Tw
         MacroOp.WAIT,
         MacroOp.WAIT,
     ]
-    macro = s.harvest("save settings of unit 2")
+    macro = await s.harvest("save settings of unit 2")
     assert macro is not None and macro.writes  # UpdateUnitSettings went out
     with pytest.raises(SessionError, match="eval"):
         await s.eval("throw new Error('boom')")
@@ -216,7 +216,7 @@ async def test_a_password_fill_is_never_echoed_or_harvested(admin: Lease, twin: 
     out = await s.fill(_ref(snap, r'textbox "Password"'), "hunter2-secret")
     assert "hunter2-secret" not in out
     assert s.steps[-1].secret and s.steps[-1].step.target == "password textbox"
-    macro = s.harvest("sign in form")
+    macro = await s.harvest("sign in form")
     assert macro is not None and [st.op for st in macro.steps] == [MacroOp.GOTO]
     stored = twin_store.conn.execute("SELECT steps FROM nav_macros WHERE name = 'sign in form'").fetchone()[0]
     assert "hunter2" not in stored and "password" not in stored
@@ -341,10 +341,10 @@ async def test_harvest_marks_a_write_that_polling_pushed_out_of_the_call_log(
     await s.click(_ref(await _frame(s), r'button "Save"'))
     await s.wait("Settings saved")
     admin.network.calls.clear()  # as if 500 polling calls had come after the save
-    macro = s.harvest("save settings, then polling")
+    macro = await s.harvest("save settings, then polling")
     assert macro is not None and macro.writes
     await s.goto(SETTINGS_2)
-    reads = s.harvest("open unit 2 settings")
+    reads = await s.harvest("open unit 2 settings")
     assert reads is not None and not reads.writes
 
 
@@ -426,10 +426,10 @@ async def test_a_blocked_write_is_not_counted_as_a_write(admin: Lease, twin: Twi
     assert admin.network.allowed_writes == mark, "the request never left the browser"
     await s.eval(post.format("/v1/traces"))  # a trace export from the page's own telemetry
     assert admin.network.allowed_writes == mark, "noise is no write"
-    assert (m := s.harvest("read only units")) is not None and not m.writes
+    assert (m := await s.harvest("read only units")) is not None and not m.writes
     await s.eval(post.format("/api/not-denied"))
     assert admin.network.allowed_writes == mark + 1
-    assert (w := s.harvest("writing units")) is not None and w.writes
+    assert (w := await s.harvest("writing units")) is not None and w.writes
 
 
 @BROWSER

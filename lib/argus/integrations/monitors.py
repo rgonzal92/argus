@@ -201,7 +201,9 @@ class Monitor:
     ) -> audits.DiffResult:
         """Full Pre-pass Page audit: visual baseline diff, DOM scan, layout, and first-look WCAG baselining."""
         looked = has_baseline(self.conn, page_id)
-        look = audits.perceptual_diff(self.conn, self.cas, page_id, viewport, shot, tenant=tenant, build=self.build)
+        look = await audits.perceptual_diff(
+            self.conn, self.cas, page_id, viewport, shot, tenant=tenant, build=self.build
+        )
         drift = audits.Finding(
             kind=SignalKind.VISUAL_DRIFT,
             rule="baseline",

@@ -17,9 +17,9 @@ from playwright.async_api import Error, Page, ViewportSize
 from argus.core.enums import SignalKind
 from argus.core.fingerprint import normalize_route
 from argus.core.models import Viewport
-from argus.store import db
 from argus.store.cas import CAS
 from argus.store.signals import add_baseline, get_baseline
+from argus.store.write_queue import awrite
 
 VIEWPORTS: tuple[Viewport, ...] = ("390x844", "1440x900")
 LIMIT = 50  # findings per frame and check
@@ -235,7 +235,7 @@ def changed_ratio(baseline: bytes, current: bytes) -> float:
     return changed / (size[0] * size[1])
 
 
-def perceptual_diff(
+async def perceptual_diff(
     conn: sqlite3.Connection,
     cas: CAS,
     page_id: int,
@@ -250,7 +250,7 @@ def perceptual_diff(
     image_cas = cas.put(png)
     baseline = get_baseline(conn, page_id, viewport, tenant=tenant)
     if baseline is None:  # another process may store one meanwhile: the insert decides which one is the baseline
-        with db.write(conn):
+        async with awrite(conn):  # on the event loop: never wait for the lock blocking it
             baseline = add_baseline(conn, page_id, viewport, image_cas, tenant=tenant, build=build)
     if baseline is None:
         return DiffResult(ratio=0.0, drifted=False, baseline_created=True, image_cas=image_cas)
