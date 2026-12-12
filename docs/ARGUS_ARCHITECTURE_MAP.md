@@ -78,7 +78,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.navigation`: Locator cache and navigation macros.
   - public: `save_locator`, `seed_locator`, `get_locator`, `locators_for_page`, `key_locators`, `has_navigation`, `record_hit`, `record_heal`, `save_macro`, `macro_for_page`, `macro_by_name`, `cached_page_ids`, `macro_names`, `record_replay`
 - `argus.store.observed`: What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each, never a name or free text) and the roles a persona's own session named.
-  - public: `KEEP_MS`, `record`, `roles`, `add_roles`
+  - public: `KEEP_MS`, `record`, `candidates`, `roles`, `add_roles`
 - `argus.store.pages`: Pages and Sections.
   - public: `best_route`, `section_route`, `ensure_page`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
 - `argus.store.route_values`: Values for a route's ':name' parts learned from the app (spec 6.6), never invented: the item an explorer found for a criterion's preconditions (`discovered`), a path the persona's browser ended on (`visited`), the href of a link on a page argus loaded (`link`), a URL or path the ticket names (`ticket`), a path a Playwright spec of the tests repo opens (`spec`), or an id an API reply of the app carried (`api`).
@@ -122,7 +122,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.ci_triage`: `ci triage` (roadmap 3.F, protected): split a Playwright or pytest CI log, a JUnit XML report or an Xray JSON execution into classified failures with masked, capped evidence.
   - public: `EVIDENCE_TOKENS`, `MIN_OVERLAP`, `FailureKind`, `CiFailure`, `triage`, `suggest_patch`
 - `argus.engine.dispatcher`: The dispatch policy (spec 6.3, decision 21): the budget decides only which pages get an explorer.
-  - public: `Q`, `C`, `BRIEF_CAP`, `HISTORY_RUNS`, `PageRow`, `decide`, `apply`, `owed`, `brief`
+  - public: `Q`, `C`, `CANDIDATES_CAP`, `BRIEF_CAP`, `HISTORY_RUNS`, `PageRow`, `decide`, `apply`, `owed`, `brief`
 - `argus.engine.feedback`: `feedback analyze` and `admin clean-diag` (spec 4.1, roadmap 3.F), the successors of v1's plugin-log.
   - public: `TOP`, `Report`, `analyze`, `render`, `clean_diag`
 - `argus.engine.fsm`: The Run FSM (spec section 6; plus T15: re-plan from a Gate back to PLANNED).
@@ -132,7 +132,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.leases`: Explorer leases on the run-page queue (spec 6.6).
   - public: `LEASE_TTL_MS`, `MAX_EXPLORERS`, `MAX_ATTEMPTS`, `CLAIMED`, `EXPIRED`, `RECORDED`, `RELEASED`, `Q`, `BLOCKED`, `CHECK_OPS`, `EVIDENCE_CHARS`, `Reached`, `Resolutions`, `Claim`, `Finding`, `Recorded`, `StaleLease`, `claim`, `heartbeat`, `brief_again`, `release`, `record_page`
 - `argus.engine.planner`: T3: turn the Ticket dossier into run pages and coverage obligations; T15: re-plan after drift.
-  - public: `K`, `OBLIGATION_DELETED`, `BACKEND_REF`, `NOT_SETTLED`, `GATES`, `PlanError`, `Plan`, `build`, `plan`, `replan`
+  - public: `K`, `OBLIGATION_DELETED`, `BACKEND_REF`, `HINTED`, `Hint`, `NOT_SETTLED`, `GATES`, `PlanError`, `Plan`, `build`, `plan`, `replan`
 - `argus.engine.ports`: What the engine is handed instead of importing it.
   - public: `BROWSER_STEP`, `BUG_REVERIFIED`, `ENV_WARNING`, `EXPECT_OP`, `NET_TRACE`, `PREPASS_PAGE`, `SWEEP_RECORDED`, `CodeFacts`, `EnvReport`, `Hit`, `PageCheck`, `PageOutcome`, `PageTask`, `ac_macro_name`, `ac_macro_prefix`
 - `argus.engine.prepass`: The pre-pass (spec 6.2, 6.7): zero tokens.
@@ -241,7 +241,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.core.observability` | `argus.core.config`, `argus.core.models` |
 | `argus.core.policy` | `argus.core.config`, `argus.core.observability` |
 | `argus.engine.ci_triage` | `argus.core.models`, `argus.core.sanitize`, `argus.store.events`, `argus.store.navigation` |
-| `argus.engine.dispatcher` | `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.hydrator`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.decisions`, `argus.store.events`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs` |
+| `argus.engine.dispatcher` | `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.hydrator`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.decisions`, `argus.store.events`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.observed`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.feedback` | `argus.core.allowlists`, `argus.core.models`, `argus.store.events`, `argus.store.pages`, `argus.store.run_pages` |
 | `argus.engine.fsm` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.decisions`, `argus.store.drafts`, `argus.store.events`, `argus.store.fixtures`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.hydrator` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.cas`, `argus.store.coverage`, `argus.store.db`, `argus.store.decisions`, `argus.store.events`, `argus.store.pages`, `argus.store.runs` |

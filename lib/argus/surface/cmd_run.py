@@ -201,10 +201,21 @@ def run_plan(ctx: Ctx, args: Args) -> str:
         elif replan:
             ticket = _ticket(ctx, run.ticket_key or "")
             names = [p.name for p in ctx.config.auth.personas]
-            planner.replan(conn, ctx.cas, run_id, facts, ticket, personas=names, sweep=ctx.config.grafana.sweep)
+            planner.replan(
+                conn,
+                ctx.cas,
+                run_id,
+                facts,
+                ticket,
+                personas=names,
+                sweep=ctx.config.grafana.sweep,
+                hint=facts.evidence,
+            )
             _learn(ctx, conn, ticket)
         else:
-            planner.plan(conn, ctx.cas, run_id, facts, extra_routes=extra, sweep=ctx.config.grafana.sweep)
+            planner.plan(
+                conn, ctx.cas, run_id, facts, extra_routes=extra, sweep=ctx.config.grafana.sweep, hint=facts.evidence
+            )
         return view.status(conn, run_id)
 
 

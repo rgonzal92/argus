@@ -233,6 +233,24 @@ def test_without_review_an_unsettled_criterion_is_unverified_at_plan_time_and_th
     assert fsm.qa_status(conn, after) is QAStatus.BLOCKED
 
 
+def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD\nAC2: shows the count")
+    seen: list[tuple[int, str]] = []
+
+    def hint(page_id: int, text: str) -> str:
+        seen.append((page_id, text))
+        return "Limit max 200 (LimitValidator)"
+
+    after = planner.plan(conn, cas, run.run_id, facts, hint=hint)
+    found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    assert found[AC[1]].status is ObligationStatus.UNVERIFIED  # a hint is never a verdict
+    assert found[AC[1]].waiver_reason == f"{planner.NOT_SETTLED}{planner.HINTED}Limit max 200 (LimitValidator)"
+    assert seen == [(p["/dashboard"], "the limit is TBD")]  # asked only for the unsettled criterion
+    assert found[AC[2]].status is ObligationStatus.OPEN and fsm.qa_status(conn, after) is QAStatus.BLOCKED
+
+
 def test_with_the_sweep_switched_off_no_sweep_is_planned_or_re_planned(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])

@@ -19,14 +19,14 @@ from conftest import ROOT
 # runtime work (same ceilings): core, store, codemap, integrations
 BUDGETS = {
     "core": 1171,
-    "store": 1022,
-    "codemap": 2199,
+    "store": 1028,
+    "codemap": 2206,
     "integrations": 3593,
-    "engine": 1848,
+    "engine": 1858,
     "views": 601,
     "surface": 1558,
 }
-LIB_TOTAL = 11_992
+LIB_TOTAL = 12_015
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 
