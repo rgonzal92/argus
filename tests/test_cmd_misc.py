@@ -466,7 +466,9 @@ def test_bug_publish_preview_mint_and_publish(ctx: Ctx, acli: Path) -> None:
     assert draft is not None
     preview = call(ctx, cmd_misc.bug_publish, "--preview", draft_id)
     assert preview.exit == 0 and draft.payload_sha256 in preview.out and "Drift badge shows NaN" in preview.out
-    minted = call(ctx, cmd_misc.bug_publish, "--mint", draft_id)
+    assert f"argus bug publish --mint {draft_id} --sha {draft.payload_sha256}" in preview.out  # the hash it shows
+    assert call(ctx, cmd_misc.bug_publish, "--mint", draft_id).exit == 2  # a mint names the hash it approves
+    minted = call(ctx, cmd_misc.bug_publish, "--mint", draft_id, "--sha", draft.payload_sha256)
     assert minted.exit == 0, minted.err
     assert "token:" not in minted.out and "token=" not in minted.out and "[masked]" not in minted.out
     [token_file] = list(ctx.approvals_dir.glob("*.json"))
@@ -484,6 +486,21 @@ def test_bug_publish_preview_mint_and_publish(ctx: Ctx, acli: Path) -> None:
     assert after.result_key in published.out
     again = call(ctx, cmd_misc.bug_publish, draft_id, "--approve-token", token_file.stem)
     assert again.exit == 1 and len(_writes(acli)) == 1
+
+
+def test_a_mint_approves_only_the_payload_the_preview_showed(ctx: Ctx, acli: Path) -> None:
+    """The store is not a secret: a payload, or its stored hash, changed after the preview is not minted."""
+    draft_id, conn = _staged_draft(ctx), ctx.db()
+    shown = call(ctx, cmd_misc.bug_publish, "--preview", draft_id).out.split("--sha ")[1].split()[0]
+    conn.execute(
+        "UPDATE jira_drafts SET payload = json_set(payload, '$.summary', 'other'), payload_sha256 = ?"
+        " WHERE draft_id = ?",
+        (shown, draft_id),
+    )  # the stored hash kept: only a recomputed one sees the change
+    minted = call(ctx, cmd_misc.bug_publish, "--mint", draft_id, "--sha", shown)
+    assert minted.exit == 1 and "preview it again" in minted.err and not list(ctx.approvals_dir.glob("*.json"))
+    again = call(ctx, cmd_misc.bug_publish, "--preview", draft_id).out
+    assert "other" in again and shown not in again  # the preview recomputes the hash of what it shows
 
 
 def test_bug_publish_refuses_a_bad_token_and_bad_usage(ctx: Ctx, acli: Path) -> None:

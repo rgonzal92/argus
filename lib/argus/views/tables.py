@@ -15,7 +15,7 @@ from argus.core.models import Bug, BugHit, Draft, JsonValue, Sighting, TicketSum
 from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine import fsm
 from argus.engine.ci_triage import CiFailure
-from argus.store import events, navigation, pages
+from argus.store import drafts, events, navigation, pages
 from argus.store.approvals import TTL_MS
 from argus.store.signals import Signal
 
@@ -167,8 +167,9 @@ def preview(draft: Draft) -> str:
     for the model to read back."""
     body = msgspec.json.format(encode_json(_masked(draft.payload)), indent=2).decode()
     head = f"draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})"
-    nxt = f"next: show this to the human; only on their go: argus bug publish --mint {draft.draft_id}"
-    return "\n".join([head, f"payload sha256 {draft.payload_sha256}", fence(body), nxt])
+    sha = drafts.payload_sha256(draft.payload)  # of what is shown, never the stored column: the store is no secret
+    nxt = f"next: show this to the human; only on their go: argus bug publish --mint {draft.draft_id} --sha {sha}"
+    return "\n".join([head, f"payload sha256 {sha}", fence(body), nxt])
 
 
 def minted(draft_id: str, path: Path, token_id: str) -> str:
