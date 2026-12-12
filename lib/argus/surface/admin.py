@@ -340,7 +340,11 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
     same = cfg is not None and not drift
     if cfg and policy:
         cfg_rows = [
-            chk(K.CONFIG, True, "config.toml and guard_policy.json parse"),
+            chk(
+                K.CONFIG,
+                True,
+                "config.toml and guard_policy.json parse" + f"; {ctx.discovered_error}" * bool(ctx.discovered_error),
+            ),
             chk(
                 K.POLICY, same, "agrees with config.toml" if same else f"differs from config.toml ({', '.join(drift)})"
             ),

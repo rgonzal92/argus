@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, Page, StorageState, ViewportSize
 
-from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, Persona, WorkspaceSettings
+from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, Persona, SeedRecipe, WorkspaceSettings
 from argus.core.enums import FixtureStatus, PrepassResult
 from argus.core.jsondoc import SeedError
 from argus.core.models import (
@@ -133,7 +133,7 @@ class BrowserRuntime:
             self.conn,
             self.cas,
             policy,
-            cfg.seed.recipes,
+            self._recipes(policy),
             base_url if base_url is not None else cfg.app.base_url,
             run_id,
             restores=cfg.seed.restores,
@@ -142,6 +142,12 @@ class BrowserRuntime:
             personas=personas,
             borrow=self.fresh,
         )
+
+    def _recipes(self, policy: GuardPolicy) -> tuple[SeedRecipe, ...]:
+        """The configured recipes, and the discovered ones while the deny review was made with exactly them."""
+        seed = self._settings.config.seed
+        reviewed = policy.deny.reviewed_ms > 0 and policy.deny.seed_digest == seed.digest
+        return seed.recipes + (seed.found if reviewed else ())
 
     def warm(self, now: float | None = None) -> list[str]:
         return self.auth.warm(now)
@@ -302,7 +308,7 @@ class BrowserRuntime:
         return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=reached)
 
     async def seed(self, run_id: str, kind: str) -> Fixture:
-        recipe = next((r for r in self._settings.config.seed.recipes if r.kind == kind), None)
+        recipe = next((r for r in self._recipes(self._settings.policy) if r.kind == kind), None)
         if recipe is None:
             hint = "add one under [seed] in .argus/config.toml"
             raise LeaseRefused(f"no seed recipe of kind {kind!r}", next_step=hint)
@@ -318,7 +324,8 @@ class BrowserRuntime:
         if not (live := fixtures.live(self.conn, run_id)):
             return []
         seed_cfg = self._settings.config.seed
-        persona_of = {r.kind: r.persona for r in seed_cfg.recipes} | {r.kind: r.persona for r in seed_cfg.restores}
+        persona_of = {r.kind: r.persona for r in (*seed_cfg.recipes, *seed_cfg.found)}
+        persona_of |= {r.kind: r.persona for r in seed_cfg.restores}
 
         def persona(fx: Fixture) -> str:  # a restore row names its own, so a config edit after a crash cannot lose it
             return str(fx.teardown_args.get("persona") or persona_of.get(fx.kind, ANON))

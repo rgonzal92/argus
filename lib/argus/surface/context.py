@@ -2,13 +2,14 @@
 codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on the daemon; `invoke` runs it."""
 
 import contextlib
+import json
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from functools import cached_property
 from pathlib import Path
 from threading import local
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 import msgspec
 
@@ -24,6 +25,7 @@ from argus.store.fs import atomic_write
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
 STORE_FILE = "argus.db"
+DISCOVERED = "discovered.json"  # what `admin setup --discover` found; config.toml wins, leaf key by leaf key
 # Ops whose output is not booked as cli_output: no store work, a browser's own booking (snapshot.render, as
 # browser_output), or a booking of their own (map explain).
 UNBOOKED = ("ping", "admin ", "browser ", "probe", "run claim-page", "run brief", "map explain")
@@ -154,6 +156,23 @@ class BrowserLifecycle(Protocol):
     async def close(self) -> None: ...
 
 
+def _leaves(found: Any, doc: Any) -> Any:
+    if not (isinstance(found, dict) and isinstance(doc, dict)):
+        return doc
+    return found | {k: _leaves(found[k], v) if k in found else v for k, v in doc.items()}
+
+
+def over(found: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
+    """The config document: what was discovered, under what config.toml says (a key set there wins, leaf by leaf).
+    A discovered seed recipe names no persona: it gets the first configured one, and with none it is left out, as
+    is one whose kind config.toml already has."""
+    out: dict[str, Any] = _leaves({**found}, doc)  # a discovery that is no JSON object raises
+    seed, personas = out.get("seed", {}), out.get("auth", {}).get("personas", [])
+    mine = {r.get("kind") for k in ("recipes", "restores") for r in seed.get(k, [])}
+    named = [r | {"persona": p.get("name")} for r in seed.get("found", []) for p in personas[:1]]
+    return out | {"seed": seed | {"found": [r for r in named if r.get("kind") not in mine]}}
+
+
 class Ctx:
     """One workspace: the folder holding `.argus/`. Long-lived on the daemon, so files are re-read when they change
     and each thread gets its own store connection."""
@@ -167,7 +186,8 @@ class Ctx:
         self.data_dir = data_dir or Path(xdg) / "argus"
         self._local = local()
         self.notices: list[str] = []  # what opening the store did; the next reply carries it on stderr
-        self._files: dict[str, tuple[tuple[int, int], object]] = {}
+        self._files: dict[str, tuple[object, object]] = {}
+        self.discovered_error = ""  # why discovered.json was left out of the config, when it was
         self.browser: BrowserLifecycle | None = None
 
     @classmethod
@@ -180,8 +200,7 @@ class Ctx:
     def _read[T](self, name: str, parse: Callable[[str], T], hint: str) -> T:
         path = self.argus_dir / name
         try:
-            st = path.stat()
-            key = (st.st_mtime_ns, st.st_size)
+            key = [(st.st_mtime_ns, st.st_size) for st in (path.stat(), *self._discovered_stat())]
             if (cached := self._files.get(name)) is None or cached[0] != key:
                 self._files[name] = (key, parse(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
@@ -190,9 +209,28 @@ class Ctx:
             raise Unavailable(str(e), next_step=f"fix {path}") from None
         return cast(T, self._files[name][1])
 
+    def _discovered_stat(self) -> list[os.stat_result]:
+        with contextlib.suppress(FileNotFoundError):
+            return [(self.argus_dir / DISCOVERED).stat()]
+        return []
+
+    def _config(self, text: str) -> WorkspaceConfig:
+        """config.toml over discovered.json. A discovered.json that is broken, or that makes the config invalid, is
+        left out (admin doctor says so): it never blocks a command."""
+        self.discovered_error = ""
+        if not self._discovered_stat():
+            return parse_config(text)
+        try:
+            found = json.loads((self.argus_dir / DISCOVERED).read_text(encoding="utf-8"))
+            return parse_config(text, lambda doc: over(found, doc))
+        except (ValueError, AttributeError, TypeError) as e:
+            cfg = parse_config(text)
+            self.discovered_error = f"{DISCOVERED} ignored: {e}"
+            return cfg
+
     @property
     def config(self) -> WorkspaceConfig:
-        return self._read("config.toml", parse_config, "create .argus/config.toml")
+        return self._read("config.toml", self._config, "create .argus/config.toml")
 
     @property
     def policy(self) -> GuardPolicy:

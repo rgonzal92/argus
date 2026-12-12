@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -15,6 +16,7 @@ import test_daemon
 from argus.core import policy as pol
 from argus.core import sandbox
 from argus.core.config import parse_policy
+from argus.integrations.runtime import BrowserRuntime
 from argus.store import grafana
 from argus.surface import admin, cli
 from argus.surface.context import Ctx, Reply, invoke
@@ -738,3 +740,39 @@ def test_doctor_shows_the_mode_owner_and_type_it_checked(ctx: Ctx, tmp_path: Pat
     assert _line(r, "data dir").startswith(f"FAIL data dir: {ctx.data_dir}: folder, mode 0775, yours: must be")
     assert _line(r, "vault dir").startswith(f"FAIL vault dir: {vault}: a symlink: must be")
     assert _line(r, "approvals").startswith(f"FAIL approvals: {approvals}: folder, mode 0755, yours: must be")
+
+
+FOUND = {
+    "seed": {
+        "found": [
+            {
+                "kind": "unit",
+                "create": {"method": "POST", "url": "/api/units"},
+                "id_path": "id",
+                "teardown": {"method": "DELETE", "url": "/api/units/{id}"},
+            }
+        ]
+    }
+}
+
+
+def _recipes(ctx: Ctx) -> list[str]:
+    rt = BrowserRuntime(cast(Any, None), cast(Any, None), cast(Any, None), cast(Any, None), ctx)
+    return [r.kind for r in rt._recipes(ctx.policy)]
+
+
+def test_discovered_seed_recipes_work_only_while_the_review_was_made_with_them(ctx: Ctx) -> None:
+    found = ctx.argus_dir / "discovered.json"
+    found.write_text(json.dumps(FOUND))
+    call(ctx)
+    assert ctx.config.seed.found[0].persona == "admin" and _recipes(ctx) == []  # kept at load, not used unreviewed
+    call(ctx, "--deny-reviewed")
+    assert parse_policy((ctx.argus_dir / "guard_policy.json").read_text()).deny.seed_digest == ctx.config.seed.digest
+    assert ctx.config.seed.digest and _recipes(ctx) == ["unit"]
+    found.write_text(json.dumps(FOUND).replace("/api/units", "/api/accounts"))
+    assert _reviewed(ctx) > 0 and _recipes(ctx) == []  # changed with no new setup: nothing is used
+    assert "deny" in pol.policy_diff_sections(
+        (ctx.argus_dir / "guard_policy.json").read_text(), ctx.config, ctx.data_dir
+    )
+    call(ctx, "--write-settings")
+    assert _reviewed(ctx) == 0 and _recipes(ctx) == []  # and a plain setup resets the review
