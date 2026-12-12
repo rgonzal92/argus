@@ -54,7 +54,12 @@ def status(
     lines += [f"env warning: {fence(w)}"] if (w := env_warning(conn, run_id)) else []
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := gate(conn, run)) else []
     lines.append(f"pages ({len(pages)}):")
-    lines += _rows([f"- {p.route} {p.status} prepass {p.prepass or '-'} tries {p.attempts}" for p in pages])
+    lines += _rows(
+        [
+            f"- {p.route}{f' [{p.step}]' * bool(p.step)} {p.status} prepass {p.prepass or '-'} tries {p.attempts}"
+            for p in pages
+        ]
+    )
     why = {e.page_id: str(e.payload.get("error") or "") for e in events.of_type(conn, PREPASS_PAGE, run_id=run_id)}
     failed = [f"- {p.route}: {why[p.page_id]}" for p in pages if p.prepass == "error" and why.get(p.page_id)]
     lines += ["pre-pass errors:", fence("\n".join(failed))] if failed else []

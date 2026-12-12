@@ -65,6 +65,67 @@ CREATE TABLE route_values (
   PRIMARY KEY (route_pattern, source)
 );
 """,
+    # v5: criterion steps (run_pages.step: '' a page, else an AC id), the UNVERIFIED obligation status, and route
+    # values an explorer discovered. SQLite cannot alter a CHECK or a primary key: each table is copied and rebuilt.
+    """
+CREATE TEMP TABLE old_run_pages AS SELECT * FROM run_pages;
+DROP TABLE run_pages;
+CREATE TABLE run_pages(
+  run_id           TEXT NOT NULL REFERENCES runs(run_id),
+  page_id          INTEGER NOT NULL REFERENCES pages(page_id),
+  step             TEXT NOT NULL DEFAULT '',  -- '' a page step; else the acceptance criterion (AC id) it checks
+  reason           TEXT NOT NULL CHECK(reason IN ('ticket','impact','dark_feature','target','anomaly')),
+  priority         REAL NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLEARED','CLAIMED','DONE','BLOCKED')),
+  prepass          TEXT CHECK(prepass IN ('clean','anomaly','error')),
+  lease_id         TEXT,
+  lease_expires_ms INTEGER,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  result_cas       TEXT,
+  PRIMARY KEY(run_id, page_id, step)
+) STRICT, WITHOUT ROWID;
+INSERT INTO run_pages(run_id, page_id, reason, priority, status, prepass, lease_id, lease_expires_ms, attempts,
+  result_cas)
+  SELECT run_id, page_id, reason, priority, status, prepass, lease_id, lease_expires_ms, attempts, result_cas
+  FROM old_run_pages;
+DROP TABLE old_run_pages;
+CREATE INDEX run_pages_claim ON run_pages(run_id, status, priority DESC);
+CREATE UNIQUE INDEX run_pages_lease ON run_pages(lease_id) WHERE lease_id IS NOT NULL;
+CREATE TEMP TABLE old_coverage AS SELECT * FROM coverage_obligations;
+DROP TABLE coverage_obligations;
+CREATE TABLE coverage_obligations(
+  obligation_id INTEGER PRIMARY KEY,
+  run_id        TEXT NOT NULL REFERENCES runs(run_id),
+  kind          TEXT NOT NULL CHECK(kind IN (
+                  'acceptance_criterion','impacted_page','dark_feature','backend_sweep','anomaly','drift')),
+  ref           TEXT NOT NULL,
+  text          TEXT NOT NULL,
+  page_id       INTEGER REFERENCES pages(page_id),
+  status        TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','VERIFIED','FAILED','WAIVED','UNVERIFIED')),
+  resolved_by   TEXT CHECK(resolved_by IN ('prepass','explorer','coordinator','human')),
+  bug_id        TEXT,
+  evidence_cas  TEXT,
+  waiver_reason TEXT,
+  updated_ms    INTEGER NOT NULL,
+  UNIQUE(run_id, kind, ref),
+  CHECK(status <> 'WAIVED' OR (resolved_by = 'human' AND waiver_reason IS NOT NULL))
+) STRICT;
+INSERT INTO coverage_obligations SELECT * FROM old_coverage;
+DROP TABLE old_coverage;
+CREATE INDEX coverage_open ON coverage_obligations(run_id, status);
+CREATE TEMP TABLE old_route_values AS SELECT * FROM route_values;
+DROP TABLE route_values;
+CREATE TABLE route_values (
+  route_pattern TEXT NOT NULL,
+  source        TEXT NOT NULL CHECK(source IN ('discovered','visited','link','ticket')),
+  path          TEXT NOT NULL,
+  detail        TEXT NOT NULL DEFAULT '',
+  seen_ms       INTEGER NOT NULL,
+  PRIMARY KEY (route_pattern, source)
+);
+INSERT INTO route_values SELECT * FROM old_route_values;
+DROP TABLE old_route_values;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

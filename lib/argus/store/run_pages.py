@@ -14,10 +14,10 @@ from argus.core.models import RunPage
 
 LEASE_TTL_MS = 180_000
 _SELECT = (
-    "SELECT rp.run_id, rp.page_id, p.route_pattern AS route, rp.reason, rp.priority, rp.status, rp.attempts,"
+    "SELECT rp.run_id, rp.page_id, rp.step, p.route_pattern AS route, rp.reason, rp.priority, rp.status, rp.attempts,"
     " rp.prepass, rp.lease_id, rp.lease_expires_ms, rp.result_cas FROM run_pages rp JOIN pages p USING (page_id)"
 )
-_ORDER = " ORDER BY rp.priority DESC, rp.page_id"
+_ORDER = " ORDER BY rp.priority DESC, rp.page_id, rp.step"
 _CLEAR_LEASE = "lease_id = NULL, lease_expires_ms = NULL"
 
 
@@ -25,18 +25,22 @@ def _page(row: sqlite3.Row) -> RunPage:
     return msgspec.convert(dict(row), RunPage, strict=False)
 
 
-def _get(conn: sqlite3.Connection, run_id: str, page_id: int) -> RunPage:
-    return _page(conn.execute(f"{_SELECT} WHERE rp.run_id = ? AND rp.page_id = ?", (run_id, page_id)).fetchone())
+def _get(conn: sqlite3.Connection, run_id: str, page_id: int, step: str) -> RunPage:
+    where = " WHERE rp.run_id = ? AND rp.page_id = ? AND rp.step = ?"
+    return _page(conn.execute(_SELECT + where, (run_id, page_id, step)).fetchone())
 
 
-def add(conn: sqlite3.Connection, run_id: str, page_id: int, reason: PageReason, priority: float) -> None:
-    """Queue a page, or raise its priority: a page already queued keeps the higher priority and that one's reason."""
+def add(
+    conn: sqlite3.Connection, run_id: str, page_id: int, reason: PageReason, priority: float, *, step: str = ""
+) -> None:
+    """Queue a page step (or, with `step`, a criterion's step that starts on the page), or raise its priority: a
+    step already queued keeps the higher priority and that one's reason."""
     conn.execute(
-        "INSERT INTO run_pages(run_id, page_id, reason, priority) VALUES (?,?,?,?)"
-        " ON CONFLICT(run_id, page_id) DO UPDATE SET"
+        "INSERT INTO run_pages(run_id, page_id, step, reason, priority) VALUES (?,?,?,?,?)"
+        " ON CONFLICT(run_id, page_id, step) DO UPDATE SET"
         "  reason = CASE WHEN excluded.priority > priority THEN excluded.reason ELSE reason END,"
         "  priority = max(priority, excluded.priority)",
-        (run_id, page_id, reason.value, priority),
+        (run_id, page_id, step, reason.value, priority),
     )
 
 
@@ -51,7 +55,8 @@ def for_run(conn: sqlite3.Connection, run_id: str, *, status: PageQueueStatus | 
 
 def set_prepass(conn: sqlite3.Connection, run_id: str, page_id: int, result: PrepassResult) -> bool:
     cur = conn.execute(
-        "UPDATE run_pages SET prepass = ? WHERE run_id = ? AND page_id = ?", (result.value, run_id, page_id)
+        "UPDATE run_pages SET prepass = ? WHERE run_id = ? AND page_id = ? AND step = ''",
+        (result.value, run_id, page_id),
     )
     return cur.rowcount == 1
 
@@ -68,11 +73,14 @@ def reset_prepass(conn: sqlite3.Connection, run_id: str, page_ids: Collection[in
     return cur.rowcount
 
 
-def set_status_many(conn: sqlite3.Connection, run_id: str, statuses: Mapping[int, PageQueueStatus]) -> int:
-    """Set each page's status, as the dispatch policy decided ({page_id: QUEUED | CLEARED}). Returns rows changed."""
+def set_status_many(
+    conn: sqlite3.Connection, run_id: str, statuses: Mapping[int, PageQueueStatus], *, step: str = ""
+) -> int:
+    """Set each page's status, as the dispatch policy decided ({page_id: QUEUED | CLEARED}): its page step, or
+    its `step`. Returns rows changed."""
     cur = conn.executemany(
-        "UPDATE run_pages SET status = ? WHERE run_id = ? AND page_id = ?",
-        [(s.value, run_id, page_id) for page_id, s in statuses.items()],
+        "UPDATE run_pages SET status = ? WHERE run_id = ? AND page_id = ? AND step = ?",
+        [(s.value, run_id, page_id, step) for page_id, s in statuses.items()],
     )
     return cur.rowcount
 
@@ -113,12 +121,12 @@ def claim_next(conn: sqlite3.Connection, run_id: str, *, now: int, ttl_ms: int) 
     counting the attempt. None when nothing is QUEUED. One UPDATE, so two claimers never take the same page."""
     row = conn.execute(
         "UPDATE run_pages SET status = 'CLAIMED', lease_id = ?, lease_expires_ms = ?, attempts = attempts + 1"
-        " WHERE run_id = ? AND status = 'QUEUED' AND page_id = (SELECT page_id FROM run_pages"
-        "  WHERE run_id = ? AND status = 'QUEUED' ORDER BY priority DESC, page_id LIMIT 1)"
-        " RETURNING page_id",
+        " WHERE run_id = ? AND status = 'QUEUED' AND (page_id, step) = (SELECT page_id, step FROM run_pages"
+        "  WHERE run_id = ? AND status = 'QUEUED' ORDER BY priority DESC, page_id, step LIMIT 1)"
+        " RETURNING page_id, step",
         (new_id("lease", now), now + ttl_ms, run_id, run_id),
     ).fetchone()
-    return _get(conn, run_id, row[0]) if row else None
+    return _get(conn, run_id, row[0], row[1]) if row else None
 
 
 def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int, ttl_ms: int) -> bool:
@@ -135,10 +143,10 @@ def _end_lease(
 ) -> RunPage | None:
     row = conn.execute(
         f"UPDATE run_pages SET status = ?, result_cas = coalesce(?, result_cas), {_CLEAR_LEASE}"
-        " WHERE lease_id = ? AND status = 'CLAIMED' RETURNING run_id, page_id",
+        " WHERE lease_id = ? AND status = 'CLAIMED' RETURNING run_id, page_id, step",
         (status.value, result_cas, lease_id),
     ).fetchone()
-    return _get(conn, row[0], row[1]) if row else None
+    return _get(conn, *row) if row else None
 
 
 def finish(
@@ -168,10 +176,12 @@ def blocked_since(conn: sqlite3.Connection, since_ms: int) -> int:
     return int(row[0])
 
 
-def requeue(conn: sqlite3.Connection, run_id: str, page_ids: Iterable[int]) -> int:
-    """Put pages back in the queue with their attempts reset (the close Gate's re-queue, T12). Returns rows changed."""
+def requeue(conn: sqlite3.Connection, run_id: str, steps: Iterable[tuple[int, str]]) -> int:
+    """Put (page id, step) rows back in the queue with their attempts reset (the close Gate's re-queue, T12).
+    Returns rows changed."""
     cur = conn.executemany(
-        f"UPDATE run_pages SET status = 'QUEUED', attempts = 0, {_CLEAR_LEASE} WHERE run_id = ? AND page_id = ?",
-        [(run_id, p) for p in page_ids],
+        f"UPDATE run_pages SET status = 'QUEUED', attempts = 0, {_CLEAR_LEASE}"
+        " WHERE run_id = ? AND page_id = ? AND step = ?",
+        [(run_id, p, s) for p, s in steps],
     )
     return cur.rowcount

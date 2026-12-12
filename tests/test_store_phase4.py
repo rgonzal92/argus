@@ -240,7 +240,7 @@ def test_finish_release_and_requeue(conn: sqlite3.Connection, run_id: str) -> No
     with pytest.raises(ValueError):
         run_pages.release(conn, "lease_x", to=PageQueueStatus.DONE)
     assert run_pages.release(conn, "lease_x") is None
-    assert run_pages.requeue(conn, run_id, [a, lc.page_id]) == 2
+    assert run_pages.requeue(conn, run_id, [(a, ""), (lc.page_id, "")]) == 2
     rows = {r.page_id: r for r in run_pages.for_run(conn, run_id)}
     assert {(rows[p].status, rows[p].attempts) for p in (a, lc.page_id)} == {(PageQueueStatus.QUEUED, 0)}
     assert rows[a].result_cas == "ab" * 32  # earlier evidence stays referenced
