@@ -488,3 +488,66 @@ def test_rule_counts_of_an_empty_map_are_zero(tmp_path: Path) -> None:
     sync.sync(conn, [RepoConfig(id="empty", root="nothing-here", role="frontend")], tmp_path, NAMES)
     assert set(sync.rule_counts(conn).values()) == {0}
     conn.close()
+
+
+def test_data_annotations_become_constraints_of_a_validator_named_like_the_type() -> None:
+    src = """
+    public static class CreateItem {
+      public record Command([Required] string Name, [property: Range(1, 200)] int Limit) : IRequest<int>;
+    }
+    public class ItemDto {
+      [Required, StringLength(50, MinimumLength = 2)] public string Name { get; set; }
+      [System.ComponentModel.DataAnnotations.EmailAddress] public string? Owner { get; set; }
+      [RegularExpression("^[A-Z]+$")] [JsonPropertyName("code")] public string Code { get; set; }
+      [Range(typeof(decimal), "1", "2")] public decimal Price { get; set; }
+      public void Save([Required] string reason) { }
+    }
+    public class Plain { public string Name { get; set; } }
+    """
+    facts = csharp.extract(src, "Item.cs", "svc:Item.cs")
+    got = {n.name: (n.attrs["target"], sorted(n.constraints)) for n in facts.nodes if n.kind == "validator"}
+    assert got == {
+        "CreateItem.Command": (
+            "CreateItem.Command",
+            [("Limit", "max", "200"), ("Limit", "min", "1"), ("Name", "required", "")],
+        ),
+        "ItemDto": (
+            "ItemDto",
+            [
+                ("Code", "regex", "^[A-Z]+$"),
+                ("Name", "max_length", "50"),
+                ("Name", "min_length", "2"),
+                ("Name", "required", ""),
+                ("Owner", "type", "email"),
+            ],
+        ),
+    }
+    assert _counts(facts.counts, "cs-fluent") == (6, 1)
+
+
+def test_an_operation_names_the_fields_every_2xx_reply_must_carry() -> None:
+    item = {
+        "required": ["id", "name", "note"],
+        "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "note": {"nullable": True}},
+    }
+    ok = {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Item"}}}}
+    inline = {"schema": {"required": ["count"], "properties": {"count": {"type": "integer"}}}}  # Swagger 2 form
+    doc = {
+        "openapi": "3.0.1",
+        "components": {"schemas": {"Item": item}},
+        "paths": {
+            "/api/items/{id}": {
+                "get": {"operationId": "GetItem", "responses": {"200": ok, "404": inline}},
+                "delete": {"responses": {"204": {"description": "gone"}}},
+            },
+            "/api/items/count": {"get": {"responses": {200: inline}}},
+        },
+    }
+    got = {
+        n.name: n.attrs.get("response_required") for n in openapi.extract(json.dumps(doc)).nodes if n.kind == "handler"
+    }
+    assert got == {
+        "openapi:GetItem": ["id", "name"],
+        "openapi:DELETE /api/items/:p": None,
+        "openapi:GET /api/items/count": ["count"],
+    }

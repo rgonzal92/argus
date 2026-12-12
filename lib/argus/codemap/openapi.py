@@ -5,7 +5,8 @@ constraint per property keyword: required, min and max (an exclusive bound as '>
 or the 3.1 number form), min_length, max_length, regex (pattern), enum ('|'-joined), nullable and type (format). Each
 operation becomes a handler node named 'openapi:<operationId>' ('openapi:<REST key>' without one) whose `openapi_rest`
 attr is its REST key: sync.resolve_all serves a REST call with it only when no C# controller action has that key. Its
-parameters' constraints are on it, and its request body's schema is a `validates` ref to that schema's validator. The
+parameters' constraints are on it, and its request body's schema is a `validates` ref to that schema's validator. Its
+`response_required` attr lists the top-level fields every 2xx reply must carry: required and not nullable. The
 'openapi:' prefix keeps a REST DTO apart from a GraphQL input of the same name. Every node is a match; nothing misses.
 A file that is not JSON, or not an OpenAPI document, gives nothing; a malformed part of one gives less, never an
 error. YAML documents are not read.
@@ -88,6 +89,17 @@ def extract(text: str) -> FileFacts:
             bodies = [p for p in params if p.get("in") == "body"] + [_obj(c) for c in content]  # Swagger 2, OpenAPI 3
             refs = [str(_obj(b.get("schema")).get("$ref") or "") for b in bodies]
             h.refs += [("validates", f"?validator:openapi:{r.rsplit('/', 1)[-1]}", "") for r in refs if r]
+            replies = [_obj(r) for code, r in _obj(op.get("responses")).items() if str(code).startswith("2")]
+            shapes = [_obj(_obj(c).get("schema")) for r in replies for c in (r, *_obj(r.get("content")).values())]
+            shapes = [_obj(schemas.get(str(s.get("$ref") or "").rsplit("/", 1)[-1], s)) for s in shapes]
+            needed = {
+                f
+                for s in shapes
+                for f in _list(s.get("required"))
+                if isinstance(f, str) and _obj(_obj(s.get("properties")).get(f)).get("nullable") is not True
+            }
+            if needed:
+                h.attrs["response_required"] = sorted(needed)
             h.constraints += [
                 c
                 for p in params
