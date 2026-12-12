@@ -373,14 +373,23 @@ class _File:
         for key in self._function_body(None, node):
             if store is not None:
                 store.refs.append(("calls_operation", f"node:{self.key}#api_client#{key}", ""))
+        if store is not None:
+            store.refs += [
+                ("calls_operation", f"?client:{c}", "")
+                for x in node.find_all(kind="call_expression")
+                if (c := _client_call(x))
+            ]
+        cls = name.text() if name is not None and name.text().endswith("Client") else ""
+        for m in node.find_all(kind="method_definition") if cls else ():  # a generated client: callers name methods
+            self._function_body(None, m, client=f"{cls}.{(m.field('name') or m).text()}")
 
-    def _function_body(self, fn: str | None, body: SgNode) -> list[str]:
+    def _function_body(self, fn: str | None, body: SgNode, **more: str) -> list[str]:
         """The REST paths called in a function's body (an `api_client` node each); `fn` names the function, so a
-        component calling it imported reaches them."""
+        component calling it imported reaches them; `more` adds attrs (a generated client's `client`)."""
         keys: list[str] = []
         for call in body.find_all(kind="call_expression"):
             if key := self._rest(call):
-                self.facts.node("api_client", key, self.line(call), **({"fn": fn} if fn else {})).refs.append(
+                self.facts.node("api_client", key, self.line(call), **({"fn": fn} if fn else {}), **more).refs.append(
                     ("served_by", f"?rest:{key}", "")
                 )
                 self.facts.tally("rest-call")
@@ -484,6 +493,9 @@ class _File:
             return
         text = fn.text()
         lit = string_literal(args[0]) if args else None
+        if called := _client_call(call):  # sync.resolve_all: the REST calls of that method of the generated client
+            comp.refs.append(("calls_operation", f"?client:{called}", ""))
+            return
         if text in GQL_HOOKS:  # useLazyQuery(X.y) names no document, and no operation 'Lazy' either
             doc = args[0] if args else None
             if doc is not None and doc.kind() == "object":  # the object form: useQuery({ query: ItemsDocument })
@@ -581,6 +593,24 @@ class _File:
             route.refs.append(("imports" if target[1] else "renders", target[0], ""))
             self.facts.tally("route-lazy", n=target[1])
         return route
+
+
+def _client_call(call: SgNode) -> str | None:
+    """'ItemsClient.getItem' for `itemsClient.getItem(…)` or `this.itemsClient.getItem(…)`: a receiver named
+    `<Name>Client`, read as an instance of the class of that name. shortcut: a receiver named otherwise (`api`,
+    `client`) or a client called inside a plain function is not linked; type it if real code shows the gap."""
+    fn = call.field("function")
+    obj, prop = (
+        (fn.field("object"), fn.field("property"))
+        if fn is not None and fn.kind() == "member_expression"
+        else (None, None)
+    )
+    name = obj.text().rpartition(".")[2] if obj is not None else ""
+    return (
+        f"{name[0].upper()}{name[1:]}.{prop.text()}"
+        if prop is not None and len(name) > 6 and name.endswith("Client")
+        else None
+    )
 
 
 def _literal(node: SgNode | None) -> bool:

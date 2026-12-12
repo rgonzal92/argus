@@ -12,7 +12,7 @@ import msgspec
 
 Ref = tuple[str, str, str]
 Constraint = tuple[str, str, str]  # field, rule, value
-LIST_ATTRS = ("fn", "cs_method")  # several callers can share one REST path, so these accumulate
+LIST_ATTRS = ("fn", "cs_method", "client")  # several callers can share one REST path, so these accumulate
 
 
 class NodeFact(msgspec.Struct):

@@ -416,6 +416,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             ("cs_method", "csclient"),
             ("command", "cmd"),
             ("target", "validatorfor"),
+            ("client", "client"),
         ):
             values = a.get(attr)
             if values and (attr != "const" or kind == "operation"):
