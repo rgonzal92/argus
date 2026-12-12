@@ -1,7 +1,9 @@
 """surface/cmd_run.py and the views it renders (views/run.py, views/inbox.py), on a temp workspace: the twin's
 config with its personas, a copy of the twin's code map store (twin_workspace's `mapped`), the fake acli, a vault
-holding the admin persona, and the twin's /version and /health for `env check`. The pre-pass (daemon only) is
-stood in for by prepass.run with a fake page check; everything else goes through the handlers, as `--no-daemon`."""
+holding the admin persona. The one call the run commands make to the app (`env check`, and the Build read again
+at close) is answered as the twin answers it, so the file runs in CI; the `served` tests ask the twin itself. The
+pre-pass (daemon only) is stood in for by prepass.run with a fake page check; everything else goes through the
+handlers, as `--no-daemon`."""
 
 import asyncio
 import json
@@ -91,16 +93,24 @@ def vault_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture
-def ctx(
-    mapped: tw.Mapped, twin: Twin, acli: Path, vault_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[Ctx]:
-    yield from _workspace(twin.origin("app"), mapped, vault_seed, tmp_path)
+def offline(mapped: tw.Mapped, acli: Path, vault_seed: Path, tmp_path: Path) -> Iterator[Ctx]:
+    """The workspace with no served twin behind base_url (nothing listens on port 1): for a test that stubs every
+    call to the app, or wants none answered."""
+    yield from _workspace("http://127.0.0.1:1", mapped, vault_seed, tmp_path)
 
 
 @pytest.fixture
-def offline(mapped: tw.Mapped, acli: Path, vault_seed: Path, tmp_path: Path) -> Iterator[Ctx]:
-    """The same workspace with no served twin behind base_url: for a test that stubs every call to the app."""
-    yield from _workspace("http://127.0.0.1:1", mapped, vault_seed, tmp_path)
+def ctx(offline: Ctx, monkeypatch: pytest.MonkeyPatch) -> Ctx:
+    """`offline`, with the one call the run commands make to the app answered as the twin answers it: Build a,
+    healthy. So these tests need no served twin and run in CI."""
+    monkeypatch.setattr(cmd_run, "env_report", lambda base, env: EnvReport(build="a", healthy=True))
+    return offline
+
+
+@pytest.fixture
+def served(mapped: tw.Mapped, twin: Twin, acli: Path, vault_seed: Path, tmp_path: Path) -> Iterator[Ctx]:
+    """The workspace on the served twin: for a test of what the app itself answers."""
+    yield from _workspace(twin.origin("app"), mapped, vault_seed, tmp_path)
 
 
 def _workspace(base_url: str, mapped: tw.Mapped, vault_seed: Path, tmp_path: Path) -> Iterator[Ctx]:
@@ -247,28 +257,27 @@ def test_run_ops_and_views_load_neither_asyncio_nor_playwright() -> None:
 # ---------------------------------------------------------------- env check
 
 
-def test_env_check_reads_the_build_and_health_of_the_app(ctx: Ctx) -> None:
-    out = ok(ctx, cmd_run.env_check)
-    assert out.splitlines()[0] == "env: build a, healthy"
+def test_env_check_reads_the_build_and_health_of_the_app(served: Ctx) -> None:
+    out = ok(served, cmd_run.env_check)
+    assert out.splitlines()[0] == "env: build a, healthy"  # what the `ctx` fixture answers in the twin's place
 
 
-def test_env_check_fails_when_the_app_does_not_answer(ctx: Ctx) -> None:
-    (ctx.argus_dir / "config.toml").write_text(_config("http://127.0.0.1:1"))  # nothing listens on port 1
-    r = call(ctx, cmd_run.env_check, exit=1)
+def test_env_check_fails_when_the_app_does_not_answer(offline: Ctx) -> None:
+    r = call(offline, cmd_run.env_check, exit=1)
     assert r.out.startswith("env: build unknown, no reply from the app\n") and "127.0.0.1:1/version" in r.out
     sick = EnvReport(build="a", healthy=False, detail="HTTP 500")
     assert view.env(sick).startswith("env: build a, the app answered unhealthy\n")
 
 
-def test_env_check_without_a_session_warns_on_a_redirect_and_passes(ctx: Ctx, twin: Twin) -> None:
+def test_env_check_without_a_session_warns_on_a_redirect_and_passes(served: Ctx, twin: Twin) -> None:
     """The --no-daemon form has no session: an SSO edge's redirect to sign-in is not checked, not a failure."""
-    (ctx.argus_dir / "config.toml").write_text(_config(twin.origin("app"), version_path="/no-such-version"))
-    out = ok(ctx, cmd_run.env_check)
+    (served.argus_dir / "config.toml").write_text(_config(twin.origin("app"), version_path="/no-such-version"))
+    out = ok(served, cmd_run.env_check)
     assert out.startswith("env: build unknown, healthy\nwarning: ") and "no session" in out
 
 
 def test_env_check_refuses_an_app_outside_the_policy_hosts(ctx: Ctx) -> None:
-    (ctx.argus_dir / "guard_policy.json").write_text(_policy("127.0.0.1:1"))
+    (ctx.argus_dir / "guard_policy.json").write_text(_policy("127.0.0.1:2"))  # the app is on port 1
     assert "not in guard_policy.json staging_hosts" in call(ctx, cmd_run.env_check, exit=1).err
 
 
@@ -922,6 +931,13 @@ def test_close_checks_the_build_and_a_new_one_keeps_the_run_from_passing(
     call(offline, cmd_run.run_close, run_id, exit=1)  # refused for its open obligations, but the Build was read
     (moved,) = coverage.for_run(conn, run_id, kind=ObligationKind.DRIFT)
     assert (moved.status, moved.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.build_moved("a", "b"))
+
+
+def test_close_reads_the_build_the_app_serves_and_an_unchanged_one_adds_nothing(served: Ctx) -> None:
+    run_id, conn = dispatched(served), served.db()
+    opened = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)[0]
+    out = ok(served, cmd_run.run_close, run_id, "--waive", str(opened.obligation_id), "by", "hand")
+    assert "Build not re-checked" not in out and not coverage.for_run(conn, run_id, kind=ObligationKind.DRIFT)
 
 
 def test_close_says_when_it_could_not_read_the_build(offline: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
