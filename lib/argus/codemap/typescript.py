@@ -13,6 +13,8 @@ from argus.codemap import graphql
 from argus.codemap.facts import FileFacts, NodeFact, file_key, nest, rest_key
 from argus.core.config import CodemapNames
 
+DOCUMENT_KEYS = ("query", "mutation", "subscription", "document")
+SCOPES = ("method_definition", "function_declaration", "arrow_function", "function_expression")
 GQL_HOOKS = {"useQuery", "useMutation", "useLazyQuery", "useSubscription", "useSuspenseQuery"}
 GENERATED_HOOK = re.compile(r"^use(\w+?)(Query|LazyQuery|SuspenseQuery|Mutation|Subscription)$")
 HTTP_VERBS = {"get", "post", "put", "patch", "delete"}
@@ -385,19 +387,36 @@ class _File:
                 keys += [key] if key not in keys else []
         return keys
 
+    def _bound(self, call: SgNode, node: SgNode) -> SgNode:
+        """What a name was first given in the function around a call (a generated client's `let url_ = this.baseUrl
+        + "/api/items/{id}"`); anything else as it is."""
+        scope = next((a for a in call.ancestors() if a.kind() in SCOPES), None) if node.kind() == "identifier" else None
+        for decl in scope.find_all(kind="variable_declarator") if scope is not None else ():
+            name, value = decl.field("name"), decl.field("value")
+            if name is not None and value is not None and name.text() == node.text():
+                return value
+        return node
+
     def _rest(self, call: SgNode) -> str | None:
         fn, args = callee(call), call_args(call)
-        path = string_literal(args[0]) if args else None
+        first = self._bound(call, args[0]) if args else None
+        path = string_literal(first)
+        if first is not None and path is None:  # a base URL plus a literal path
+            found = (string_literal(lit) or "" for lit in first.find_all(kind="string"))
+            path = next((p for p in found if p.startswith("/")), None)
+        fetch = fn is not None and fn.text().rsplit(".", 1)[-1] == "fetch"
         if fn is None or not path or not path.startswith("/"):
             self.facts.tally("rest-call", False, n=fn is not None and fn.text() == "fetch")
             return None
-        if fn.text() == "fetch":
-            pairs = args[1].find_all(kind="pair") if len(args) > 1 else []
+        if fetch:
+            pairs = self._bound(call, args[1]).find_all(kind="pair") if len(args) > 1 else []
             method = next(
                 (string_literal(p.field("value")) for p in pairs if (k := p.field("key")) and k.text() == "method"),
                 None,
             )
             return rest_key(method or "GET", path)
+        if first is not args[0]:
+            return None  # only fetch takes a bound URL: `x.get(key)` with a path-like value is anything
         verb = fn.field("property") if fn.kind() == "member_expression" else None
         return rest_key(verb.text(), path) if verb is not None and verb.text() in HTTP_VERBS else None
 
@@ -466,9 +485,12 @@ class _File:
         text = fn.text()
         lit = string_literal(args[0]) if args else None
         if text in GQL_HOOKS:  # useLazyQuery(X.y) names no document, and no operation 'Lazy' either
-            self.facts.tally("gql-hook", bool(args) and args[0].kind() == "identifier")
-            if args and args[0].kind() == "identifier":
-                src = self.imports.get(args[0].text(), (self.key, args[0].text(), False))
+            doc = args[0] if args else None
+            if doc is not None and doc.kind() == "object":  # the object form: useQuery({ query: ItemsDocument })
+                doc = next((v for k, v in self._pairs(doc).items() if k in DOCUMENT_KEYS), None)
+            self.facts.tally("gql-hook", doc is not None and doc.kind() == "identifier")
+            if doc is not None and doc.kind() == "identifier":
+                src = self.imports.get(doc.text(), (self.key, doc.text(), False))
                 comp.refs.append(("calls_operation", f"opconst:{src[0]}#{src[1]}", ""))
             return
         if GENERATED_HOOK.match(text):  # sync.resolve_all: the document a wrapper passes, else a known operation <Name>

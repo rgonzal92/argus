@@ -93,7 +93,7 @@ A layer imports only from layers of a lower level, and surface also from views
 ### codemap (level 2)
 
 - `argus.codemap.csharp`: C# extraction: GraphQL resolvers, REST controllers, typed HTTP clients (hand-written or NSwag-generated), mediator handlers, FluentValidation validators, [Authorize] guards and if-throw guard branches (spec 9.2).
-  - public: `RESOLVER_ATTRS`, `RESOLVER_SUFFIXES`, `HTTP_ATTRS`, `CLIENT_CALL`, `VERB`, `URL_BUILDER`, `SEND`, `MEDIATR`, `RULE_FOR`, `FLUENT_MODIFIERS`, `extract`
+  - public: `RESOLVER_ATTRS`, `RESOLVER_SUFFIXES`, `HTTP_ATTRS`, `CLIENT_CALL`, `VERB`, `URL_BUILDER`, `SEND_VAR`, `SEND`, `MEDIATR`, `RULE_FOR`, `FLUENT_MODIFIERS`, `extract`
 - `argus.codemap.discover`: `admin setup --discover`: what argus can read off the local source at no token cost, as one document for `.argus/discovered.json` (config.toml wins over it, leaf key by leaf key).
   - public: `ROLES`, `repos`, `names`, `deny`, `learn`, `diff`
 - `argus.codemap.explain`: `map explain`'s packet (docs/EXPLAIN_SKILL_SPEC.md): what the code map and the store know about a ticket, a page or Section, or a code symbol, gathered in one pure read for the explain skill.
@@ -113,7 +113,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.sync`: map sync: index changed files of every source repo, then rebuild cross-file edges and pages.
   - public: `LANGS`, `SKIP_DIRS`, `POOL_THRESHOLD`, `RULES_VERSION`, `SyncReport`, `walk`, `sync`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`
 - `argus.codemap.typescript`: TypeScript and TSX extraction (spec 9.2, dimensions 1-4).
-  - public: `GQL_HOOKS`, `GENERATED_HOOK`, `HTTP_VERBS`, `OVERLAYS`, `OPEN_PROPS`, `STORE_INIT`, `STORAGE`, `RESOLVE_EXTS`, `JSX`, `TsContext`, `ts_context`, `Imported`, `parse`, `string_literal`, `callee`, `call_args`, `spec_paths`, `resolve_spec`, `read_imports`, `add_operation`, `extract`
+  - public: `DOCUMENT_KEYS`, `SCOPES`, `GQL_HOOKS`, `GENERATED_HOOK`, `HTTP_VERBS`, `OVERLAYS`, `OPEN_PROPS`, `STORE_INIT`, `STORAGE`, `RESOLVE_EXTS`, `JSX`, `TsContext`, `ts_context`, `Imported`, `parse`, `string_literal`, `callee`, `call_args`, `spec_paths`, `resolve_spec`, `read_imports`, `add_operation`, `extract`
 
 ### engine (level 2)
 

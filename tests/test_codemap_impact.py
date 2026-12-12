@@ -1748,3 +1748,55 @@ def test_routes_of_a_module_under_a_splat_route_become_pages_at_the_shell_url(tm
     )
     pages = {str(r[0]) for r in conn.execute("SELECT route_pattern FROM pages")}
     assert {"/people", "/people/:id", "/reports"} <= pages and "/:id" not in pages
+
+
+def _edges(conn: sqlite3.Connection, kind: str) -> set[tuple[str, str]]:
+    sql = (
+        "SELECT s.name, d.name FROM code_edges e JOIN code_nodes s ON s.node_id = e.src"
+        " JOIN code_nodes d ON d.node_id = e.dst WHERE e.kind = ?"
+    )
+    return {(str(a), str(b)) for a, b in conn.execute(sql, (kind,))}
+
+
+def test_a_generated_client_and_an_object_form_hook_link_without_a_mapper(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "src/ItemsClient.ts": "export class ItemsClient {\n  getItem(id: string) {\n"
+            '    let url_ = this.baseUrl + "/api/items/{id}";\n'
+            '    url_ = url_.replace("{id}", encodeURIComponent("" + id));\n'
+            '    let options_: RequestInit = { method: "PUT", headers: {} };\n'
+            "    return this.http.fetch(url_, options_);\n  }\n"
+            "  list() {\n    const key = '/not-a-call';\n    return this.cache.get(key);\n  }\n}\n",
+            "src/docs.ts": "import { gql } from '@apollo/client';\n"
+            "export const ItemsDocument = gql`query Items { items { id } }`;\n",
+            "src/List.tsx": "import { useQuery } from 'urql';\nimport { ItemsDocument } from './docs';\n"
+            "export function List() {\n  const [r] = useQuery({ query: ItemsDocument });\n  return <p />;\n}\n",
+        },
+    )
+    clients = {str(r[0]) for r in conn.execute("SELECT name FROM code_nodes WHERE kind = 'api_client'")}
+    assert clients == {"PUT /api/items/:p"}
+    assert ("List", "Items") in _edges(conn, "calls_operation")
+    conn.close()
+
+
+def test_a_typed_client_reaches_its_action_by_operation_id_or_one_dropped_segment(tmp_path: Path) -> None:
+    client = (
+        "public class DeviceClient {\n  private readonly HttpClient _http;\n"
+        '  public Task Get(string id) => _http.GetAsync($"/device/api/units/{id}");\n'
+        '  public Task ListThings() => _http.GetAsync("/internal/things");\n'
+        '  public Task Lost() => _http.GetAsync("/nowhere/else");\n}\n'
+    )
+    api = (
+        '[Route("api/units")]\npublic class UnitsController : ControllerBase {\n'
+        '  [HttpGet("{id}")] public IActionResult Get(string id) => Ok();\n}\n'
+    )
+    doc = {"openapi": "3.0.1", "paths": {"/v2/things": {"get": {"operationId": "ListThings", "responses": {}}}}}
+    conn = _sync_files(
+        tmp_path, {"Clients/DeviceClient.cs": client, "Api/UnitsController.cs": api, "openapi.json": json.dumps(doc)}
+    )
+    served = _edges(conn, "served_by")
+    assert ("GET /device/api/units/:p", "UnitsController.Get") in served
+    assert ("GET /internal/things", "openapi:ListThings") in served
+    assert [str(r[0]) for r in conn.execute("SELECT target_text FROM unresolved_edges")] == ["rest:GET /nowhere/else"]
+    conn.close()

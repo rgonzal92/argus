@@ -13,6 +13,7 @@ HTTP_ATTRS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpDelet
 CLIENT_CALL = re.compile(r"^(Get|Post|Put|Delete|Patch)(?:AsJson|FromJson|String|Stream|ByteArray)?Async$")
 VERB = re.compile(r'HttpMethod(?:\(\s*"((?i:GET|POST|PUT|DELETE|PATCH))"\s*\)|\.(Get|Post|Put|Delete|Patch)\b)')
 URL_BUILDER = re.compile(r'\b(\w+)\s*=\s*new\s+(?:System\.Text\.)?StringBuilder\(\s*(?:@?"([^"]*)")?')
+SEND_VAR = re.compile(r"\bSend\(\s*([a-z_]\w*)\s*[,)]")
 SEND = re.compile(r"\bSend\(\s*new\s+(\w+(?:\.\w+)*)")  # Send(new GetLoan.Query(id)): a nested type
 MEDIATR = re.compile(r"\b(?:MediatR|I?Mediator|ISender)\b")  # a file that uses a mediator: its every Send( counts
 RULE_FOR = re.compile(r"^RuleFor(?:Each)?\(\s*\w+\s*=>\s*\w+\.([\w.]+)\s*\)")
@@ -149,7 +150,12 @@ def _authorize(facts: FileFacts, node: NodeFact, attrs: list[tuple[str, str]], l
 
 
 def _sends(node: NodeFact, body: SgNode) -> None:
-    node.refs += [("invokes", f"cmd:{m}", "") for m in SEND.findall(body.text())]
+    """`Send(new X(…))`, and `Send(x)` for an x this method takes as a parameter of type X or builds with `new X(`."""
+    text = body.text()
+    node.refs += [("invokes", f"cmd:{m}", "") for m in SEND.findall(text)]
+    for var in dict.fromkeys(SEND_VAR.findall(text)):
+        typed = re.search(rf"\b{var}\s*=\s*new\s+([\w.]+)\s*[({{]|\b([A-Z][\w.]*)\s+{var}\s*[,)]", text)
+        node.refs += [("invokes", f"cmd:{typed[1] or typed[2]}", "")] if typed else []
 
 
 def _typed_client(type_text: str) -> bool:

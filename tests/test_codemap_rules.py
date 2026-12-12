@@ -109,7 +109,7 @@ export const App = () => (
 def test_csharp_counts_each_match_and_each_trigger_it_could_not_read() -> None:
     counts = csharp.extract(CS, "Things.cs", "svc:Things.cs").counts
     assert _counts(counts, "cs-controller") == (2, 1)  # Helper is public with no verb attribute
-    assert _counts(counts, "cs-mediator") == (1, 1)  # Send(c): no command type to follow
+    assert _counts(counts, "cs-mediator") == (2, 0)  # Send(c): typed by the action's parameter `Cmd c`
     assert _counts(counts, "cs-fluent") == (1, 2)  # Must is not in the catalog; Compute(x) is not a member
     assert _counts(counts, "cs-rest-client") == (1, 1)
     assert set(counts) <= CLEAN_DIAG_KEYS
@@ -282,9 +282,9 @@ def test_a_send_outside_mediatr_is_not_a_mediator_miss() -> None:
         "public class ThingsController : ControllerBase {\n"
         "  [HttpPost] public IActionResult Create(Cmd c) { mediator.Send(c); return Ok(); }\n}\n"
     )
-    assert _counts(csharp.extract(src, "P.cs", "svc:P.cs").counts, "cs-mediator") == (0, 1)
+    assert _counts(csharp.extract(src, "P.cs", "svc:P.cs").counts, "cs-mediator") == (1, 0)
     with_mediatr = "using MediatR;\n" + src.replace("mediator.Send(c)", "_m.Send(c)")
-    assert _counts(csharp.extract(with_mediatr, "P.cs", "svc:P.cs").counts, "cs-mediator") == (0, 3)
+    assert _counts(csharp.extract(with_mediatr, "P.cs", "svc:P.cs").counts, "cs-mediator") == (1, 2)
 
 
 OPENAPI3 = {
@@ -551,3 +551,21 @@ def test_an_operation_names_the_fields_every_2xx_reply_must_carry() -> None:
         "openapi:DELETE /api/items/:p": None,
         "openapi:GET /api/items/count": ["count"],
     }
+
+
+def test_send_of_a_variable_is_typed_by_its_parameter_or_its_new() -> None:
+    src = """
+    [Route("api/items")]
+    public class ItemsController : ControllerBase {
+      [HttpPost] public Task Create(CreateItem.Command command) => _mediator.Send(command);
+      [HttpPut("{id}")] public Task Update(string id) {
+        var request = new UpdateItem.Command(id);
+        return _mediator.Send(request, ct);
+      }
+      [HttpDelete("{id}")] public Task Delete(string id) => _mediator.Send(unknown);
+    }
+    """
+    handlers = {n.name: n.refs for n in csharp.extract(src, "Items.cs", "svc:Items.cs").nodes if n.kind == "handler"}
+    assert ("invokes", "cmd:CreateItem.Command", "") in handlers["ItemsController.Create"]
+    assert ("invokes", "cmd:UpdateItem.Command", "") in handlers["ItemsController.Update"]
+    assert not [r for r in handlers["ItemsController.Delete"] if r[0] == "invokes"]
