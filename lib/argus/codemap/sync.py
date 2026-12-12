@@ -104,8 +104,12 @@ def _git(root: Path, *args: str) -> str | None:
         return None
 
 
-def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts]:
-    data = Path(task.path).read_bytes()
+def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts] | None:
+    """None when the file cannot be read now (deleted or locked since the walk): it is left out as gone."""
+    try:
+        data = Path(task.path).read_bytes()
+    except OSError:
+        return None
     text = data.decode("utf-8", errors="replace")
     lang = LANGS[os.path.splitext(task.rel)[1]]
     if lang == "csharp":
@@ -255,7 +259,12 @@ def sync(
         new_meta[f"tsctx:{repo.id}"] = content_hash(_encode(ctx))  # a change re-resolves every import
         for rel in sorted(present):
             path = root / rel
-            if indexed.get(rel) != content_hash(path.read_bytes()):
+            try:
+                digest = content_hash(path.read_bytes())
+            except OSError:  # deleted or locked since the walk: as good as gone
+                removed.append((repo.id, rel))
+                continue
+            if indexed.get(rel) != digest:
                 tasks.append(_Task(repo_id=repo.id, rel=rel, path=str(path), ts=ctx, tests=repo.role == "tests"))
         with write(conn):
             conn.execute(
@@ -266,9 +275,11 @@ def sync(
             )
     if len(tasks) >= POOL_THRESHOLD:
         with ProcessPoolExecutor(mp_context=get_context("forkserver")) as pool:
-            results = list(pool.map(_parse, tasks, chunksize=16))
+            parsed = list(pool.map(_parse, tasks, chunksize=16))
     else:
-        results = [_parse(t) for t in tasks]
+        parsed = [_parse(t) for t in tasks]
+    removed += [(t.repo_id, t.rel) for t, r in zip(tasks, parsed, strict=True) if r is None]
+    results = [r for r in parsed if r is not None]
     stale_meta = [(k, v) for k, v in new_meta.items() if meta.get(k) != v]
     changed |= bool(results or removed) or any(k.startswith("tsctx:") for k, _ in stale_meta)
     changed = changed or _imports_found_now(conn, contexts)

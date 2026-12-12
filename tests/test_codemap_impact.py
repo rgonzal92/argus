@@ -3,6 +3,7 @@ cross-repo resolution, impact ranking and its in-process budget, dark features a
 
 import json
 import math
+import os
 import random
 import shutil
 import sqlite3
@@ -1916,3 +1917,15 @@ def test_zod_chains_read_like_the_back_ends_rules(tmp_path: Path) -> None:
         ("Form", "level", "max", "9"),
     }  # `loose` is named by no component: recorded nowhere
     conn.close()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+def test_a_file_that_cannot_be_read_is_left_out_and_the_sync_goes_on(tmp_path: Path) -> None:
+    """A file deleted, or made unreadable, while the sync walks: it is as good as gone, never a crash."""
+    (tmp_path / "repo").mkdir()
+    (locked := tmp_path / "repo" / "Locked.tsx").write_text("export const Locked = () => null;\n")
+    locked.chmod(0)
+    conn = _sync_files(tmp_path, {"Open.tsx": "export const Open = () => null;\n"})
+    assert [r[0] for r in conn.execute("SELECT rel_path FROM indexed_files")] == ["Open.tsx"]
+    gone = sync._Task(repo_id="r", rel="Gone.tsx", path=str(tmp_path / "Gone.tsx"), ts=None, tests=False)  # type: ignore[arg-type]
+    assert sync._parse(gone) is None
