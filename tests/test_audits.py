@@ -233,6 +233,13 @@ def test_only_wcag_sig_keys_collapse_sibling_positions() -> None:
         assert f.sig_key == f"r /a {selector}"  # a layout or text finding keeps its exact position
 
 
+def test_a_sections_findings_key_as_its_host_pages_do() -> None:
+    def key(url: str) -> str:
+        return audits.Finding(kind=SignalKind.WCAG, rule="r", selector="b", frame_url=url, message="m").sig_key
+
+    assert key("http://app.example.com/units/7#side-panel") == key("http://app.example.com/units/7") == "r /units/:id b"
+
+
 @BROWSER
 async def test_the_twin_pages_pass_the_wcag_checks(admin: Lease, twin: Twin) -> None:
     page = await admin.page()
