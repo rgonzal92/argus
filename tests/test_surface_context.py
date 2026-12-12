@@ -3,6 +3,7 @@ a Reply with an exit code."""
 
 import asyncio
 import contextlib
+import json
 import os
 import threading
 from pathlib import Path
@@ -238,3 +239,52 @@ def test_two_threads_draining_the_same_notice_both_reply(ws: Path) -> None:
         t.join(5)
     assert [r.exit for r in replies] == [0, 0]
     assert sum(r.err.count("upgraded the store") for r in replies) == 1
+
+
+# ---------------------------------------------------------------- discovered.json under config.toml
+
+RECIPE = {
+    "kind": "unit",
+    "create": {"method": "POST", "url": "/api/units"},
+    "id_path": "id",
+    "teardown": {"method": "DELETE", "url": "/api/units/{id}"},
+}
+
+
+def _found(ws: Path, doc: object) -> None:
+    (ws / ".argus" / context.DISCOVERED).write_text(doc if isinstance(doc, str) else json.dumps(doc))
+
+
+def test_config_toml_wins_leaf_key_by_leaf_key_and_a_changed_discovery_is_seen(ws: Path) -> None:
+    (ws / ".argus" / "config.toml").write_text(CONFIG + '[deny]\nroutes = ["/mine/*"]\n')
+    ctx = Ctx(ws)
+    assert ctx.config.deny.routes == ("/mine/*",) and not ctx.config.deny.graphql_operations
+    _found(ws, {"deny": {"routes": ["/found/*"], "graphql_operations": ["PurgeAll"]}, "codemap": {"names": {}}})
+    assert ctx.config.deny.routes == ("/mine/*",) and ctx.config.deny.graphql_operations == ("PurgeAll",)
+    _found(ws, {"deny": {"graphql_operations": ["PurgeAll", "DropTenant"]}})
+    assert list(ctx.config.deny.graphql_operations) == ["PurgeAll", "DropTenant"] and not ctx.discovered_error
+
+
+def test_a_discovered_recipe_takes_the_first_persona_or_is_left_out_alone(ws: Path) -> None:
+    _found(ws, {"seed": {"found": [RECIPE]}, "deny": {"routes": ["/found/*"]}})
+    ctx = Ctx(ws)
+    assert not ctx.config.seed.found and ctx.config.deny.routes == ("/found/*",)  # no persona: only it is dropped
+    (ws / ".argus" / "config.toml").write_text(CONFIG + '[auth]\npersonas = [{name = "qa"}, {name = "admin"}]\n')
+    assert [(r.kind, r.persona) for r in ctx.config.seed.found] == [("unit", "qa")]
+    mine = (
+        '[[seed.recipes]]\nkind = "unit"\nid_path = "id"\npersona = "admin"\ncreate = {method = "POST", url = "/a"}\n'
+    )
+    (ws / ".argus" / "config.toml").write_text(
+        CONFIG + '[auth]\npersonas = [{name = "admin"}]\n' + mine + 'teardown = {method = "DELETE", url = "/a/{id}"}\n'
+    )
+    assert not ctx.config.seed.found and ctx.config.seed.recipes[0].create.url == "/a"  # the human's kind wins
+
+
+@pytest.mark.parametrize("doc", ["{not json", "[1]", {"deny": {"routes": ["no-slash"]}}, {"seed": 3}])
+def test_a_broken_discovery_never_blocks_a_command(ws: Path, doc: object) -> None:
+    _found(ws, doc)
+    ctx = Ctx(ws)
+    assert ctx.config == parse_config(CONFIG) and ctx.discovered_error.startswith("discovered.json ignored")
+    (ws / ".argus" / "config.toml").write_text("[app")
+    with pytest.raises(Unavailable):
+        _ = ctx.config

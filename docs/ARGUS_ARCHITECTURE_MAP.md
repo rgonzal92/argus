@@ -79,7 +79,7 @@ A layer imports only from layers of a lower level, and surface also from views
   - public: `save_locator`, `get_locator`, `locators_for_page`, `key_locators`, `has_navigation`, `record_hit`, `record_heal`, `save_macro`, `macro_for_page`, `macro_by_name`, `cached_page_ids`, `macro_names`, `record_replay`
 - `argus.store.pages`: Pages and Sections.
   - public: `best_route`, `section_route`, `ensure_page`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
-- `argus.store.route_values`: Values for a route's ':name' parts learned from the app (spec 6.6), never invented: the item an explorer found for a criterion's preconditions (`discovered`), a path the persona's browser ended on (`visited`), the href of a link on a page argus loaded (`link`), or a URL or path the ticket names (`ticket`).
+- `argus.store.route_values`: Values for a route's ':name' parts learned from the app (spec 6.6), never invented: the item an explorer found for a criterion's preconditions (`discovered`), a path the persona's browser ended on (`visited`), the href of a link on a page argus loaded (`link`), a URL or path the ticket names (`ticket`), a path a Playwright spec of the tests repo opens (`spec`), or an id an API reply of the app carried (`api`).
   - public: `SOURCES`, `values`, `learn`, `learn_text`, `forget`, `learned`, `known`, `above`
 - `argus.store.run_pages`: The run-page claim-lease queue (spec section 6.6).
   - public: `LEASE_TTL_MS`, `add`, `for_run`, `set_prepass`, `reset_prepass`, `set_status_many`, `expire`, `live_leases`, `live_lease`, `claim_next`, `heartbeat`, `finish`, `release`, `drop_steps`, `blocked_since`, `requeue`
@@ -188,7 +188,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.cmd_run`: The run ops without a browser (spec 12.3): env check, plan hydrate, run start / plan / claim-page / record-page / close / status / report / compile-spec, inbox.
   - public: `REFUSED`, `DRIFT_CHECKED`, `env_check`, `drift_note`, `plan_hydrate`, `run_start`, `run_plan`, `run_claim_page`, `run_brief`, `run_record_page`, `run_close`, `run_status`, `run_report`, `run_compile_spec`, `inbox`
 - `argus.surface.context`: What every command handler gets: the workspace (Ctx), its arguments (Args), and the failures that become exit codes.
-  - public: `EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_UNAVAILABLE`, `EXIT_RELOAD`, `STORE_FILE`, `UNBOOKED`, `Failure`, `Refused`, `Usage`, `Unavailable`, `ticket_key`, `Reply`, `Args`, `BrowserLifecycle`, `Ctx`, `write_file`, `Handler`, `AsyncHandler`, `reply_for`, `books_tokens`, `book_cli_tokens`, `invoke`, `ainvoke`
+  - public: `EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_UNAVAILABLE`, `EXIT_RELOAD`, `STORE_FILE`, `DISCOVERED`, `UNBOOKED`, `Failure`, `Refused`, `Usage`, `Unavailable`, `ticket_key`, `Reply`, `Args`, `BrowserLifecycle`, `over`, `Ctx`, `write_file`, `Handler`, `AsyncHandler`, `reply_for`, `books_tokens`, `book_cli_tokens`, `invoke`, `ainvoke`
 - `argus.surface.daemon`: argusd (spec section 12.1): one asyncio Unix-socket server per workspace that runs the OPS handlers for the thin client.
   - public: `MAX_FRAME`, `READ_S`, `LOCK_WAIT_S`, `Request`, `peer_uid`, `admin_daemon_stop`, `Daemon`, `main`
 - `argus.surface.envcheck`: `env check` workspace base-URL check and re-exports of the cookie-less env check (integrations/envcheck.py).
@@ -228,7 +228,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.status`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
 | `argus.core.auth` | `argus.core.models` |
-| `argus.core.config` | `argus.core.enums`, `argus.core.models` |
+| `argus.core.config` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models` |
 | `argus.core.jsondoc` | `argus.core.models` |
 | `argus.core.models` | `argus.core.enums`, `argus.core.fingerprint` |
 | `argus.core.observability` | `argus.core.config`, `argus.core.models` |

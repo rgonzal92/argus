@@ -44,6 +44,7 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
         "auth_hosts": list(cfg.app.auth_hosts or ()),  # learned ones live in the vault folder, never here
         "deny": {
             "reviewed_ms": reviewed_ms,
+            "seed_digest": cfg.seed.digest,
             "routes": list(deny.routes),
             "graphql_operations": list(deny.graphql_operations),
             "http": [{"method": h.method, "path": h.path} for h in deny.http],
@@ -70,9 +71,12 @@ def build_policy_doc(cfg: WorkspaceConfig, data_dir: Path, *, reviewed_ms: int =
 def guard_policy(
     cfg: WorkspaceConfig, previous: GuardPolicy | None, data_dir: Path, *, reviewed_ms: int | None = None
 ) -> tuple[str, int]:
-    """(guard_policy.json text, its deny.reviewed_ms). A review is kept only while the deny entries are unchanged."""
-    same = previous is not None and all(
-        getattr(previous.deny, f) == getattr(cfg.deny, f) for f in DenyConfig.__struct_fields__
+    """(guard_policy.json text, its deny.reviewed_ms). A review is kept only while the deny entries and the
+    discovered seed recipes are unchanged."""
+    same = (
+        previous is not None
+        and previous.deny.seed_digest == cfg.seed.digest
+        and all(getattr(previous.deny, f) == getattr(cfg.deny, f) for f in DenyConfig.__struct_fields__)
     )
     reviewed = reviewed_ms if reviewed_ms is not None else previous.deny.reviewed_ms if previous and same else 0
     doc = build_policy_doc(cfg, data_dir, reviewed_ms=reviewed)

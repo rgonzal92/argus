@@ -6,12 +6,14 @@ import re
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from typing import Any, Literal, Protocol
 from urllib.parse import unquote, urlsplit
 
 import msgspec
 
 from argus.core.enums import BudgetMode
+from argus.core.fingerprint import content_hash
 from argus.core.models import JsonValue, Struct, encode_json
 
 HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
@@ -231,9 +233,17 @@ class SeedConfig(Struct, frozen=True):
     allowed_tenants: tuple[str, ...] = ()  # when set, write probes run only in a Run of one of these tenants
     recipes: tuple[SeedRecipe, ...] = ()
     restores: tuple[RestoreRecipe, ...] = ()
+    # Recipes `admin setup --discover` built from the tests repo (.argus/discovered.json). They are used only while
+    # guard_policy.json carries a deny review made with exactly these recipes (`digest`).
+    found: tuple[SeedRecipe, ...] = ()
+
+    @property
+    def digest(self) -> str:
+        """Names the discovered recipes exactly; '' when there are none."""
+        return content_hash(msgspec.json.encode(self.found)) if self.found else ""
 
     def __post_init__(self) -> None:
-        both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.recipes, *self.restores)
+        both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.recipes, *self.restores, *self.found)
         kinds = [r.kind for r in both]
         if len(kinds) != len(set(kinds)):
             raise ValueError("seed.recipes, seed.restores: each kind may have one recipe")
@@ -396,7 +406,7 @@ class WorkspaceConfig(Struct, frozen=True):
         if self.retention_days < 1:
             raise ValueError("retention_days: must be at least 1")
         personas = {p.name for p in self.auth.personas}
-        both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.seed.recipes, *self.seed.restores)
+        both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.seed.recipes, *self.seed.found, *self.seed.restores)
         for r in both:
             where = f"seed.{'recipes' if isinstance(r, SeedRecipe) else 'restores'}[{r.kind}]"
             if r.persona not in personas:
@@ -423,10 +433,11 @@ def _derive(doc: dict[str, Any]) -> dict[str, Any]:
     return doc | {"app": derived | app, "auth": {"origins": origins} | auth}
 
 
-def parse_config(text: str) -> WorkspaceConfig:
-    """Raises ValueError naming the first bad field."""
+def parse_config(text: str, over: Callable[[dict[str, Any]], dict[str, Any]] = dict) -> WorkspaceConfig:
+    """Raises ValueError naming the first bad field. `over` gets the file's document and returns the one to use
+    (what `admin setup --discover` found, under what the file says)."""
     try:
-        return msgspec.convert(_derive(tomllib.loads(text)), WorkspaceConfig)
+        return msgspec.convert(_derive(over(tomllib.loads(text))), WorkspaceConfig)
     except (tomllib.TOMLDecodeError, msgspec.ValidationError) as e:
         raise ValueError(f"config.toml: {e}") from None
 
@@ -435,6 +446,7 @@ def parse_config(text: str) -> WorkspaceConfig:
 
 
 class DenyPolicy(DenyConfig, frozen=True):
+    seed_digest: str = ""  # SeedConfig.digest at the time of the review: other discovered recipes are not used
     reviewed_ms: int = 0  # 0 until `admin setup --deny-reviewed`; probes that can write wait for it (D10)
 
 
