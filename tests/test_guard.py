@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -1038,6 +1039,15 @@ def test_breaker_trips_after_five_failures_and_resets_on_success(ws: Ws) -> None
     assert ws.denials()[-1]["rule"] == "breaker"
     ws.post("PostToolUse", "argus browser snapshot --lease L42", **agent)
     assert ws.bash("argus browser snapshot --lease L42", **agent) is None
+
+
+def test_failures_that_end_at_once_each_count(ws: Ws) -> None:
+    """Parallel tool calls of one explorer fail together: none of their counts may be lost."""
+    agent = {"agent_id": "agent-13", "agent_type": "argus:argus-explorer"}
+    assert ws.bash("argus browser goto --lease L6 /items", **agent) is None
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda _: ws.post("PostToolUseFailure", "argus browser click --lease L6 e1", **agent), range(5)))
+    assert ws.bash("argus browser snapshot --lease L6", **agent) == "deny"
 
 
 def test_only_argus_commands_move_the_failure_count(ws: Ws) -> None:
