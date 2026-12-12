@@ -381,6 +381,44 @@ def test_replan_asks_about_roles_against_the_same_personas_as_hydrate(conn: sqli
     assert not [a for a in hydrator.load(cas, after).ambiguities if "auditor" in a.question]
 
 
+def test_a_criterion_that_turns_unsettled_in_a_replan_is_unverified_and_has_no_step(
+    conn: sqlite3.Connection, cas: CAS
+) -> None:
+    """The re-plan is what asks about it, so the plan counts it as unsettled before the question is stored."""
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: shows the count\nAC2: hides at zero")
+    planner.plan(conn, cas, run.run_id, facts)
+    with db.write(conn):
+        conn.execute("UPDATE runs SET status = 'AWAITING_CLOSE_DECISION' WHERE run_id = ?", (run.run_id,))
+    new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides at zero, limit TBD", KEY)
+    after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    assert (found[AC[2]].status, found[AC[2]].waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOT_SETTLED)
+    assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]  # nothing to explore for AC2
+    with db.write(conn):
+        coverage.resolve(conn, found[AC[1]].obligation_id, ObligationStatus.VERIFIED, ResolvedBy.EXPLORER)
+    assert fsm.qa_status(conn, after) is QAStatus.BLOCKED  # whatever the rest shows
+
+
+def test_a_replan_plans_a_criterion_whose_question_a_human_answered_before(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    old = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD")  # an earlier Run asked, and a human answered
+    with db.write(conn):
+        for d in decisions.open_blocking(conn, KEY, old.run_id):
+            decisions.answer(conn, d.decision_id, "the limit is 50")
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: shows the count")
+    planner.plan(conn, cas, run.run_id, facts)
+    with db.write(conn):
+        conn.execute("UPDATE runs SET status = 'AWAITING_CLOSE_DECISION' WHERE run_id = ?", (run.run_id,))
+    new = hydrator.ticket_from_paste("Badge\nAC1: the limit is TBD", KEY)
+    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    (ac,) = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
+    assert (ac.status, ac.waiver_reason) == (ObligationStatus.OPEN, None)
+    assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]
+
+
 # ---------------------------------------------------------------- criterion steps
 
 

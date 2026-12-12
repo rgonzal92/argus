@@ -112,8 +112,10 @@ def build(
     obligations: list[tuple[ObligationKind, str, str, int | None]] = []
     steps: list[tuple[str, int]] = []
     # without --review a criterion whose blocking question nobody answered is not explored: there is nothing
-    # settled to check it against. It is recorded UNVERIFIED at once, and the Run goes on to end BLOCKED.
-    asked = [] if run.review else [d.question for d in decisions.open_blocking(conn, run.ticket_key, run.run_id)]
+    # settled to check it against. It is recorded UNVERIFIED at once, and the Run goes on to end BLOCKED. The
+    # dossier names the questions: a re-plan builds this before it stores the ones its new ticket text raises.
+    answered = {d.question for d in decisions.answered_for(conn, ticket_key=run.ticket_key)} if acs else set()
+    asked = [] if run.review else [a.question for a in dossier.ambiguities if a.blocking and a.question not in answered]
     unsettled = {
         ac.id: unverified.NOT_SETTLED
         for ac in acs
