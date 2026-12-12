@@ -69,7 +69,7 @@ A point where a Run waits for a human: plan approval or the close decision. A ga
 _Avoid_: amber gate, hold
 
 **QA Status**:
-The result of a VERIFY Run: PASSED, FAILED or BLOCKED. FAILED only for a confirmed bug in the ticket's own change; a waiver or an UNVERIFIED obligation caps it at BLOCKED.
+The result fixed when a VERIFY Run closes. A failed obligation linked to a confirmed ticket bug means FAILED. An unlinked confirmed ticket bug or incomplete verification means BLOCKED. Otherwise the Run passes.
 _Avoid_: verdict, outcome
 
 **Budget**:

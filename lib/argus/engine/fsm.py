@@ -210,8 +210,8 @@ def _planned(conn: Conn, run: RunRecord) -> list[str]:
     return pages + _unless(acs, "no acceptance criterion has a coverage obligation")
 
 
-def _still_open(conn: Conn, run: RunRecord) -> list[str]:
-    return [f"obligation {o.obligation_id} ({o.kind} {o.ref}) is OPEN" for o in _open(conn, run.run_id)]
+def _still_open(opened: list[Obligation]) -> list[str]:
+    return [f"obligation {o.obligation_id} ({o.kind} {o.ref}) is OPEN" for o in opened]
 
 
 def _ask_reasons(found: list[Decision]) -> list[str]:
@@ -239,7 +239,7 @@ GUARDS: dict[str, Guard] = {
     "page_queued": lambda c, r, a, p: _unless(_pages(c, r.run_id, Q.QUEUED, Q.CLAIMED), "no page is QUEUED"),
     "nothing_queued": lambda c, r, a, p: _busy(c, r),
     "exploration_done": lambda c, r, a, p: _explored(c, r),
-    "close_gate": lambda c, r, a, p: _still_open(c, r),
+    "close_gate": lambda c, r, a, p: _still_open(_open(c, r.run_id)),
     "no_live_fixtures": lambda c, r, a, p: _no_fixtures(c, r),
     "abort": lambda c, r, a, p: _unless(str(p.get("reason") or "").strip(), NO_REASON) + _no_fixtures(c, r),
 }
@@ -252,41 +252,53 @@ def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
     return _ask_reasons(_asks(conn, run, "plan")) + drift + _unless(not run.review, REVIEW)
 
 
-def close_gate(conn: Conn, run: RunRecord) -> list[str]:
+def close_gate(conn: Conn, run: RunRecord, *, settling: bool = False) -> list[str]:
     """6.4: an OPEN obligation (drift is one), the Run's own close-Gate blocking question (an unplaced bug), a
     SUSPECTED bug with no second-strike attempt (a sweep at the close Gate finds one), --review."""
     questions = _ask_reasons(open_ambiguities(conn, run, gate="close"))
     unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
-    return _still_open(conn, run) + questions + unchecked + _unless(not run.review, REVIEW)
+    opened = [o for o in _open(conn, run.run_id) if not settling or not obligations.can_settle(o)]
+    return _still_open(opened) + questions + unchecked + _unless(not run.review, REVIEW)
+
+
+def _result(conn: Conn, run: RunRecord) -> tuple[QAStatus | None, list[str]]:
+    if run.mode is RunMode.EXPLORE:
+        return None, []
+    own = {s.bug_id for s in bugs.run_sightings(conn, run.run_id) if s.own_change and s.bug_status in CONFIRMED}
+    owed = coverage.for_run(conn, run.run_id)
+    failed = [o for o in owed if o.status is O.FAILED]
+    linked = {o.bug_id for o in failed}
+    if any(o.kind is K.BACKEND_SWEEP for o in failed):
+        for event in events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id):
+            if isinstance(ids := event.payload.get("bug_ids"), list):
+                linked.update(b for b in ids if isinstance(b, str))
+    missing = sorted(own - linked)
+    if own & linked:
+        return QAStatus.FAILED, missing
+    if missing or any(o.status is not O.VERIFIED for o in owed):
+        return QAStatus.BLOCKED, missing
+    return QAStatus.PASSED, []
 
 
 def qa_status(conn: Conn, run: RunRecord) -> QAStatus | None:
-    """6.5: FAILED by a confirmed own-change bug sighted in this Run (for a FAILED sweep, any bug a sweep found),
-    else BLOCKED unless all VERIFIED, else PASSED."""
-    if run.mode is RunMode.EXPLORE:
-        return None
-    own = {s.bug_id for s in bugs.run_sightings(conn, run.run_id) if s.own_change and s.bug_status in CONFIRMED}
-    swept = [e.payload.get("bug_ids") for e in events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id)]
-    mine = any(b in own for ids in swept if isinstance(ids, list) for b in ids)
-    obligations = coverage.for_run(conn, run.run_id)
-    if any(o.status is O.FAILED and (o.bug_id in own or (mine and o.kind is K.BACKEND_SWEEP)) for o in obligations):
-        return QAStatus.FAILED
-    return QAStatus.BLOCKED if any(o.status is not O.VERIFIED for o in obligations) else QAStatus.PASSED
+    return _result(conn, run)[0]
 
 
-def _settled(conn: Conn, run: RunRecord) -> RunRecord:
-    """At the close Gate of a Run without --review: each obligation still OPEN on a page (no explorer resolved
-    it) becomes UNVERIFIED with that reason, so nobody is asked to waive or re-queue it and the Run ends BLOCKED.
-    Never the sweep and never drift: those still hold the Gate."""
-    if not run.review:
-        obligations.closing(conn, run.run_id)
-    return run
+def unlinked_reason(conn: Conn, run: RunRecord) -> list[str]:
+    if run.qa_status:
+        for e in events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id):
+            if e.payload.get("transition") == "T11" and isinstance(ids := e.payload.get("unlinked_bugs"), list) and ids:
+                return ["Confirmed ticket bugs with no failed obligation: " + ", ".join(map(str, ids))]
+    return []
 
 
 def _close(conn: Conn, run: RunRecord, actor: str) -> RunRecord:
-    if (status := qa_status(conn, run)) is not None:  # fixed at T11, in the same write
+    status, missing = _result(conn, run)
+    if status is not None:
         runs.set_fields(conn, run.run_id, {"qa_status": status.value})
-    return transition(conn, run.run_id, S.CLOSED, actor=actor)
+    return transition(
+        conn, run.run_id, S.CLOSED, actor=actor, payload={"unlinked_bugs": [*missing]} if missing else None
+    )
 
 
 def advance(conn: Conn, run_id: str) -> RunRecord:
@@ -302,7 +314,8 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
             transition(conn, run_id, S.PREPASS_RUNNING, actor=AUTO)
         elif (s is S.DISPATCHED and not _busy(conn, run)) or (s is S.EXPLORING and not _explored(conn, run)):
             transition(conn, run_id, S.AWAITING_CLOSE_DECISION, actor=AUTO)
-        elif s is S.AWAITING_CLOSE_DECISION and not close_gate(conn, _settled(conn, run)):
+        elif s is S.AWAITING_CLOSE_DECISION and not close_gate(conn, run, settling=True):
+            obligations.closing(conn, run_id)
             events.append(conn, run_id, AUTO, AUTO_PASS_EVENT, {"gate": "close"})
             _close(conn, run, AUTO)
         else:
@@ -463,7 +476,11 @@ def comment(conn: Conn, run: RunRecord) -> str:
     """The Jira comment report() stages: QA Status, each obligation with its Unverified reason or waiver, and the
     bugs the Run saw with what placed them."""
     obligations, sightings = coverage.for_run(conn, run.run_id), bugs.run_sightings(conn, run.run_id)
-    lines = [f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})", "Coverage:"]
+    lines = [
+        f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})",
+        *unlinked_reason(conn, run),
+        "Coverage:",
+    ]
     lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in obligations]
     lines += [NO_LOG_CHECK] * (not any(o.kind is K.BACKEND_SWEEP for o in obligations))
     lines += ["Bugs seen:"] * bool(sightings)
@@ -501,9 +518,7 @@ def pause(
 
 
 def _shape(body: Payload, build: str | None) -> Pause:
-    """Why a T7 event written before its `pause` field made the Run wait, read from what it names.
-    shortcut: 'build' is another Build than the Run's now, so a sign-in pause from before the Run switched Builds
-    reads as 'build'. Drop this once no store holds a Run that old."""
+    """Why a T7 event written before its `pause` field made the Run wait, read from what it names."""
     if body.get("env") is not None:
         return "env"
     return "sign-in" if body.get("build") in (None, build) else "build"
@@ -511,8 +526,15 @@ def _shape(body: Payload, build: str | None) -> Pause:
 
 def pauses(conn: Conn, run: RunRecord, *, after_seq: int = 0) -> list[Payload]:
     """The Run's T7 events, oldest first, each with its `pause`: as written, else read from its shape."""
-    found = events.of_type(conn, TRANSITION_EVENT, run_id=run.run_id, after_seq=after_seq)
-    return [{"pause": _shape(e.payload, run.build), **e.payload} for e in found if e.payload.get("transition") == "T7"]
+    build = run.build
+    result: list[Payload] = []
+    for e in reversed(events.for_run(conn, run.run_id, after_seq)):
+        body = e.payload
+        if e.event_type == "env.build_changed" and body.get("continued") and isinstance(old := body.get("from"), str):
+            build = old
+        if e.event_type == TRANSITION_EVENT and body.get("transition") == "T7":
+            result.append(body if "pause" in body else {"pause": _shape(body, build), **body})
+    return result[::-1]
 
 
 def _build_refused(conn: Conn, run: RunRecord) -> bool:
@@ -549,10 +571,15 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
         return f"argus run record-page {live[0].lease_id}"
     if (closing or s is S.EXPLORING) and (unchecked := _unchecked(conn, run)):
         return f"argus bug reverify {unchecked[0]}"
-    if closing and any(o.page_id is not None for o in opened):
-        return f"argus run close --requeue {r}"
     if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened) and not _sweep_not_run(conn, r):
         return f"argus run close --sweep {r}"
+    if (
+        closing
+        and any(o.page_id is not None for o in opened)
+        and not any(o.kind in (K.DRIFT, K.BACKEND_SWEEP) for o in opened)
+    ):
+        return f"argus run close --requeue {r}"
+    opened.sort(key=lambda o: o.kind not in (K.DRIFT, K.BACKEND_SWEEP))
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
     if s is S.PREPASS_RUNNING and _build_refused(conn, run):  # the pre-pass refuses to go on: only abort is left

@@ -185,12 +185,16 @@ def build_changed(conn: Conn, run_id: str, *, now: int | None = None) -> None:
     coverage.delete_dropped(conn, run_id, K.DRIFT, keep=[_TICKET])
 
 
+def can_settle(o: Obligation) -> bool:
+    return o.page_id is not None and o.kind not in (K.DRIFT, K.BACKEND_SWEEP)
+
+
 def closing(conn: Conn, run_id: str) -> None:
     """The close Gate of a Run nobody reviews: each obligation still OPEN on a page (no explorer resolved it) is
     UNVERIFIED with that reason, a hinted criterion with its hint. Never the sweep and never drift: those still
     keep the Gate shut."""
     for o in coverage.for_run(conn, run_id, status=O.OPEN):
-        if o.page_id is not None and o.kind is not K.DRIFT:
+        if can_settle(o):
             why = o.hint or unverified.NOT_RESOLVED
             coverage.resolve(conn, o.obligation_id, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
 

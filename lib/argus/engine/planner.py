@@ -121,12 +121,20 @@ def build(
         for ac in acs
         if f"{run.ticket_key} {ac.id} {UNSETTLED}: {ac.text}" in asked  # this text's question: an edit settles it
     }
+    settled = {
+        (o.ref, o.text)
+        for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
+        if o.status is ObligationStatus.UNVERIFIED and o.resolved_by is None
+    }
     for ac in acs:
         page_id = _ac_page(conn, ac, table, ranked or list(named))
         obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
-            steps += [(ac.id, page_id)] if ac.id not in unsettled else []
+        if (ac.id, ac.text) in settled:
+            continue
+        if page_id is not None and ac.id not in unsettled:
+            steps.append((ac.id, page_id))
         if ac.id in unsettled:  # a comment that names the criterion comes before what the code says
             its_id = re.compile(rf"(?i)\b{re.sub(r'\W', r'\\W?', ac.id)}\b")
             quoted = next((c for c in dossier.ticket.comments if its_id.search(c)), "") if dossier.ticket else ""
