@@ -112,12 +112,14 @@ def render() -> str:
         "",
         "## Operations (`surface/cli.py` OPS)",
         "",
-        "| Op | Handler | Daemon only | Reads stdin |",
-        "|---|---|---|---|",
+        "| Op | Handler | Daemon only | Reads stdin | Body word | Unbooked | Daemon form |",
+        "|---|---|---|---|---|---|---|",
     ]
     for op in sorted(cli.OPS):
-        daemon, stdin = ("yes" if cli.OPS[op][1] & flag else "" for flag in (cli.DAEMON_ONLY, cli.READS_STDIN))
-        out.append(f"| `{op}` | `{cli.OPS[op][0]}` | {daemon} | {stdin} |")
+        flags = (cli.DAEMON_ONLY, cli.READS_STDIN, cli.BODY_WORD, cli.UNBOOKED, cli.DAEMON_FORM)
+        out.append(
+            f"| `{op}` | `{cli.OPS[op][0]}` | " + " | ".join("yes" * bool(cli.OPS[op][1] & f) for f in flags) + " |"
+        )
     out += ["", "## Hook events (`hooks/hooks.json`)", "", "| Event | Matcher | Command | Timeout (s) |"]
     out.append("|---|---|---|---|")
     for event, entries in json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"].items():

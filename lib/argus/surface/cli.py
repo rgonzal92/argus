@@ -12,23 +12,28 @@ import sys
 import time
 import zlib
 
+# What the client and the daemon must know of a command, beside its handler: one row below holds all of it.
 DAEMON_ONLY = 1  # needs the daemon's browser: refused, exit 3, when no daemon can serve it
 READS_STDIN = 2  # takes a body (the `-` value of --results, --resolve, --paste, --grafana, or the body): see bodies
+BODY_WORD = 4  # its body is a word of its own, not an option's value
+UNBOOKED = 8  # its output gets no cli_output row: no store work, the browser's own booking, or a booking of its own
+DAEMON_FORM = 16  # the daemon runs argus.surface.browser's function of that name: it has a browser to check through
 _VERBS = "goto snapshot click fill select press wait eval screenshot batch"
 _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.<module>:a_b_c
-    ("cmd_run", 0, "env check,run start,run plan,run claim-page,run record-page,run status,run report"),
-    ("cmd_run", 0, "run compile-spec,run brief,inbox"),
+    ("cmd_run", DAEMON_FORM, "env check"),
+    ("cmd_run", 0, "run start,run plan,run record-page,run status,run report,run compile-spec,inbox"),
+    ("cmd_run", UNBOOKED, "run claim-page,run brief"),
     ("cmd_run", READS_STDIN, "plan hydrate,run close"),
-    ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,probe,bug reverify"),
-    ("browser", DAEMON_ONLY, "auth login,auth status," + ",".join(f"browser {v}" for v in _VERBS.split()[:-1])),
-    ("browser", DAEMON_ONLY | READS_STDIN, "browser batch"),
-    ("cmd_misc", 0, "map impact,map dossier,map explain,bug search,bug show,bug update,bug publish"),
-    ("cmd_misc", 0, "nav stats,feedback analyze,ping"),
-    ("cmd_misc", 0, "admin quota,admin gc,admin clean-diag"),
-    ("cmd_misc", READS_STDIN, "map sync,bug attach-logs,ci triage"),
-    ("admin", 0, "admin doctor"),
-    ("admin", READS_STDIN, "admin setup"),
-    ("daemon", DAEMON_ONLY, "admin daemon-stop"),
+    ("browser", DAEMON_ONLY, "seed setup,seed teardown,run prepass,run abort,bug reverify,auth login,auth status"),
+    ("browser", DAEMON_ONLY | UNBOOKED, "probe," + ",".join(f"browser {v}" for v in _VERBS.split()[:-1])),
+    ("browser", DAEMON_ONLY | UNBOOKED | READS_STDIN | BODY_WORD, "browser batch"),
+    ("cmd_misc", 0, "map impact,map dossier,bug search,bug show,bug update,bug publish,nav stats,feedback analyze"),
+    ("cmd_misc", UNBOOKED, "map explain,ping,admin quota,admin gc,admin clean-diag"),
+    ("cmd_misc", READS_STDIN, "map sync,ci triage"),
+    ("cmd_misc", READS_STDIN | BODY_WORD, "bug attach-logs"),
+    ("admin", UNBOOKED, "admin doctor"),
+    ("admin", UNBOOKED | READS_STDIN, "admin setup"),
+    ("daemon", DAEMON_ONLY | UNBOOKED, "admin daemon-stop"),
 )
 # op -> ("module:function", flags). An op is one or two words of argv; `run close --abort` is the op `run abort`.
 OPS: dict[str, tuple[str, int]] = {
@@ -36,8 +41,6 @@ OPS: dict[str, tuple[str, int]] = {
     for module, flags, ops in _GROUPS
     for op in ops.split(",")
 }
-# op -> the handler the daemon runs instead of OPS's: it has a browser, so the check goes through a persona's session.
-DAEMON_FORMS = {"env check": "argus.surface.browser:env_check"}
 # `auth login` answers once its window is closed, so what to do in the window is printed before the request.
 LOGIN_HINT = (
     "a browser window opens: sign in, wait for the app to load, then close the window\n"
@@ -152,7 +155,6 @@ def reads_stdin(op: str) -> bool:
 
 
 _BODY_FLAGS = ("--results", "--resolve", "--paste", "--grafana")  # each takes '-': its body on standard input
-_BODY_ARG = ("browser batch", "bug attach-logs")  # their body is a word of its own: '-'
 FILE_CAP = 8 << 20
 
 
@@ -192,7 +194,7 @@ def bodies(op: str, rest: list[str], ws: str) -> tuple[list[str], bytes | None]:
     for i, word in enumerate(rest):
         after = rest[i - 1] if i else ""
         flagged = after in _BODY_FLAGS
-        positional = op in _BODY_ARG and not word.startswith("--") and not after.startswith("--")
+        positional = OPS[op][1] & BODY_WORD and not word.startswith("--") and not after.startswith("--")
         if word == "-" or not (flagged or (positional and word[:1] in ("@", "[", "{"))):
             continue
         if body is not None:
@@ -222,9 +224,11 @@ def split(argv: list[str]) -> tuple[str, list[str]]:
 
 
 def resolve(op: str, *, daemon: bool = False) -> object:
-    """The op's handler (the daemon's form, from DAEMON_FORMS, when there is one and `daemon`), imported now.
+    """The op's handler (the daemon's form, when the op has one and `daemon`), imported now.
     KeyError for an unknown op; callers narrow the result with callable()."""
-    where = DAEMON_FORMS.get(op, OPS[op][0]) if daemon else OPS[op][0]
+    where, flags = OPS[op]
+    if daemon and flags & DAEMON_FORM:
+        where = "argus.surface.browser:" + where.partition(":")[2]
     module, _, name = where.partition(":")
     if not callable(fn := getattr(importlib.import_module(module), name)):
         raise TypeError(f"{where} is not callable")
