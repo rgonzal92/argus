@@ -510,7 +510,7 @@ class Pool:
         for i, origin in enumerate(origins):
             await (pages[i] if i < len(pages) else await share.new_page()).goto(origin)
         await net.idle(quiet_ms=500, timeout_ms=10_000)
-        return await warm.context.storage_state(), net, [(o, share.pages[i].url) for i, o in enumerate(origins)]
+        return await warm.context.storage_state(indexed_db=True), net, [(o, share.pages[i].url) for i, o in enumerate(origins)]
 
     async def stop(self) -> None:
         self._stopping = True

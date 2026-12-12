@@ -264,7 +264,7 @@ async def _human(
         await page.goto(origins[0])
         await wait(page)
         try:
-            return await ctx.storage_state()
+            return await ctx.storage_state(indexed_db=True)
         except Error:
             if not jar:
                 raise
@@ -318,7 +318,7 @@ async def sign_in(
             await lease.network.idle(quiet_ms=300, timeout_ms=5_000)  # an app sets its token after it loads
             stored |= await _session_storage(page)
         kept = {"sessionStorage": stored, "bearer": dict(lease.network.bearer)}  # what a storage state leaves out
-        state = cast(StorageState, {**await lease.context.storage_state(), **kept})
+        state = cast(StorageState, {**await lease.context.storage_state(indexed_db=True), **kept})
     finally:
         if blocked is not None:
             blocked.extend(lease.network.blocks)
@@ -519,7 +519,7 @@ class Auth:
             lease = await self._borrow(p)
             try:
                 checks = await check_sign_in(lease, self._settings.config.auth)
-                state = await lease.context.storage_state()
+                state = await lease.context.storage_state(indexed_db=True)
             finally:
                 await self._pool.release(lease.lease_id)
             self._emit(f"argusd: session {p}: checked; {session_text(summarize(state), self._clock.wall())}")
