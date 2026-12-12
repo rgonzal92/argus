@@ -15,7 +15,7 @@ from argus.core.config import GrafanaConfig
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
 from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
-from argus.engine import dispatcher, fsm, hydrator, triage
+from argus.engine import dispatcher, fsm, hydrator, triage, unverified
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, PAGE_RECORDED, CodeFacts, ac_macro_name
 from argus.store import coverage, db, events, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
@@ -295,10 +295,13 @@ def record_page(
         retried, downgraded = ({**doubted}, {}) if outcome == "done" and page.attempts < MAX_ATTEMPTS else ({}, doubted)
         downgraded |= {acs[ref]: "no matching item" for ref in no_match}
         # a criterion the ticket left unsettled, explored for its hint: what was found is reported, never a verdict
+        said = downgraded | {i: r[0].value for i, r in resolutions.items()}  # what it recorded, else why none stands
         downgraded |= {
-            i: f"{mine[i].waiver_reason}; recorded {r[0].value}"
-            for i, r in resolutions.items()
-            if mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION and mine[i].waiver_reason and i not in retried
+            i: unverified.recorded(hint, found)
+            for i, found in said.items()
+            if mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION
+            and (hint := mine[i].waiver_reason)
+            and i not in retried
         }
         resolutions = {
             i: (ObligationStatus.UNVERIFIED, None, r[2]) if i in downgraded else r
