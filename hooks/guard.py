@@ -389,9 +389,15 @@ _VALUED = (
     "--max-headers --default-scheme --bearer --http-version --interface -a -t -T -w -U -e -P -i -B -A -p -s "
 )  # options of curl (long), wget, httpie and xh that take a value; -p only httpie's and xh's (wget -p takes none)
 _DATA = " --json --form --form-string --upload-file --post-data --post-file --body-data --body-file --raw "
-_LEAD_ONLY = {
-    *(("run", v) for v in ("start", "plan", "prepass", "close", "report", "abort", "claim-page", "compile-spec")),
-    *(("bug", "update"), ("plan", "hydrate")),
+_AGENT_OPS = {  # all of argus an agent may run: a command, or a family by its first word, then a flag the call must
+    # carry. The rest is the coordinator's. tests/test_guard.py holds each list against the thin client's table.
+    "argus-explorer": "browser,probe,run record-page,run brief,bug search,bug show,bug attach-logs,nav stats,"
+    "map dossier",
+    "argus-mapper": "map dossier,map sync --status,map sync --resolve",
+}
+_OP_WORDS = {  # each command's first word: after an `argus`, one names a command; a path ending in `argus` has none
+    *("admin", "auth", "browser", "bug", "ci", "env", "feedback", "inbox", "map", "nav", "ping", "plan", "probe"),
+    *("run", "seed"),
 }
 _METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}  # httpie and xh take them in any case
 _MARKERS = ("acli", "argus", "curl", "wget", "http", "xh", "python", "vault", "approvals", "--lease", "eval", "mcp__")
@@ -472,7 +478,7 @@ class Call:
         version = (["--version"], ["-V"], ["version"])  # exactly these words: it prints the version
         if any(all(a[:n] != r for r, n in reads) and not _asks_help(a) and a not in version for a in runs(c, "acli")):
             return "deny", "jira.acli_write", "only listed acli reads may run, written out; writes: argus bug publish"
-        lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
+        lane = _AGENT_OPS.get(field(self.ev, "agent_type").rpartition(":")[2], "")
         # (family, verb) is any two adjacent non-option words: options may come first. A program that is a shell word
         # ($A, `...`) may be argus; an argus given fewer than two words (`... | xargs argus`) gets its op elsewhere
         for a in runs(c, "argus") + [c[1:]] * bool(c and set(c[0]) & set("$`")):
@@ -482,8 +488,27 @@ class Call:
                 re.search(r"publish|--mint|--approve-", self.text),
             )
             publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2]) or (len(nf) < 2 and told)
-            if lane and ({"admin", "auth", "seed", "plan"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
-                return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is for the coordinator, not this agent"
+            # an agent's argus command is one its list names: its first words, and the flag an entry asks for among
+            # its options. With argus as the program itself, a later word that reads `argus` is an argument (a
+            # field's text, a route), not a second command; behind a wrapper every such word is judged
+            if (
+                lane
+                and (os.path.basename(c[0]) != "argus" or a == c[1:])
+                and (
+                    publish
+                    or (
+                        _OP_WORDS & set(nf[:2])
+                        and not any(
+                            said[: len(op)] == op and set(e) - set(op) <= flags
+                            for said in [[w for w in a if w != "--no-daemon"]]
+                            for flags in [{w.partition("=")[0] for w in (a[: a.index("--")] if "--" in a else a)}]
+                            for e in map(str.split, lane.split(","))
+                            for op in [[w for w in e if w[:2] != "--"]]
+                        )
+                    )
+                )
+            ):
+                return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is not a command for this agent"
             if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
                 return "deny" if self.agent else "ask", "policy.setup", "`argus admin setup` rewrites the guard policy"
             seen = ("bug", "publish") in ops and not any(set(w) & set("$`{*?[") for w in a)  # a shell word may hide one
