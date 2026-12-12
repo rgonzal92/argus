@@ -220,6 +220,7 @@ class Lease:
     context: BrowserContext  # a Share, for a persona with a profile
     network: Net  # not "net": the clean-room check would read "<name> dot net" as a host name
     recorder: Recorder
+    tenants: set[str] = field(default_factory=set)  # the session's own, once a write gate has read them
 
     async def page(self) -> Page:
         return self.context.pages[0] if self.context.pages else await self.context.new_page()
