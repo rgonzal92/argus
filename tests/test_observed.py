@@ -78,3 +78,15 @@ def test_a_lease_notes_the_roles_its_token_names_and_the_oracles_get_them_added(
     assert observed.roles(conn, "admin") == ["Operator"]  # a directory group is no role
     rt._oracles(1)
     assert [(p.name, p.roles) for p in asked[0]] == [("admin", ("Admin", "Operator")), ("readonly", ())]
+
+
+def test_candidates_are_the_seen_records_a_preconditions_words_point_at(conn: sqlite3.Connection) -> None:
+    with db.write(conn):
+        observed.record(conn, [("units", "u1", '{"mode":"Auto"}'), ("units", "u2", '{"mode":"Manual"}')])
+        observed.record(conn, [("adminAlertRules", "r1", '{"enabled":true}')])
+    assert observed.candidates(conn, "a unit in Manual mode exists") == [
+        'units u2 {"mode":"Manual"}',  # unit, manual, mode
+        'units u1 {"mode":"Auto"}',  # unit, mode
+    ]
+    assert observed.candidates(conn, "two alert rules") == ['adminAlertRules r1 {"enabled":true}']
+    assert observed.candidates(conn, "the page loads fast") == [] and observed.candidates(conn, "a b c") == []
