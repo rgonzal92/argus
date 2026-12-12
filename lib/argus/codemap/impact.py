@@ -32,6 +32,9 @@ SEARCH_CANDIDATES = 50  # nodes taken from each FTS ranking
 _WORD = re.compile(r"\w+")
 _ENDPOINT = re.compile(r"^\s*(?:([A-Za-z]+)\s+)?(/\S*)(?:\s+(\w+))?")  # 'POST /graphql Op', 'DELETE /api/x/:id'
 _FRAME_HEAD = re.compile(r"(?:at\s+)?(?:async\s+)?(?:([\w$.<>]+)\s*[@(]\s*)?")  # Chrome and Firefox, before the file
+_DOTNET_FRAME = re.compile(
+    r"(?:at\s+)?([\w$.`<>]+)\([^()]*\)(?:\s+in\s+.*)?"
+)  # no space before '(': not a browser frame
 _ENTRY_STEMS = frozenset({"", "index", "main"})  # a bundle's entry file names no source file
 # an identity prop in an edge variant ('k=v,k2=v2', sorted): its value runs to the next ',<prop>' item, so a comma
 # inside an aria-label stays with it
@@ -304,8 +307,19 @@ def _endpoint_files(conn: sqlite3.Connection, endpoint: str, deps: Deps) -> set[
     return {file_key(d[1], d[2]) for d in deps if d[0] in callers} | {file_key(d[1], d[2]) for d in reached}
 
 
-def _frame_files(frame: str, deps: Deps) -> set[str]:
-    """The page's files (deps) the stack frame names: by its function or component, or by its file name."""
+def _frame_files(conn: sqlite3.Connection, frame: str, deps: Deps) -> set[str]:
+    """The page's files (deps) the stack frame names: by its function or component, or by its file name. A .NET
+    frame (`Ns.Class.Method(args)`, an async `<Method>d__4.MoveNext` read as Method) names a handler node: one the
+    page reaches, else the one handler file of that name anywhere in the map (several: none, never a guess)."""
+    if net := _DOTNET_FRAME.fullmatch(normalize_frame(frame)):
+        parts = re.sub(r"\.<(\w+)>d__\d+\.MoveNext$", r".\1", net[1]).split(".")
+        names = {".".join(parts[i:j]) for j in (len(parts) - 1, len(parts)) for i in range(j)}
+        if hit := {file_key(d[1], d[2]) for d in deps if d[3] == "handler" and d[4] in names}:
+            return hit
+        sql = "SELECT repo_id, rel_path FROM code_nodes WHERE kind = 'handler'"
+        sql += " AND name IN (SELECT value FROM json_each(?))"
+        anywhere = {file_key(r[0], r[1]) for r in conn.execute(sql, (_json(names),))}
+        return anywhere if len(anywhere) == 1 else set()
     f = normalize_frame(frame).removesuffix(")")
     loc = re.split(r"[\s()@]", f)[-1]  # the file is the whole trailing run without whitespace, parens or '@'
     m = _FRAME_HEAD.fullmatch(f[: len(f) - len(loc)])
@@ -513,4 +527,4 @@ class MapFacts:
         if not (obs.endpoint or obs.top_frame):
             return {file_key(d[1], d[2]) for d in deps if d[3] == "component"} or None
         found = _endpoint_files(self.conn, obs.endpoint, deps) if obs.endpoint else set()
-        return (found | (_frame_files(obs.top_frame, deps) if obs.top_frame else set())) or None
+        return (found | (_frame_files(self.conn, obs.top_frame, deps) if obs.top_frame else set())) or None

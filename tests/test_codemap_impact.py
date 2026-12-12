@@ -1689,6 +1689,25 @@ def test_a_top_frame_places_the_bug_on_its_file_among_the_pages(placed: sqlite3.
     )
 
 
+def test_a_dotnet_frame_places_the_bug_on_its_handler(placed: sqlite3.Connection) -> None:
+    """The log sweep's frames: `Ns.Class.Method(args)`, maybe with `in File.cs:line n` or an async state machine."""
+    rows = placed.execute("SELECT name, repo_id || ':' || rel_path FROM code_nodes WHERE kind = 'handler'").fetchall()
+    files = {name: {f for n, f in rows if n == name} for name, _ in rows}
+    method = next(n for n in files if n.count(".") == 1 and "Mutations" in n)  # a resolver method: Class.Method
+    want = _place(placed, UNIT, top_frame=f"Atlas.Api.{method}(Input input)")
+    assert want and want <= files[method]  # the one the page reaches, of the repos that declare it
+    cls, name = method.split(".")
+    assert _place(placed, UNIT, top_frame=f"Atlas.Api.{cls}.{name}(Input input) in {cls}.cs:line 41") == want
+    assert _place(placed, UNIT, top_frame=f"at Atlas.Api.{cls}.<{name}>d__7.MoveNext()") == want
+    mediator = "CreateUnitCheckHandler"  # a handler class: its node is the class
+    assert (
+        _place(placed, UNIT, top_frame=f"Atlas.Handlers.{mediator}.Handle(CreateUnitCheckCommand command)")
+        == (files[mediator])
+    )
+    assert _place(placed, UNIT, top_frame="Atlas.Api.NoSuchThing.Run()") is None
+    assert _place(placed, UNIT, top_frame="System.Linq.Enumerable.First(IEnumerable source)") is None
+
+
 def test_an_endpoint_or_frame_the_map_does_not_know_cannot_be_placed(placed: sqlite3.Connection) -> None:
     assert _place(placed, ZONES, endpoint="GET /favicon.ico") is None
     assert _place(placed, ZONES, top_frame="at vendorFn (https://cdn.example.com/lib.js:1:2)") is None
@@ -1709,14 +1728,14 @@ DEPS: impact.Deps = [(1, "web", "src/Foo.tsx", "", "Foo"), (2, "web", "src/Dashb
         ("@https://app.example.com/assets/Foo.js", set()),
     ],
 )
-def test_frame_files_reads_chrome_and_firefox_frames(frame: str, want: set[str]) -> None:
-    assert impact._frame_files(frame, DEPS) == want
+def test_frame_files_reads_chrome_and_firefox_frames(conn: sqlite3.Connection, frame: str, want: set[str]) -> None:
+    assert impact._frame_files(conn, frame, DEPS) == want
 
 
 @pytest.mark.parametrize("frame", ["at " + "a" * 20_000 + " x", "a" * 20_000 + "(" + "b" * 20_000 + " ", " " * 20_000])
-def test_frame_files_is_linear_on_adversarial_input(frame: str) -> None:
+def test_frame_files_is_linear_on_adversarial_input(conn: sqlite3.Connection, frame: str) -> None:
     start = time.perf_counter()
-    assert impact._frame_files(frame, DEPS) == set()
+    assert impact._frame_files(conn, frame, DEPS) == set()
     assert time.perf_counter() - start < 1
 
 
