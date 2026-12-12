@@ -1,17 +1,28 @@
 """integrations/watch.py: what a lease learns from first-party JSON, on plain values."""
 
 import asyncio
+import contextlib
+import json
+import sqlite3
+from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
+import pytest
 from playwright.async_api import StorageState
 
 from argus.core.enums import PrepassResult, SignalKind
-from argus.core.models import PageOutcome, PageTask
-from argus.integrations import runtime
+from argus.core.models import EnvReport, PageOutcome, PageTask
+from argus.integrations import monitors, runtime
 from argus.integrations.auth import Auth
+from argus.integrations.envcheck import SIGNED_OUT
+from argus.integrations.monitors import Monitor
+from argus.integrations.netlayer import Shape
 from argus.integrations.runtime import BrowserRuntime
 from argus.integrations.watch import Watch, claims, identity, paths, records, traits
+from argus.store import db, route_values
+from argus.store.pages import ensure_page
 
 RULES = [
     {"id": "r1", "name": "High drift", "threshold": 5, "enabled": True, "notify": ["ops"]},
@@ -151,3 +162,111 @@ def test_only_booleans_and_short_one_word_values_are_kept_of_a_record_and_never_
     w = Watch()
     w.saw(*READ, None, {"data": {"adminAlertRules": RULES, "viewer": {"id": 7, "name": "Ada"}}})
     assert w.seen == {("adminAlertRules", "r1"): {"enabled": True}, ("adminAlertRules", "r2"): {"enabled": False}}
+
+
+# ---------------------------------------------------------------- the Monitor's feed, on fakes (CI has no browser)
+
+
+def _fake_monitor(conn: sqlite3.Connection, shape: Shape) -> tuple[Monitor, list[tuple[SignalKind, str]], list[Any]]:
+    mon, hits, queued = object.__new__(Monitor), list[tuple[SignalKind, str]](), list[Any]()
+    mon.watch, mon._unset, mon._tasks = Watch(), route_values.unset(conn), set()
+    mon.writes = cast(Any, SimpleNamespace(put=queued.append))
+    net = SimpleNamespace(faulted=lambda _r: False, shape=lambda _r: shape)
+    mon.lease = cast(Any, SimpleNamespace(network=net))
+    mon._hit = lambda _page, kind, key, _message, frame_url="": hits.append((kind, key))  # type: ignore[method-assign, assignment]
+    return mon, hits, queued
+
+
+def _response(body: bytes, sent: object = None, ctype: str = "application/json", status: int = 200) -> Any:
+    async def read() -> bytes:
+        return body
+
+    request = SimpleNamespace(resource_type="fetch", post_data="x" if sent is not None else None, post_data_json=sent)
+    return SimpleNamespace(request=request, body=read, headers={"content-type": ctype}, status=status)
+
+
+def _shape(operation: str, write: bool, path: str = "/graphql") -> Shape:
+    return Shape(
+        method="POST" if operation else "GET",
+        path_pattern=path,
+        operation=operation,
+        is_write=write,
+        auth=False,
+        first_party=True,
+        sensitive=write,
+        staging=True,
+    )
+
+
+def test_the_monitor_feeds_each_json_reply_once_and_queues_what_it_learns(tmp_path: Path) -> None:
+    conn = db.connect(tmp_path / "argus.db")
+    with db.write(conn):
+        ensure_page(conn, "/admin/alert-rules/:ruleId")
+    read, save = _shape("AdminAlertRules", False), _shape("SaveAdminAlertRules", True)
+    listed = json.dumps({"data": {"adminAlertRules": RULES}}).encode()
+
+    async def go() -> tuple[list[tuple[SignalKind, str]], list[Any]]:
+        mon, hits, queued = _fake_monitor(conn, read)
+        await mon._learn(_response(listed), read, None)
+        await mon._learn(_response(b'{"data": {"saveAdminAlertRules": {"ok": true}}}', _sent(9)), save, None)
+        await mon._check_graphql(_response(listed), read, True)  # the GraphQL path hands its body on
+        await mon._learn(_response(b"x" * (monitors.JSON_CAP + 1)), read, None)  # over the cap: not parsed
+        await mon._learn(_response(b"<html>"), read, None)  # no JSON after all
+        mon._on_response(_response(b"[]"))  # GraphQL: checked, then learned from
+        mon.lease.network.shape = lambda _r: _shape("", False, "/api/units")  # type: ignore[method-assign, assignment]
+        mon._on_response(_response(b'[{"id": "u1", "mode": "Auto"}]'))  # a plain REST reply
+        await asyncio.gather(*mon._tasks)
+        return hits, queued
+
+    hits, queued = asyncio.run(go())
+    assert hits == [(SignalKind.SILENT_WRITE, "POST /graphql SaveAdminAlertRules: threshold")]
+    with db.write(conn):
+        for write in queued:
+            write(conn)
+    assert route_values.learned(conn)["/admin/alert-rules/:ruleId"][:2] == ("/admin/alert-rules/r1", "api")
+    kinds = [tuple(r) for r in conn.execute("SELECT kind, remote_id FROM observed_entities ORDER BY 1, 2")]
+    assert kinds == [("adminAlertRules", "r1"), ("adminAlertRules", "r2"), ("units", "u1")]
+    conn.close()
+
+
+def test_an_env_check_sent_to_sign_in_is_asked_again_after_a_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = EnvReport(build=None, healthy=False, detail=f"https://app.staging.example.com/health: HTTP 302 {SIGNED_OUT}")
+    fine, reports, leased = EnvReport(build="b1", healthy=True), list[EnvReport](), list[str]()
+
+    async def env_via(*_a: object) -> EnvReport:
+        return reports.pop(0)
+
+    @contextlib.asynccontextmanager
+    async def fresh(persona: str) -> AsyncIterator[None]:
+        leased.append(persona)
+        yield None
+
+    async def refresh(_persona: str) -> bool:
+        return True
+
+    monkeypatch.setattr(runtime, "env_via", env_via)
+    rt = object.__new__(BrowserRuntime)
+    rt.fresh = fresh  # type: ignore[method-assign, assignment]
+    rt.auth = cast(Auth, SimpleNamespace(refresh=refresh, signed_personas=lambda: ["admin"]))
+    rt._settings = cast(Any, SimpleNamespace(config=SimpleNamespace(env=None)))
+    reports[:] = [out, fine]
+    assert asyncio.run(rt.env_check("https://app.staging.example.com")) == fine and leased == ["admin", "admin"]
+    reports[:] = [fine]
+    assert asyncio.run(rt.env_check("https://app.staging.example.com", "readonly")) == fine and leased[2:] == [
+        "readonly"
+    ]
+
+
+def test_a_refresh_is_one_keep_alive_tick_and_says_whether_the_session_lives() -> None:
+    auth, ticked = object.__new__(Auth), list[str]()
+
+    async def tick(persona: str) -> bool:
+        ticked.append(persona)
+        return persona == "admin"
+
+    auth._refreshing, auth._keep_alive = {}, tick  # type: ignore[method-assign, assignment]
+
+    async def go() -> list[bool]:
+        return [await auth.refresh("admin"), await auth.refresh("readonly")]
+
+    assert asyncio.run(go()) == [True, False] and ticked == ["admin", "readonly"]
