@@ -38,7 +38,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import BugObservation, MonitorHit, RunRecord
-from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, triage
+from argus.engine import build_change, dispatcher, fsm, hydrator, leases, planner, prepass, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
 from argus.integrations import auth, jira, runtime
 from argus.integrations.browser_pool import Pool
@@ -305,7 +305,7 @@ async def test_a_build_deployed_during_the_prepass_starts_it_over_without_a_huma
     finally:
         twin.build = "a"
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "b")
-    (changed,) = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
+    (changed,) = events.of_type(conn, build_change.CHANGED, run_id=run_id)
     assert changed.payload == {"from": "a", "to": "b", "continued": True}
     checked = [e.page_id or 0 for e in events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)]
     assert checked[0] == first.page_id and sorted(checked[1:]) == sorted(

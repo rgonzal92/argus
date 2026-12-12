@@ -1,15 +1,12 @@
-"""The pre-pass (spec 6.2, 6.7): zero tokens. apply_env takes the env check (T7 on a failure or a Build change),
-pending() lists the pages still without a result for the Run's Build, record() stores one page's outcome,
-finish() takes T6 with the dispatch policy. run() drives them, awaiting the injected check outside any write.
+"""The pre-pass (spec 6.2, 6.7): zero tokens. apply_env takes the env check (T7 on a failure), pending() lists
+the pages still without a result for the Run's Build, record() stores one page's outcome, finish() takes T6 with
+the dispatch policy. run() drives them, awaiting the injected check outside any write.
 
 Only an unhealthy app holds a Run (T7 on a run-scoped blocking question). An env check warning, such as a version
 path that holds no Build, does not: the pre-pass goes on with the Build unknown (build tracking off) and logs
 env.warning. A yes to an env hold lets the next check with the same failure on the same Build go on the same way.
 
-A Build change waits at the plan Gate on a run-scoped blocking question naming both Builds. Answering it is a
-human's call: a yes lets the Gate pass (fsm.answer advances), and the next apply_env with that Build is the hook
-that continues: every pre-pass result is discarded and every VERIFIED obligation reopens, in one write. Anything
-else is a refusal, and the Run is aborted instead.
+The Build the env check read goes to build_change.seen: what another Build than the Run's means is its to say.
 
 A sign-in that expires mid-pre-pass (spec 8.1) ends the page as an error and takes T7 on a run-scoped blocking
 question that names the persona; nothing more is recorded until the human signs in again and answers. The next
@@ -21,8 +18,8 @@ import sqlite3
 import msgspec
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
-from argus.core.models import Decision, JsonValue, RunRecord
-from argus.engine import dispatcher, fsm, obligations, triage
+from argus.core.models import JsonValue, RunRecord
+from argus.engine import build_change, dispatcher, fsm, obligations, triage
 from argus.engine.ports import (
     ENV_WARNING,
     NET_TRACE,
@@ -37,8 +34,7 @@ from argus.engine.ports import PREPASS_PAGE as PREPASS_PAGE  # its home; the nam
 from argus.store import coverage, db, decisions, events, navigation, run_pages, runs
 from argus.store.db import now_ms
 
-ACTOR = "prepass"
-BUILD_CHANGED = fsm.BUILD_CHANGED
+ACTOR = fsm.PREPASS
 PAGE_CHECK_S = 60.0  # one page's check; past it the page is an error, so a hung page cannot hold every rerun
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 
@@ -54,59 +50,18 @@ def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
     return run
 
 
-def build_question(run_id: str, old: str, new: str) -> str:
-    return (
-        f"The Build changed from {old} to {new} since the Run was planned. Answer `yes` to re-check every page on"
-        f" {new} and reopen what the old Build decided, or run `argus run close --abort {run_id} <reason>`."
-    )
-
-
-def _holds(conn: sqlite3.Connection, run_id: str) -> list[dict[str, JsonValue]]:
-    return [
-        e.payload
-        for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)
-        if e.payload.get("transition") == "T7"
-    ]
-
-
-def _build_decision(conn: sqlite3.Connection, run_id: str, new: str) -> Decision | None:
-    """The latest Build-change Decision for `new` since the Run last switched Builds, if any."""
-    after = max(
-        (e.seq for e in events.of_type(conn, BUILD_CHANGED, run_id=run_id) if e.payload.get("continued")), default=0
-    )
-    t7s = [
-        e.payload.get("decision")
-        for e in events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id, after_seq=after)
-        if e.payload.get("transition") == "T7" and e.payload.get("build") == new and e.payload.get("env") is None
-    ]
-    return decisions.get(conn, t7s[-1]) if t7s and isinstance(t7s[-1], int) else None
-
-
-def _hold(
-    conn: sqlite3.Connection,
-    run: RunRecord,
-    question: str,
-    build: str | None,
-    now: int,
-    failure: str | None = None,
-) -> None:
-    """T7 with a new plan-Gate blocking question. Its event names the Build, the decision and any env failure."""
-    question_id = decisions.ask(conn, question, run_id=run.run_id, gate="plan", blocking=True, ts_ms=now)
-    body: dict[str, JsonValue] = {"build": build, "decision": question_id, "env": failure}
-    fsm.transition(conn, run.run_id, S.AWAITING_PLAN_APPROVAL, actor=ACTOR, payload=body, ts_ms=now)
-
-
 def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
     said = "no reply from the app" if env.no_reply else "the app answered unhealthy"
     why = f"{said}: {env.detail or 'unhealthy'}. Answer `yes` to go on anyway (argus will not hold again on this"
     why += " failure for this build), or fix it and answer anything else to check again."
-    build = env.build or "unknown"
-    _hold(conn, run, f"env check failed on build {build}: {why}", env.build, now, env.detail or "unhealthy")
+    asks = f"env check failed on build {env.build or 'unknown'}: {why}"
+    fsm.pause(conn, run.run_id, asks, env.build, now, env.detail or "unhealthy")
 
 
 def _waved_on(conn: sqlite3.Connection, run: RunRecord, env: EnvReport) -> bool:
     """The human answered yes to the Run's last env hold, on this failure for this Build."""
-    last = (_holds(conn, run.run_id) or [{}])[-1]
+    found = fsm.pauses(conn, run)
+    last = found[-1] if found else {}
     asked = decisions.get(conn, held) if isinstance(held := last.get("decision"), int) else None
     same = last.get("env") == (env.detail or "unhealthy") and last.get("build") == env.build
     return same and asked is not None and asked.answer is not None and fsm.affirmative(asked.answer)
@@ -123,7 +78,7 @@ def _warn(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) ->
 def _signed_out(conn: sqlite3.Connection, run: RunRecord, now: int) -> None:
     p = run.persona
     say = f"persona '{p}' was signed out during the pre-pass. Run `argus auth login {p}`, then answer yes to re-check"
-    _hold(conn, run, f"sign-in expired: {say} the pages it left in error.", run.build, now)
+    fsm.pause(conn, run.run_id, f"sign-in expired: {say} the pages it left in error.", run.build, now)
 
 
 def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:
@@ -132,48 +87,25 @@ def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:
     return [p for p, body in last.items() if p is not None and body.get("auth_expired")]
 
 
-def _changed(conn: sqlite3.Connection, run: RunRecord, new: str, now: int) -> None:
-    body: dict[str, JsonValue] = {"from": run.build, "to": new, "continued": True}
-    events.append(conn, run.run_id, ACTOR, BUILD_CHANGED, body, ts_ms=now)
-
-
 def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int | None = None) -> bool:
-    """Take `env check` in one write; True when the pre-pass may check pages. Outside PREPASS_RUNNING a Build
-    change is only logged. Unhealthy: T7, unless a human said yes to the last hold on the same failure and Build.
-    Another Build than the Run's: T7 until a human answers yes, then the pre-pass starts over on it; without
-    --review the first such change of a Run starts over with no question. Else the Build
-    is set (an unknown one leaves the Run's as it is) and prepass_started_ms stamped, once; a warning is logged."""
+    """Take `env check` in one write; True when the pre-pass may check pages. Unhealthy during the pre-pass: T7,
+    unless a human said yes to the last pause on the same failure and Build. Then the Build it read goes to
+    build_change.seen, which may make the Run wait, or start the pre-pass over on it; outside PREPASS_RUNNING
+    that is all. Else prepass_started_ms is stamped, once, and a warning is logged."""
     now = now or now_ms()
     with db.write(conn):
         run = _run(conn, run_id)
-        new = env.build if env.build and run.build and env.build != run.build else None
-        healthy = env.healthy or (run.status is S.PREPASS_RUNNING and _waved_on(conn, run, env))
-        if run.status is not S.PREPASS_RUNNING or not healthy:
-            if run.status is S.PREPASS_RUNNING:
-                _env_failed(conn, run, env, now)
-            elif new:
-                fsm.build_seen(conn, run, new, now)
+        running = run.status is S.PREPASS_RUNNING
+        if running and not (env.healthy or _waved_on(conn, run, env)):
+            _env_failed(conn, run, env, now)
             return False
-        if new:
-            # without --review the first Build change of a Run starts the pre-pass over by itself; a second one holds
-            went_on = [e for e in events.of_type(conn, BUILD_CHANGED, run_id=run_id) if e.payload.get("continued")]
-            asked = _build_decision(conn, run_id, new) if run.review or went_on else None
-            if (run.review or went_on) and not (asked and asked.answer):
-                _hold(conn, run, build_question(run_id, str(run.build), new), new, now)
-                return False
-            if asked and not fsm.affirmative(asked.answer or ""):
-                raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
-            run_pages.reset_prepass(conn, run_id)
-            obligations.build_changed(conn, run_id, now=now)
-            _changed(conn, run, new, now)
-        elif signed_out := _left_in_error(conn, run_id):
+        if not (build_change.seen(conn, run_id, env.build, now) and running):
+            return False
+        if signed_out := _left_in_error(conn, run_id):  # after a start over these are in the queue already
             run_pages.reset_prepass(conn, run_id, signed_out)
         _warn(conn, run, env, now)
-        fields: dict[str, str | int | None] = {"build": env.build} if env.build else {}
         if run.prepass_started_ms is None:
-            fields["prepass_started_ms"] = now
-        if fields:
-            runs.set_fields(conn, run_id, fields, ts_ms=now)
+            runs.set_fields(conn, run_id, {"prepass_started_ms": now}, ts_ms=now)
         return True
 
 

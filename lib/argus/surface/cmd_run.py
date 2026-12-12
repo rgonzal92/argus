@@ -14,7 +14,7 @@ from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
 from argus.core.policy import FIELD_EXPORT
-from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage, unverified
+from argus.engine import build_change, fsm, hydrator, leases, planner, spec_compiler, triage, unverified
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, events, grafana, pages, route_values, run_pages, runs
@@ -354,11 +354,11 @@ def run_close(ctx: Ctx, args: Args) -> str:
             if (
                 run.build
                 and run.status is not RunStatus.PREPASS_RUNNING
-                and (seen := (report := env_report(checked_base(ctx), ctx.config.env)).build) != run.build
+                and (served := (report := env_report(checked_base(ctx), ctx.config.env)).build) != run.build
             ):
-                if seen:
+                if served:
                     with db.write(conn):
-                        fsm.build_seen(conn, run, seen, now_ms())
+                        build_change.seen(conn, run_id, served, now_ms())
                 else:  # shortcut: no session here, so a version page behind a sign-in is never read at close
                     note += f"\nBuild not re-checked at close: {report.warning or report.detail}"
         if sweep:

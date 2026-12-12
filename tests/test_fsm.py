@@ -1041,18 +1041,27 @@ def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connec
     assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=found, left_out=5) is OB.FAILED
 
 
-def test_a_sweep_reopened_after_it_was_verified_is_run_again(conn: sqlite3.Connection) -> None:
-    """A Build change reopens a VERIFIED sweep: the earlier answer no longer counts."""
-    run_id = _run_at(conn, S.EXPLORING)
-    _page(conn, run_id, "/dashboard", Q.DONE)
-    other = _page(conn, run_id, "/other", Q.QUEUED)
-    _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    triage.record_sweep(conn, run_id, [])
+def test_a_pause_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
+    run_id = _run_at(conn, S.PREPASS_RUNNING)
+    conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
+    older: list[tuple[dict[str, JsonValue], str]] = [
+        ({"build": "a", "decision": 1, "env": "health: HTTP 500"}, "env"),
+        ({"build": "b", "decision": 2, "env": None}, "build"),  # another Build than the Run's
+        ({"build": "a", "decision": 3, "env": None}, "sign-in"),
+        ({"build": None, "decision": 4, "env": None}, "sign-in"),  # the Build was unknown
+    ]
     with db.write(conn):
-        coverage.reopen_for_build(conn, run_id, ts_ms=5)
-        run_pages.set_status_many(conn, run_id, {other: Q.DONE})
-    assert _reasons(conn, "exploration_done", run_id) == ["the backend sweep obligation is OPEN"]
-    assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
+        for body, _ in older:
+            events.append(conn, run_id, fsm.PREPASS, fsm.TRANSITION_EVENT, {**body, "transition": "T7"})
+    run = _run(conn, run_id)
+    assert [p["pause"] for p in fsm.pauses(conn, run)] == [why for _, why in older]
+    with db.write(conn):
+        fsm.pause(conn, run_id, "sign-in expired: sign in again", "a", 7)
+    last = fsm.pauses(conn, run)[-1]
+    assert (last["pause"], last["build"], last["env"], last["transition"]) == ("sign-in", "a", None, "T7")
+    assert events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)[-1].actor == fsm.PREPASS
+    assert _status(conn, run_id) is S.AWAITING_PLAN_APPROVAL and decisions.get(conn, int(str(last["decision"])))
+    assert [p["decision"] for p in fsm.pauses(conn, run, after_seq=2)] == [3, 4, last["decision"]]
 
 
 def _lease(conn: sqlite3.Connection, run_id: str, route: str) -> str:
