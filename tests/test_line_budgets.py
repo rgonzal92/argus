@@ -9,17 +9,19 @@ from conftest import ROOT
 
 # ceil(measured * 1.10 / 25) * 25, measured 2026-12-10 (spec 13); raised 2026-12-11 to the least that fits the
 # zero-config work (user decision): core, store, codemap, integrations, engine, surface; views still fit. Raised
-# 2026-12-12 for snapshot folding (user decision): integrations +25
+# 2026-12-12 for snapshot folding (user decision): integrations +25. Raised 2026-12-12 to the least that fits honest
+# verification (user decision: UNVERIFIED, criterion steps, discovered data, the partial sweep): core, store,
+# integrations, engine, views, surface
 BUDGETS = {
     "core": 1163,
     "store": 1112,
     "codemap": 1939,
     "integrations": 3409,
-    "engine": 1801,
+    "engine": 1802,
     "views": 583,
     "surface": 1496,
 }
-LIB_TOTAL = 11_503
+LIB_TOTAL = 11_504
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 
