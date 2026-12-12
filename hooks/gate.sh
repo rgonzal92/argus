@@ -7,7 +7,7 @@
 case $0 in */*) here=${0%/*} ;; *) here=. ;; esac
 ev=
 while IFS= read -r line || [ -n "$line" ]; do ev="$ev$line
-"; done  # read, not cat: a builtin, so the gate runs with no PATH
+"; done # read, not cat: a builtin, so the gate runs with no PATH
 for d in "$PWD" "${CLAUDE_PROJECT_DIR:-}"; do
   while [ -n "$d" ]; do
     if [ -d "$d/.argus" ]; then
@@ -19,8 +19,8 @@ for d in "$PWD" "${CLAUDE_PROJECT_DIR:-}"; do
 done
 case $ev in *PreToolUse*) ;; *) exit 0 ;; esac
 case $ev in
-  *argus*publish* | *argus*--mint* | *argus*--approve-token* | *.argus/vault* | *.argus/approvals*)
-    printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "argus guard: run an argus publish, and reach .argus/vault or .argus/approvals, only from inside the argus workspace, where its policy applies"}}'
-    ;;
+*argus*publish* | *argus*--mint* | *argus*--approve-token* | *.argus/vault* | *.argus/approvals*)
+  printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "argus guard: run an argus publish, and reach .argus/vault or .argus/approvals, only from inside the argus workspace, where its policy applies"}}'
+  ;;
 esac
 exit 0
