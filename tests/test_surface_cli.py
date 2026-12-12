@@ -5,6 +5,8 @@ import ast
 import re
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +15,7 @@ from argus.surface.context import Args, Ctx, Reply
 from conftest import ROOT
 
 CLI = ROOT / "lib" / "argus" / "surface" / "cli.py"
-ALLOWED_IMPORTS = {"socket", "struct", "json", "os", "sys", "zlib", "time", "importlib"}
+ALLOWED_IMPORTS = {"socket", "struct", "json", "os", "pwd", "sys", "zlib", "time", "importlib"}
 BROWSER_VERBS = ("goto", "snapshot", "click", "fill", "select", "press", "wait", "eval", "screenshot")
 DAEMON_ONLY = {
     "seed setup",
@@ -146,3 +148,19 @@ def test_importing_the_client_loads_nothing_else_of_argus() -> None:
     )
     assert {m for m in loaded if m.startswith("argus")} == {"argus", "argus.surface", "argus.surface.cli"}
     assert not loaded & {"msgspec", "sqlite3", "asyncio", "playwright", "typing"}
+
+
+def test_a_file_in_the_default_data_folder_stays_unreadable_whatever_xdg_data_home_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """XDG_DATA_HOME is the caller's to set: `XDG_DATA_HOME=/nope argus ... @<keyfile>` must not read the key."""
+    home = tmp_path / "home"
+    key = home / ".local" / "share" / "argus" / "vault.key"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"secret")
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "elsewhere"))
+    with pytest.raises(OSError, match="own folders"):
+        cli._readable(str(key), str(tmp_path / "ws"))
+    (other := tmp_path / "note.txt").write_bytes(b"fine")
+    assert cli._readable(str(other), str(tmp_path / "ws")) == b"fine"
