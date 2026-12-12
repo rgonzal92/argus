@@ -156,6 +156,7 @@ def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
                 "--name-only",
                 "--relative",
                 "--format=",
+                "-z",  # names as written: without it git quotes a non-ASCII one
             ],
             capture_output=True,
             text=True,
@@ -164,7 +165,7 @@ def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return set()
-    return {f for f in out.splitlines() if f}
+    return {f.strip("\n") for f in out.split("\0") if f.strip("\n")}
 
 
 def impact(conn: sqlite3.Connection, seeds: list[int], *, cover: bool = True) -> list[ImpactHit]:
