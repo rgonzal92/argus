@@ -473,10 +473,15 @@ class Call:
         if any(all(a[:n] != r for r, n in reads) and not _asks_help(a) and a not in version for a in runs(c, "acli")):
             return "deny", "jira.acli_write", "only listed acli reads may run, written out; writes: argus bug publish"
         lane = field(self.ev, "agent_type").rpartition(":")[2] in ("argus-explorer", "argus-mapper")
-        for a in runs(c, "argus"):  # (family, verb) is any two adjacent non-option words: options may come first
+        # (family, verb) is any two adjacent non-option words: options may come first. A program that is a shell word
+        # ($A, `...`) may be argus; an argus given fewer than two words (`... | xargs argus`) gets its op elsewhere
+        for a in runs(c, "argus") + [c[1:]] * bool(c and set(c[0]) & set("$`")):
             nf, token = [w for w in a if w[:1] != "-"], opt(a, "--approve-token")
-            ops = {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)}
-            publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2])  # or the op is hidden
+            ops, told = (
+                {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)},
+                re.search(r"publish|--mint|--approve-", self.text),
+            )
+            publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2]) or (len(nf) < 2 and told)
             if lane and ({"admin", "auth", "seed", "plan"} & set(nf[:2]) or ops & _LEAD_ONLY or publish):
                 return "deny", "agent.scope", f"`argus {' '.join(nf[:2])}` is for the coordinator, not this agent"
             if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
