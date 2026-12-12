@@ -22,13 +22,11 @@ from argus.integrations.vault import Vault
 from argus.store import db, events
 from argus.store.cas import CAS
 from argus.store.fs import atomic_write
+from argus.surface import cli
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
 STORE_FILE = "argus.db"
 DISCOVERED = "discovered.json"  # what `admin setup --discover` found; config.toml wins, leaf key by leaf key
-# Ops whose output is not booked as cli_output: no store work, a browser's own booking (snapshot.render, as
-# browser_output), or a booking of their own (map explain).
-UNBOOKED = ("ping", "admin ", "browser ", "probe", "run claim-page", "run brief", "map explain")
 
 
 class Failure(Exception):
@@ -281,7 +279,12 @@ def reply_for(e: Failure) -> Reply:
 def books_tokens(ctx: Ctx, op: str, r: Reply) -> bool:
     """Whether the reply gets a cli_output token_ledger row: a successful output, from a booked op, in a workspace
     that has a store (a booking never creates one)."""
-    return r.exit == EXIT_OK and bool(r.out) and not op.startswith(UNBOOKED) and (ctx.argus_dir / STORE_FILE).exists()
+    return (
+        r.exit == EXIT_OK
+        and bool(r.out)
+        and not cli.OPS[op][1] & cli.UNBOOKED
+        and (ctx.argus_dir / STORE_FILE).exists()
+    )
 
 
 def book_cli_tokens(ctx: Ctx, op: str, r: Reply) -> Reply:

@@ -194,13 +194,13 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.browser`: The daemon's browser CLI handlers (spec section 8.3).
   - public: `log`, `build_runtime`, `runtime_for`, `browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_select`, `browser_press`, `browser_wait`, `browser_eval`, `browser_screenshot`, `browser_batch`, `probe`, `env_check`, `run_prepass`, `seed_setup`, `seed_teardown`, `run_abort`, `bug_reverify`, `auth_login`, `auth_status`
 - `argus.surface.cli`: `argus`, the thin client (spec section 12.2).
-  - public: `DAEMON_ONLY`, `READS_STDIN`, `OPS`, `DAEMON_FORMS`, `LOGIN_HINT`, `PKG`, `USAGE`, `daemon_only`, `reads_stdin`, `FILE_CAP`, `bodies`, `split`, `resolve`, `socket_path`, `private`, `head`, `about`, `usage`, `version`, `SANDBOXED`, `sandbox_state`, `ask`, `main`
+  - public: `DAEMON_ONLY`, `READS_STDIN`, `BODY_WORD`, `UNBOOKED`, `DAEMON_FORM`, `OPS`, `LOGIN_HINT`, `PKG`, `USAGE`, `daemon_only`, `reads_stdin`, `FILE_CAP`, `bodies`, `split`, `resolve`, `socket_path`, `private`, `head`, `about`, `usage`, `version`, `SANDBOXED`, `sandbox_state`, `ask`, `main`
 - `argus.surface.cmd_misc`: Code map, bugs and Jira, CI, navigation, feedback and store admin (spec section 12.3), on the no-daemon path: no asyncio, no playwright.
   - public: `DAY_MS`, `map_sync`, `map_impact`, `map_dossier`, `map_explain`, `bug_show`, `bug_search`, `bug_attach_logs`, `bug_update`, `bug_publish`, `ci_triage`, `nav_stats`, `feedback_analyze`, `admin_quota`, `admin_gc`, `admin_clean_diag`, `ping`
 - `argus.surface.cmd_run`: The run ops without a browser (spec 12.3): env check, plan hydrate, run start / plan / claim-page / record-page / close / status / report / compile-spec, inbox.
   - public: `REFUSED`, `DRIFT_CHECKED`, `env_check`, `drift_note`, `plan_hydrate`, `run_start`, `run_plan`, `run_claim_page`, `run_brief`, `run_record_page`, `run_close`, `run_status`, `run_report`, `run_compile_spec`, `inbox`
 - `argus.surface.context`: What every command handler gets: the workspace (Ctx), its arguments (Args), and the failures that become exit codes.
-  - public: `EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_UNAVAILABLE`, `EXIT_RELOAD`, `STORE_FILE`, `DISCOVERED`, `UNBOOKED`, `Failure`, `Refused`, `Usage`, `Unavailable`, `ticket_key`, `Reply`, `Args`, `BrowserLifecycle`, `over`, `Ctx`, `write_file`, `Handler`, `AsyncHandler`, `reply_for`, `books_tokens`, `book_cli_tokens`, `invoke`, `ainvoke`
+  - public: `EXIT_OK`, `EXIT_FAILED`, `EXIT_USAGE`, `EXIT_UNAVAILABLE`, `EXIT_RELOAD`, `STORE_FILE`, `DISCOVERED`, `Failure`, `Refused`, `Usage`, `Unavailable`, `ticket_key`, `Reply`, `Args`, `BrowserLifecycle`, `over`, `Ctx`, `write_file`, `Handler`, `AsyncHandler`, `reply_for`, `books_tokens`, `book_cli_tokens`, `invoke`, `ainvoke`
 - `argus.surface.daemon`: argusd (spec section 12.1): one asyncio Unix-socket server per workspace that runs the OPS handlers for the thin client.
   - public: `MAX_FRAME`, `READ_S`, `LOCK_WAIT_S`, `Request`, `peer_uid`, `admin_daemon_stop`, `Daemon`, `main`
 - `argus.surface.envcheck`: `env check` workspace base-URL check and re-exports of the cookie-less env check (integrations/envcheck.py).
@@ -299,7 +299,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.surface.browser` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.prepass`, `argus.engine.triage`, `argus.integrations.auth`, `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.integrations.runtime`, `argus.integrations.session`, `argus.store.pages`, `argus.store.runs`, `argus.surface.cmd_run`, `argus.surface.context`, `argus.surface.envcheck`, `argus.views.run`, `argus.views.setup` |
 | `argus.surface.cmd_misc` | `argus.codemap.explain`, `argus.codemap.impact`, `argus.codemap.status`, `argus.codemap.sync`, `argus.core.enums`, `argus.core.ids`, `argus.core.sanitize`, `argus.engine.ci_triage`, `argus.engine.feedback`, `argus.engine.hydrator`, `argus.engine.triage`, `argus.integrations.jira`, `argus.store.approvals`, `argus.store.bugs`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals`, `argus.surface.context`, `argus.views.dossier`, `argus.views.explain`, `argus.views.inbox`, `argus.views.setup`, `argus.views.tables` |
 | `argus.surface.cmd_run` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.ids`, `argus.core.models`, `argus.core.policy`, `argus.engine.build_change`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.planner`, `argus.engine.spec_compiler`, `argus.engine.triage`, `argus.engine.unverified`, `argus.integrations.jira`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.events`, `argus.store.grafana`, `argus.store.pages`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs`, `argus.surface.admin`, `argus.surface.context`, `argus.surface.envcheck`, `argus.views.inbox`, `argus.views.run` |
-| `argus.surface.context` | `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.vault`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fs` |
+| `argus.surface.context` | `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.vault`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fs`, `argus.surface.cli` |
 | `argus.surface.daemon` | `argus.core.enums`, `argus.core.sanitize`, `argus.store.db`, `argus.store.events`, `argus.store.write_queue`, `argus.surface.cli`, `argus.surface.context` |
 | `argus.surface.envcheck` | `argus.core.config`, `argus.integrations.envcheck`, `argus.surface.context` |
 | `argus.views.dossier` | `argus.codemap.impact`, `argus.core.sanitize`, `argus.store.bugs`, `argus.store.decisions`, `argus.store.navigation`, `argus.store.pages`, `argus.store.signals` |
@@ -311,57 +311,57 @@ A layer imports only from layers of a lower level, and surface also from views
 
 ## Operations (`surface/cli.py` OPS)
 
-| Op | Handler | Daemon only | Reads stdin |
-|---|---|---|---|
-| `admin clean-diag` | `argus.surface.cmd_misc:admin_clean_diag` |  |  |
-| `admin daemon-stop` | `argus.surface.daemon:admin_daemon_stop` | yes |  |
-| `admin doctor` | `argus.surface.admin:admin_doctor` |  |  |
-| `admin gc` | `argus.surface.cmd_misc:admin_gc` |  |  |
-| `admin quota` | `argus.surface.cmd_misc:admin_quota` |  |  |
-| `admin setup` | `argus.surface.admin:admin_setup` |  | yes |
-| `auth login` | `argus.surface.browser:auth_login` | yes |  |
-| `auth status` | `argus.surface.browser:auth_status` | yes |  |
-| `browser batch` | `argus.surface.browser:browser_batch` | yes | yes |
-| `browser click` | `argus.surface.browser:browser_click` | yes |  |
-| `browser eval` | `argus.surface.browser:browser_eval` | yes |  |
-| `browser fill` | `argus.surface.browser:browser_fill` | yes |  |
-| `browser goto` | `argus.surface.browser:browser_goto` | yes |  |
-| `browser press` | `argus.surface.browser:browser_press` | yes |  |
-| `browser screenshot` | `argus.surface.browser:browser_screenshot` | yes |  |
-| `browser select` | `argus.surface.browser:browser_select` | yes |  |
-| `browser snapshot` | `argus.surface.browser:browser_snapshot` | yes |  |
-| `browser wait` | `argus.surface.browser:browser_wait` | yes |  |
-| `bug attach-logs` | `argus.surface.cmd_misc:bug_attach_logs` |  | yes |
-| `bug publish` | `argus.surface.cmd_misc:bug_publish` |  |  |
-| `bug reverify` | `argus.surface.browser:bug_reverify` | yes |  |
-| `bug search` | `argus.surface.cmd_misc:bug_search` |  |  |
-| `bug show` | `argus.surface.cmd_misc:bug_show` |  |  |
-| `bug update` | `argus.surface.cmd_misc:bug_update` |  |  |
-| `ci triage` | `argus.surface.cmd_misc:ci_triage` |  | yes |
-| `env check` | `argus.surface.cmd_run:env_check` |  |  |
-| `feedback analyze` | `argus.surface.cmd_misc:feedback_analyze` |  |  |
-| `inbox` | `argus.surface.cmd_run:inbox` |  |  |
-| `map dossier` | `argus.surface.cmd_misc:map_dossier` |  |  |
-| `map explain` | `argus.surface.cmd_misc:map_explain` |  |  |
-| `map impact` | `argus.surface.cmd_misc:map_impact` |  |  |
-| `map sync` | `argus.surface.cmd_misc:map_sync` |  | yes |
-| `nav stats` | `argus.surface.cmd_misc:nav_stats` |  |  |
-| `ping` | `argus.surface.cmd_misc:ping` |  |  |
-| `plan hydrate` | `argus.surface.cmd_run:plan_hydrate` |  | yes |
-| `probe` | `argus.surface.browser:probe` | yes |  |
-| `run abort` | `argus.surface.browser:run_abort` | yes |  |
-| `run brief` | `argus.surface.cmd_run:run_brief` |  |  |
-| `run claim-page` | `argus.surface.cmd_run:run_claim_page` |  |  |
-| `run close` | `argus.surface.cmd_run:run_close` |  | yes |
-| `run compile-spec` | `argus.surface.cmd_run:run_compile_spec` |  |  |
-| `run plan` | `argus.surface.cmd_run:run_plan` |  |  |
-| `run prepass` | `argus.surface.browser:run_prepass` | yes |  |
-| `run record-page` | `argus.surface.cmd_run:run_record_page` |  |  |
-| `run report` | `argus.surface.cmd_run:run_report` |  |  |
-| `run start` | `argus.surface.cmd_run:run_start` |  |  |
-| `run status` | `argus.surface.cmd_run:run_status` |  |  |
-| `seed setup` | `argus.surface.browser:seed_setup` | yes |  |
-| `seed teardown` | `argus.surface.browser:seed_teardown` | yes |  |
+| Op | Handler | Daemon only | Reads stdin | Body word | Unbooked | Daemon form |
+|---|---|---|---|---|---|---|
+| `admin clean-diag` | `argus.surface.cmd_misc:admin_clean_diag` |  |  |  | yes |  |
+| `admin daemon-stop` | `argus.surface.daemon:admin_daemon_stop` | yes |  |  | yes |  |
+| `admin doctor` | `argus.surface.admin:admin_doctor` |  |  |  | yes |  |
+| `admin gc` | `argus.surface.cmd_misc:admin_gc` |  |  |  | yes |  |
+| `admin quota` | `argus.surface.cmd_misc:admin_quota` |  |  |  | yes |  |
+| `admin setup` | `argus.surface.admin:admin_setup` |  | yes |  | yes |  |
+| `auth login` | `argus.surface.browser:auth_login` | yes |  |  |  |  |
+| `auth status` | `argus.surface.browser:auth_status` | yes |  |  |  |  |
+| `browser batch` | `argus.surface.browser:browser_batch` | yes | yes | yes | yes |  |
+| `browser click` | `argus.surface.browser:browser_click` | yes |  |  | yes |  |
+| `browser eval` | `argus.surface.browser:browser_eval` | yes |  |  | yes |  |
+| `browser fill` | `argus.surface.browser:browser_fill` | yes |  |  | yes |  |
+| `browser goto` | `argus.surface.browser:browser_goto` | yes |  |  | yes |  |
+| `browser press` | `argus.surface.browser:browser_press` | yes |  |  | yes |  |
+| `browser screenshot` | `argus.surface.browser:browser_screenshot` | yes |  |  | yes |  |
+| `browser select` | `argus.surface.browser:browser_select` | yes |  |  | yes |  |
+| `browser snapshot` | `argus.surface.browser:browser_snapshot` | yes |  |  | yes |  |
+| `browser wait` | `argus.surface.browser:browser_wait` | yes |  |  | yes |  |
+| `bug attach-logs` | `argus.surface.cmd_misc:bug_attach_logs` |  | yes | yes |  |  |
+| `bug publish` | `argus.surface.cmd_misc:bug_publish` |  |  |  |  |  |
+| `bug reverify` | `argus.surface.browser:bug_reverify` | yes |  |  |  |  |
+| `bug search` | `argus.surface.cmd_misc:bug_search` |  |  |  |  |  |
+| `bug show` | `argus.surface.cmd_misc:bug_show` |  |  |  |  |  |
+| `bug update` | `argus.surface.cmd_misc:bug_update` |  |  |  |  |  |
+| `ci triage` | `argus.surface.cmd_misc:ci_triage` |  | yes |  |  |  |
+| `env check` | `argus.surface.cmd_run:env_check` |  |  |  |  | yes |
+| `feedback analyze` | `argus.surface.cmd_misc:feedback_analyze` |  |  |  |  |  |
+| `inbox` | `argus.surface.cmd_run:inbox` |  |  |  |  |  |
+| `map dossier` | `argus.surface.cmd_misc:map_dossier` |  |  |  |  |  |
+| `map explain` | `argus.surface.cmd_misc:map_explain` |  |  |  | yes |  |
+| `map impact` | `argus.surface.cmd_misc:map_impact` |  |  |  |  |  |
+| `map sync` | `argus.surface.cmd_misc:map_sync` |  | yes |  |  |  |
+| `nav stats` | `argus.surface.cmd_misc:nav_stats` |  |  |  |  |  |
+| `ping` | `argus.surface.cmd_misc:ping` |  |  |  | yes |  |
+| `plan hydrate` | `argus.surface.cmd_run:plan_hydrate` |  | yes |  |  |  |
+| `probe` | `argus.surface.browser:probe` | yes |  |  | yes |  |
+| `run abort` | `argus.surface.browser:run_abort` | yes |  |  |  |  |
+| `run brief` | `argus.surface.cmd_run:run_brief` |  |  |  | yes |  |
+| `run claim-page` | `argus.surface.cmd_run:run_claim_page` |  |  |  | yes |  |
+| `run close` | `argus.surface.cmd_run:run_close` |  | yes |  |  |  |
+| `run compile-spec` | `argus.surface.cmd_run:run_compile_spec` |  |  |  |  |  |
+| `run plan` | `argus.surface.cmd_run:run_plan` |  |  |  |  |  |
+| `run prepass` | `argus.surface.browser:run_prepass` | yes |  |  |  |  |
+| `run record-page` | `argus.surface.cmd_run:run_record_page` |  |  |  |  |  |
+| `run report` | `argus.surface.cmd_run:run_report` |  |  |  |  |  |
+| `run start` | `argus.surface.cmd_run:run_start` |  |  |  |  |  |
+| `run status` | `argus.surface.cmd_run:run_status` |  |  |  |  |  |
+| `seed setup` | `argus.surface.browser:seed_setup` | yes |  |  |  |  |
+| `seed teardown` | `argus.surface.browser:seed_teardown` | yes |  |  |  |  |
 
 ## Hook events (`hooks/hooks.json`)
 

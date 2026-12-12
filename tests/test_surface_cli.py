@@ -31,6 +31,12 @@ DAEMON_ONLY = {
     "browser batch",
 }
 READS_STDIN = {"plan hydrate", "run close", "map sync", "bug attach-logs", "ci triage", "admin setup", "browser batch"}
+BODY_WORD = {"browser batch", "bug attach-logs"}
+UNBOOKED = {  # no store work, the browser's own booking, or a booking of its own
+    *(f"browser {v}" for v in BROWSER_VERBS),
+    *("browser batch", "probe", "ping", "run claim-page", "run brief", "map explain"),
+    *("admin quota", "admin gc", "admin clean-diag", "admin setup", "admin doctor", "admin daemon-stop"),
+}
 EVERY_OP = DAEMON_ONLY | {
     "env check",
     "plan hydrate",
@@ -78,11 +84,30 @@ def test_every_op_has_a_one_line_usage() -> None:
 
 def test_every_target_names_a_surface_function() -> None:
     pattern = re.compile(r"argus\.surface\.(cmd_run|cmd_misc|browser|admin|daemon):[a-z][a-z0-9_]*")
-    bad = [op for op, (target, flags) in cli.OPS.items() if not pattern.fullmatch(target) or flags & ~3]
+    bad = [op for op, (target, flags) in cli.OPS.items() if not pattern.fullmatch(target) or flags & ~31]
     assert not bad
     browser_ops = {op for op, (target, _) in cli.OPS.items() if target.startswith("argus.surface.browser:")}
     assert browser_ops == DAEMON_ONLY - {"admin daemon-stop"}  # the browser lives on the daemon only
     assert len({target for target, _ in cli.OPS.values()}) == len(cli.OPS)
+
+
+def test_each_fact_about_a_command_is_a_flag_of_its_row() -> None:
+    def having(flag: int) -> set[str]:
+        return {op for op, (_, flags) in cli.OPS.items() if flags & flag}
+
+    assert having(cli.DAEMON_ONLY) == DAEMON_ONLY and having(cli.READS_STDIN) == READS_STDIN
+    assert having(cli.BODY_WORD) == BODY_WORD <= READS_STDIN
+    assert having(cli.UNBOOKED) == UNBOOKED
+    assert having(cli.DAEMON_FORM) == {"env check"}  # the daemon checks through a persona's session
+    assert not having(cli.DAEMON_FORM) & DAEMON_ONLY  # a second form is for an op that also runs without the daemon
+
+
+def test_the_daemon_runs_an_ops_daemon_form() -> None:
+    from argus.surface import browser, cmd_run
+
+    assert cli.resolve("env check") is cmd_run.env_check
+    assert cli.resolve("env check", daemon=True) is browser.env_check
+    assert cli.resolve("run status", daemon=True) is cmd_run.run_status
 
 
 @pytest.mark.parametrize(

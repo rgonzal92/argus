@@ -433,5 +433,5 @@ def test_the_no_daemon_path_loads_no_asyncio_or_playwright(ctx: Ctx) -> None:
 
 
 def test_the_op_is_registered_for_both_paths() -> None:
-    assert cli.OPS["map explain"] == ("argus.surface.cmd_misc:map_explain", 0)
+    assert cli.OPS["map explain"] == ("argus.surface.cmd_misc:map_explain", cli.UNBOOKED)
     assert (ROOT / "skills" / "explain" / "SKILL.md").is_file()
