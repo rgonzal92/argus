@@ -60,7 +60,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.cas`: Content-addressed evidence: .argus/cas/<hash[:2]>/<hash>.zst, keyed by the BLAKE3 hash of the raw bytes.
   - public: `GRACE_MS`, `GcResult`, `CAS`, `referenced`
 - `argus.store.coverage`: Coverage obligations: what a Run must show before it may close.
-  - public: `add`, `for_run`, `resolve`, `note`, `reopen_verified`, `reopen_page_check`, `delete_open`
+  - public: `add`, `for_run`, `resolve`, `note`, `reopen_for_build`, `reopen_page_check`, `delete_dropped`
 - `argus.store.db`: SQLite connection, write transactions and forward migrations.
   - public: `PRAGMAS`, `MIN_SQLITE`, `MIGRATIONS`, `CODE_MAP`, `SchemaError`, `now_ms`, `connect`, `migrate`, `schema_drift`, `upgrade`, `write`
 - `argus.store.decisions`: Decisions: ambiguities and their answers, kept across Runs (`run_id IS NULL`, one row per page/question/tenant), and Run-scoped blocking questions (`run_id` + `gate` in 'plan'/'close', optional `bug_id` for unplaced bugs).

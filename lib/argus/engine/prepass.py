@@ -164,7 +164,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
             if asked and not fsm.affirmative(asked.answer or ""):
                 raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
             run_pages.reset_prepass(conn, run_id)
-            coverage.reopen_verified(conn, run_id, ts_ms=now)
+            coverage.reopen_for_build(conn, run_id, ts_ms=now)
             _changed(conn, run, new, True, now)
         elif signed_out := _left_in_error(conn, run_id):
             run_pages.reset_prepass(conn, run_id, signed_out)
