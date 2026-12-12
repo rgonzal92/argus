@@ -24,7 +24,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, RunRecord
-from argus.engine import fsm, prepass
+from argus.engine import fsm, prepass, unverified
 from argus.engine.ports import ENV_WARNING, NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
 from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
 from argus.store.pages import ensure_page
@@ -279,13 +279,19 @@ def test_a_declined_build_change_changes_nothing(conn: sqlite3.Connection) -> No
     assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
 
 
-def test_a_build_change_outside_the_prepass_is_logged_only(conn: sqlite3.Connection) -> None:
+def test_a_build_change_after_the_prepass_is_logged_and_keeps_the_run_from_passing(
+    conn: sqlite3.Connection,
+) -> None:
+    """Its results come from two Builds: the Run goes on, nobody is asked, and it cannot end PASSED."""
     run_id, _ = _run(conn, {"/dashboard": 1.0}, status=S.EXPLORING, build="a")
     assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))  # seen again: one row
     assert (_get(conn, run_id).status, _get(conn, run_id).build) == (S.EXPLORING, "a")
-    (changed,) = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
-    assert changed.payload == {"from": "a", "to": "b", "continued": False}
+    changed = events.of_type(conn, prepass.BUILD_CHANGED, run_id=run_id)
+    assert changed[0].payload == {"from": "a", "to": "b", "continued": False}
     assert decisions.open_blocking(conn, KEY, run_id) == []
+    (moved,) = coverage.for_run(conn, run_id, kind=K.DRIFT)
+    assert (moved.status, moved.waiver_reason) == (OB.UNVERIFIED, unverified.build_moved("a", "b"))
 
 
 # ---------------------------------------------------------------- pending

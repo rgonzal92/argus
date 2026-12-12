@@ -15,7 +15,7 @@ from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
 from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
-from argus.engine.unverified import NO_LOG_CHECK, NOT_RESOLVED
+from argus.engine.unverified import NO_LOG_CHECK, NOT_RESOLVED, build_moved
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.decisions import Gate
@@ -23,6 +23,7 @@ from argus.store.decisions import Gate
 Conn = sqlite3.Connection
 Payload = Mapping[str, JsonValue]
 TRANSITION_EVENT = "run.transition"
+BUILD_CHANGED = "env.build_changed"  # {from, to, continued}: the pre-pass went on with the new Build or not
 AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
 WAIVED_EVENT, RELEASED_EVENT = "obligation.waived", "lease.released"
 AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
@@ -493,6 +494,15 @@ def report(conn: Conn, run_id: str, actor: str) -> tuple[RunRecord, Draft | None
 
 def _replanned(conn: Conn, run_id: str) -> bool:
     return any(e.payload.get("transition") == "T15" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id))
+
+
+def build_seen(conn: Conn, run: RunRecord, new: str, now: int) -> None:
+    """Another Build than the Run's after its pre-pass, inside the caller's write: logged, plus a drift row left
+    UNVERIFIED (one per Build), so the Run goes on but cannot pass on results from two Builds."""
+    events.append(conn, run.run_id, "env", BUILD_CHANGED, {"from": run.build, "to": new, "continued": False}, ts_ms=now)
+    moved = coverage.add(conn, run.run_id, K.DRIFT, f"build {new}", f"the Build stays {run.build}")
+    reason = build_moved(str(run.build), new)  # seen before: resolve leaves it as it is
+    coverage.resolve(conn, moved, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=reason)
 
 
 def _build_refused(conn: Conn, run: RunRecord) -> bool:
