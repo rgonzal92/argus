@@ -247,7 +247,9 @@ def test_a_criterion_the_ticket_has_since_settled_is_planned_whatever_its_old_qu
     assert (found[AC[1]].status, found[AC[1]].waiver_reason) == (ObligationStatus.OPEN, None)
 
 
-def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlite3.Connection, cas: CAS) -> None:
+def test_a_code_hint_is_kept_as_the_criterions_hint_and_changes_nothing_else(
+    conn: sqlite3.Connection, cas: CAS
+) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
     run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD\nAC2: shows the count")
@@ -259,12 +261,12 @@ def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlit
 
     planner.plan(conn, cas, run.run_id, facts, hint=hint)
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
-    # a hint to check: the criterion is explored, and its reason waits on it for record_page to cap the result
-    assert found[AC[1]].status is ObligationStatus.OPEN
-    assert found[AC[1]].waiver_reason == f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit max 200 (LimitValidator)"
+    # a hint to check: the criterion is explored, and the hint stays with it to cap whatever is recorded
+    assert (found[AC[1]].status, found[AC[1]].waiver_reason) == (ObligationStatus.OPEN, None)
+    assert found[AC[1]].hint == f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit max 200 (LimitValidator)"
     assert seen == [(p["/dashboard"], "the limit is TBD")]  # asked only for the unsettled criterion
     assert sorted(pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step) == [AC[1], AC[2]]
-    assert found[AC[2]].waiver_reason is None
+    assert (found[AC[2]].waiver_reason, found[AC[2]].hint) == (None, None)
 
 
 def test_a_jira_comment_that_names_the_criterion_is_quoted_ahead_of_the_code(
@@ -282,7 +284,7 @@ def test_a_jira_comment_that_names_the_criterion_is_quoted_ahead_of_the_code(
         runs.set_fields(conn, run.run_id, {"dossier_cas": h})
     assert hydrator.ticket_hash(ticket) == hydrator.ticket_hash(dossier.ticket)  # a new comment is not drift
     planner.plan(conn, cas, run.run_id, facts, hint=lambda page_id, text: "Limit: max 200 (V)")
-    found = {o.ref: o.waiver_reason or "" for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    found = {o.ref: o.hint or "" for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     quote = found[AC[1]].removeprefix(unverified.NOT_SETTLED + unverified.COMMENTED)
     assert quote.startswith('"For ac 1 the limit is 200, password=') and "hunter2" not in quote
     assert len(quote) == planner.COMMENT_CAP + 2 and unverified.HINTED not in found[AC[1]]

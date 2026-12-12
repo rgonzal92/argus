@@ -315,11 +315,14 @@ def test_a_build_change_reopens_an_unsettled_criterion_with_its_hint(conn: sqlit
         other = coverage.add(conn, run_id, K.ACCEPTANCE_CRITERION, AC2, "it saves", page_id=ids["/dashboard"])
         coverage.resolve(conn, other, OB.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason="no matching item")
         (ac1,) = [o for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION) if o.ref == AC1]
-        said = unverified.recorded(hint, OB.VERIFIED.value)  # as leases.record_page caps it
+        coverage.note(conn, ac1.obligation_id, hint)  # as the plan left it
+        said = unverified.recorded(hint, OB.VERIFIED.value)  # as its explorer's record was capped
         coverage.resolve(conn, ac1.obligation_id, OB.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason=said)
     assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
-    found = {o.ref: (o.status, o.waiver_reason) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)}
-    assert found == {AC1: (OB.OPEN, hint), AC2: (OB.OPEN, None)}  # a doubt about the old Build's check is gone
+    found = {
+        o.ref: (o.status, o.hint, o.waiver_reason) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)
+    }
+    assert found == {AC1: (OB.OPEN, hint, None), AC2: (OB.OPEN, None, None)}  # what the old Build showed is gone
 
 
 # ---------------------------------------------------------------- pending

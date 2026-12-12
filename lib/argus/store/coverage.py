@@ -14,14 +14,17 @@ from argus.store.db import now_ms
 
 _COLS = (
     "obligation_id, run_id, kind, ref, text, page_id, status, resolved_by, bug_id, evidence_cas, waiver_reason,"
-    " updated_ms"
+    " updated_ms, hint"
 )
+# What a reopened obligation loses. Its hint stays: the ticket is as unsettled as it was.
 _REOPEN = "status = 'OPEN', resolved_by = NULL, bug_id = NULL, evidence_cas = NULL, waiver_reason = NULL"
-# An upsert with the same text keeps the row's state; a new text reopens it. SET reads the row as it was.
+# An upsert with the same text keeps the row's state; a new text reopens it, without the old text's hint. SET reads
+# the row as it was.
 _SAME = "text = excluded.text"
+_RESET = ("resolved_by", "bug_id", "evidence_cas", "waiver_reason", "hint")
 _UPSERT = ", ".join(
     [f"status = CASE WHEN {_SAME} THEN status ELSE 'OPEN' END"]
-    + [f"{c} = CASE WHEN {_SAME} THEN {c} END" for c in ("resolved_by", "bug_id", "evidence_cas", "waiver_reason")]
+    + [f"{c} = CASE WHEN {_SAME} THEN {c} END" for c in _RESET]
     + [f"updated_ms = CASE WHEN {_SAME} THEN updated_ms ELSE excluded.updated_ms END"]
 )
 
@@ -71,7 +74,7 @@ def resolve(
     conn: sqlite3.Connection,
     obligation_id: int,
     status: ObligationStatus,
-    resolved_by: ResolvedBy,
+    resolved_by: ResolvedBy | None,
     *,
     bug_id: str | None = None,
     evidence_cas: str | None = None,
@@ -79,27 +82,31 @@ def resolve(
     ts_ms: int | None = None,
 ) -> bool:
     """Move an OPEN obligation to VERIFIED, FAILED, UNVERIFIED (checked, but not truly) or WAIVED (a human). An
-    UNVERIFIED or WAIVED one takes its reason in `waiver_reason`: every report reads it there. False when not OPEN."""
+    UNVERIFIED or WAIVED one takes its reason in `waiver_reason`: every report reads it there. `resolved_by` None is
+    for one that is UNVERIFIED from the start (set from the ticket or the map): nobody resolved it. False when not
+    OPEN."""
     if status is ObligationStatus.OPEN:
         raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_for_build or a new text")
     if (status in (ObligationStatus.UNVERIFIED, ObligationStatus.WAIVED) and not waiver_reason) or (
         status is ObligationStatus.WAIVED and resolved_by is not ResolvedBy.HUMAN
     ):
         raise ValueError("an UNVERIFIED or WAIVED obligation takes its reason, and only a human waives one")
+    if resolved_by is None and status is not ObligationStatus.UNVERIFIED:
+        raise ValueError(f"a {status} obligation names who resolved it")
+    by = resolved_by.value if resolved_by else None
     cur = conn.execute(
         "UPDATE coverage_obligations SET status = ?, resolved_by = ?, bug_id = ?, evidence_cas = ?,"
         " waiver_reason = ?, updated_ms = ? WHERE obligation_id = ? AND status = 'OPEN'",
-        (status.value, resolved_by.value, bug_id, evidence_cas, waiver_reason, ts_ms or now_ms(), obligation_id),
+        (status.value, by, bug_id, evidence_cas, waiver_reason, ts_ms or now_ms(), obligation_id),
     )
     return cur.rowcount == 1
 
 
-def note(conn: sqlite3.Connection, obligation_id: int, reason: str) -> None:
-    """Keep, on an OPEN obligation, why it cannot end VERIFIED (a criterion the ticket left unsettled, explored
-    for its hint): leases.record_page caps what the explorer records at UNVERIFIED with this reason."""
+def note(conn: sqlite3.Connection, obligation_id: int, hint: str) -> None:
+    """Keep, on an OPEN obligation, its hint: why it cannot end VERIFIED (a criterion the ticket left unsettled,
+    explored against this). It stays with the obligation whatever it ends as, until its text changes."""
     conn.execute(
-        "UPDATE coverage_obligations SET waiver_reason = ? WHERE obligation_id = ? AND status = 'OPEN'",
-        (reason, obligation_id),
+        "UPDATE coverage_obligations SET hint = ? WHERE obligation_id = ? AND status = 'OPEN'", (hint, obligation_id)
     )
 
 

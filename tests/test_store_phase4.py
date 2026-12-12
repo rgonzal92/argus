@@ -279,6 +279,15 @@ def test_changed_text_reopens_an_obligation(conn: sqlite3.Connection, run_id: st
         None,
         9,
     )
+    coverage.note(conn, oid, "a hint")
+    coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "new text")
+    assert coverage.for_run(conn, run_id)[0].hint == "a hint"  # the hint is the text's: it stays with it
+    coverage.resolve(conn, oid, ObligationStatus.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason="a hint; recorded x")
+    coverage.note(conn, oid, "another hint")  # not OPEN: its hint is not replaced
+    assert coverage.for_run(conn, run_id)[0].hint == "a hint"
+    coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "newer text")
+    (ob,) = coverage.for_run(conn, run_id)
+    assert (ob.status, ob.waiver_reason, ob.hint) == (ObligationStatus.OPEN, None, None)
 
 
 def test_resolve_only_moves_open_obligations(conn: sqlite3.Connection, run_id: str) -> None:
@@ -293,11 +302,15 @@ def test_resolve_only_moves_open_obligations(conn: sqlite3.Connection, run_id: s
         coverage.resolve(conn, b, ObligationStatus.WAIVED, ResolvedBy.COORDINATOR, waiver_reason="later")
     with pytest.raises(ValueError, match="OPEN"):
         coverage.resolve(conn, b, ObligationStatus.OPEN, ResolvedBy.HUMAN)
+    with pytest.raises(ValueError, match="who resolved"):
+        coverage.resolve(conn, b, ObligationStatus.VERIFIED, None)
     assert coverage.resolve(conn, b, ObligationStatus.WAIVED, ResolvedBy.HUMAN, waiver_reason="out of scope")
     assert [o.obligation_id for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)] == [c]
+    assert coverage.resolve(conn, c, ObligationStatus.UNVERIFIED, None, waiver_reason="no log source")
     by_id = {o.obligation_id: o for o in coverage.for_run(conn, run_id)}
     assert (by_id[a].status, by_id[a].bug_id) == (ObligationStatus.FAILED, "bug_1")
     assert (by_id[b].resolved_by, by_id[b].waiver_reason) == (ResolvedBy.HUMAN, "out of scope")
+    assert (by_id[c].status, by_id[c].resolved_by) == (ObligationStatus.UNVERIFIED, None)  # nobody resolved it
 
 
 def test_reopen_for_build_and_delete_dropped(conn: sqlite3.Connection, run_id: str) -> None:

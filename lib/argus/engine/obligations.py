@@ -53,8 +53,8 @@ def planned(
         if kind is K.ACCEPTANCE_CRITERION and ref in unsettled:
             if ref in stepped:  # a hint to check: explored, capped when recorded
                 coverage.note(conn, added, unsettled[ref])
-            else:
-                coverage.resolve(conn, added, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=unsettled[ref])
+            else:  # nothing to check it against: UNVERIFIED from the start
+                coverage.resolve(conn, added, O.UNVERIFIED, None, waiver_reason=unsettled[ref])
     for o in coverage.for_run(conn, run_id, status=O.OPEN, kind=K.DRIFT) if replan else ():
         coverage.resolve(conn, o.obligation_id, O.VERIFIED, ResolvedBy.COORDINATOR)
     return dropped
@@ -86,7 +86,7 @@ def explored(
     why |= {
         i: unverified.recorded(hint, what)
         for i, what in found.items()
-        if mine[i].kind is K.ACCEPTANCE_CRITERION and (hint := mine[i].waiver_reason) and i not in retry
+        if mine[i].kind is K.ACCEPTANCE_CRITERION and (hint := mine[i].hint) and i not in retry
     }
     resolved, verified = [], []
     for i, (status, bug, evidence) in {**dict.fromkeys(why, (O.UNVERIFIED, None, None)), **said}.items():
@@ -138,7 +138,7 @@ def bug_unplaced(conn: Conn, run_id: str, bug_id: str, page_id: int | None) -> N
     """The code map cannot place a bug and nobody is asked: an UNVERIFIED obligation names it, so the Run cannot
     pass and does not fail on a guess."""
     added = coverage.add(conn, run_id, K.ANOMALY, f"bug {bug_id}", unverified.UNPLACED_TEXT, page_id=page_id)
-    coverage.resolve(conn, added, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=unverified.UNPLACED)
+    coverage.resolve(conn, added, O.UNVERIFIED, None, waiver_reason=unverified.UNPLACED)
 
 
 def ticket_drifted(conn: Conn, run_id: str, text: str, *, criteria: bool) -> None:
@@ -154,17 +154,13 @@ def builds_mixed(conn: Conn, run_id: str, old: str, new: str) -> None:
     """Another Build than the Run's was seen after its pre-pass: a drift obligation left UNVERIFIED (one per Build),
     so the Run goes on but cannot pass on results from two Builds. Seen before: left as it is."""
     added = coverage.add(conn, run_id, K.DRIFT, f"build {new}", f"the Build stays {old}")
-    coverage.resolve(conn, added, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=unverified.build_moved(old, new))
+    coverage.resolve(conn, added, O.UNVERIFIED, None, waiver_reason=unverified.build_moved(old, new))
 
 
 def build_changed(conn: Conn, run_id: str, *, now: int | None = None) -> None:
     """The pre-pass starts over on a new Build: every obligation the old Build's app decided is OPEN again, a
     criterion explored for its hint with that hint, and no result is from two Builds any more."""
-    hinted = coverage.for_run(conn, run_id, status=O.UNVERIFIED, kind=K.ACCEPTANCE_CRITERION)
     coverage.reopen_for_build(conn, run_id, ts_ms=now)
-    for o in hinted:  # the ticket is as unsettled on the new Build: a reopened criterion keeps its hint
-        if hint := unverified.hint_of(o.waiver_reason):
-            coverage.note(conn, o.obligation_id, hint)
     coverage.delete_dropped(conn, run_id, K.DRIFT, keep=[_TICKET])
 
 
@@ -174,7 +170,7 @@ def closing(conn: Conn, run_id: str) -> None:
     keep the Gate shut."""
     for o in coverage.for_run(conn, run_id, status=O.OPEN):
         if o.page_id is not None and o.kind is not K.DRIFT:
-            why = o.waiver_reason or unverified.NOT_RESOLVED
+            why = o.hint or unverified.NOT_RESOLVED
             coverage.resolve(conn, o.obligation_id, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
 
 

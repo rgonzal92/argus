@@ -58,7 +58,8 @@ def test_a_plan_leaves_its_obligations_open_and_an_unsettled_criterion_by_whethe
     assert obligations.planned(conn, run_id, owed, unsettled, [(AC1, page), (AC2, page)]) == []
     got = _owed(conn, run_id)
     assert [got[r].status for r in (AC1, AC2, AC3, "backend")] == [O.OPEN, O.OPEN, O.UNVERIFIED, O.OPEN]
-    assert got[AC2].waiver_reason == HINT  # explored for its hint
+    assert (got[AC2].hint, got[AC2].waiver_reason) == (HINT, None)  # explored against its hint
+    assert got[AC3].resolved_by is None  # UNVERIFIED from the start: nobody resolved it
     assert got[AC3].waiver_reason == unverified.NOT_SETTLED and got[AC3].page_id == page  # nothing to check it against
 
 
@@ -74,6 +75,17 @@ def test_planning_again_keeps_what_an_unchanged_text_ended_as_and_owes_a_new_tex
     got = _owed(conn, run_id)
     assert (got[AC1].status, got[AC1].resolved_by) == (O.VERIFIED, BY.EXPLORER)
     assert (got[AC2].text, got[AC2].status, got[AC2].bug_id, got[AC2].resolved_by) == ("a new text", O.OPEN, None, None)
+
+
+def test_a_hint_stays_with_an_unchanged_text_and_goes_with_a_changed_one(conn: sqlite3.Connection, run_id: str) -> None:
+    page = ensure_page(conn, "/units")
+    obligations.planned(conn, run_id, _criteria((AC1, AC2), page), {AC1: HINT, AC2: HINT}, [(AC1, page), (AC2, page)])
+    # a Decision settled both since, and the ticket's text of the second one changed
+    owed = [(K.ACCEPTANCE_CRITERION, AC1, f"{AC1} holds", page), (K.ACCEPTANCE_CRITERION, AC2, "a new text", page)]
+    obligations.planned(conn, run_id, owed, {}, [(AC1, page), (AC2, page)], replan=True)
+    got = _owed(conn, run_id)
+    assert (got[AC1].status, got[AC1].hint) == (O.OPEN, HINT)  # its answer counts from the next Run (ADR 0005)
+    assert (got[AC2].status, got[AC2].hint) == (O.OPEN, None)
 
 
 def test_a_replan_deletes_the_criteria_that_left_the_ticket_and_verifies_open_drift(
@@ -242,7 +254,7 @@ def test_an_unplaced_bug_leaves_an_unverified_obligation_that_names_it(conn: sql
     obligations.bug_unplaced(conn, run_id, "bug_9", page)
     (o,) = coverage.for_run(conn, run_id)
     assert (o.kind, o.ref, o.text, o.page_id) == (K.ANOMALY, "bug bug_9", unverified.UNPLACED_TEXT, page)
-    assert (o.status, o.waiver_reason) == (O.UNVERIFIED, unverified.UNPLACED)
+    assert (o.status, o.resolved_by, o.waiver_reason) == (O.UNVERIFIED, None, unverified.UNPLACED)
 
 
 def test_changed_criteria_leave_drift_open_and_any_other_change_a_verified_note(
@@ -267,7 +279,7 @@ def test_a_build_seen_after_the_prepass_leaves_one_unverified_drift_obligation(
     obligations.builds_mixed(conn, run_id, "a", "b")  # seen again: left as it is
     (o,) = coverage.for_run(conn, run_id)
     assert (o.kind, o.ref, o.text) == (K.DRIFT, "build b", "the Build stays a")
-    assert (o.status, o.waiver_reason) == (O.UNVERIFIED, unverified.build_moved("a", "b"))
+    assert (o.status, o.resolved_by, o.waiver_reason) == (O.UNVERIFIED, None, unverified.build_moved("a", "b"))
 
 
 # ---------------------------------------------------------------- a Build change, the close Gate, a human
@@ -293,7 +305,7 @@ def test_a_build_change_owes_again_what_the_old_build_decided(conn: sqlite3.Conn
     assert sorted(got) == sorted([AC1, AC2, AC3, AC4, "/units", "backend", "ticket"])  # no `build b` any more
     assert [got[r].status for r in (AC1, AC2, AC4, "/units", "backend")] == [O.OPEN] * 5
     assert (got[AC4].bug_id, got[AC4].resolved_by, got[AC4].updated_ms) == (None, None, 9)
-    assert got[AC2].waiver_reason == HINT  # the ticket is as unsettled on the new Build
+    assert (got[AC2].hint, got[AC2].waiver_reason) == (HINT, None)  # the ticket is as unsettled on the new Build
     assert (got[AC3].status, got[AC3].waiver_reason) == (O.UNVERIFIED, unverified.NOT_SETTLED)  # no Build settles it
     assert got["ticket"].status is O.VERIFIED  # it records a ticket change, which a new Build does not undo
 
@@ -325,6 +337,7 @@ def test_closing_settles_what_is_still_open_on_a_page_and_leaves_the_sweep_and_d
         O.OPEN,
     ]
     assert (got[AC1].waiver_reason, got[AC2].waiver_reason) == (unverified.NOT_RESOLVED, HINT)
+    assert (got[AC1].resolved_by, got[AC2].hint) == (BY.COORDINATOR, HINT)
 
 
 def test_a_human_waives_an_open_obligation_of_the_run_and_no_other(conn: sqlite3.Connection, run_id: str) -> None:

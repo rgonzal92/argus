@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 import twin_workspace as tw
-from argus.store import db
+from argus.engine import obligations
+from argus.store import coverage, db
 from argus.surface import cmd_misc
 from argus.surface.context import EXIT_UNAVAILABLE, Ctx, invoke
 from conftest import ROOT
@@ -225,4 +226,70 @@ def test_v6_to_v7_migration_adds_the_silent_write_signal_and_keeps_rows_and_the_
     )
     assert [r[0] for r in conn.execute("SELECT kind FROM signals ORDER BY signal_id")] == ["js_error", "silent_write"]
     assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'signals_status'").fetchone()
+    conn.close()
+
+
+def test_v8_to_v9_migration_gives_the_hint_its_own_column_and_old_rows_go_on_as_they_did(tmp_path: Path) -> None:
+    store = tmp_path / "argus.db"
+    raw = sqlite3.connect(store, autocommit=True)
+    raw.execute("BEGIN")
+    for migration in db.MIGRATIONS[:8]:
+        for stmt in db._statements(migration):
+            raw.execute(stmt)
+    raw.execute("PRAGMA user_version = 8")
+    raw.execute(
+        "INSERT INTO runs(run_id, mode, ticket_key, persona, created_ms, updated_ms)"
+        " VALUES ('run_1', 'VERIFY', 'DEMO-7', 'admin', 1, 1)"
+    )
+    hint = "not settled. A hint from the code: Größe ≤ 200 (LimitValidator)"
+    old = [  # ref, kind, status, resolved by, reason: as the argus before this migration left them
+        ("open hinted", "acceptance_criterion", "OPEN", None, hint),
+        ("open", "acceptance_criterion", "OPEN", None, None),
+        ("capped", "acceptance_criterion", "UNVERIFIED", "explorer", f"{hint}; recorded VERIFIED"),
+        ("capped twice", "acceptance_criterion", "UNVERIFIED", "explorer", "a; recorded b; recorded FAILED"),
+        ("no match", "acceptance_criterion", "UNVERIFIED", "explorer", "no matching item"),
+        ("not settled", "acceptance_criterion", "UNVERIFIED", "coordinator", "not settled"),
+        ("open at close", "impacted_page", "UNVERIFIED", "coordinator", "still open when the Run closed"),
+        ("sweep", "backend_sweep", "UNVERIFIED", "coordinator", "no log source"),
+        ("verified", "impacted_page", "VERIFIED", "prepass", None),
+        ("waived", "acceptance_criterion", "WAIVED", "human", "out of scope"),
+    ]
+    raw.executemany(
+        "INSERT INTO coverage_obligations(run_id, ref, kind, status, resolved_by, waiver_reason, text, updated_ms)"
+        " VALUES ('run_1', ?, ?, ?, ?, ?, 'a text', 1)",
+        old,
+    )
+    raw.execute("COMMIT")
+    raw.close()
+
+    conn = db.connect(store)
+    assert db.schema_drift(conn) == ([], [])
+    got = {o.ref: (str(o.status), o.resolved_by, o.waiver_reason, o.hint) for o in coverage.for_run(conn, "run_1")}
+    assert got == {
+        "open hinted": ("OPEN", None, None, hint),  # the hint left the reason's column
+        "open": ("OPEN", None, None, None),
+        "capped": ("UNVERIFIED", "explorer", f"{hint}; recorded VERIFIED", hint),  # its reason up to the record
+        "capped twice": ("UNVERIFIED", "explorer", "a; recorded b; recorded FAILED", "a; recorded b"),
+        "no match": ("UNVERIFIED", "explorer", "no matching item", None),
+        "not settled": ("UNVERIFIED", None, "not settled", None),  # nobody resolved it
+        "open at close": ("UNVERIFIED", None, "still open when the Run closed", None),
+        "sweep": ("UNVERIFIED", "coordinator", "no log source", None),
+        "verified": ("VERIFIED", "prepass", None, None),
+        "waived": ("WAIVED", "human", "out of scope", None),
+    }
+    with db.write(conn):  # a Build change after the upgrade reopens what it reopened before it
+        obligations.build_changed(conn, "run_1")
+    after = {o.ref: (str(o.status), o.hint) for o in coverage.for_run(conn, "run_1")}
+    assert after == {
+        "open hinted": ("OPEN", hint),
+        "open": ("OPEN", None),
+        "capped": ("OPEN", hint),  # explored again, and capped again
+        "capped twice": ("OPEN", "a; recorded b"),
+        "no match": ("OPEN", None),
+        "not settled": ("UNVERIFIED", None),
+        "open at close": ("UNVERIFIED", None),
+        "sweep": ("OPEN", None),
+        "verified": ("OPEN", None),
+        "waived": ("WAIVED", None),
+    }
     conn.close()

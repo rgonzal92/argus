@@ -173,6 +173,23 @@ CREATE TABLE observed_entities(
 """,
     # every claim and status call reads the live leases of every Run: through the few CLAIMED rows, not a scan
     "CREATE INDEX run_pages_live ON run_pages(lease_expires_ms) WHERE status = 'CLAIMED';",
+    # v9: the hint of an unsettled criterion gets its own column (it shared waiver_reason while the obligation was
+    # OPEN), and an obligation that was UNVERIFIED from the start names no resolver. Old rows go on as they did: an
+    # explored criterion gets its hint back (its reason up to the last '; recorded '), and what the coordinator left
+    # UNVERIFIED, but for the sweep, names no resolver either, so a Build change still leaves it.
+    """
+ALTER TABLE coverage_obligations ADD COLUMN hint TEXT;
+UPDATE coverage_obligations SET hint = waiver_reason, waiver_reason = NULL
+  WHERE status = 'OPEN' AND waiver_reason IS NOT NULL;
+UPDATE coverage_obligations
+  SET hint = (
+    SELECT nullif(replace(substr(head, 1, length(head) - 1), char(1), '; recorded '), '')
+    FROM (SELECT rtrim(marked, replace(marked, char(1), '')) AS head
+          FROM (SELECT replace(coverage_obligations.waiver_reason, '; recorded ', char(1)) AS marked)))
+  WHERE kind = 'acceptance_criterion' AND status = 'UNVERIFIED' AND resolved_by = 'explorer';
+UPDATE coverage_obligations SET resolved_by = NULL
+  WHERE status = 'UNVERIFIED' AND resolved_by = 'coordinator' AND kind <> 'backend_sweep';
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
