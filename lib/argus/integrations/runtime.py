@@ -380,15 +380,12 @@ class BrowserRuntime:
                     out = await call(s)
             except (SessionError, Error, TimeoutError) as e:
                 failed = e
-            if s.last_steps:  # the steps taken, also by a command that failed after them
+            taken = [(st.op.value, st.target, st.value) for st in s.last_steps]
+            taken += [("eval", "", "")] if op == "eval" and failed is None else []  # an assertion: no macro step
+            if taken:  # the steps taken, also by a command that failed after them
                 async with awrite(self.conn):
-                    for step in s.last_steps:
-                        body: dict[str, JsonValue] = {
-                            "lease_id": lease_id,
-                            "op": step.op.value,
-                            "target": step.target,
-                            "value": step.value,
-                        }
+                    for o, target, value in taken:
+                        body: dict[str, JsonValue] = {"lease_id": lease_id, "op": o, "target": target, "value": value}
                         events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=s.page_id)
             if failed is not None:
                 if lease_id in self.sessions:  # not once drop() has run: it would count a dead lease forever
@@ -470,6 +467,11 @@ class BrowserRuntime:
                 with contextlib.suppress(Exception):
                     await mon.settle()
         return (bool(plan.expect_texts) and shown) or hit, ""
+
+    def reached(self, lease_id: str) -> int | None:
+        """The stored page the lease's browser is on now; None with no session or on a page the store lacks."""
+        s = self.sessions.get(lease_id)
+        return s.page_id if s is not None else None
 
     async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):

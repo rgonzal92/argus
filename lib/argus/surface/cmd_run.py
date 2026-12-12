@@ -216,7 +216,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     verified, failed = args.many("--verified"), args.many("--failed")
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
-    trace, reason = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or ""
+    trace, reason, checked = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or "", args.opt("--checked")
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
     lease = lease or next(iter(rest), None)
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
@@ -225,6 +225,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         raise Usage("--failed and a failed call's details need --bug <title> and --symptom <what the page shows>")
     if status is not None and not (status.isascii() and status.isdigit() and 100 <= int(status) <= 599):
         raise Usage(f"--http-status takes an HTTP status from 100 to 599, not {status!r}")
+    if bool(verified) != bool(checked and checked.strip()):
+        raise Usage('--verified needs --checked "<what you asserted, naming the content or interaction>", and only it')
     if reason and outcome != ["blocked"]:
         raise Usage("--reason says which step failed: it goes with --blocked only")
     if trace and not re.fullmatch(r"[0-9a-f]{32}", trace):
@@ -262,9 +264,11 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             finding=finding,
             facts=MapFacts(conn),
             reason=reason,
+            checked=checked or "",
+            reached=ctx.browser.reached(lease) if ctx.browser is not None else None,
         )
         meta["ac_macros"] = list(rec.ac_macros)
-        head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change)
+        head = view.recorded(lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded)
         return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
 
 

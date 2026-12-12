@@ -234,7 +234,9 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         else:
             if route == "/devices/units":
                 ws.out("browser", "click", tw.ref(snap, r'searchbox "Search units"'), "--lease", lease)
-            out = ws.out("run", "record-page", "--lease", lease, "--done", *(["--verified", ids] if ids else []))
+            ws.out("browser", "eval", "document.title.length > 0", "--lease", lease, "--scope", frame)  # the check
+            said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
+            out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
 
     assert bug_id and step == f"argus bug reverify {bug_id}"
@@ -314,8 +316,10 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
         path = re.search(r"Open it: argus browser goto (\S+) --lease", out)[1]  # type: ignore[index]
         opened.append(path)
         ws.out("browser", "goto", path, "--lease", lease)
+        ws.out("browser", "eval", "document.title.length > 0", "--lease", lease)  # the check
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
-        out = ws.out("run", "record-page", "--lease", lease, "--done", *(["--verified", ids] if ids else []))
+        said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
+        out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
     assert any(re.fullmatch(r"/devices/groups/[^/:]+/[^/:]+", p) for p in opened), opened
 

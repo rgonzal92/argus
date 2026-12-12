@@ -171,6 +171,22 @@ def claim(ctx: Ctx, run_id: str) -> tuple[str, int]:
     return lease, page.page_id
 
 
+def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
+    """The explorer's browser steps, ending on `page_id`, as the daemon's browser commands log them."""
+    with ctx.db() as conn, db.write(conn):
+        for op in ops or ("goto", "click"):
+            step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
+            events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
+
+
+def verify(ctx: Ctx, run_id: str, lease: str, page_id: int) -> Reply:
+    """Steps on the leased page, then every open obligation there recorded VERIFIED, saying what was checked."""
+    stepped(ctx, run_id, lease, page_id)
+    ids = ",".join(map(str, mine(ctx.db(), run_id, page_id)))
+    said = ["--verified", ids, "--checked", "the page lists rows"] if ids else []
+    return call(ctx, cmd_run.run_record_page, lease, "--done", *said)
+
+
 def mine(conn: sqlite3.Connection, run_id: str, page_id: int) -> list[int]:
     return [
         o.obligation_id for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == page_id
@@ -479,7 +495,13 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
     ids = ",".join(f"#{i}" for i in mine(conn, run_id, page_id))
-    r = call(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--verified", ids)
+    assert (
+        "--verified needs --checked"
+        in call(ctx, cmd_run.run_record_page, lease, "--done", "--verified", ids, exit=2).err
+    )
+    stepped(ctx, run_id, lease, page_id)
+    argv = ["--lease", lease, "--done", "--verified", ids, "--checked", "the badge shows 12 minutes"]
+    r = call(ctx, cmd_run.run_record_page, *argv)
     out = r.out
     assert out.startswith(f"lease {lease}: ") and " DONE" in out.splitlines()[0]
     assert {o.status for o in coverage.for_run(conn, run_id) if o.page_id == page_id} == {ObligationStatus.VERIFIED}
@@ -491,6 +513,19 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     ]
     assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
     assert r.meta == {"lease": lease, "run": run_id, "ac_macros": acs}
+
+
+def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says_why(ctx: Ctx) -> None:
+    """No daemon, no session, no step: nothing shows the explorer was on the page, so nothing is VERIFIED."""
+    run_id, conn = dispatched(ctx), ctx.db()
+    lease, page_id = claim(ctx, run_id)
+    first, *_ = ids = mine(conn, run_id, page_id)
+    route = next(p.route for p in run_pages.for_run(conn, run_id) if p.page_id == page_id)
+    argv = [lease, "--done", "--verified", ",".join(map(str, ids)), "--checked", "it looked fine"]
+    out = ok(ctx, cmd_run.run_record_page, *argv)
+    assert f"#{first} recorded UNVERIFIED, not VERIFIED: reached no page, leased {route}" in out
+    assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.UNVERIFIED}
+    assert f"#{first} UNVERIFIED" in ok(ctx, cmd_run.run_status, run_id)
 
 
 def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
@@ -605,7 +640,7 @@ def explored(ctx: Ctx) -> str:
     run_id, conn = dispatched(ctx), ctx.db()
     while run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED):
         lease, page_id = claim(ctx, run_id)
-        ok(ctx, cmd_run.run_record_page, lease, "--done", "--verified", ",".join(map(str, mine(conn, run_id, page_id))))
+        verify(ctx, run_id, lease, page_id)
     return run_id
 
 
@@ -679,7 +714,7 @@ def test_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     ok(ctx, cmd_run.run_record_page, lease, "--blocked")  # nothing resolved: its obligations stay OPEN
     while (more := run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED)) and more:
         lease, page_id = claim(ctx, run_id)
-        ok(ctx, cmd_run.run_record_page, lease, "--done", "--verified", ",".join(map(str, mine(conn, run_id, page_id))))
+        verify(ctx, run_id, lease, page_id)
     ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[]")
     out = ok(ctx, cmd_run.run_status, run_id)
     assert f"run {run_id} AWAITING_CLOSE_DECISION" in out and "is OPEN" in out
