@@ -294,6 +294,19 @@ def test_a_build_change_after_the_prepass_is_logged_and_keeps_the_run_from_passi
     assert (moved.status, moved.waiver_reason) == (OB.UNVERIFIED, unverified.build_moved("a", "b"))
 
 
+def test_starting_over_on_the_new_build_takes_back_the_row_that_said_two_builds(conn: sqlite3.Connection) -> None:
+    """Every result is taken again on one Build, so none of them is mixed; the ticket's own drift row stays."""
+    run_id, _ = _run(conn, {"/dashboard": 1.0}, status=S.EXPLORING, build="a")
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))  # as close reads it
+    assert [o.ref for o in coverage.for_run(conn, run_id, kind=K.DRIFT)] == ["build b"]
+    with db.write(conn):  # the ticket changed too, and the Run is back in its pre-pass
+        coverage.add(conn, run_id, K.DRIFT, "ticket", "the ticket is as planned")
+        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (S.PREPASS_RUNNING.value, run_id))
+    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
+    assert _get(conn, run_id).build == "b"
+    assert [(o.ref, o.status) for o in coverage.for_run(conn, run_id, kind=K.DRIFT)] == [("ticket", OB.OPEN)]
+
+
 def test_a_build_change_reopens_an_unsettled_criterion_with_its_hint(conn: sqlite3.Connection) -> None:
     """The ticket is as unsettled on the new Build: the hint must cap what the next explorer records too."""
     run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
