@@ -549,6 +549,7 @@ class _File:
         components that name its top-level constant. shortcut: a schema no component of its file names (kept in a
         file of its own) is counted missed and recorded nowhere; follow its import if real code does that."""
         comps = {n.name: n for n in self.facts.nodes if n.kind == "component"}
+        users_of: dict[str, set[str]] = {}  # once per constant: a scan of the file's identifiers for each field is n^2
         for pair in self.root.find_all(kind="pair"):
             chain, key = _zod_chain(pair.field("value")), pair.field("key")
             if not chain or key is None or chain[0][0] in ("object", "array"):
@@ -557,14 +558,15 @@ class _File:
             rows = [(field, *r) for m, args in chain if (r := _zod_rule(base, m, args))]
             top = next((a for a in pair.ancestors() if a.kind() == "variable_declarator"), None)
             const = (top.field("name") or top).text() if top is not None else "schema"
-            users = {
-                n.field("name").text()  # type: ignore[union-attr]
-                for i in self.root.find_all(kind="identifier")
-                if i.text() == const
-                for n in i.ancestors()
-                if n.kind() in ("function_declaration", "variable_declarator") and n.field("name") is not None
-            }
-            owners = [c for name, c in comps.items() if name in users]
+            if comps and const not in users_of:  # no component in the file: no owner, no scan
+                users_of[const] = {
+                    n.field("name").text()  # type: ignore[union-attr]
+                    for i in self.root.find_all(kind="identifier")
+                    if i.text() == const
+                    for n in i.ancestors()
+                    if n.kind() in ("function_declaration", "variable_declarator") and n.field("name") is not None
+                }
+            owners = [c for name, c in comps.items() if name in users_of.get(const, ())]
             for owner in owners:
                 owner.constraints += rows
             self.facts.tally("schema-zod", bool(owners) and key.kind() != "computed_property_name")
