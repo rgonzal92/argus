@@ -218,9 +218,38 @@ def _methods(cls: SgNode) -> list[tuple[SgNode, str, bool]]:
     return out
 
 
+def _annotations(facts: FileFacts, root: SgNode) -> None:
+    """DataAnnotations ([Required], [StringLength], [MaxLength], [MinLength], [Range], [RegularExpression],
+    [EmailAddress], [Url]) on a property, or on a record's positional parameter: constraints of a validator node
+    named like the type, which a handler taking that type is linked to. Counted under cs-fluent."""
+    for decl in [*root.find_all(kind="property_declaration"), *root.find_all(kind="parameter")]:
+        owner = next((a for a in decl.ancestors() if a.kind() in ("class_declaration", "record_declaration")), None)
+        up, field = decl.parent(), decl.field("name")
+        type_name = owner.field("name") if owner is not None else None
+        if owner is None or field is None or type_name is None:
+            continue
+        if decl.kind() == "parameter" and (up is None or up.parent() != owner):
+            continue  # a method's parameter is no field of the type
+        for attr, arg in _attrs(decl):
+            rules = _ANNOTATIONS.get(attr.removesuffix("Attribute"))
+            args = [arg] if attr.startswith("Regular") else [a.strip() for a in arg.split(",")]
+            if rules is None:
+                continue
+            read = all(i < len(args) for _, i in rules if isinstance(i, int))  # [Range(typeof(T), "1", "2")]: a miss
+            facts.tally("cs-fluent", read)
+            if not read:
+                continue
+            typed = _outer(owner)[0] + type_name.text()
+            v = facts.node("validator", typed, owner.range().start.line + 1, target=typed)
+            v.constraints += [(field.text(), k, args[i] if isinstance(i, int) else i) for k, i in rules]
+            if attr.startswith("StringLength") and (least := re.search(r"MinimumLength\s*=\s*(\d+)", arg)):
+                v.constraints.append((field.text(), "min_length", least[1]))
+
+
 def extract(text: str, rel_path: str, key: str) -> FileFacts:
     facts = FileFacts(nodes=[], unresolved=[])
     root = SgRoot(text, "csharp").root()
+    _annotations(facts, root)
     for cls in root.find_all(kind="class_declaration"):
         name_node = cls.field("name")
         if name_node is None:
@@ -312,6 +341,16 @@ _RULES: dict[str, list[tuple[str, int | None]]] = {
     "GreaterThanOrEqualTo": [("min", 0)],
     "LessThanOrEqualTo": [("max", 0)],
     "Matches": [("regex", 0)],
+}
+_ANNOTATIONS: dict[str, list[tuple[str, int | str]]] = {  # attribute -> (rule, argument index or fixed value)
+    "Required": [("required", "")],
+    "StringLength": [("max_length", 0)],
+    "MaxLength": [("max_length", 0)],
+    "MinLength": [("min_length", 0)],
+    "Range": [("min", 0), ("max", 1)],
+    "RegularExpression": [("regex", 0)],
+    "EmailAddress": [("type", "email")],
+    "Url": [("type", "url")],
 }
 _EXCLUSIVE = {"GreaterThan": ("min", ">"), "LessThan": ("max", "<"), "ExclusiveBetween": ("min", ">")}
 _FIXED = {"EmailAddress": ("type", "email"), "CreditCard": ("type", "credit_card")}
