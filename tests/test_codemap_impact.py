@@ -195,6 +195,15 @@ def test_constraints_reach_from_the_page_to_the_backend_validator(twin: sqlite3.
     assert ("PdfPreviewDialog", "", "guard_branch", "!res.ok") in reports  # a guard branch in a component
 
 
+def test_evidence_is_the_one_rule_a_criterion_names_a_field_of(twin: sqlite3.Connection) -> None:
+    facts, unit = impact.MapFacts(twin), _page(twin, UNIT)
+    assert facts.evidence(unit, "the airflow limit takes values up to TBD") == (
+        "AirflowLimit: max 200, min 20 (UpdateUnitSettingsValidator)"
+    )
+    assert facts.evidence(unit, "the page shows a banner?") == ""  # no field named
+    assert facts.evidence(unit, "airflow limit and fan speed are TBD") == ""  # two fields fit: no guess
+
+
 def test_services_behind_a_page(twin: sqlite3.Connection) -> None:
     assert impact.services(twin, _page(twin, UNIT)) == ["atlas-device-service", "atlas-gateway"]
     assert impact.services(twin, _page(twin, ZONES)) == ["atlas-device-service", "atlas-gateway"]

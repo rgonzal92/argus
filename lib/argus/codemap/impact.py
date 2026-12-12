@@ -490,6 +490,18 @@ class MapFacts:
     def constraints(self, page_id: int) -> list[Constraint]:
         return constraints(self.conn, page_id)
 
+    def evidence(self, page_id: int, text: str) -> str:
+        """The validation rules in the code the page reaches for the one field `text` (an unsettled criterion)
+        names, as 'field: rule value, ... (where)'; '' when no field or more than one fits. A field counts when
+        its name, four letters or more, is in the text with spaces and case dropped. A hint for the report: it
+        is matched by name alone, so it never decides a QA Status."""
+        flat = re.sub(r"[^a-z0-9]", "", text.lower())
+        fits = [c for c in constraints(self.conn, page_id) if len(c.field) > 3 and c.field.lower() in flat]
+        if len({c.field.lower() for c in fits}) != 1:
+            return ""
+        rules = ", ".join(dict.fromkeys(f"{c.rule} {c.value}".strip() for c in fits))
+        return f"{fits[0].field}: {rules} ({', '.join(dict.fromkeys(c.node for c in fits))})"
+
     def oracles(self, page_id: int, personas: Sequence[Persona]) -> dict[str, frozenset[str]]:
         return oracles(self.conn, page_id, personas)
 

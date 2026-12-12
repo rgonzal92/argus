@@ -9,7 +9,7 @@ before the write opens."""
 
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import msgspec
@@ -25,6 +25,14 @@ from argus.store.cas import CAS
 K = ObligationKind
 OBLIGATION_DELETED = "obligation.deleted"
 BACKEND_REF = "backend"
+HINTED = ". A hint from the code, matched by field name and checked by nobody: "
+Hint = Callable[[int, str], str]  # (page, criterion text) -> what the code says about it, or ''
+
+
+def _no_hint(page_id: int, text: str) -> str:
+    return ""
+
+
 NOT_SETTLED = "not settled in the ticket and nobody answered its question: nothing to check it against"
 GATES = (RunStatus.AWAITING_PLAN_APPROVAL, RunStatus.AWAITING_CLOSE_DECISION)
 _PATH = re.compile(r"(?<![\w/])/[\w:/#.-]*")
@@ -40,7 +48,9 @@ class Plan(NamedTuple):
     pages: dict[int, tuple[PageReason, float]]  # page id -> reason, priority
     obligations: list[tuple[ObligationKind, str, str, int | None]]  # kind, ref, text, page id
     steps: list[tuple[str, int]]  # a criterion's own step: AC id, the page it is checked on
-    unsettled: Sequence[str] = ()  # criteria recorded UNVERIFIED at plan time: an open question, no --review
+    unsettled: Mapping[
+        str, str
+    ] = {}  # reason by criterion; criteria recorded UNVERIFIED at plan time: an open question, no --review
 
 
 class _Page(NamedTuple):
@@ -83,9 +93,11 @@ def build(
     facts: CodeFacts,
     extra: Sequence[str],
     sweep: bool = True,
+    hint: Hint = _no_hint,
 ) -> Plan:
     """The Run's pages and obligations, computed outside any write. Raises PlanError when there is no page.
-    `sweep` False ([grafana] sweep = false): no backend sweep obligation, so nothing waits for logs."""
+    `sweep` False ([grafana] sweep = false): no backend sweep obligation, so nothing waits for logs. `hint`
+    gives what the code says about an unsettled criterion: it is added to the criterion's reason, nothing else."""
     table = _page_table(conn)
     named: dict[int, PageReason] = {}
     for route in extra:
@@ -102,13 +114,17 @@ def build(
     # without --review a criterion whose blocking question nobody answered is not explored: there is nothing
     # settled to check it against. It is recorded UNVERIFIED at once, and the Run goes on to end BLOCKED.
     asked = [] if run.review else [d.question for d in decisions.open_blocking(conn, run.ticket_key, run.run_id)]
-    unsettled = [ac.id for ac in acs if any(q.startswith(f"{run.ticket_key} {ac.id} {UNSETTLED}") for q in asked)]
+    unsettled = {
+        ac.id: NOT_SETTLED for ac in acs if any(q.startswith(f"{run.ticket_key} {ac.id} {UNSETTLED}") for q in asked)
+    }
     for ac in acs:
         page_id = _ac_page(conn, ac, table, ranked or list(named))
         obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
             steps += [(ac.id, page_id)] if ac.id not in unsettled else []
+            if ac.id in unsettled and (said := hint(page_id, ac.text)):
+                unsettled[ac.id] += f"{HINTED}{said}"
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")
@@ -134,9 +150,8 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
     for kind, ref, text, on_page in plan.obligations:
         added = coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
         if kind is K.ACCEPTANCE_CRITERION and ref in plan.unsettled:
-            coverage.resolve(
-                conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=NOT_SETTLED
-            )
+            why = plan.unsettled[ref]
+            coverage.resolve(conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
 
 
 def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
@@ -154,11 +169,12 @@ def plan(
     *,
     extra_routes: Sequence[str] = (),
     sweep: bool = True,
+    hint: Hint = _no_hint,
 ) -> RunRecord:
     """T3 then the plan Gate in one write: queue the pages, add the obligations, take T4, and T5 when the Gate
     has nothing to decide (6.4)."""
     run = _run(conn, run_id)
-    p = build(conn, run, hydrator.load(cas, run), facts, extra_routes, sweep)
+    p = build(conn, run, hydrator.load(cas, run), facts, extra_routes, sweep, hint)
     with db.write(conn):
         _apply(conn, run_id, p)
         body = {"pages": len(p.pages), "obligations": len(p.obligations)}
@@ -175,6 +191,7 @@ def replan(
     *,
     personas: Sequence[str],
     sweep: bool = True,
+    hint: Hint = _no_hint,
 ) -> RunRecord:
     """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket and its
     ambiguities, found against `personas` as hydrate's were; an obligation whose text is unchanged keeps its
@@ -186,7 +203,7 @@ def replan(
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
     amb = tuple(hydrator.ambiguities(ticket, personas))
     dossier = msgspec.structs.replace(hydrator.load(cas, run), ticket=ticket, ambiguities=amb)
-    p = build(conn, run, dossier, facts, (), sweep)
+    p = build(conn, run, dossier, facts, (), sweep, hint)
     h = cas.put(encode_json(dossier))
     with db.write(conn):
         if (now := _run(conn, run_id).status) not in GATES:  # HYDRATED -> PLANNED is T3, not a re-plan
