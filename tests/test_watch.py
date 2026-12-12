@@ -49,6 +49,8 @@ def test_a_write_that_a_later_read_does_not_show_is_a_silent_write() -> None:
     w = Watch()
     assert w.saw(*READ, None, {"data": {"adminAlertRules": RULES}}) == []
     assert w.saw(*SAVE, _sent(9), {"data": {"saveAdminAlertRules": {"ok": True}}}) == []
+    names = [{"id": r["id"], "name": r["name"]} for r in RULES]  # a list that does not show the saved field
+    assert w.saw(*READ, None, {"data": {"adminAlertRules": names}}) == []  # tells nothing: the check still waits
     (hit,) = w.saw(*READ, None, {"data": {"adminAlertRules": RULES}})
     assert hit[0] is SignalKind.SILENT_WRITE and hit[1] == "POST /graphql SaveAdminAlertRules: threshold"
     assert w.saw(*READ, None, {"data": {"adminAlertRules": RULES}}) == []  # reported once
