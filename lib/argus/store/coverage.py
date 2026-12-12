@@ -77,12 +77,14 @@ def resolve(
     waiver_reason: str | None = None,
     ts_ms: int | None = None,
 ) -> bool:
-    """Move an OPEN obligation to VERIFIED, FAILED, UNVERIFIED (checked, but not truly: the note on why goes in the
-    caller's event) or WAIVED (a human, with a reason). False when it is not OPEN."""
+    """Move an OPEN obligation to VERIFIED, FAILED, UNVERIFIED (checked, but not truly) or WAIVED (a human). An
+    UNVERIFIED or WAIVED one takes its reason in `waiver_reason`: every report reads it there. False when not OPEN."""
     if status is ObligationStatus.OPEN:
         raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_verified or a new text")
-    if status is ObligationStatus.WAIVED and (resolved_by is not ResolvedBy.HUMAN or not waiver_reason):
-        raise ValueError("only a human waives an obligation, and gives a reason")
+    if (status in (ObligationStatus.UNVERIFIED, ObligationStatus.WAIVED) and not waiver_reason) or (
+        status is ObligationStatus.WAIVED and resolved_by is not ResolvedBy.HUMAN
+    ):
+        raise ValueError("an UNVERIFIED or WAIVED obligation takes its reason, and only a human waives one")
     cur = conn.execute(
         "UPDATE coverage_obligations SET status = ?, resolved_by = ?, bug_id = ?, evidence_cas = ?,"
         " waiver_reason = ?, updated_ms = ? WHERE obligation_id = ? AND status = 'OPEN'",

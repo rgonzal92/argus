@@ -295,16 +295,16 @@ def record_page(
         retried, downgraded = ({**doubted}, {}) if outcome == "done" and page.attempts < MAX_ATTEMPTS else ({}, doubted)
         downgraded |= {acs[ref]: "no matching item" for ref in no_match}
         # a criterion the ticket left unsettled, explored for its hint: what was found is reported, never a verdict
-        capped = [
-            i for i in resolutions if mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION and mine[i].waiver_reason
-        ]
         downgraded |= {
-            i: f"{mine[i].waiver_reason}; recorded {resolutions[i][0].value}" for i in capped if i not in retried
+            i: f"{mine[i].waiver_reason}; recorded {r[0].value}"
+            for i, r in resolutions.items()
+            if mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION and mine[i].waiver_reason and i not in retried
         }
-        unverified = {
-            i: (ObligationStatus.UNVERIFIED, None, resolutions.get(i, (None, None, None))[2]) for i in downgraded
+        resolutions = {
+            i: (ObligationStatus.UNVERIFIED, None, r[2]) if i in downgraded else r
+            for i, r in {**dict.fromkeys(downgraded, (ObligationStatus.UNVERIFIED, None, None)), **resolutions}.items()
+            if i not in retried
         }
-        resolutions = {i: r for i, r in {**resolutions, **unverified}.items() if i not in retried}
         for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
             path = item if item.startswith(("/", "http")) else re.sub(r":\w+", item, page.route, count=1)
             route_values.learn(conn, [path] if ":" not in path else [], "discovered", detail=f"{ref}: {how}", now=now)
@@ -327,7 +327,14 @@ def record_page(
         for oid, (status, bug_id, evidence_cas) in resolutions.items():
             bug_id = bug_id or (found if status is ObligationStatus.FAILED else None)
             if coverage.resolve(
-                conn, oid, status, ResolvedBy.EXPLORER, bug_id=bug_id, evidence_cas=evidence_cas, ts_ms=now
+                conn,
+                oid,
+                status,
+                ResolvedBy.EXPLORER,
+                bug_id=bug_id,
+                evidence_cas=evidence_cas,
+                waiver_reason=downgraded.get(oid),  # the Unverified reason, stored with it
+                ts_ms=now,
             ):
                 resolved.append(oid)
         done = (

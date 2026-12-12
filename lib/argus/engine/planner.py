@@ -17,7 +17,7 @@ import msgspec
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageReason, ResolvedBy, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
 from argus.core.sanitize import clean, mask
-from argus.engine import fsm, hydrator
+from argus.engine import fsm, hydrator, unverified
 from argus.engine.hydrator import ACTOR, UNSETTLED, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
 from argus.store import coverage, db, decisions, events, pages, run_pages, runs
@@ -26,9 +26,7 @@ from argus.store.cas import CAS
 K = ObligationKind
 OBLIGATION_DELETED = "obligation.deleted"
 BACKEND_REF = "backend"
-COMMENTED = ". A Jira comment names it (a hint, checked by nobody): "
 COMMENT_CAP = 200  # characters of a quoted comment
-HINTED = ". A hint from the code, matched by field name and checked by nobody: "
 Hint = Callable[[int, str], str]  # (page, criterion text) -> what the code says about it, or ''
 
 
@@ -36,7 +34,6 @@ def _no_hint(page_id: int, text: str) -> str:
     return ""
 
 
-NOT_SETTLED = "not settled in the ticket and nobody answered its question: nothing to check it against"
 GATES = (RunStatus.AWAITING_PLAN_APPROVAL, RunStatus.AWAITING_CLOSE_DECISION)
 _PATH = re.compile(r"(?<![\w/])/[\w:/#.-]*")
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
@@ -118,7 +115,9 @@ def build(
     # settled to check it against. It is recorded UNVERIFIED at once, and the Run goes on to end BLOCKED.
     asked = [] if run.review else [d.question for d in decisions.open_blocking(conn, run.ticket_key, run.run_id)]
     unsettled = {
-        ac.id: NOT_SETTLED for ac in acs if any(q.startswith(f"{run.ticket_key} {ac.id} {UNSETTLED}") for q in asked)
+        ac.id: unverified.NOT_SETTLED
+        for ac in acs
+        if any(q.startswith(f"{run.ticket_key} {ac.id} {UNSETTLED}") for q in asked)
     }
     for ac in acs:
         page_id = _ac_page(conn, ac, table, ranked or list(named))
@@ -130,8 +129,8 @@ def build(
             its_id = re.compile(rf"(?i)\b{re.sub(r'\W', r'\\W?', ac.id)}\b")
             quoted = next((c for c in dossier.ticket.comments if its_id.search(c)), "") if dossier.ticket else ""
             said = hint(page_id, ac.text) if page_id is not None and not quoted else ""
-            quote = f'{COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
-            unsettled[ac.id] += quote if quoted else f"{HINTED}{said}" * bool(said)
+            quote = f'{unverified.COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
+            unsettled[ac.id] += quote if quoted else f"{unverified.HINTED}{said}" * bool(said)
             steps += [(ac.id, page_id)] if page_id is not None and (quoted or said) else []  # explored, then capped
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
@@ -158,11 +157,12 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
     for kind, ref, text, on_page in plan.obligations:
         added = coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
         if kind is K.ACCEPTANCE_CRITERION and ref in plan.unsettled:
-            why = plan.unsettled[ref]
             if any(step == ref for step, _ in plan.steps):  # a hint to check: explored, capped when recorded
-                coverage.note(conn, added, why)
+                coverage.note(conn, added, plan.unsettled[ref])
             else:
-                coverage.resolve(conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
+                coverage.resolve(
+                    conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=plan.unsettled[ref]
+                )
 
 
 def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:

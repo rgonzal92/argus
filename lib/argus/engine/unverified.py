@@ -1,0 +1,26 @@
+"""The Unverified reason: why an obligation ended Unverified, in words a person reads.
+
+Every reason the engine sets is stored with the obligation (`coverage_obligations.waiver_reason`) when it is resolved:
+`coverage.resolve` refuses an UNVERIFIED with none. The report, the staged Jira comment and `run status` read it
+there and nowhere else. While an obligation is OPEN the same column may hold a hint (`coverage.note`), which becomes
+its reason when it closes. The texts below are the reasons the engine gives; a downgrade gives its own.
+"""
+
+from argus.core.observability import MAX_SWEEP_CALLS
+
+NOT_SETTLED = "not settled in the ticket and nobody answered its question: nothing to check it against"
+HINTED = ". A hint from the code, matched by field name and checked by nobody: "
+COMMENTED = ". A Jira comment names it (a hint, checked by nobody): "
+NOT_RESOLVED = "still open when the Run closed: no explorer verified or failed it"
+UNPLACED_TEXT = "Whether this bug is the ticket's own change"
+UNPLACED = "the code map cannot place the bug, so nothing says whether the ticket's change caused it"
+NO_LOG_SOURCE = "the backend sweep did not run: the Grafana server lists no single Loki datasource"
+NO_LOG_CHECK = "No backend log check ran ([grafana] sweep = false)."  # no obligation: said where the sweep would be
+
+
+def partial(swept: int, left: int) -> str:
+    """The sweep's reason when the call cap cut it short and nothing failed."""
+    return (
+        f"backend sweep PARTIAL: {swept} of {swept + left} ids swept,"
+        f" {left} left out past the {MAX_SWEEP_CALLS}-call cap"
+    )

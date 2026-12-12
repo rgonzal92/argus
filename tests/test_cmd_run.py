@@ -36,7 +36,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery, bind_loki
-from argus.engine import dispatcher, fsm, planner, prepass, triage
+from argus.engine import dispatcher, fsm, prepass, triage, unverified
 from argus.engine.ports import BROWSER_STEP, ENV_WARNING, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import jira
 from argus.store import (
@@ -332,7 +332,7 @@ def test_without_review_a_tbd_criterion_is_unverified_and_the_plan_gate_passes(c
     out = ok(ctx, cmd_run.run_plan, run_id)
     assert f"run {run_id} PREPASS_RUNNING" in out and last(out) == f"next: argus run prepass {run_id}"
     (ac,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)
-    assert (ac.status, ac.waiver_reason) == (ObligationStatus.UNVERIFIED, planner.NOT_SETTLED)
+    assert (ac.status, ac.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOT_SETTLED)
     assert decisions.open_blocking(ctx.db(), KEY, run_id)  # still there for the human, after the Run
 
 
@@ -755,12 +755,12 @@ def test_a_sweep_with_no_single_loki_source_is_unverified_at_once_and_asks_nobod
     run_id, conn = explored(ctx), ctx.db()
     out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=listed.encode())
     (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
-    assert (sweep.status, sweep.waiver_reason) == (ObligationStatus.UNVERIFIED, triage.NO_LOG_SOURCE)
+    assert (sweep.status, sweep.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NO_LOG_SOURCE)
     run = view.run_of(conn, run_id)
     assert (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)  # closed, never looping on --sweep
-    assert out.startswith(triage.NO_LOG_SOURCE) and last(out) == f"next: argus run report {run_id}"
+    assert out.startswith(unverified.NO_LOG_SOURCE) and last(out) == f"next: argus run report {run_id}"
     text = view.report_md(conn, run, None)
-    assert f"(unverified: {triage.NO_LOG_SOURCE})" in text, [ln for ln in text.splitlines() if "sweep" in ln]
+    assert f"(unverified: {unverified.NO_LOG_SOURCE})" in text, [ln for ln in text.splitlines() if "sweep" in ln]
 
 
 def explored(ctx: Ctx) -> str:
@@ -919,7 +919,7 @@ def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx)
     assert (run.status, run.qa_status) == (RunStatus.REPORTED, QAStatus.BLOCKED)
     assert not conn.execute("SELECT 1 FROM decisions WHERE run_id = ?", (run_id,)).fetchall()  # no question asked
     text = (ctx.views_dir / f"REPORT-{run_id}.md").read_text()
-    assert fsm.NOT_RESOLVED in text and triage.NO_LOG_SOURCE in text and "(waived:" not in text
+    assert unverified.NOT_RESOLVED in text and unverified.NO_LOG_SOURCE in text and "(waived:" not in text
     (draft,) = drafts.staged(conn)
     assert (draft.run_id, draft.action, draft.published_ms) == (run_id, DraftAction.COMMENT, None)
     assert not conn.execute("SELECT 1 FROM fixtures_ledger WHERE status = 'LIVE'").fetchall()

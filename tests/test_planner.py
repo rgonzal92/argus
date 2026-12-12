@@ -19,7 +19,7 @@ from argus.core.enums import (
     RunStatus,
 )
 from argus.core.models import BugObservation, RunRecord, encode_json
-from argus.engine import fsm, hydrator, leases, planner
+from argus.engine import fsm, hydrator, leases, planner, unverified
 from argus.engine.planner import PlanError
 from argus.store import coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
@@ -228,7 +228,7 @@ def test_without_review_an_unsettled_criterion_is_unverified_at_plan_time_and_th
     assert after.status is RunStatus.PREPASS_RUNNING and _transitions(conn, run.run_id) == ["T2", "T3", "T4", "T5"]
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     assert (found[AC[1]].status, found[AC[2]].status) == (ObligationStatus.UNVERIFIED, ObligationStatus.OPEN)
-    assert found[AC[1]].waiver_reason == planner.NOT_SETTLED
+    assert found[AC[1]].waiver_reason == unverified.NOT_SETTLED
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[2]]  # nothing to explore for AC1
     assert decisions.open_blocking(conn, KEY, run.run_id)  # the question stays for the human
     assert fsm.qa_status(conn, after) is QAStatus.BLOCKED
@@ -248,7 +248,7 @@ def test_a_code_hint_is_added_to_the_reason_and_changes_nothing_else(conn: sqlit
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     # a hint to check: the criterion is explored, and its reason waits on it for record_page to cap the result
     assert found[AC[1]].status is ObligationStatus.OPEN
-    assert found[AC[1]].waiver_reason == f"{planner.NOT_SETTLED}{planner.HINTED}Limit max 200 (LimitValidator)"
+    assert found[AC[1]].waiver_reason == f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit max 200 (LimitValidator)"
     assert seen == [(p["/dashboard"], "the limit is TBD")]  # asked only for the unsettled criterion
     assert sorted(pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step) == [AC[1], AC[2]]
     assert found[AC[2]].waiver_reason is None
@@ -270,10 +270,10 @@ def test_a_jira_comment_that_names_the_criterion_is_quoted_ahead_of_the_code(
     assert hydrator.ticket_hash(ticket) == hydrator.ticket_hash(dossier.ticket)  # a new comment is not drift
     planner.plan(conn, cas, run.run_id, facts, hint=lambda page_id, text: "Limit: max 200 (V)")
     found = {o.ref: o.waiver_reason or "" for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
-    quote = found[AC[1]].removeprefix(planner.NOT_SETTLED + planner.COMMENTED)
+    quote = found[AC[1]].removeprefix(unverified.NOT_SETTLED + unverified.COMMENTED)
     assert quote.startswith('"For ac 1 the limit is 200, password=') and "hunter2" not in quote
-    assert len(quote) == planner.COMMENT_CAP + 2 and planner.HINTED not in found[AC[1]]
-    assert found[AC[2]] == f"{planner.NOT_SETTLED}{planner.HINTED}Limit: max 200 (V)"  # no comment names it
+    assert len(quote) == planner.COMMENT_CAP + 2 and unverified.HINTED not in found[AC[1]]
+    assert found[AC[2]] == f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit: max 200 (V)"  # no comment names it
 
 
 def test_with_the_sweep_switched_off_no_sweep_is_planned_or_re_planned(conn: sqlite3.Connection, cas: CAS) -> None:

@@ -7,13 +7,14 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from argus.core.config import GrafanaConfig
-from argus.core.enums import ObligationKind, RunStatus
+from argus.core.enums import ObligationKind, ObligationStatus, RunStatus
 from argus.core.models import Bug, Draft, GrafanaSource, JsonValue, RunPage, RunRecord, encode_json
 from argus.core.observability import MAX_SWEEP_CALLS, LogQuery, bind_loki
 from argus.core.sanitize import clean, fence, mask
-from argus.engine import fsm
+from argus.engine import fsm, unverified
 from argus.engine.leases import RECORDED, Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, SWEEP_RECORDED, EnvReport
+from argus.engine.unverified import NO_LOG_CHECK
 from argus.store import bugs, coverage, events, route_values, run_pages, runs, signals
 
 ROWS = 40  # lines per listing before the rest is counted instead
@@ -146,12 +147,9 @@ def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: st
 
 
 def doubts(conn: sqlite3.Connection, run_id: str) -> dict[int, str]:
-    """Why each UNVERIFIED obligation is not verified, as its record-page, the engine or the sweep said."""
-    said = {int(i): str(w) for e in events.of_type(conn, RECORDED, run_id=run_id) for i, w in _notes(e.payload)}
-    obligations = coverage.for_run(conn, run_id)
-    said |= {o.obligation_id: o.waiver_reason for o in obligations if o.status == "UNVERIFIED" and o.waiver_reason}
-    sweep = [o.obligation_id for o in obligations if o.kind is ObligationKind.BACKEND_SWEEP]
-    return said | (dict.fromkeys(sweep, why) if (why := partial(conn, run_id)) else {})
+    """The Unverified reason of each UNVERIFIED obligation, as stored with it (engine.unverified)."""
+    obligations = coverage.for_run(conn, run_id, status=ObligationStatus.UNVERIFIED)
+    return {o.obligation_id: o.waiver_reason for o in obligations if o.waiver_reason}
 
 
 def evidence(conn: sqlite3.Connection, run_id: str) -> dict[int, str]:
@@ -185,9 +183,7 @@ def partial(conn: sqlite3.Connection, run_id: str) -> str:
     left, done = p.get("left_out"), p.get("swept")
     if p.get("outcome") != "UNVERIFIED" or not isinstance(left, int) or not isinstance(done, int) or not left:
         return ""
-    return (
-        f"backend sweep PARTIAL: {done} of {done + left} ids swept, {left} left out past the {MAX_SWEEP_CALLS}-call cap"
-    )
+    return unverified.partial(done, left)
 
 
 def left_out(n: int) -> str:
@@ -234,7 +230,7 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     left = swept[-1].payload.get("left_out") if swept else 0
     said = partial(conn, run.run_id) or (f"Backend sweep{left_out(left)}" if isinstance(left, int) and left else "")
     lines += [f"- {said}"] if said else []
-    lines += [f"- {fsm.NO_LOG_CHECK}"] * (not coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP))
+    lines += [f"- {NO_LOG_CHECK}"] * (not coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP))
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
     rows, why, saw = [], doubts(conn, run.run_id), evidence(conn, run.run_id)

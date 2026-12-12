@@ -14,7 +14,7 @@ from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
 from argus.core.policy import FIELD_EXPORT
-from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage
+from argus.engine import fsm, hydrator, leases, planner, spec_compiler, triage, unverified
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, events, grafana, pages, route_values, run_pages, runs
@@ -347,7 +347,7 @@ def run_close(ctx: Ctx, args: Args) -> str:
                     grafana.put_sources(conn, found)
             if grafana.source(conn, "loki") is None:
                 triage.record_sweep(conn, run_id, None, no_source=True)
-                return view.status(conn, run_id, head=triage.NO_LOG_SOURCE, most=_most(ctx))
+                return view.status(conn, run_id, head=unverified.NO_LOG_SOURCE, most=_most(ctx))
         if sweep and results is None:
             return view.sweep_calls(run_id, plan, left, grafana.source(conn, "loki"), g)
         note = drift_note(ctx, view.run_of(conn, run_id))

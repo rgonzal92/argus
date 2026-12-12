@@ -32,7 +32,7 @@ from argus.core.models import (
     sample_path,
 )
 from argus.core.observability import LogQuery
-from argus.engine import fsm
+from argus.engine import fsm, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
@@ -53,11 +53,6 @@ _EXCEPTION = re.compile(r"\b(?:[A-Za-z_$][\w$]*\.)*[A-Z][\w$]*(?:Exception|Error
 _FRAME = re.compile(r"^\s+at\s+(.+?)(?:\s+in\s+\S+:line\s+\d+)?\s*$", re.M)
 _RECORD = frozenset({"level", "msg", "message"})  # a structured log record's fields: never a reply envelope's
 _FIELDS = ("severity", "endpoint", "http_status", "error_class", "top_frame", "first_build", "last_build", "bug_id")
-
-
-NO_LOG_SOURCE = "the backend sweep did not run: the Grafana server lists no single Loki datasource"
-UNPLACED_TEXT = "Whether this bug is the ticket's own change"
-UNPLACED = "the code map cannot place the bug, so nothing says whether the ticket's change caused it"
 
 
 def _in_write(conn: sqlite3.Connection, what: str) -> None:
@@ -161,8 +156,12 @@ def observe(
         question = f"The code map cannot place bug {bug_id}: is it the ticket's own change?"
         decisions.ask(conn, question, page_id=page_id, blocking=True, run_id=run_id, gate="close", bug_id=bug_id)
     elif own_change is None:  # nobody is asked: the bug is not counted as the ticket's, and the Run cannot pass
-        ob = coverage.add(conn, run_id, ObligationKind.ANOMALY, f"bug {bug_id}", UNPLACED_TEXT, page_id=page_id)
-        coverage.resolve(conn, ob, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=UNPLACED)
+        ob = coverage.add(
+            conn, run_id, ObligationKind.ANOMALY, f"bug {bug_id}", unverified.UNPLACED_TEXT, page_id=page_id
+        )
+        coverage.resolve(
+            conn, ob, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=unverified.UNPLACED
+        )
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
     payload["via"] = via
@@ -387,10 +386,17 @@ def record_sweep(
                     )
                 )
             found = list(dict.fromkeys(found))
+        swept = len({i for i, _, _ in events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id) if i})
         if outcome is not ObligationStatus.OPEN:  # an own-change bug, when the sweep found one
             bug_id = found[0] if found else None
+            why = (
+                unverified.NO_LOG_SOURCE
+                if no_source
+                else unverified.partial(swept - left_out, left_out)
+                if left_out and not lines
+                else None
+            )
             for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):
-                why = NO_LOG_SOURCE if no_source else None
                 coverage.resolve(
                     conn, ob.obligation_id, outcome, ResolvedBy.COORDINATOR, bug_id=bug_id, waiver_reason=why
                 )
@@ -399,8 +405,7 @@ def record_sweep(
             "queries": len(results or ()),
             "lines": len(lines or ()),
             "left_out": left_out,
-            "swept": len({i for i, _, _ in events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id) if i})
-            - left_out,
+            "swept": swept - left_out,
         }
         events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
         fsm.advance(conn, run_id)

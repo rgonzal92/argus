@@ -19,7 +19,7 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, JsonValue
-from argus.engine import fsm, leases
+from argus.engine import fsm, leases, unverified
 from argus.engine.leases import StaleLease
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
 from argus.store import bugs, coverage, db, events, run_pages, runs
@@ -269,7 +269,11 @@ def test_without_review_a_page_nobody_resolved_closes_the_run_unverified(conn: s
     leases.release(conn, _claim(conn, run_id, 1_002).lease_id, reason="SubagentStop", now=1_003)
     assert (run := runs.get(conn, run_id)) and run.status is S.CLOSED  # nobody was asked to waive or re-queue
     (ob,) = coverage.for_run(conn, run_id)
-    assert (ob.obligation_id, ob.status, ob.waiver_reason) == (oid, ObligationStatus.UNVERIFIED, fsm.NOT_RESOLVED)
+    assert (ob.obligation_id, ob.status, ob.waiver_reason) == (
+        oid,
+        ObligationStatus.UNVERIFIED,
+        unverified.NOT_RESOLVED,
+    )
     assert fsm.next_step(conn, run_id) == f"argus run report {run_id}"
 
 
@@ -373,7 +377,9 @@ def test_a_no_match_is_an_answer_not_a_slip_and_is_not_retried(conn: sqlite3.Con
     rec = leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC1], now=1_001)
     assert (rec.page.status, rec.downgraded, rec.retried) == (P.DONE, {ac: "no matching item"}, {})
     (ob,) = coverage.for_run(conn, run_id)
-    assert ob.status is ObligationStatus.UNVERIFIED
+    assert (ob.status, ob.waiver_reason) == (ObligationStatus.UNVERIFIED, "no matching item")  # stored with it
+    run = runs.get(conn, run_id)
+    assert run and f"{AC1}: " in fsm.comment(conn, run) and "no matching item" in fsm.comment(conn, run)
 
 
 def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn: sqlite3.Connection) -> None:

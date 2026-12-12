@@ -15,6 +15,7 @@ from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
 from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
+from argus.engine.unverified import NO_LOG_CHECK, NOT_RESOLVED
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.decisions import Gate
@@ -33,10 +34,6 @@ _YES = frozenset({"yes", "y", "own", "ok", "continue", "proceed"})
 MAX_EXPLORERS = 3  # live leases across all Runs, unless browser.max_explorers says otherwise
 PLAN_GATE: Gate = "plan"
 CLOSE_GATE: Gate = "close"
-
-
-NO_LOG_CHECK = "No backend log check ran ([grafana] sweep = false)."
-NOT_RESOLVED = "still open when the Run closed: no explorer verified or failed it"
 
 
 def affirmative(text: str) -> bool:
@@ -279,8 +276,13 @@ def _settled(conn: Conn, run: RunRecord) -> RunRecord:
     Never the sweep and never drift: those still hold the Gate."""
     for o in [] if run.review else _open(conn, run.run_id):
         if o.page_id is not None and o.kind is not K.DRIFT:
-            why = o.waiver_reason or NOT_RESOLVED  # a hinted criterion keeps its hint
-            coverage.resolve(conn, o.obligation_id, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
+            coverage.resolve(  # a hinted criterion keeps its hint
+                conn,
+                o.obligation_id,
+                O.UNVERIFIED,
+                ResolvedBy.COORDINATOR,
+                waiver_reason=o.waiver_reason or NOT_RESOLVED,
+            )
     return run
 
 
@@ -455,14 +457,16 @@ def placed(conn: Conn, run_id: str) -> dict[str, str]:
     """By bug id, what placed each bug the Run saw in the code, as a note for the report, the comment and `bug
     show`: the sighting event's `via`, or that the code map could not place it (`own_change` None). A sighting with
     neither (one from before `via`, or an EXPLORE Run's) has no note."""
-    said = [e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id)]
-    notes = {str(p["bug_id"]): f" (placed by {p['via']})" for p in said if p.get("via")}
     return {
-        str(p["bug_id"]): " (the code map could not place it)" for p in said if p.get("own_change", 0) is None
-    } | notes
+        str(p["bug_id"]): f" (placed by {p['via']})" if p.get("via") else " (the code map could not place it)"
+        for p in (e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id))
+        if p.get("via") or p.get("own_change", 0) is None
+    }
 
 
-def _comment(conn: Conn, run: RunRecord) -> str:
+def comment(conn: Conn, run: RunRecord) -> str:
+    """The Jira comment report() stages: QA Status, each obligation with its Unverified reason or waiver, and the
+    bugs the Run saw with what placed them."""
     obligations, sightings = coverage.for_run(conn, run.run_id), bugs.run_sightings(conn, run.run_id)
     lines = [f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})", "Coverage:"]
     lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in obligations]
@@ -481,7 +485,7 @@ def report(conn: Conn, run_id: str, actor: str) -> tuple[RunRecord, Draft | None
     with db.write(conn):
         run, draft = _get(conn, run_id, live=True), None
         if run.mode is RunMode.VERIFY and run.ticket_key:
-            body: dict[str, JsonValue] = {"body": sanitize.mask(sanitize.clean(_comment(conn, run)))}
+            body: dict[str, JsonValue] = {"body": sanitize.mask(sanitize.clean(comment(conn, run)))}
             draft = drafts.stage(conn, DraftAction.COMMENT, run.ticket_key, body, run_id=run_id)
         payload: dict[str, JsonValue] = {"draft_id": draft.draft_id} if draft else {}
         return transition(conn, run_id, S.REPORTED, actor=actor, payload=payload), draft
