@@ -151,7 +151,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.env_seed`: Staging write-Probe target provisioning and Fixture lifecycle (spec section 8.6).
   - public: `GONE`, `JSON_HEADERS`, `WARM_QUIET_MS`, `RESTORE_S`, `BorrowLease`, `WriteRefused`, `ProvisionedTarget`, `Replay`, `call_matches`, `aenter`, `accepted`, `send`, `seed`, `CreateWatch`, `watch_creates`, `teardown`, `Matrix`, `WriteEnv`
 - `argus.integrations.envcheck`: `env check`: deployed Build and service health (cookie-less HTTP(S) and shared response assessment).
-  - public: `OFF`, `Answer`, `assess`, `env_report`
+  - public: `OFF`, `Answer`, `SIGNED_OUT`, `assess`, `env_report`
 - `argus.integrations.jira`: Jira through the `acli` binary (spec section 7): synchronous subprocess calls, no shell, no stored credential.
   - public: `TIMEOUT_S`, `KEY_BATCH`, `VIEW_FIELDS`, `JiraError`, `not_found`, `view`, `field_list`, `search`, `search_keys`, `decode_tickets`, `view_for`, `search_tickets`, `search_text`, `lookup_keys`, `publish`
 - `argus.integrations.locators`: Locators (spec section 8.5): an intent ('reserve button') is found through its anchors in the order test id, role and accessible name, stable selector, source component, inside the frame its frame chain names.

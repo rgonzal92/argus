@@ -1,7 +1,17 @@
 """integrations/watch.py: what a lease learns from first-party JSON, on plain values."""
 
-from argus.core.enums import SignalKind
-from argus.integrations.watch import Watch, records
+import asyncio
+from types import SimpleNamespace
+from typing import cast
+
+from playwright.async_api import StorageState
+
+from argus.core.enums import PrepassResult, SignalKind
+from argus.core.models import PageOutcome, PageTask
+from argus.integrations import runtime
+from argus.integrations.auth import Auth
+from argus.integrations.runtime import BrowserRuntime
+from argus.integrations.watch import Watch, claims, identity, records
 
 RULES = [
     {"id": "r1", "name": "High drift", "threshold": 5, "enabled": True, "notify": ["ops"]},
@@ -51,6 +61,18 @@ def test_a_rest_body_without_an_id_is_the_record_its_url_ends_on_and_another_kin
     assert hit[1] == "PUT /api/units/:id: limit"
 
 
+def test_identity_reads_objects_and_a_jwt_payload_and_never_a_list_or_an_opaque_token() -> None:
+    me = {
+        "user": {"organizationId": "north", "roles": ["admin", 3]},
+        "organizations": [{"tenantId": "south"}],
+        "tid": 7,
+    }
+    assert identity(me) == ({"north", "7"}, {"admin"})
+    assert identity({"role": "viewer", "orgName": "x", "tenant": None}) == (set(), {"viewer"})
+    assert claims("Bearer e30.eyJ0aWQiOiAibm9ydGgifQ.sig") == {"tid": "north"}
+    assert claims("Bearer opaque") == {} and claims("a.b.c") == {} and identity([{"tid": "x"}]) == (set(), set())
+
+
 def test_a_2xx_reply_without_a_required_field_is_schema_drift() -> None:
     w = Watch(lambda method, path: ["id", "name"] if (method, path) == ("GET", "/api/items/:id") else [])
     hits = w.saw("GET", "/api/items/:id", "GET /api/items/:id", False, None, {"id": 1, "name": None})
@@ -62,3 +84,36 @@ def test_a_2xx_reply_without_a_required_field_is_schema_drift() -> None:
         )
     ]
     assert w.saw("GET", "/api/other", "GET /api/other", False, None, [1]) == []
+
+
+def test_a_page_on_a_sign_in_screen_is_checked_once_more_only_after_a_refresh_that_worked() -> None:
+    expired = PageOutcome(PrepassResult.ERROR, error="sign-in expired", auth_expired=True)
+    task = PageTask(run_id="r1", page_id=1, route="/units", build="a", persona="admin")
+
+    def run(alive: bool, *outcomes: PageOutcome) -> tuple[PageOutcome, list[str], dict[str, StorageState | None]]:
+        rt, left, asked = object.__new__(BrowserRuntime), list(outcomes), list[str]()
+
+        async def check(_task: PageTask) -> PageOutcome:
+            return left.pop(0)
+
+        async def refresh(persona: str) -> bool:
+            asked.append(persona)
+            return alive
+
+        rt._page_check = check  # type: ignore[method-assign, assignment]
+        rt.auth = cast(Auth, SimpleNamespace(refresh=refresh, signed_personas=lambda: ["admin"]))
+
+        async def go() -> tuple[PageOutcome, dict[str, StorageState | None]]:
+            with rt.cached_states({"admin": None}):
+                return await rt.page_check(task), runtime._PREPASS_STATES.get()[1]  # type: ignore[index]
+
+        outcome, cached = asyncio.run(go())
+        assert not left
+        return outcome, asked, cached
+
+    clean = PageOutcome(PrepassResult.CLEAN)
+    assert run(True, clean)[:2] == (clean, [])  # a signed-in page asks for nothing
+    outcome, asked, cached = run(True, expired, clean)
+    assert outcome == clean and asked == ["admin"] and "admin" not in cached  # the stale state is read again
+    assert run(True, expired, expired)[:2] == (expired, ["admin"])  # one refresh, one more check, never a loop
+    assert run(False, expired)[:2] == (expired, ["admin"])  # the refresh failed: the engine holds

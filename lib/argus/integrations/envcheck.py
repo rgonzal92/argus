@@ -57,13 +57,16 @@ def _json(a: Answer) -> object:
     return doc if isinstance(doc := parse_json(a.body), dict | list) else None
 
 
+SIGNED_OUT = "to sign-in with the session"
+
+
 def _judge(a: Answer, session: bool) -> tuple[str, str]:
     """('ok' | 'failed' | 'warn' | 'down', why)."""
     if a.status is None:
         return "down", f"{a.url}: {a.error}"
     if 300 <= a.status < 400:
         if a.sign_in:
-            return "down", f"{a.url}: HTTP {a.status} to sign-in with the session: sign in again"
+            return "down", f"{a.url}: HTTP {a.status} {SIGNED_OUT}: sign in again"
         if not session:
             return "warn", f"{a.url}: HTTP {a.status} redirected to {a.location}: not checked, no session here"
         return "failed", f"{a.url}: HTTP {a.status} to {a.location}"
