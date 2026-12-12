@@ -25,6 +25,12 @@ def recorded(hint: str, found: str) -> str:
     return f"{hint}{_RECORDED}{found}"
 
 
+def hint_of(reason: str | None) -> str | None:
+    """The hint a `recorded` reason starts with; None for any other reason. A Build change reopens the criterion
+    with it: the ticket is as unsettled on the new Build."""
+    return reason.rpartition(_RECORDED)[0] or None if reason else None
+
+
 def build_moved(old: str, new: str) -> str:
     """The reason of the drift obligation a Build change after the pre-pass leaves: nothing was checked twice."""
     return f"the Build changed from {old} to {new} after the pre-pass: the Run's results come from both"

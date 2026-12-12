@@ -22,7 +22,7 @@ import msgspec
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, ResolvedBy, RunStatus
 from argus.core.models import Decision, JsonValue, RunRecord
-from argus.engine import dispatcher, fsm, triage
+from argus.engine import dispatcher, fsm, triage, unverified
 from argus.engine.ports import (
     ENV_WARNING,
     NET_TRACE,
@@ -163,8 +163,12 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
                 return False
             if asked and not fsm.affirmative(asked.answer or ""):
                 raise PrepassError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
+            explored = coverage.for_run(conn, run_id, status=OB.UNVERIFIED, kind=K.ACCEPTANCE_CRITERION)
             run_pages.reset_prepass(conn, run_id)
             coverage.reopen_for_build(conn, run_id, ts_ms=now)
+            for o in explored:  # the ticket is as unsettled on the new Build: a reopened criterion keeps its hint
+                if hint := unverified.hint_of(o.waiver_reason):
+                    coverage.note(conn, o.obligation_id, hint)
             _changed(conn, run, new, now)
         elif signed_out := _left_in_error(conn, run_id):
             run_pages.reset_prepass(conn, run_id, signed_out)

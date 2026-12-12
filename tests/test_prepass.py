@@ -294,6 +294,21 @@ def test_a_build_change_after_the_prepass_is_logged_and_keeps_the_run_from_passi
     assert (moved.status, moved.waiver_reason) == (OB.UNVERIFIED, unverified.build_moved("a", "b"))
 
 
+def test_a_build_change_reopens_an_unsettled_criterion_with_its_hint(conn: sqlite3.Connection) -> None:
+    """The ticket is as unsettled on the new Build: the hint must cap what the next explorer records too."""
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    hint = f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit: max 200 (V)"
+    with db.write(conn):
+        other = coverage.add(conn, run_id, K.ACCEPTANCE_CRITERION, AC2, "it saves", page_id=ids["/dashboard"])
+        coverage.resolve(conn, other, OB.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason="no matching item")
+        (ac1,) = [o for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION) if o.ref == AC1]
+        said = unverified.recorded(hint, OB.VERIFIED.value)  # as leases.record_page caps it
+        coverage.resolve(conn, ac1.obligation_id, OB.UNVERIFIED, ResolvedBy.EXPLORER, waiver_reason=said)
+    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
+    found = {o.ref: (o.status, o.waiver_reason) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)}
+    assert found == {AC1: (OB.OPEN, hint), AC2: (OB.OPEN, None)}  # a doubt about the old Build's check is gone
+
+
 # ---------------------------------------------------------------- pending
 
 
