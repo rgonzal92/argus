@@ -75,6 +75,7 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
     queued, stepped = run_pages.for_run(conn, run_id, status=Q), {p.step for p in run_pages.for_run(conn, run_id)}
     open_acs = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.ACCEPTANCE_CRITERION)
     open_ac = {o.page_id for o in open_acs if o.ref not in stepped}  # a criterion with a step of its own has it
+    open_refs = {o.ref for o in open_acs}
     rows = [
         PageRow(
             page_id=p.page_id,
@@ -88,9 +89,7 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
     decided = decide(run.budget, rows)
     run_pages.set_status_many(conn, run_id, decided)
     for p in (p for p in queued if p.step):  # every budget explores an open criterion's step, and only that
-        run_pages.set_status_many(
-            conn, run_id, {p.page_id: Q if p.step in {o.ref for o in open_acs} else C}, step=p.step
-        )
+        run_pages.set_status_many(conn, run_id, {p.page_id: Q if p.step in open_refs else C}, step=p.step)
     cleared = [page_id for page_id, s in decided.items() if s is C]
     if cleared:
         value = _saved_value(conn)

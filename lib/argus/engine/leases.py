@@ -57,9 +57,8 @@ class Recorded(Struct, frozen=True):
     bug_id: str | None  # the finding's bug, which each FAILED resolution without a bug of its own takes
     ac_macros: tuple[str, ...]  # ac_macro_name of each criterion verified now: the lease's steps are stored as these
     own_change: bool | None = None  # whether the finding's bug was placed on the ticket's own change
-    downgraded: dict[int, str] = msgspec.field(
-        default_factory=dict
-    )  # obligation id -> why its VERIFIED was recorded as UNVERIFIED
+    # obligation id -> why it was recorded UNVERIFIED: a VERIFIED that did not stand, or a criterion with no match
+    downgraded: dict[int, str] = msgspec.field(default_factory=dict)
 
 
 class StaleLease(Exception):
