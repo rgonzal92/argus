@@ -77,6 +77,7 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
     """Judge version and health answers into an EnvReport. A 404 on the health path is a warning, never a hold, and
     so is a missing Build: only no reply, a failing health check or a sign-in redirect with the session holds."""
     down, warn, build, why = list[str](), list[str](), None, "env.version_path is empty"
+    out = any(a is not None and a.sign_in and a.status is not None and 300 <= a.status < 400 for a in (version, health))
     if version is not None:
         level, why = _judge(version, session)
         doc = raw_at(_json(version), env.build_key) if level == "ok" else None
@@ -96,7 +97,8 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
     fix = '; set [env] version_path to the app\'s version endpoint, or "" to skip it'
     warn = ([] if build or version is None else [f"build unknown ({why}): {OFF}{fix}"]) + warn
     silent = any(a is not None and a.status is None for a in (version, health))
-    return EnvReport(build, not down, detail="; ".join(down)[:400], warning="; ".join(warn)[:400], no_reply=silent)
+    detail, warning = "; ".join(down)[:400], "; ".join(warn)[:400]
+    return EnvReport(build, not down, detail=detail, warning=warning, no_reply=silent, signed_out=out)
 
 
 def env_report(base_url: str, env: EnvConfig, *, timeout_s: float = 5.0) -> EnvReport:

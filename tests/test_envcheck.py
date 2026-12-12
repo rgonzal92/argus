@@ -45,9 +45,10 @@ def test_only_an_unhealthy_app_holds() -> None:
     assert (moved.build, moved.healthy) == (None, True) and OFF in moved.warning
     signed_out = Answer(url=V, status=302, location="https://login.example.com/authorize", sign_in=True)
     out = assess(env, signed_out, OK, session=True)
-    assert not out.healthy and "to sign-in with the session" in out.detail
+    assert not out.healthy and out.signed_out and "to sign-in with the session" in out.detail
+    assert not any(r.signed_out for r in (good, missing, moved))
     down = assess(env, Answer(url=V, error="connection refused"), None, session=True)
-    assert not down.healthy and "connection refused" in down.detail
+    assert not down.healthy and not down.signed_out and "connection refused" in down.detail
     sick = assess(env, Answer(url=V, status=200, body=b'{"build": "7"}'), Answer(url=H, status=500), session=True)
     assert (sick.build, sick.healthy) == ("7", False) and "HTTP 500" in sick.detail
     said = assess(
@@ -58,6 +59,15 @@ def test_only_an_unhealthy_app_holds() -> None:
     )
     assert not said.healthy and '"ok": false' in said.detail
     assert down.no_reply and not (sick.no_reply or said.no_reply or out.no_reply or good.no_reply)
+
+
+def test_a_sign_in_redirect_is_told_however_long_the_other_reasons_are() -> None:
+    """The report's text is cut at 400 characters: a sign-in told after a long reason is still told."""
+    long = Answer(url=V, error="refused " * 80)  # its reason comes first, and fills the 400
+    out = assess(
+        SET, long, Answer(url=H, status=302, location="https://login.example.com/a", sign_in=True), session=True
+    )
+    assert out.signed_out and "sign-in" not in out.detail and len(out.detail) == 400
 
 
 def test_a_404_on_a_health_path_is_a_warning_not_a_hold() -> None:

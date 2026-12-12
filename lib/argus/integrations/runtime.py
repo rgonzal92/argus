@@ -32,7 +32,7 @@ from argus.core.models import (
 from argus.integrations import audits, env_seed, locators, macros, monitors, probes, reach, watch
 from argus.integrations.auth import Auth
 from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.envcheck import SIGNED_OUT, Answer, assess
+from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
 from argus.store import events, fixtures, navigation, observed, pages, route_values, run_pages, runs
@@ -210,7 +210,7 @@ class BrowserRuntime:
             persona = next((p for p in self.auth.signed_personas() if p != ANON), ANON)
         async with self.fresh(persona) as lease:
             report = await env_via(lease, base_url, self._settings.config.env)
-        if SIGNED_OUT in report.detail and await self._refreshed(persona):
+        if report.signed_out and await self._refreshed(persona):
             async with self.fresh(persona) as lease:
                 report = await env_via(lease, base_url, self._settings.config.env)
         return report
