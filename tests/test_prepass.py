@@ -80,10 +80,13 @@ def _run(
     status: RunStatus = S.PREPASS_RUNNING,
     build: str | None = None,
     budget: BudgetMode = BudgetMode.STANDARD,
+    review: bool = False,
 ) -> tuple[str, dict[str, int]]:
     """A VERIFY Run with its pages, one impacted_page obligation each, a criterion on the first route, the sweep."""
     with db.write(conn):
-        run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, ts_ms=1)
+        run = runs.create(
+            conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, review=review, ts_ms=1
+        )
         conn.execute("UPDATE runs SET status = ?, build = ? WHERE run_id = ?", (status.value, build, run.run_id))
         ids = {}
         for route, priority in routes.items():
@@ -218,8 +221,24 @@ def test_a_yes_does_not_cover_another_failure(conn: sqlite3.Connection) -> None:
     assert not prepass.apply_env(conn, run_id, msgspec.structs.replace(down, detail="health: HTTP 503"))
 
 
-def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3.Connection) -> None:
+def test_without_review_the_first_build_change_starts_over_by_itself_and_the_second_holds(
+    conn: sqlite3.Connection,
+) -> None:
     run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
+    _record(conn, run_id, ids["/dashboard"])
+    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))  # nobody is asked
+    run = _get(conn, run_id)
+    assert (run.status, run.build) == (S.PREPASS_RUNNING, "b") and not decisions.open_blocking(conn, KEY, run_id)
+    assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [None, None]
+    assert set(_obligations(conn, run_id).values()) == {OB.OPEN}
+    assert not prepass.apply_env(conn, run_id, EnvReport(build="c", healthy=True))  # once per Run
+    (asked,) = decisions.open_blocking(conn, None, run_id)
+    assert _get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL and "from b to c" in asked.question
+    assert fsm.next_step(conn, run_id) == f"argus run plan {run_id} --answer {asked.decision_id} <answer>"
+
+
+def test_with_review_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a", review=True)
     _record(conn, run_id, ids["/dashboard"])
     assert _obligations(conn, run_id)[(K.IMPACTED_PAGE, "/dashboard")] is OB.VERIFIED
     b = EnvReport(build="b", healthy=True)
@@ -233,6 +252,7 @@ def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3
         f" and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
     )
     fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
+    fsm.approve(conn, run_id, "human")  # --review holds the Gate after the answer too
     assert prepass.apply_env(conn, run_id, b)
     run = _get(conn, run_id)
     assert (run.status, run.build) == (S.PREPASS_RUNNING, "b")
@@ -244,12 +264,13 @@ def test_a_build_change_waits_then_continuing_discards_the_prepass(conn: sqlite3
 
 
 def test_a_declined_build_change_changes_nothing(conn: sqlite3.Connection) -> None:
-    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a", review=True)
     _record(conn, run_id, ids["/dashboard"])
     b = EnvReport(build="b", healthy=True)
     prepass.apply_env(conn, run_id, b)
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
     fsm.answer(conn, run_id, asked.decision_id, "no")
+    fsm.approve(conn, run_id, "human")
     before = _log(conn, run_id)
     with pytest.raises(prepass.PrepassError, match="abort"):
         prepass.apply_env(conn, run_id, b)

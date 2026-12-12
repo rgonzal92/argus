@@ -472,6 +472,10 @@ def report(conn: Conn, run_id: str, actor: str) -> tuple[RunRecord, Draft | None
         return transition(conn, run_id, S.REPORTED, actor=actor, payload=payload), draft
 
 
+def _replanned(conn: Conn, run_id: str) -> bool:
+    return any(e.payload.get("transition") == "T15" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id))
+
+
 def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) -> str:
     """The one command that moves the Run forward now (6.7). A claim that cannot succeed (max_explorers leases
     live across all Runs, or a lean Run holding one) is not offered: recording a live lease, the Run's own
@@ -484,6 +488,9 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     asks = _asks(conn, run, CLOSE_GATE if closing else PLAN_GATE)
     if (closing or s is S.AWAITING_PLAN_APPROVAL) and asks:
         return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
+    at_gate = s in (S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION) and not run.review
+    if at_gate and not _replanned(conn, r) and any(o.kind is K.DRIFT for o in opened):
+        return f"argus run plan {r} --replan"  # the criteria changed: one re-plan per Run needs no human
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
     live = [p for p in claimed if (p.lease_expires_ms or 0) > now]  # a claim re-queues the expired ones
     if s in (S.DISPATCHED, S.EXPLORING) and (_pages(conn, r, Q.QUEUED) or len(live) < len(claimed)):
