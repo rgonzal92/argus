@@ -37,8 +37,9 @@ def _run(
     *,
     budget: BudgetMode = BudgetMode.STANDARD,
     status: RunStatus = S.DISPATCHED,
+    review: bool = False,
 ) -> tuple[str, dict[str, int]]:
-    run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", budget=budget, ts_ms=1)
+    run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", budget=budget, review=review, ts_ms=1)
     conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status.value, run.run_id))
     ids = {}
     for route, priority in routes.items():
@@ -132,7 +133,7 @@ def test_an_expired_lease_is_requeued_by_the_next_claim(conn: sqlite3.Connection
 
 
 def test_a_page_claimed_twice_without_a_result_is_blocked(conn: sqlite3.Connection) -> None:
-    run_id, ids = _run(conn, {"/a": 1.0})
+    run_id, ids = _run(conn, {"/a": 1.0}, review=True)  # --review: the close Gate holds
     oid = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd page", page_id=ids["/a"])
     _claim(conn, run_id, 1_000)
     _claim(conn, run_id, 1_000 + TTL)
@@ -252,7 +253,7 @@ def _odd(conn: sqlite3.Connection, run_id: str, page_id: int) -> int:
 
 
 def test_a_release_that_blocks_the_last_page_ends_exploring(conn: sqlite3.Connection) -> None:
-    run_id, ids = _run(conn, {"/a": 1.0})
+    run_id, ids = _run(conn, {"/a": 1.0}, review=True)  # --review: the close Gate holds
     _odd(conn, run_id, ids["/a"])
     leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_001)
     assert (run := runs.get(conn, run_id)) and run.status is S.EXPLORING
@@ -261,8 +262,19 @@ def test_a_release_that_blocks_the_last_page_ends_exploring(conn: sqlite3.Connec
     assert fsm.next_step(conn, run_id) == f"argus run close --requeue {run_id}"
 
 
-def test_an_expiry_that_blocks_another_runs_last_page_ends_its_exploring(conn: sqlite3.Connection) -> None:
+def test_without_review_a_page_nobody_resolved_closes_the_run_unverified(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
+    oid = _odd(conn, run_id, ids["/a"])
+    leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_001)
+    leases.release(conn, _claim(conn, run_id, 1_002).lease_id, reason="SubagentStop", now=1_003)
+    assert (run := runs.get(conn, run_id)) and run.status is S.CLOSED  # nobody was asked to waive or re-queue
+    (ob,) = coverage.for_run(conn, run_id)
+    assert (ob.obligation_id, ob.status, ob.waiver_reason) == (oid, ObligationStatus.UNVERIFIED, fsm.NOT_RESOLVED)
+    assert fsm.next_step(conn, run_id) == f"argus run report {run_id}"
+
+
+def test_an_expiry_that_blocks_another_runs_last_page_ends_its_exploring(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0}, review=True)  # --review: the close Gate holds
     other, _ = _run(conn, {"/b": 1.0})
     _odd(conn, run_id, ids["/a"])
     _claim(conn, run_id, 1_000)
@@ -510,7 +522,7 @@ def test_a_blocked_page_reopens_the_obligation_the_prepass_verified_and_keeps_an
 ) -> None:
     """A page that loaded clean in the pre-pass kept its impacted-page obligation VERIFIED after its explorer
     recorded it BLOCKED: the Run could close PASSED over a page nobody tested."""
-    run_id, ids = _run(conn, {"/a": 2.0, "/b": 1.0})
+    run_id, ids = _run(conn, {"/a": 2.0, "/b": 1.0}, review=True)  # --review: the close Gate holds
     kind, by = ObligationKind.IMPACTED_PAGE, ResolvedBy
     owed = {r: coverage.add(conn, run_id, kind, r, f"{r} works as it did", page_id=ids[r]) for r in ids}
     assert coverage.resolve(conn, owed["/a"], ObligationStatus.VERIFIED, by.PREPASS, evidence_cas="c" * 64)

@@ -146,9 +146,11 @@ def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: st
 
 
 def doubts(conn: sqlite3.Connection, run_id: str) -> dict[int, str]:
-    """Why each UNVERIFIED obligation is not verified, as its record-page or the sweep said."""
+    """Why each UNVERIFIED obligation is not verified, as its record-page, the engine or the sweep said."""
     said = {int(i): str(w) for e in events.of_type(conn, RECORDED, run_id=run_id) for i, w in _notes(e.payload)}
-    sweep = [o.obligation_id for o in coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)]
+    obligations = coverage.for_run(conn, run_id)
+    said |= {o.obligation_id: o.waiver_reason for o in obligations if o.status == "UNVERIFIED" and o.waiver_reason}
+    sweep = [o.obligation_id for o in obligations if o.kind is ObligationKind.BACKEND_SWEEP]
     return said | (dict.fromkeys(sweep, why) if (why := partial(conn, run_id)) else {})
 
 
@@ -236,7 +238,8 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
     rows, why, saw = [], doubts(conn, run.run_id), evidence(conn, run.run_id)
     for o in coverage.for_run(conn, run.run_id):
-        note = f" (waived: {o.waiver_reason})" if o.waiver_reason else f" (bug {o.bug_id})" if o.bug_id else ""
+        waived = o.status == "WAIVED" and o.waiver_reason
+        note = f" (waived: {o.waiver_reason})" if waived else f" (bug {o.bug_id})" if o.bug_id else ""
         note += f" ({saw[o.obligation_id]})" if o.status == "VERIFIED" and o.obligation_id in saw else ""
         note += f" (unverified: {why[o.obligation_id]})" if o.status == "UNVERIFIED" and o.obligation_id in why else ""
         rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")

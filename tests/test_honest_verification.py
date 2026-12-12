@@ -316,3 +316,18 @@ def test_the_runtime_says_where_a_lease_is_and_logs_an_eval_as_a_check(conn: sql
 )
 def test_a_pages_path_is_its_url_path_or_the_whole_url_off_the_app(url: str, path: str) -> None:
     assert path_of(cast(Any, SimpleNamespace(url=url))) == path
+
+
+def test_an_engine_set_unverified_shows_its_reason_and_only_a_waiver_reads_waived(conn: sqlite3.Connection) -> None:
+    run_id, _page, ac, page_ob = _run(conn)
+    with db.write(conn):
+        coverage.resolve(
+            conn, ac, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason="not settled in the ticket"
+        )
+        coverage.resolve(conn, page_ob, ObligationStatus.WAIVED, ResolvedBy.HUMAN, waiver_reason="out of scope")
+    assert view.doubts(conn, run_id)[ac] == "not settled in the ticket"
+    run = runs.get(conn, run_id)
+    assert run is not None
+    text = view.report_md(conn, run, None)
+    assert "(unverified: not settled in the ticket)" in text and "(waived: not settled" not in text
+    assert "(waived: out of scope)" in text
