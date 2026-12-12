@@ -23,7 +23,7 @@ _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.
     ("browser", DAEMON_ONLY | READS_STDIN, "browser batch"),
     ("cmd_misc", 0, "map impact,map dossier,map explain,bug search,bug show,bug update,bug publish"),
     ("cmd_misc", 0, "nav stats,feedback analyze,ping"),
-    ("cmd_misc", 0, "admin quota,admin gc,admin migrate-v1,admin clean-diag"),
+    ("cmd_misc", 0, "admin quota,admin gc,admin clean-diag"),
     ("cmd_misc", READS_STDIN, "map sync,bug attach-logs,ci triage"),
     ("admin", 0, "admin doctor"),
     ("admin", READS_STDIN, "admin setup"),
@@ -123,7 +123,6 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "ping": ("", "check that argus answers"),
     "admin quota": ("[--days <n>]", "tokens used and disk taken"),
     "admin gc": ("", "remove stored data past its retention"),
-    "admin migrate-v1": ("<v1 store>", "import a v1 store"),
     "admin clean-diag": ("", "counts-only diagnostics to share (CLEAN_DIAG.json)"),
     "map sync": (
         "[--full] [--drop <repo>] | --status [--kind <kind>] [--repo <repo>] [--after <id>] | --resolve <json|@path>",

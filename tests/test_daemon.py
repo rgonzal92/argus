@@ -244,14 +244,13 @@ def test_stdin_bytes_survive_the_frame(ws: Path) -> None:
 
 
 def test_relative_paths_are_the_clients_not_the_daemons(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A daemon started from ws/sub serves a client in ws: `admin migrate-v1 v1.db` names ws/v1.db."""
+    """A daemon started from ws/sub serves a client in ws: `ci triage report.txt` names ws/report.txt."""
     (ws / "sub").mkdir()
-    with closing(sqlite3.connect(ws / "v1.db")) as v1:
-        v1.execute("CREATE TABLE unrelated(a)")
+    (ws / "report.txt").write_text("no failures here\n")
     monkeypatch.chdir(ws / "sub")
     with running(ws) as (d, _):
-        migrated = ask(d.path, frame({"v": V, "op": "admin migrate-v1", "argv": ["v1.db"], "cwd": str(ws)}))
-    assert migrated and str(migrated["out"]).startswith("migrated from v1"), migrated
+        read = ask(d.path, frame({"v": V, "op": "ci triage", "argv": ["report.txt"], "cwd": str(ws)}))
+    assert read and read["ok"] and "no CI report" not in str(read["err"]), read
 
 
 @pytest.mark.parametrize(

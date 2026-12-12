@@ -56,7 +56,6 @@ EVERY_OP = DAEMON_ONLY | {
     "feedback analyze",
     "admin quota",
     "admin gc",
-    "admin migrate-v1",
     "admin clean-diag",
     "admin setup",
     "admin doctor",
@@ -95,7 +94,7 @@ def test_every_target_names_a_surface_function() -> None:
         (["run", "close", "run_1", "--", "--abort"], "run close", ["run_1", "--", "--abort"]),
         (["run", "abort", "run_1"], "run abort", ["run_1"]),
         (["browser", "fill", "--lease", "L1", "e3", "hello"], "browser fill", ["--lease", "L1", "e3", "hello"]),
-        (["admin", "migrate-v1"], "admin migrate-v1", []),
+        (["admin", "gc"], "admin gc", []),
     ],
 )
 def test_argv_splits_into_an_op_and_its_arguments(argv: list[str], op: str, rest: list[str]) -> None:

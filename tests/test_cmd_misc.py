@@ -577,14 +577,6 @@ def test_admin_gc(ctx: Ctx) -> None:
     assert r.exit == 0 and r.out.startswith("gc:")
 
 
-def test_admin_migrate_v1(ctx: Ctx, tmp_path: Path) -> None:
-    v1 = tmp_path / "v1.db"
-    sqlite3.connect(v1).execute("CREATE TABLE unrelated(a)").connection.close()
-    r = call(ctx, cmd_misc.admin_migrate_v1, str(v1))
-    assert r.exit == 0 and r.out.startswith("migrated from v1: 0 bugs")
-    assert call(ctx, cmd_misc.admin_migrate_v1, str(tmp_path / "missing.db")).exit == 1
-
-
 def test_admin_clean_diag_writes_counts_only(ctx: Ctx) -> None:
     (ctx.argus_dir / "guard").mkdir()
     (ctx.argus_dir / "guard" / "denials.log").write_text('{"rule": "jira"}\n{"rule": "secrets"}\n')

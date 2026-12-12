@@ -17,7 +17,7 @@ from argus.core.sanitize import clean, est_tokens, mask_json
 from argus.engine import ci_triage as ci
 from argus.engine import feedback, hydrator, triage
 from argus.integrations import jira
-from argus.store import approvals, bugs, db, drafts, events, migrate_v1, navigation, pages, runs, signals
+from argus.store import approvals, bugs, db, drafts, events, navigation, pages, runs, signals
 from argus.surface.context import Args, Ctx, Failure, Refused, Usage, ticket_key, write_file
 from argus.views import dossier, tables
 from argus.views import explain as explain_view
@@ -277,14 +277,6 @@ def admin_gc(ctx: Ctx, args: Args) -> str:
     args.finish(0, 0)
     approvals.sweep(ctx.approvals_dir)  # expired approval tokens: nothing else removes an unused one
     return tables.counts("gc", ctx.cas.gc(ctx.db(), ctx.config.retention_days))
-
-
-def admin_migrate_v1(ctx: Ctx, args: Args) -> str:
-    (path,) = args.finish(1, 1)
-    if not (v1 := args.path(path)).is_file():
-        raise Refused(f"no v1 store at {v1}")
-    with _refused():
-        return tables.counts("migrated from v1", migrate_v1.migrate(ctx.db(), v1))
 
 
 def admin_clean_diag(ctx: Ctx, args: Args) -> str:

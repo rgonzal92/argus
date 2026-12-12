@@ -628,22 +628,9 @@ Notes on the DDL:
 | 2 | `bugs_fts_stem` and `bugs_fts_tri`, each ranked by BM25, merged by reciprocal rank fusion (k = 60). | 1 ms |
 | 3 | MinHash rerank of the top 50 from tier 2 (64 signatures of 16 bits). First on the cut list (decision 11). | 0.5 ms |
 
-### 5.4 `admin migrate-v1` field mapping
+### 5.4 `admin migrate-v1` (retired)
 
-The importer opens the v1 database read-only, is idempotent, and prints row counts only. It is tested against a database built in the test from the four table shapes below.
-
-| v1 | Argus | Rule |
-|---|---|---|
-| `bugs.hash` | `bugs.fingerprint` | Stored as `v1:<hash>`. The two algorithms differ, so tier 1 cannot match an imported bug; tier 2 does, and the first accepted re-sighting replaces the fingerprint. |
-| `bugs.page` | `bugs.page_id` | The page the path is on, matched as any URL is (`/items/42` is on the code map's `/items/:itemId`); failing that, the normalized route's page, created if missing. `locators.page` and `questions.page` are looked up the same way. |
-| `bugs.title`, `symptom`, `severity`, `endpoint`, `jira_key` | same names | Copied. |
-| `bugs.status` | `bugs.status`, `strikes` | `FILED`, `FIXED`, `INVALID`, `REGRESSED` copy. `OPEN` becomes `CONFIRMED` (2 strikes) or `SUSPECTED` (1 strike) according to `bugs.classification`, which v1 writes as `CONFIRMED` or `SUSPECTED` (inspected). |
-| `bugs.first_seen`, `last_seen` | `first_seen_ms`, `last_seen_ms` | ISO text to milliseconds. |
-| `bugs.first_build`, `last_build`, `fixed_build`, `regressed_count` | same names | Copied. |
-| `sightings(run_id, hash, build)` | `bug_sightings` | One row per sighting, `strike = 1`, `own_change = 0`, time from the bug's `first_seen`. |
-| `locators` where `stale = 0` | `locator_cache` | `page` to `page_id`, `name` to `intent`, `build` to `confirmed_build`. The locator expression is parsed into anchors: a test-id call fills `test_id`, a role call fills `aria_role` and `aria_name`, a CSS call fills `stable_selector`, a frame prefix fills `frame_chain`. An expression that does not parse is skipped and counted. |
-| `questions` where `status = 'resolved'` | `decisions` | `text` to `question`, `answer` to `answer`, `scope` to `tenant`, `first_seen` and `last_seen` to the two times. |
-| Every other table and column | Not imported | The code map is rebuilt by `map sync`. Facts, coverage, page states, transitions, signals, blind spots, observed endpoints and trace knowledge have no home in argus. |
+Retired on 2026-12-11 (user decision): the v1 import is finished. The command and its module are gone. Data it imported stays usable: a bug with a `v1:<hash>` fingerprint is still matched at tier 2 and takes the new fingerprint at its first re-sighting.
 
 ## 6. Run FSM
 
@@ -1057,7 +1044,7 @@ All values below are fictional.
 
 - An `asyncio` Unix-socket server at `$XDG_RUNTIME_DIR/argus/argusd-<workspace hash>.sock`, or `/tmp/argus-<uid>/` when that variable is unset. The directory is `0700`. Never on a Windows-mounted filesystem.
 - Each connection's peer uid is checked with `SO_PEERCRED` and must equal the daemon's.
-- Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd, stdin}`: `cwd` is the client's working folder, which relative path arguments (`admin migrate-v1 <path>`, `ci triage <file>` and its `--tests-root`) are read from, never the daemon's; `stdin` is the op's body as latin-1 text (JSON has no bytes), or null when the op reads none. Reply: `{ok, out, err, exit}`.
+- Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd, stdin}`: `cwd` is the client's working folder, which relative path arguments (`ci triage <file>` and its `--tests-root`) are read from, never the daemon's; `stdin` is the op's body as latin-1 text (JSON has no bytes), or null when the op reads none. Reply: `{ok, out, err, exit}`.
 - Bodies: where an op takes `-` (the value of `--results`, `--resolve`, `--paste` or `--grafana`; the body word of `browser batch` and `bug attach-logs`), the client also takes `@<path>`, a file it reads, or the body inline; either is sent as `stdin` with the word turned into `-`, so no call needs a pipe or heredoc (Claude Code's Bash sandbox runs a piped call sandboxed even when `argus` is excluded). The client resolves the path (symlinks too) and refuses any file under the workspace's `.argus/` or argus's data folder, and anything but a regular file of at most 8 MiB; its error names the path as typed, never the content. The guard's secret-path check reads `@path` words as paths too. One body per call. `-` still reads standard input.
 - `v` is the code version: a hash of the argus checkout's current commit id and of `schema.sql`. The client computes it by reading two files under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
 - The daemon holds the browser. It exits after 15 minutes idle, but not while a persona's profile is kept warm (8.1, `auth.keep_warm_hours`). A `browser` or `probe` command that runs past 120 seconds is cancelled and counts as a failure toward the lease's circuit breaker. When the daemon stops it closes the explorers' browser sessions first, which ends any command still running on them, then finishes the other requests in flight.
@@ -1081,7 +1068,7 @@ All values below are fictional.
 | Bugs and Jira | `bug search`, `bug show`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
 | CI and navigation | `ci triage`, `nav stats` |
 | Sign-in | `auth login`, `auth status` |
-| Admin | `feedback analyze`, `admin setup`, `admin migrate-v1`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
+| Admin | `feedback analyze`, `admin setup`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |
 
 `env check` runs through a persona's session on the daemon (the first `[auth]` persona that is signed in, else `anon`): `cli.DAEMON_FORMS` names the handler the daemon runs instead of the `OPS` one. On the `--no-daemon` path it has no session and uses plain HTTP(S) with no cookies: any redirect there is reported as not checked (a warning), not as a failure. Both print `env: build <id or unknown>, healthy|unhealthy`, then a `warning:` line and the failure, when there are any, and exit 1 only when unhealthy.
 
