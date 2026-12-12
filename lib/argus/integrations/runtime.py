@@ -30,7 +30,7 @@ from argus.core.models import (
 from argus.integrations import audits, env_seed, locators, macros, monitors, probes, reach
 from argus.integrations.auth import Auth
 from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.envcheck import Answer, assess
+from argus.integrations.envcheck import SIGNED_OUT, Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
 from argus.store import events, fixtures, navigation, pages, route_values, run_pages, runs
@@ -196,9 +196,28 @@ class BrowserRuntime:
         if persona is None:
             persona = next((p for p in self.auth.signed_personas() if p != ANON), ANON)
         async with self.fresh(persona) as lease:
-            return await env_via(lease, base_url, self._settings.config.env)
+            report = await env_via(lease, base_url, self._settings.config.env)
+        if SIGNED_OUT in report.detail and await self._refreshed(persona):
+            async with self.fresh(persona) as lease:
+                report = await env_via(lease, base_url, self._settings.config.env)
+        return report
+
+    async def _refreshed(self, persona: str) -> bool:
+        """One silent refresh of the persona's session; the state cached for the pre-pass is read again after it."""
+        alive = await self.auth.refresh(persona)
+        if (cached := _PREPASS_STATES.get()) is not None:
+            cached[1].pop(persona, None)
+        return alive
 
     async def page_check(self, task: PageTask) -> PageOutcome:
+        """`_page_check`, once more after one silent session refresh when the page ended on a sign-in screen. Only
+        a sign-in the refresh cannot save reaches the engine as expired."""
+        outcome = await self._page_check(task)
+        if outcome.auth_expired and await self._refreshed(task.persona):
+            outcome = await self._page_check(task)
+        return outcome
+
+    async def _page_check(self, task: PageTask) -> PageOutcome:
         """Pre-pass check of one page: reach it, compare visual baseline, scan, audit layout/WCAG, replay AC macros,
         and run PREPASS_PROBES with monitors attached. A Section skips nav_resilience. A route whose ':name' parts
         have no value in [app] route_params is opened only by its macro: without one it is an error, never clean."""

@@ -361,6 +361,7 @@ class Auth:
         self._signing_in: set[str] = set()
         self._signed: dict[str, float] = {}
         self._kept: dict[str, float] = {}
+        self._refreshing: dict[str, asyncio.Lock] = {}
 
     def _emit(self, line: str) -> None:
         if self._log is not None:
@@ -406,8 +407,17 @@ class Auth:
                 self._kept[p] = t
                 await self._keep_alive(p)
 
-    async def _keep_alive(self, p: str) -> None:
-        """One persona's tick. A failure is logged and left for the next tick, never raised into the watchdog. A
+    async def refresh(self, p: str) -> bool:
+        """One silent refresh of a persona's session, asked for when a page of its lease ended on a sign-in screen:
+        a keep-alive tick now. Its pages may post to the sign-in hosts (a token refresh does); a lease's may not.
+        True when the server still knows the session afterwards. One at a time per persona; a persona with no
+        profile is never refreshed."""
+        async with self._refreshing.setdefault(p, asyncio.Lock()):
+            return await self._keep_alive(p)
+
+    async def _keep_alive(self, p: str) -> bool:
+        """One persona's tick; True when the session is still alive. A failure is logged and left for the next
+        tick, never raised into the watchdog. A
         server that says the session ended (its cookies may still be unexpired) closes the profile and keeps the vault
         as it was. The check runs on the keep-alive pages' own network layer, which is not a use of the persona."""
         auth = self._settings.config.auth
@@ -417,15 +427,16 @@ class Auth:
             checks = await _checks(net, auth) if auth.check_path else [landed(net.cfg, *ou) for ou in urls]
         except (Error, ProfileError, VaultError, ValueError) as e:
             self._emit(f"argusd: session {p}: keep-alive failed ({first_line(e)}); the next tick tries again")
-            return
+            return False
         if any(c.verdict == SIGNED_OUT for c in checks):
             await self._pool.close_profile(p)
             self._emit(f"argusd: session {p}: the server ended its session; run `argus auth login {p}`")
-            return
+            return False
         _, stored, bearer = split_state(saved)
         kept = {**state, "sessionStorage": stored, "bearer": {**bearer, **net.bearer}}
         self._vault.put(p, json.dumps(kept).encode())
         self._emit(f"argusd: session {p}: kept alive; {session_text(summarize(state), self._clock.wall())}")
+        return True
 
     def reset_warm(self) -> None:
         self._signed.clear()

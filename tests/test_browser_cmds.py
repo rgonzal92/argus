@@ -936,6 +936,7 @@ async def test_a_keep_alive_reopens_a_profile_whose_browser_closed_and_never_rai
     await rt.keep_warm(now + KEEP_ALIVE_S + 2)
     assert calls == ["readonly", "readonly"] and pool.warm() == ["readonly"]
     assert any("kept alive" in line for line in lines), lines
+    assert await rt.auth.refresh("readonly") and not await rt.auth.refresh("admin")  # admin has no profile
 
     async def fails(persona: str, origins: object, state: object) -> object:
         raise PlaywrightError("Timeout 30000ms exceeded")
@@ -945,6 +946,7 @@ async def test_a_keep_alive_reopens_a_profile_whose_browser_closed_and_never_rai
     await rt.keep_warm(now + 2 * KEEP_ALIVE_S + 4)  # an error stays in the log; the watchdog goes on
     assert ctx.vault.get("readonly") == before and pool.warm() == ["readonly"]
     assert "keep-alive failed (Timeout 30000ms exceeded)" in lines[-1]
+    assert not await rt.auth.refresh("readonly")
 
 
 @BROWSER
