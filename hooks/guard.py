@@ -727,7 +727,7 @@ class Call:
     def failures(self, lease: str) -> int:
         try:
             with open(os.path.join(self.runtime_dir("leases"), lease), "rb") as f:
-                return int(f.read() or b"0")
+                return len(f.read())  # the count is the file's length: one byte per failure
         except FileNotFoundError:
             return 0
 
@@ -786,10 +786,9 @@ class Call:
         mine = self.tool == "Bash" and any(runs(c, "argus") for c in self.cmds)  # only argus commands count
         if mine and (lease := self.lease(record=False)):
             path = os.path.join(self.runtime_dir("leases"), lease)
-            if failed:  # exclusive create, then rename over the old count
-                with open(tmp := f"{path}.{os.getpid()}.tmp", "x", encoding="utf-8") as f:
-                    f.write(str(self.failures(lease) + 1))
-                os.replace(tmp, path)
+            if failed:  # one byte appended per failure (O_APPEND: parallel failures lose no count), never via a link
+                with open(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600), "wb") as f:
+                    f.write(b"x")
             elif os.path.exists(path):
                 os.unlink(path)
         published = [a for c in self.cmds for a in runs(c, "argus") if "bug" in a and "publish" in a]
