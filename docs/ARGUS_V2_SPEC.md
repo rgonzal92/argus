@@ -1158,19 +1158,20 @@ Phases after this gate, as the roadmap orders them:
 
 ## 14. Synthetic twin
 
-A fictional tool-lending library, "Toolshed". The domain is unrelated to the work app on purpose (ADR 0004); only the generic patterns of section 3 are reproduced.
+A fictional building-operations console, "Atlas Ops" (`tests/synthetic_twin/`; its README is the full contract). The domain is unrelated to the work app on purpose (ADR 0004); only the generic patterns of section 3 are reproduced, built on the stack argus targets so that argus is tested against real framework output.
 
-**Served app** (`tests/synthetic_twin/app/`): hand-written HTML and JavaScript, served by a standard-library `asyncio` HTTP server. No build step and no toolchain.
+**Served app:** an npm-workspaces monorepo. Four React 18 apps built with Vite (MUI, AG Grid, MobX, Apollo Client with `graphql-ws`, react-hook-form with zod, MapLibre) and one Node server holding all data in memory. `npm run dev` serves it on fixed ports for people; the tests run the built app with `--ephemeral`, which binds every origin to `127.0.0.1:0` and prints the ports. The Python bridge (`tests/synthetic_twin/app/server.py`) runs `npm ci` and `npm run build` itself, once and under a file lock, when they are missing or stale, then reads and changes the server's state through loopback-only `/__test__` endpoints.
 
 | Pattern | In the twin |
 |---|---|
-| App shell with iframes | A shell page with a top menu and two modules in persistent iframes. The second module is served from a second port, so it is cross-origin. Context is passed with `postMessage`. |
-| Sections | An item's settings page shows several screens from a tree without changing the URL. |
-| Tenants | A branch switcher in the shell header; each branch has its own data. |
-| Sign-in | A login page on a third port that sets a session cookie per origin. Personas: `admin`, `readonly`, and `anon`. |
-| API | A GraphQL endpoint with queries and mutations for the main module, including admin-only `CreateItem` and `DeleteItem` so write probes have a seed recipe; a small REST API with a bearer token for the second. |
-| Builds | The server takes `--build a` or `--build b` and reports it at a version endpoint. |
-| Telemetry | The pages send a `traceparent` on some API calls and none on others, so both capture paths are exercised. |
+| App shell with iframes | A shell with a top menu, a side nav and three modules (main, config tool, analytics), each in a persistent iframe on its own origin, so all are cross-origin. Shell and modules talk only through twelve typed `postMessage` messages; a module with unsaved edits blocks an org switch. |
+| Sections | A unit's detail page shows its tabs under one route pattern, its settings sections are picked by a `?section=` query parameter, and a row click on the units list opens a side panel without changing the URL. |
+| Tenants | An organization switcher in the shell; each organization has its own data and time zone. |
+| Sign-in | A sign-in form on its own origin that sets a session cookie per origin. Personas: `admin`, `readonly`, and `anon`. |
+| API | A GraphQL endpoint with queries, mutations and `graphql-ws` subscriptions for the shell, main and analytics apps, including admin-only `CreateUnit`/`DeleteUnit` and `CreateUnitCheck`/`DeleteUnitCheck` so write probes have seed recipes; a REST API with a bearer token for the config tool. |
+| Live hardware | One unit, `TEST-UNIT-01`, may receive live commands; they move through a queue over several seconds, pushed over WebSocket. A remote-panel keypad commits an override with no confirmation. |
+| Builds | The server takes `--build a` or `--build b`, can switch at run time, and reports the build at a version endpoint. |
+| Telemetry | GraphQL responses echo a trace id when a `traceparent` came in; REST echoes `x-request-id`; background jobs log to an in-memory store per service. |
 
 **Planted defects** (each is found by one named capability):
 
@@ -1178,16 +1179,21 @@ A fictional tool-lending library, "Toolshed". The domain is unrelated to the wor
 |---|---|
 | A hydration mismatch on one page | Monitor |
 | A badge that shows `NaN` | Monitor |
-| A mutation the `readonly` persona can call successfully | `probe_auth_matrix` |
+| A REST delete the `readonly` persona can call successfully | `probe_auth_matrix` |
 | A form that creates two records when submitted twice quickly | `probe_double_submit` |
-| A mutation that returns 202 and fails later in a background job, leaving only a log line with the trace id | Pre-close sweep |
+| A mutation that says accepted and fails later in a background job, leaving only a log line with the trace id | Pre-close sweep |
 | A test id renamed between build `a` and build `b` | Locator heal |
 | A field that accepts a value the validator forbids | `probe_boundary_inputs` |
 | A layout that overflows at 390 px | Pre-pass layout check |
+| A page that throws an uncaught `TypeError` when one of its calls fails | `probe_network_fault` |
 
-**Parse-only source** (`tests/synthetic_twin/src/`): a fictional source tree that is parsed and never built. `web/` holds TSX with both route styles, MobX stores, `.graphql` documents and their hooks, flag reads, a permission wrapper, query parameters, storage keys and overlays. `gateway/` holds C# resolver classes and typed REST clients. `services/` holds C# controllers, mediator commands and FluentValidation validators. `e2e/` holds Playwright specs that name routes, test ids and operations (role `tests`). `tests/synthetic_twin/config.toml` presents them as four repos in the shape of a real workspace config, so cross-repo edges are tested.
+Three further quirks are planted for people testing by hand (README, "Planted UI quirks").
 
-A test pins the two halves together: every route in the parsed source exists in the served app and the reverse, and every operation the pages call exists in the source.
+**Parse-only source:** next to the web apps (role `frontend`), `gateway/` holds C# resolver classes and typed REST clients, `services/` holds C# controllers, mediator commands and FluentValidation validators, and `e2e/` holds Playwright specs and page objects that name routes, test ids and operations (role `tests`). These three are parsed and never built. `tests/synthetic_twin/config.toml` presents `web`, `gateway`, `services` and `e2e` as four repos in the shape of a real workspace config, so cross-repo edges are tested. The web source carries one deliberately unresolvable import, so the code map's unresolved-edge path is exercised.
+
+A test pins the two halves together: every route, GraphQL operation and REST endpoint the code map extracts from the source is one the served app has, and the reverse.
+
+**Where it runs:** CI runs neither a browser nor Node (user decision, 2026-12-11): tests that need the served twin skip there (`ARGUS_NO_TWIN=1`), as real-browser tests do (`ARGUS_NO_BROWSER=1`). The code-map tests read the source alone and run everywhere.
 
 **Stand-ins for outside systems:**
 
