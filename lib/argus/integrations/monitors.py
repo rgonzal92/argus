@@ -30,7 +30,7 @@ from argus.integrations import audits, watch
 from argus.integrations.browser_pool import Lease, page_of
 from argus.integrations.locators import LOCATOR_WCAG_PREFIX
 from argus.integrations.netlayer import API_RESOURCE_TYPES, Shape, StoreSink
-from argus.store import db
+from argus.store import db, route_values
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 from argus.store.signals import has_baseline, known_keys, record_signal
@@ -165,6 +165,7 @@ class Monitor:
         self._known: dict[int, dict[tuple[SignalKind, str], tuple[str, bool]]] = {}
         self._started: dict[Request, float] = {}
         self.watch = watch.Watch(contract)
+        self._unset = route_values.unset(conn)  # ':name' routes with no value yet: an API reply may hold one
         self._tasks: set[asyncio.Task[None]] = set()
 
     # -------------------------------------------------- public
@@ -427,12 +428,15 @@ class Monitor:
             body = body if body is not None else await response.body()
             if len(body) > JSON_CAP:
                 return
-            sent = response.request.post_data_json if response.request.post_data else None
-            found = self.watch.saw(
-                shape.method, shape.path_pattern, shape.call_key, shape.is_write, sent, json.loads(body)
-            )
-            for kind, key, message in found:
+            sent, got = response.request.post_data_json if response.request.post_data else None, json.loads(body)
+            call = shape.call_key
+            for kind, key, message in self.watch.saw(shape.method, shape.path_pattern, call, shape.is_write, sent, got):
                 self._hit(page_of(response.request), kind, key, message)
+            # a bare REST list is the records of the segment its URL ends on
+            new = {} if shape.is_write else watch.paths(self._unset, {shape.path_pattern.rsplit("/", 1)[-1]: got})
+            if new:
+                self._unset = [r for r in self._unset if r not in new]
+                self.writes.put(lambda conn: route_values.learn(conn, new.values(), "api", detail=call) and None)
 
     def _http_error(self, response: Response, shape: Shape) -> None:
         call, status = shape.call_key, response.status

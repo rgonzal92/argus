@@ -23,7 +23,7 @@ from argus.integrations.audits import Finding
 from argus.integrations.browser_pool import Lease
 from argus.integrations.monitors import Monitor, attach, normalize_message
 from argus.integrations.netlayer import Block, Net
-from argus.store import db, signals
+from argus.store import db, route_values, signals
 from argus.store.cas import CAS
 from argus.store.pages import page_for_path
 from synthetic_twin.app.server import LIVE_UNIT, Twin
@@ -704,3 +704,18 @@ async def test_a_save_the_server_drops_is_a_silent_write_after_a_reload(
     await mon.settle()
     (hit,) = _of(mon.drain(), SignalKind.SILENT_WRITE)
     assert hit.sig_key == "POST /graphql SaveAdminAlertRules: name" and "did not save name" in hit.message
+
+
+@BROWSER
+async def test_a_list_reply_gives_a_name_route_its_value(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
+    with db.write(twin_store.conn):
+        twin_store.conn.execute("DELETE FROM route_values")
+    assert "/admin/users/:userId" in route_values.unset(twin_store.conn)
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    await page.goto(app_url(twin, "/admin/users"))
+    await _settle(admin.network)
+    await mon.settle()
+    await mon.writes.flush()
+    path, source, detail = route_values.learned(twin_store.conn)["/admin/users/:userId"]
+    assert source == "api" and path.startswith("/admin/users/") and detail.startswith("POST /graphql "), path

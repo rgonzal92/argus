@@ -82,3 +82,9 @@ def test_a_spec_or_api_value_never_outranks_one_seen_working(conn: sqlite3.Conne
     assert route_values.learned(conn)["/members/:memberId"][:2] == ("/members/8", "spec")
     assert _learn(conn, ["/members/7"], "link") == 1
     assert route_values.learned(conn)["/members/:memberId"][:2] == ("/members/7", "link")
+
+
+def test_unset_lists_only_name_routes_that_no_source_has_a_value_for(conn: sqlite3.Connection) -> None:
+    assert route_values.unset(conn) == ["/members/:memberId", "/orgs/:org/items/:itemId"]
+    assert _learn(conn, ["/members/7"], "api") == 1
+    assert route_values.unset(conn) == ["/orgs/:org/items/:itemId"]
