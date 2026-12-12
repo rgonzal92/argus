@@ -94,9 +94,19 @@ def vault_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def ctx(
     mapped: tw.Mapped, twin: Twin, acli: Path, vault_seed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Ctx]:
+    yield from _workspace(twin.origin("app"), mapped, vault_seed, tmp_path)
+
+
+@pytest.fixture
+def offline(mapped: tw.Mapped, acli: Path, vault_seed: Path, tmp_path: Path) -> Iterator[Ctx]:
+    """The same workspace with no served twin behind base_url: for a test that stubs every call to the app."""
+    yield from _workspace("http://127.0.0.1:1", mapped, vault_seed, tmp_path)
+
+
+def _workspace(base_url: str, mapped: tw.Mapped, vault_seed: Path, tmp_path: Path) -> Iterator[Ctx]:
     root = tmp_path / "app"
     (root / ".argus").mkdir(parents=True)
-    (root / ".argus" / "config.toml").write_text(_config(twin.origin("app")), encoding="utf-8")
+    (root / ".argus" / "config.toml").write_text(_config(base_url), encoding="utf-8")
     (root / ".argus" / "guard_policy.json").write_text(_policy(), encoding="utf-8")
     shutil.copy(mapped.store, root / ".argus" / "argus.db")
     tw.copy_vault(vault_seed, root / ".argus", tmp_path / "data")  # the admin persona, signed in
@@ -902,27 +912,27 @@ def test_with_review_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
 
 
 def test_close_checks_the_build_and_a_new_one_keeps_the_run_from_passing(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+    offline: Ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run_id, conn = dispatched(ctx), ctx.db()
+    run_id, conn = dispatched(offline), offline.db()
     with db.write(conn):
         conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
     monkeypatch.setattr(cmd_run, "checked_base", lambda ctx: "http://127.0.0.1:1")
     monkeypatch.setattr(cmd_run, "env_report", lambda base, env: EnvReport(build="b", healthy=True))
-    call(ctx, cmd_run.run_close, run_id, exit=1)  # refused for its open obligations, but the Build was read
+    call(offline, cmd_run.run_close, run_id, exit=1)  # refused for its open obligations, but the Build was read
     (moved,) = coverage.for_run(conn, run_id, kind=ObligationKind.DRIFT)
     assert (moved.status, moved.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.build_moved("a", "b"))
 
 
-def test_close_says_when_it_could_not_read_the_build(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
-    run_id, conn = dispatched(ctx), ctx.db()
+def test_close_says_when_it_could_not_read_the_build(offline: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_id, conn = dispatched(offline), offline.db()
     with db.write(conn):
         conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
     monkeypatch.setattr(cmd_run, "checked_base", lambda ctx: "http://127.0.0.1:1")
     no_build = EnvReport(build=None, healthy=True, warning="build unknown (sign-in page)")
     monkeypatch.setattr(cmd_run, "env_report", lambda base, env: no_build)
     opened = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN)[0]
-    out = ok(ctx, cmd_run.run_close, run_id, "--waive", str(opened.obligation_id), "by", "hand")
+    out = ok(offline, cmd_run.run_close, run_id, "--waive", str(opened.obligation_id), "by", "hand")
     assert "Build not re-checked at close: build unknown (sign-in page)" in out
     assert not coverage.for_run(conn, run_id, kind=ObligationKind.DRIFT)
 
