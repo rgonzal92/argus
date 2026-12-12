@@ -5,7 +5,10 @@
 - `seed`, `teardown`, and `watch_creates` against fakes and the Synthetic twin."""
 
 import asyncio
+import base64
 import contextlib
+import dataclasses
+import json
 import sqlite3
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -168,6 +171,7 @@ class _FakeNet:
         self.status, self.reply, self.on_request = status, body, on_request
         self.sent = 0
         self.calls: list[tuple[str, str, bytes | None]] = []
+        self.bearer: dict[str, str] = {}
 
     async def request(self, method: str, url: str, body: bytes | None = None, **_: object) -> _Reply:
         self.sent += 1
@@ -192,7 +196,46 @@ def _new_run(conn: sqlite3.Connection, run_id: str, tenant: str | None = None) -
 
 
 def _lease(net: _FakeNet, persona: str = "admin") -> Lease:
-    return cast(Lease, SimpleNamespace(persona=persona, network=net))
+    return cast(Lease, SimpleNamespace(persona=persona, network=net, tenants=set[str]()))
+
+
+def _jwt(payload: dict[str, object]) -> str:
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"Bearer e30.{body}.sig"
+
+
+def test_the_live_tenant_check_reads_the_token_or_asks_once_and_refuses_what_it_cannot_prove(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    def env(who: str = "") -> WriteEnv:
+        return WriteEnv(conn, CAS(tmp_path / "cas"), REVIEWED, [], BASE, "r1", allowed_tenants=("north",), who=who)
+
+    def refused(e: WriteEnv, lease: Lease, body: JsonValue = None) -> str:
+        with pytest.raises(WriteRefused) as caught:
+            asyncio.run(e.live(lease, body))
+        return str(caught.value)
+
+    token = _FakeNet()
+    token.bearer[BASE] = _jwt({"sub": "u1", "tenant_id": "north", "roles": ["admin"]})
+    asyncio.run(env().live(_lease(token)))  # a fresh lease that loaded no page: the token says it
+    assert token.sent == 0
+    assert "['south'] is not in seed.allowed_tenants" in refused(
+        env(), _lease(token), {"variables": {"orgId": "south"}}
+    )
+
+    token.bearer[BASE] = _jwt({"tid": "south"})
+    assert "['south'] is not in seed.allowed_tenants" in refused(env(), _lease(token, "readonly"))
+
+    opaque = _FakeNet(200, b'{"user": {"organizationId": "north"}, "organizations": [{"id": "south"}]}')
+    opaque.bearer[BASE] = "Bearer not-a-jwt"
+    assert "its tenant is unknown" in refused(env(), _lease(opaque)) and opaque.sent == 0
+    asked = _lease(opaque)
+    asyncio.run(env("/me").live(asked))
+    asyncio.run(env("/me").live(asked))  # kept on the lease: asked once
+    assert opaque.calls == [("GET", BASE + "/me", None)]
+    assert "its tenant is unknown" in refused(env("/me"), _lease(_FakeNet(200, b"<html>sign in</html>")))
+
+    asyncio.run(dataclasses.replace(env(), allowed_tenants=()).live(_lease(_FakeNet())))  # no allowlist: no check
 
 
 def _record_captured(
@@ -335,6 +378,8 @@ def test_write_env_gate_refuses_all_modes_before_borrowing_any_lease(conn: sqlit
     no_run = WriteEnv(conn, cas, REVIEWED, [recipe], BASE, None, personas=("admin", "readonly"), borrow=borrow)
     asyncio.run(check_refused(unreviewed, "not been reviewed"))
     asyncio.run(check_refused(wrong_tenant, "allowed_tenants"))
+    with pytest.raises(WriteRefused, match="not been reviewed"):
+        asyncio.run(unreviewed.seed(primary, recipe))
     asyncio.run(check_refused(no_run, "needs a Run"))
     assert borrowed == []  # gate runs before any Persona Lease borrow or network call
 
@@ -830,3 +875,18 @@ def test_a_watched_create_is_ledgered_or_missed_never_dropped(conn: sqlite3.Conn
         with db.write(conn):
             conn.execute("DROP TRIGGER IF EXISTS temp.fail_fixture_insert")
     assert watch.created == [] and watch.missed == ["item 7: created, not ledgered (disk I/O error)"]
+
+
+@BROWSER
+async def test_the_live_tenant_check_asks_the_twin_who_the_session_is(
+    admin: Lease, twin: Twin, twin_store: TwinStore
+) -> None:
+    def env(*allowed: str) -> WriteEnv:
+        base = twin.origin("app")
+        return WriteEnv(twin_store.conn, twin_store.cas, REVIEWED, [], base, "r1", allowed_tenants=allowed, who="/me")
+
+    await env("org-central").live(admin)  # a fresh lease, no page loaded
+    admin.tenants.clear()
+    with pytest.raises(WriteRefused, match=r"admin's session: tenant \['org-central'\] is not in seed.allowed_tenants"):
+        await env("org-utc").live(admin)
+    assert not [c for c in admin.network.calls if c.is_write]

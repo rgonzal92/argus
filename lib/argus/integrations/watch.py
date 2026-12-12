@@ -11,6 +11,10 @@ Reply contract. A 2xx reply of a REST operation that lacks, or holds null for, a
 requires (codemap `response_required`) is schema drift.
 """
 
+import base64
+import contextlib
+import json
+import re
 from collections.abc import Callable, Iterator, Sequence
 
 from argus.core.enums import SignalKind
@@ -19,6 +23,34 @@ from argus.core.models import JsonValue
 Fields = dict[str, JsonValue]
 Finding = tuple[SignalKind, str, str]  # (kind, signal key, message)
 DEPTH = 8
+TENANT = re.compile(r"(tenant|org(ani[sz]ation)?)(_?id)?|tid", re.IGNORECASE)
+ROLE = re.compile(r"roles?|groups", re.IGNORECASE)
+
+
+def claims(bearer: str) -> JsonValue:
+    """The payload of a JWT bearer header, read and never verified: the server did that. {} for an opaque token."""
+    parts = bearer.rpartition(" ")[2].split(".")
+    with contextlib.suppress(ValueError):
+        if len(parts) == 3:
+            found: JsonValue = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+            return found
+    return {}
+
+
+def identity(doc: JsonValue, depth: int = 0) -> tuple[set[str], set[str]]:
+    """(tenants, roles) a who-am-I reply, a token payload or a write's body names. Objects are walked; lists are
+    not: a list of organizations names none of them as the session's."""
+    tenants, roles = set[str](), set[str]()
+    for key, value in doc.items() if isinstance(doc, dict) and depth < DEPTH else ():
+        if isinstance(value, dict):
+            inner = identity(value, depth + 1)
+            tenants |= inner[0]
+            roles |= inner[1]
+        elif TENANT.fullmatch(key) and isinstance(value, (str, int)):
+            tenants.add(str(value))
+        elif ROLE.fullmatch(key):
+            roles |= {v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str)}
+    return tenants, roles
 
 
 def records(doc: JsonValue, depth: int = 0) -> Iterator[tuple[str, Fields]]:

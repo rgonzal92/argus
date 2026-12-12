@@ -33,6 +33,7 @@ from argus.core.jsondoc import (
     value_at,
 )
 from argus.core.models import ApiCall, Fixture, JsonValue, encode_json
+from argus.integrations import watch
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import first_line
 from argus.integrations.netlayer import Blocked, Net
@@ -420,7 +421,9 @@ class Matrix:
                     continue
                 url, body = cap[1], cap[2]
                 try:
+                    await env.live(target_lease, body)
                     if seeder is not None:
+                        await env.live(seeder)
                         fx = await seed(env.conn, seeder, recipe, base_url=env.base_url, run_id=self._run_id)
                         self.created_ids.append(fx.remote_id)
                         if (aimed := _aim(cap, recipe, key, fx.remote_id)) is None:
@@ -441,6 +444,12 @@ class Matrix:
                 yield Replay(cap[0], cap[1], cap[3], persona, status, ok)
 
 
+_UNKNOWN_TENANT = (
+    "its tenant is unknown (no tenant claim in its bearer token, none in the [auth] check_path reply);"
+    " set [auth] check_path to the app's who-am-I call"
+)
+
+
 @dataclass(frozen=True)
 class WriteEnv:
     """Single Staging write gate and target provisioner for write Probes."""
@@ -457,6 +466,31 @@ class WriteEnv:
     personas: Sequence[str] = (ANON,)
     borrow: BorrowLease | None = None
     restore_s: float = RESTORE_S
+    who: str = ""  # [auth] check_path: the call that says who a session is
+
+    async def live(self, lease: Lease, body: JsonValue = None) -> None:
+        """With seed.allowed_tenants set: refuse unless the session about to write is in the list, and the write
+        names no tenant outside it. The session's tenant is read off its bearer token (a JWT's payload), else off
+        one `who` call through this lease; it does not depend on a page having loaded. Unknown is refused."""
+        if not (allowed := set(self.allowed_tenants)):
+            return
+        if not lease.tenants:
+            docs = [watch.claims(b) for b in lease.network.bearer.values()]
+            # shortcut: the who call is a GET; an app whose only who-am-I call is a POST needs a JWT bearer.
+            with contextlib.suppress(Blocked, Error):
+                if self.who:
+                    docs.append(parse_json((await send(lease.network, "GET", urljoin(self.base_url, self.who)))[1]))
+            lease.tenants.update(*(watch.identity(d)[0] for d in docs))
+        wrong = sorted((lease.tenants | watch.identity(body)[0]) - allowed)
+        if wrong or not lease.tenants:
+            why = f"tenant {wrong} is not in seed.allowed_tenants" if wrong else _UNKNOWN_TENANT
+            raise WriteRefused(f"{lease.persona}'s session: {why}; no write probe runs")
+
+    async def seed(self, lease: Lease, recipe: SeedRecipe) -> Fixture:
+        """`argus seed`: the same gate as a write probe, then one record of the recipe's kind."""
+        run = self._gate()
+        await self.live(lease)
+        return await seed(self.conn, lease, recipe, base_url=self.base_url, run_id=run)
 
     def _tenant(self) -> str | None:
         run = runs.get(self.conn, self.run_id) if self.tenant is None and self.run_id else None
@@ -465,7 +499,7 @@ class WriteEnv:
     def _gate(self) -> str:
         if self.policy.deny.reviewed_ms <= 0:
             raise WriteRefused("the deny list has not been reviewed (admin setup --deny-reviewed); no write probe runs")
-        # shortcut: this compares the Run's --tenant label to the allowlist; nothing proves the session is that tenant.
+        # the Run's --tenant label; `live` then proves the session that sends the write
         if self.allowed_tenants and self.run_id and (tenant := self._tenant()) not in self.allowed_tenants:
             raise WriteRefused(f"tenant {tenant or '(none)'!r} is not in seed.allowed_tenants; no write probe runs")
         if not self.run_id:
@@ -510,6 +544,7 @@ class WriteEnv:
                 if recipe.persona != lease.persona and self.borrow is not None
                 else lease
             )
+            await self.live(on, cap[2])
             if isinstance(recipe, RestoreRecipe):
                 assert restore_aimed is not None
                 await stack.enter_async_context(_target_lock(recipe.kind, recipe.target_id))
@@ -552,5 +587,6 @@ class WriteEnv:
         run = self._gate()
         if not (creating := [r for r in self.recipes if r.created_by]):
             raise WriteRefused("has no recipe to undo it")
+        await self.live(lease)
         async with watch_creates(self.conn, lease, creating, base_url=self.base_url, run_id=run) as watch:
             yield watch

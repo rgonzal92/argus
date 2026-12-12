@@ -145,6 +145,7 @@ class BrowserRuntime:
             tenant=tenant,
             personas=personas,
             borrow=self.fresh,
+            who=cfg.auth.check_path,
         )
 
     def _recipes(self, policy: GuardPolicy) -> tuple[SeedRecipe, ...]:
@@ -320,9 +321,7 @@ class BrowserRuntime:
             raise LeaseRefused(f"no seed recipe of kind {kind!r}", next_step=hint)
         async with self.fresh(recipe.persona) as lease:
             try:
-                return await env_seed.seed(
-                    self.conn, lease, recipe, base_url=self._settings.config.app.base_url, run_id=run_id
-                )
+                return await self._writes(self._settings.policy, run_id).seed(lease, recipe)
             except SeedError as e:
                 raise LeaseRefused(str(e)) from None
 

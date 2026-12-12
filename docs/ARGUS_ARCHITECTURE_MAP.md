@@ -177,7 +177,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.vault`: The vault (spec section 8.1): small secrets, such as a persona's browser state, encrypted at rest.
   - public: `KEYFILE`, `HOSTS`, `MAX_HOSTS`, `VaultError`, `Vault`
 - `argus.integrations.watch`: What a lease learns from the first-party JSON that flows by.
-  - public: `Fields`, `Finding`, `DEPTH`, `records`, `Watch`
+  - public: `Fields`, `Finding`, `DEPTH`, `TENANT`, `ROLE`, `claims`, `identity`, `records`, `Watch`
 
 ### surface (level 3)
 
@@ -252,7 +252,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.integrations.audits` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.store.cas`, `argus.store.db`, `argus.store.signals` |
 | `argus.integrations.auth` | `argus.core.auth`, `argus.core.config`, `argus.core.jsondoc`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.vault` |
 | `argus.integrations.browser_pool` | `argus.core.config`, `argus.integrations.netlayer`, `argus.integrations.recorder`, `argus.store.fs` |
-| `argus.integrations.env_seed` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.jsondoc`, `argus.core.models`, `argus.integrations.browser_pool`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.store.cas`, `argus.store.events`, `argus.store.fixtures`, `argus.store.runs`, `argus.store.signals`, `argus.store.write_queue` |
+| `argus.integrations.env_seed` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.jsondoc`, `argus.core.models`, `argus.integrations.browser_pool`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.watch`, `argus.store.cas`, `argus.store.events`, `argus.store.fixtures`, `argus.store.runs`, `argus.store.signals`, `argus.store.write_queue` |
 | `argus.integrations.envcheck` | `argus.core.config`, `argus.core.jsondoc`, `argus.core.models` |
 | `argus.integrations.jira` | `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.approvals`, `argus.store.db`, `argus.store.drafts` |
 | `argus.integrations.locators` | `argus.core.enums`, `argus.core.models`, `argus.store.events`, `argus.store.navigation`, `argus.store.signals`, `argus.store.write_queue` |

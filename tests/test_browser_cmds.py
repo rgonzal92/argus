@@ -473,9 +473,12 @@ async def test_bug_reverify_confirms_a_bug_whose_expected_text_recurs(ctx: Ctx) 
 
 
 @BROWSER
-async def test_seed_teardown_and_run_abort_remove_seeded_fixtures(ctx: Ctx) -> None:
+async def test_seed_teardown_and_run_abort_remove_seeded_fixtures(ctx: Ctx, twin_policy: GuardPolicy) -> None:
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
+    r = await _call(browser.seed_setup, ctx, run_id, "unit")  # the same gate as a write probe
+    assert r.exit == EXIT_FAILED and "has not been reviewed" in r.err and not fixtures.live(conn, run_id)
+    _review(ctx, twin_policy)
     assert "seeded unit" in await _ok(browser.seed_setup, ctx, run_id, "unit")
     assert len(fixtures.live(conn, run_id)) == 1
     assert str(FixtureStatus.TORN_DOWN) in await _ok(browser.seed_teardown, ctx, run_id)
@@ -541,7 +544,9 @@ async def test_the_prepass_auth_matrix_carries_the_tenant_allowlist_and_the_runs
 
 
 @BROWSER
-async def test_teardown_removes_each_fixture_as_its_recipes_persona_newest_first(ctx: Ctx, twin: Twin) -> None:
+async def test_teardown_removes_each_fixture_as_its_recipes_persona_newest_first(
+    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
+) -> None:
     """readonly may write nothing in Atlas Ops but its own preferences: its recipe sets its color scheme to light
     (what headless Chrome shows for the default, system, so no other test sees a change) and puts system back."""
     recipes = seed_recipes(twin)
@@ -563,6 +568,7 @@ async def test_teardown_removes_each_fixture_as_its_recipes_persona_newest_first
         persona="readonly",
     )
     _reconfigure(ctx, seed=SeedConfig(recipes=(readonly_prefs, recipes["unit"])))  # the first recipe is readonly's
+    _review(ctx, twin_policy)
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     await _ok(browser.seed_setup, ctx, run_id, "unit")  # as admin: readonly may not delete a unit
@@ -605,10 +611,14 @@ def test_oracles_name_the_personas_an_authorize_guard_refuses(ctx: Ctx) -> None:
     assert impact.oracles(conn, transfers, (Persona(name="admin"), Persona(name="readonly"))) == {}  # no roles
 
 
-async def _with_roles_and_reviewed_deny_list(ctx: Ctx, twin_policy: GuardPolicy) -> None:
-    _reconfigure(ctx, auth=msgspec.structs.replace(ctx.config.auth, personas=ROLES))
+def _review(ctx: Ctx, twin_policy: GuardPolicy) -> None:
     reviewed = msgspec.structs.replace(twin_policy, deny=msgspec.structs.replace(twin_policy.deny, reviewed_ms=1))
     (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(reviewed))
+
+
+async def _with_roles_and_reviewed_deny_list(ctx: Ctx, twin_policy: GuardPolicy) -> None:
+    _reconfigure(ctx, auth=msgspec.structs.replace(ctx.config.auth, personas=ROLES))
+    _review(ctx, twin_policy)
 
 
 @BROWSER
