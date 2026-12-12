@@ -30,6 +30,8 @@ Q, BLOCKED = PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED
 # The browser steps that check something: what a goto or a snapshot alone never does.
 CHECK_OPS = frozenset({"click", "fill", "select", "press", "wait", "eval", EXPECT_OP})
 EVIDENCE_CHARS = 300
+# where the lease's browser session is: (the stored page or None off the map, its URL path)
+Reached = tuple[int | None, str]
 # obligation id -> (VERIFIED | FAILED, bug id, evidence CAS hash)
 Resolutions = Mapping[int, tuple[ObligationStatus, str | None, str | None]]
 
@@ -203,14 +205,15 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
         return to
 
 
-def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: int | None, checked: str) -> str:
+def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: Reached | None, checked: str) -> str:
     """Why a VERIFIED from this lease does not stand ('' when it does): the browser did not end on the leased page
-    (`reached`, else the page of the lease's last step), it took no step that checks anything, or the explorer
-    did not say what it checked."""
+    (`reached`; with no session, the page of the lease's last step), it took no step that checks anything, or the
+    explorer did not say what it checked."""
     steps = [e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id]
-    reached = reached if reached is not None else (steps[-1].page_id if steps else None)
-    if reached != page.page_id:
-        return f"reached {(pages.route(conn, reached) if reached else None) or 'no page'}, leased {page.route}"
+    pid, path = reached or (steps[-1].page_id if steps else None, "")
+    if pid != page.page_id:
+        where = (pages.route(conn, pid) if pid else None) or (f"{path} (not a mapped page)" if path else "no page")
+        return f"reached {where}, leased {page.route}"
     if not any(e.payload.get("op") in CHECK_OPS for e in steps):
         return "no interaction or assertion recorded"
     return "" if checked.strip() else "no check recorded (--checked)"
@@ -253,7 +256,7 @@ def record_page(
     result_cas: str | None = None,
     reason: str = "",
     checked: str = "",
-    reached: int | None = None,
+    reached: Reached | None = None,
     data: Mapping[str, tuple[str, str]] | None = None,
     no_match: Collection[str] = (),
     no_preconditions: Collection[str] = (),
@@ -262,7 +265,8 @@ def record_page(
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
     before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
     or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
-    page (`reached`: the stored page the daemon's session is on; None: the page of the lease's last step), after a
+    page (`reached`: the session's stored page, None off the map, and URL path; None with no session: the page of the
+    lease's last step), after a
     step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why, or,
     on a done step with tries left, left OPEN while the step goes back to QUEUED and its next brief gives the why.
     A criterion is verified only with the `data` used ({AC id: (item, how it was found)}), which is stored and its

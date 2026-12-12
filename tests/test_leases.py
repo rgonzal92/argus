@@ -374,7 +374,7 @@ def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn
         lease,
         outcome="done",
         resolutions=verified,
-        reached=ids["/b"],
+        reached=(ids["/b"], "/b"),
         checked="the Save toast shows",
         no_preconditions=[AC1],
         now=1_001,
@@ -397,6 +397,28 @@ def test_with_no_reached_page_the_last_steps_page_decides(conn: sqlite3.Connecti
     assert rec.downgraded == {ac: "reached no page, leased /a"}
 
 
+def test_a_session_on_a_page_the_store_does_not_know_is_off_the_map_not_on_the_last_steps_page(
+    conn: sqlite3.Connection,
+) -> None:
+    """The browser ended on an unmapped page after a last step on the leased one: it counted as on the leased page."""
+    run_id, ids, ac, lease = _verify(conn, {"/a": 1.0})
+    _did(conn, run_id, lease, ids["/a"])
+    verified = {ac: (ObligationStatus.VERIFIED, None, None)}
+    rec = leases.record_page(
+        conn,
+        lease,
+        outcome="done",
+        resolutions=verified,
+        reached=(None, "/a/7/history"),
+        checked="the Save toast shows",
+        no_preconditions=[AC1],
+        now=1_001,
+    )
+    assert rec.downgraded == {ac: "reached /a/7/history (not a mapped page), leased /a"}
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.UNVERIFIED
+
+
 def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_checked(
     conn: sqlite3.Connection,
 ) -> None:
@@ -410,7 +432,7 @@ def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_che
         lease,
         outcome="done",
         resolutions=verified,
-        reached=ids["/a"],
+        reached=(ids["/a"], "/a/"),
         checked=checked,
         no_preconditions=[AC1],
         now=1_001,

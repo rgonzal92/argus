@@ -12,7 +12,7 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, Page
 from playwright.async_api import Locator as Target
@@ -80,6 +80,11 @@ async def wait_for_text(page: Page, text: str, timeout_ms: float = STEP_TIMEOUT_
 def page_id_of(conn: sqlite3.Connection, page: Page) -> int | None:
     """The stored page the browser is on, by its URL path; None off the app (about:blank, data: URLs)."""
     return page_for_path(conn, page.url) if page.url.startswith(("http://", "https://")) else None
+
+
+def path_of(page: Page) -> str:
+    """The URL path the browser is on, or its whole URL off the app (about:blank, data: URLs), cut to 200 chars."""
+    return (urlsplit(page.url).path if page.url.startswith(("http://", "https://")) else page.url)[:200]
 
 
 async def run_step(
