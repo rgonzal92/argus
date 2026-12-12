@@ -41,7 +41,7 @@ from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, tr
 from argus.engine.hydrator import HydrateError, PageRef
 from argus.engine.leases import StaleLease
 from argus.engine.planner import PlanError
-from argus.engine.ports import BROWSER_STEP, EnvReport, PageOutcome, PageTask
+from argus.engine.ports import BROWSER_STEP, SWEEP_RECORDED, EnvReport, PageOutcome, PageTask
 from argus.engine.prepass import PrepassError
 from argus.store import bugs, coverage, db, decisions, events, fixtures, run_pages, runs
 from argus.store.cas import CAS
@@ -102,12 +102,17 @@ def _oracle(conn: sqlite3.Connection, run: RunRecord) -> QAStatus | None:
     if run.mode is RunMode.EXPLORE:
         return None
     sightings = bugs.run_sightings(conn, run.run_id)
-    confirmed = (BugStatus.CONFIRMED, BugStatus.FILED)
+    confirmed = (BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
     own = {s.bug_id for s in sightings if s.own_change and s.bug_status in confirmed}
     obligations = coverage.for_run(conn, run.run_id)
     if [o for o in obligations if o.status is OB.FAILED and o.bug_id in own]:
         return QAStatus.FAILED
-    return QAStatus.PASSED if all(o.status is OB.VERIFIED for o in obligations) else QAStatus.BLOCKED
+    if any(o.kind is K.BACKEND_SWEEP and o.status is OB.FAILED for o in obligations):
+        for sweep in events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id):
+            ids = sweep.payload.get("bug_ids")
+            if isinstance(ids, list) and any(bug in ids for bug in own):
+                return QAStatus.FAILED
+    return QAStatus.PASSED if not own and all(o.status is OB.VERIFIED for o in obligations) else QAStatus.BLOCKED
 
 
 class Clock:

@@ -9,7 +9,7 @@ engine gives (engine/obligations.py picks among them); a record that did not sta
 
 from argus.core.observability import MAX_SWEEP_CALLS
 
-NOT_SETTLED = "not settled in the ticket and nobody answered its question: nothing to check it against"
+NOT_SETTLED = "not settled in the ticket and its question was unanswered at plan time: nothing to check it against"
 HINTED = ". A hint from the code, matched by field name and checked by nobody: "
 COMMENTED = ". A Jira comment names it (a hint, checked by nobody): "
 _RECORDED = "; recorded "  # after an unsettled criterion's hint: what its explorer found, which decides nothing

@@ -29,6 +29,8 @@ from argus.engine import fsm, triage, unverified
 from argus.engine.fsm import TRANSITIONS, FsmError, GuardRefused, IllegalTransition, StaleStatus
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
+from argus.views import run as run_view
+from argus.views import tables
 
 S = RunStatus
 BEFORE_CLOSED = [s for s in S if s not in (S.CLOSED, S.REPORTED, S.ABORTED)]
@@ -1141,3 +1143,32 @@ def test_answer_refuses_another_runs_own_question(conn: sqlite3.Connection) -> N
     assert got is not None and got.answer is None
     assert [s.own_change for s in bugs.run_sightings(conn, run_b)] == [False]
     assert _status(conn, run_b) is S.AWAITING_CLOSE_DECISION
+
+
+@pytest.mark.parametrize("status", sorted(fsm.CONFIRMED))
+def test_unlinked_bug_blocks_and_explains_close(conn: sqlite3.Connection, status: BugStatus) -> None:
+    r = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    _ob(conn, r, status=OB.VERIFIED)
+    bug_id = _bug(conn, r, status=status, own=True)
+    run = fsm.close(conn, r, "human")
+    assert run.qa_status is QAStatus.BLOCKED
+    for text in (run_view.status(conn, r), run_view.report_md(conn, run, None), fsm.comment(conn, run)):
+        assert bug_id in text and "no failed obligation" in text
+    b = bugs.get(conn, bug_id)
+    assert b and "evidence -" in tables.bug_detail(conn, b, bugs.sightings(conn, bug_id))
+
+
+def test_page_stays_open_for_sweep_and_bug_check(conn: sqlite3.Connection) -> None:
+    r = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    page = _page(conn, r, "/dashboard", Q.DONE)
+    oid = _ob(conn, r, page_id=page)
+    _ob(conn, r, K.BACKEND_SWEEP, "backend")
+    with db.write(conn):
+        fsm.advance(conn, r)
+    assert "--sweep" in fsm.next_step(conn, r)
+    bug = _bug(conn, r)
+    triage.record_sweep(conn, r, [])
+    assert [o.obligation_id for o in coverage.for_run(conn, r, status=OB.OPEN)] == [oid]
+    triage.record_reverify(conn, r, bug, None)
+    assert _run(conn, r).status is S.CLOSED
+    assert coverage.for_run(conn, r, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.UNVERIFIED

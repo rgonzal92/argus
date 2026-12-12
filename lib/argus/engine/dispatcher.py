@@ -234,6 +234,11 @@ def brief(
     ]
     known = bugs.for_pages(conn, [page.page_id], statuses=_KNOWN)
     answered = decisions.answered_for(conn, ticket_key=run.ticket_key, page_id=page.page_id, tenant=run.tenant)
+    answers: dict[str, set[str | None]] = {}
+    for d in answered:
+        answers.setdefault(d.question, set()).add(d.answer)
+    if any(len(values) > 1 for values in answers.values()):
+        lines.append("Decisions conflict. Ask a human to interpret them.")
     macro = navigation.macro_for_page(conn, page.page_id)
     intents = [loc.intent for loc in navigation.locators_for_page(conn, page.page_id)]
     more = [  # what a brief over its cap leaves out, last first; nothing above is left out as a section
@@ -243,7 +248,19 @@ def brief(
             if known
             else [],
         ),
-        ("decisions", ["Decisions:", *(f"- {d.question} -> {d.answer}" for d in answered)] if answered else []),
+        (
+            "decisions",
+            [
+                "Decisions:",
+                *(
+                    f"- [ticket={d.ticket_key or '-'} page={d.page_id or '-'} tenant={d.tenant or '-'}] "
+                    f"{d.question} -> {d.answer}"
+                    for d in answered
+                ),
+            ]
+            if answered
+            else [],
+        ),
         ("the macro", [f"Macro to reach the page: {macro.name}"] if macro else []),
         ("failed calls", [] if lean else _trace_lines(conn, run, page, service_label, grafana)),
         ("cached intents", ["Cached intents: " + "; ".join(intents)] if intents else []),

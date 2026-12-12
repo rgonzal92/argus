@@ -432,3 +432,17 @@ def test_dispatch_queues_a_criterion_step_while_its_criterion_is_open(conn: sqli
     got = {(p.page_id, p.step): p.status for p in run_pages.for_run(conn, run.run_id)}
     assert got[(ids["open_ac"], AC1)] is Q and got[(ids["clean_nav"], AC2)] is C
     assert got[(ids["open_ac"], "")] is C, "lean: its criterion has a step of its own"
+
+
+def test_conflicting_answers_show_scope(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        decision = decisions.ask(conn, "Which tenant owns the badge?", ticket_key=run.ticket_key)
+        decisions.answer(conn, decision, "Another tenant")
+        text = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    assert (
+        "conflict" in text
+        and f"page={page.page_id}" in text
+        and f"ticket={run.ticket_key}" in text
+        and "tenant=" in text
+    )

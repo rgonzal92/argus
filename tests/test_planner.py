@@ -423,10 +423,8 @@ def test_a_replan_plans_a_criterion_whose_question_a_human_answered_before(conn:
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]
 
 
-def test_a_new_build_after_a_replan_from_the_close_gate_reopens_what_the_gate_settled(
-    conn: sqlite3.Connection, cas: CAS
-) -> None:
-    """The whole path, no status set by hand: nobody explores, so the close Gate settles what has a page; the
+def test_drift_keeps_pages_open_through_replan_and_build_change(conn: sqlite3.Connection, cas: CAS) -> None:
+    """The whole path, no status set by hand: nobody explores, and drift holds the close Gate; the
     ticket's criteria change; the re-plan sends the Run back to its pre-pass, and that meets another Build."""
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
@@ -446,10 +444,10 @@ def test_a_new_build_after_a_replan_from_the_close_gate_reopens_what_the_gate_se
     def on_page() -> dict[str, tuple[ObligationStatus, ResolvedBy | None]]:
         return {o.ref: (o.status, o.resolved_by) for o in coverage.for_run(conn, run_id) if o.page_id}
 
-    settled = (ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR)
-    assert on_page() == dict.fromkeys((AC[1], AC[2], "/dashboard"), settled)  # the Gate, for want of an explorer
+    pending = (ObligationStatus.OPEN, None)
+    assert on_page() == dict.fromkeys((AC[1], AC[2], "/dashboard"), pending)
     assert planner.replan(conn, cas, run_id, facts, new, personas=["admin"]).status is RunStatus.PREPASS_RUNNING
-    assert on_page()[AC[1]] == settled  # its text did not change: the re-plan keeps what the Gate said
+    assert on_page()[AC[1]] == pending
 
     assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
 
@@ -512,3 +510,20 @@ def test_a_replan_drops_the_step_of_a_criterion_that_left_the_ticket(conn: sqlit
         personas=["admin"],
     )
     assert {r.step for r in run_pages.for_run(conn, run.run_id) if r.step} == {AC[1]}
+
+
+def test_answer_after_plan_does_not_create_step_on_replan(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    body = "Badge\nAC1: the limit is TBD"
+    run = _hydrated(conn, cas, facts, body)
+    planner.plan(conn, cas, run.run_id, facts)
+    with db.write(conn):
+        for d in decisions.open_blocking(conn, KEY, run.run_id):
+            decisions.answer(conn, d.decision_id, "50")
+        conn.execute("UPDATE runs SET status='AWAITING_CLOSE_DECISION' WHERE run_id=?", (run.run_id,))
+    new = hydrator.ticket_from_paste(body + "\nAC2: red", KEY)
+    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[2]]
+    ac = next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
+    assert ac.status is ObligationStatus.UNVERIFIED and "plan time" in (ac.waiver_reason or "")

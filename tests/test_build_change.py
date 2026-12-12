@@ -277,3 +277,11 @@ def test_starting_over_on_the_new_build_takes_back_the_row_that_said_two_builds(
     assert _seen(conn, run_id, "b")
     assert pre._get(conn, run_id).build == "b"
     assert [(o.ref, o.status) for o in coverage.for_run(conn, run_id, kind=K.DRIFT)] == [("ticket", OB.OPEN)]
+
+
+def test_old_sign_in_pause_before_a_switch(conn: sqlite3.Connection) -> None:
+    r, _ = pre._run(conn, {"/dashboard": 1.0}, build="a")
+    with db.write(conn):
+        events.append(conn, r, "prepass", fsm.TRANSITION_EVENT, {"transition": "T7", "build": "a"})
+    assert _seen(conn, r, "b")
+    assert fsm.pauses(conn, pre._get(conn, r))[0]["pause"] == "sign-in"
