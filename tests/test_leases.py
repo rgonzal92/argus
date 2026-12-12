@@ -18,7 +18,7 @@ from argus.core.enums import (
     RunStatus,
     Severity,
 )
-from argus.core.models import BugObservation
+from argus.core.models import BugObservation, JsonValue
 from argus.engine import fsm, leases
 from argus.engine.leases import StaleLease
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
@@ -54,6 +54,13 @@ def _status(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]
 
 def _types(conn: sqlite3.Connection, run_id: str) -> list[str]:
     return [e.event_type for e in events.for_run(conn, run_id)]
+
+
+def _did(conn: sqlite3.Connection, run_id: str, lease: str, page_id: int | None, op: str = "click") -> None:
+    """A browser step the lease took, ending on `page_id`, as the daemon's runtime logs it."""
+    step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
+    with db.write(conn):
+        events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id, ts_ms=999)
 
 
 def _claim(conn: sqlite3.Connection, run_id: str, now: int, max_explorers: int = 3) -> leases.Claim:
@@ -302,17 +309,95 @@ def test_next_step_claims_again_when_the_claimed_page_lease_expired(conn: sqlite
 # ---------------------------------------------------------------- record_page
 
 
+def _verify(conn: sqlite3.Connection, routes: dict[str, float]) -> tuple[str, dict[str, int], int, str]:
+    """A Run with an acceptance criterion on its top page, claimed: (run, page ids, obligation, lease)."""
+    run_id, ids = _run(conn, routes)
+    top = max(routes, key=lambda r: routes[r])
+    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids[top])
+    return run_id, ids, ac, _claim(conn, run_id, 1_000).lease_id
+
+
+def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn: sqlite3.Connection) -> None:
+    """Explorers verified a substitute page: the browser ended on /b, the lease was for /a."""
+    run_id, ids, ac, lease = _verify(conn, {"/a": 2.0, "/b": 1.0})
+    _did(conn, run_id, lease, ids["/b"])
+    verified = {ac: (ObligationStatus.VERIFIED, None, None)}
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, reached=ids["/b"], checked="the Save toast shows", now=1_001
+    )
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == ()
+    assert rec.downgraded == {ac: "reached /b, leased /a"}
+    (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
+    assert ev.payload["unverified"] == {str(ac): "reached /b, leased /a"}
+
+
+def test_with_no_reached_page_the_last_steps_page_decides(conn: sqlite3.Connection) -> None:
+    run_id, ids, ac, lease = _verify(conn, {"/a": 2.0, "/b": 1.0})
+    _did(conn, run_id, lease, ids["/a"])
+    _did(conn, run_id, lease, None, op="goto")  # then left for a page the store does not know
+    verified = {ac: (ObligationStatus.VERIFIED, None, None)}
+    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="saved", now=1_001)
+    assert rec.downgraded == {ac: "reached no page, leased /a"}
+
+
+def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_checked(
+    conn: sqlite3.Connection,
+) -> None:
+    run_id, ids, ac, lease = _verify(conn, {"/a": 2.0, "/b": 1.0})
+    _did(conn, run_id, lease, ids["/a"], op="goto")
+    _did(conn, run_id, lease, ids["/a"])
+    checked = "the Save toast reads Saved for password=hunter2 " + "x" * 400
+    verified = {ac: (ObligationStatus.VERIFIED, None, None)}
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, reached=ids["/a"], checked=checked, now=1_001
+    )
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.VERIFIED and rec.downgraded == {}
+    (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
+    stored = ev.payload["checked"]
+    assert isinstance(stored, dict) and list(stored) == [str(ac)]
+    text = str(stored[str(ac)])
+    assert text.startswith("the Save toast reads Saved") and "hunter2" not in text and len(text) <= 300
+
+
+@pytest.mark.parametrize(
+    ("ops", "checked", "why"),
+    [
+        (["goto"], "the toast shows", "no interaction or assertion recorded"),
+        ([], "the toast shows", "reached no page, leased /a"),
+        (["goto", "click"], "", "no check recorded (--checked)"),
+    ],
+)
+def test_a_verify_without_an_interaction_or_a_check_is_unverified(
+    conn: sqlite3.Connection, ops: list[str], checked: str, why: str
+) -> None:
+    """Pages were verified after one load: a goto alone, or no word on what was asserted, is no check."""
+    run_id, ids, ac, lease = _verify(conn, {"/a": 1.0})
+    for op in ops:
+        _did(conn, run_id, lease, ids["/a"], op=op)
+    verified = {ac: (ObligationStatus.VERIFIED, None, None)}
+    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked=checked, now=1_001)
+    assert rec.downgraded == {ac: why}
+    (ob,) = coverage.for_run(conn, run_id)
+    assert ob.status is ObligationStatus.UNVERIFIED
+    run = runs.get(conn, run_id)
+    assert run and (run.status, run.qa_status) == (S.CLOSED, None)  # an explore Run: no QA Status, nothing held
+
+
 def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     claim = _claim(conn, run_id, 1_000)
+    _did(conn, run_id, claim.lease_id, ids["/a"])
     rec = leases.record_page(
         conn,
         claim.lease_id,
         outcome="done",
         resolutions={ac: (ObligationStatus.VERIFIED, None, "cas1"), odd: (ObligationStatus.FAILED, "bug_1", None)},
         result_cas="cas_result",
+        checked="the form saves",
         now=2_000,
     )
     page = rec.page
@@ -379,10 +464,13 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     obs = BugObservation(route_pattern="/a", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
     finding = leases.Finding(obs, own_change=True, expect_text="NaN for cookie: sid=abc123")
     res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
-    rec = leases.record_page(conn, lease, outcome="done", resolutions=res, finding=finding, now=1_001)
+    _did(conn, run_id, lease, ids["/a"])
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=res, finding=finding, checked="the badge", now=1_001
+    )
     assert rec.bug_id is not None and rec.ac_macros == (ac_macro_name("DEMO-7", AC1, "Saves"),)
     assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}
-    (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
+    (_, step) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (
         step.actor == f"explorer:{lease}"
         and step.payload["op"] == EXPECT_OP

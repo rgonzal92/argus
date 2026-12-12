@@ -7,13 +7,15 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Literal
 
+import msgspec
+
 from argus.core.config import GrafanaConfig
 from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, ResolvedBy, RunStatus
 from argus.core.models import BugObservation, JsonValue, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
 from argus.engine import dispatcher, fsm, triage
 from argus.engine.ports import BROWSER_STEP, EXPECT_OP, CodeFacts, ac_macro_name
-from argus.store import coverage, db, events, run_pages, runs
+from argus.store import coverage, db, events, pages, run_pages, runs
 from argus.store.db import now_ms
 
 LEASE_TTL_MS = run_pages.LEASE_TTL_MS
@@ -23,6 +25,9 @@ CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", "page.r
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
 
 Q, BLOCKED = PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED
+# The browser steps that check something: what a goto or a snapshot alone never does.
+CHECK_OPS = frozenset({"click", "fill", "select", "press", "wait", "eval", EXPECT_OP})
+EVIDENCE_CHARS = 300
 # obligation id -> (VERIFIED | FAILED, bug id, evidence CAS hash)
 Resolutions = Mapping[int, tuple[ObligationStatus, str | None, str | None]]
 
@@ -51,6 +56,9 @@ class Recorded(Struct, frozen=True):
     bug_id: str | None  # the finding's bug, which each FAILED resolution without a bug of its own takes
     ac_macros: tuple[str, ...]  # ac_macro_name of each criterion verified now: the lease's steps are stored as these
     own_change: bool | None = None  # whether the finding's bug was placed on the ticket's own change
+    downgraded: dict[int, str] = msgspec.field(
+        default_factory=dict
+    )  # obligation id -> why its VERIFIED was recorded as UNVERIFIED
 
 
 class StaleLease(Exception):
@@ -192,6 +200,19 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
         return to
 
 
+def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: int | None, checked: str) -> str:
+    """Why a VERIFIED from this lease does not stand ('' when it does): the browser did not end on the leased page
+    (`reached`, else the page of the lease's last step), it took no step that checks anything, or the explorer
+    did not say what it checked."""
+    steps = [e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id]
+    reached = reached if reached is not None else (steps[-1].page_id if steps else None)
+    if reached != page.page_id:
+        return f"reached {(pages.route(conn, reached) if reached else None) or 'no page'}, leased {page.route}"
+    if not any(e.payload.get("op") in CHECK_OPS for e in steps):
+        return "no interaction or assertion recorded"
+    return "" if checked.strip() else "no check recorded (--checked)"
+
+
 def record_page(
     conn: sqlite3.Connection,
     lease_id: str,
@@ -202,11 +223,15 @@ def record_page(
     facts: CodeFacts | None = None,
     result_cas: str | None = None,
     reason: str = "",
+    checked: str = "",
+    reached: int | None = None,
     now: int | None = None,
 ) -> Recorded:
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
     before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
-    or BLOCKED, logs page.recorded, and advances the FSM."""
+    or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
+    page (`reached`: the stored page the daemon's session is on; None: the page of the lease's last step), after a
+    step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why."""
     now = now or now_ms()
     own = finding.own_change if finding is not None else None
     if finding is not None and facts is not None:
@@ -222,6 +247,11 @@ def record_page(
         if bad := sorted(set(resolutions) - set(mine)):
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)
+        doubt = _doubt(conn, page, lease_id, reached, checked)
+        downgraded = {i: doubt for i, r in resolutions.items() if r[0] is ObligationStatus.VERIFIED and doubt}
+        resolutions = {
+            i: (ObligationStatus.UNVERIFIED, *r[1:]) if i in downgraded else r for i, r in resolutions.items()
+        }
         if finding is not None:
             if finding.expect_text:  # bug reverify replays the lease's steps; the last one waits for this text
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
@@ -255,11 +285,18 @@ def record_page(
             "outcome": outcome,
             "resolved": resolved,
             "result_cas": result_cas,
-            "reason": mask(reason[:300]),  # for --blocked: the step that failed
+            "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
+            "unverified": {str(i): why for i, why in downgraded.items()},
+            "checked": {
+                str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS]
+                for i in resolved
+                if resolutions[i][0] is ObligationStatus.VERIFIED
+            },
         }
         events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
         fsm.advance(conn, page.run_id)
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         key = run.ticket_key if run else None
         verified = [mine[i] for i in resolved if mine[i].kind is ac and resolutions[i][0] is ObligationStatus.VERIFIED]
-        return Recorded(done, found, tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key), own_change=own)
+        macros = tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key)
+        return Recorded(done, found, macros, own_change=own, downgraded=downgraded)

@@ -3,7 +3,7 @@ and write nothing. Every run op's text ends with `next: <fsm.next_step>`; text t
 ticket, page text an explorer quoted) is masked, and fenced as evidence where a model reads it."""
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from argus.core.config import GrafanaConfig
@@ -112,11 +112,13 @@ def drift(run: RunRecord, what: str) -> str:
     return f"{head}; it waits at its next Gate" if what else ""
 
 
-def recorded(lease: str, page: RunPage, bug: Bug | None, own: bool | None) -> str:
-    """The head of `run record-page`: the page's new state, and the bug it filed."""
+def recorded(lease: str, page: RunPage, bug: Bug | None, own: bool | None, doubts: Mapping[int, str] = {}) -> str:
+    """The head of `run record-page`: the page's new state, the bug it filed, and each VERIFIED that was recorded
+    UNVERIFIED, with why."""
     mine = "unknown: the code map cannot place it" if own is None else "yes" if own else "no"
     found = f"\nbug {bug.bug_id} {bug.status} (the ticket's own change: {mine}):\n{fence(bug.title)}" if bug else ""
-    return f"lease {lease}: page {page.route} {page.status}{found}"
+    said = "".join(f"\n#{i} recorded UNVERIFIED, not VERIFIED: {why}" for i, why in doubts.items())
+    return f"lease {lease}: page {page.route} {page.status}{found}{said}"
 
 
 def claimed(conn: sqlite3.Connection, run_id: str, claim: Claim | None, note: str, most: int) -> str:

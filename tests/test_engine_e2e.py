@@ -107,10 +107,13 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
     own = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else None
     with db.write(conn):
         events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
+        looked = {"lease_id": claim.lease_id, "op": MacroOp.WAIT.value, "target": "", "value": "Drift"}
+        events.append(conn, run_id, actor, BROWSER_STEP, dict(looked), page_id=claim.page_id)  # the check: a wait
         bug = triage.observe(conn, run_id, NAN, own_change=own, page_id=claim.page_id, actor=actor) if broken else None
     mine = [o for o in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN) if o.page_id == claim.page_id]
     verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
-    leases.record_page(conn, claim.lease_id, outcome="done", resolutions={o.obligation_id: verdict for o in mine})
+    res = {o.obligation_id: verdict for o in mine}
+    leases.record_page(conn, claim.lease_id, outcome="done", resolutions=res, checked="the badge shows a number")
 
 
 async def _close(

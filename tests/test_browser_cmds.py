@@ -206,6 +206,7 @@ async def test_verbs_drive_a_live_lease_and_log_their_steps_with_secrets_masked(
         ("goto", SETTINGS_2, ""),
         ("click", "edit button", ""),
         ("fill", "airflow limit spinbutton", "150"),
+        ("eval", "", ""),  # an assertion step for record-page's check: the expression is not kept
         ("fill", "password textbox", MASK),
         ("press", "", "Tab"),
     ]
@@ -255,6 +256,8 @@ async def test_a_batch_runs_its_steps_with_one_output_and_stops_at_the_first_fai
         ("fill", "airflow limit spinbutton", "150"),
         ("fill", "password textbox", MASK),
         ("press", "", "Tab"),
+        ("eval", "", ""),  # the two evals that ran; the refused third logs nothing
+        ("eval", "", ""),
         ("fill", "airflow limit spinbutton", "150"),
     ]
 
@@ -264,7 +267,7 @@ async def test_a_batch_runs_its_steps_with_one_output_and_stops_at_the_first_fai
     for bad in ([], [{"op": "eval", "value": "1"}], [{"op": "click"}], [{"op": "goto", "target": "/x"}] * 21):
         r = await _batch(ctx, lease, bad)
         assert r.exit == EXIT_USAGE and "browser batch" in r.err, r.err
-    assert len(events.of_type(conn, BROWSER_STEP, run_id=run_id)) == first + 4, "a refused batch runs no step"
+    assert len(events.of_type(conn, BROWSER_STEP, run_id=run_id)) == first + 6, "a refused batch runs no step"
 
 
 @BROWSER
