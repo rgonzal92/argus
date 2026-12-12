@@ -102,7 +102,7 @@ A host the sign-in chain passes through (an identity provider, an MFA host), whi
 _Avoid_: auth domain
 
 **Route value**:
-A real value for a route's `:name` part, set in `[app.route_params]` or learned from a visited URL, a link or the ticket; never made up.
+A real value for a route's `:name` part, set in `[app.route_params]` or learned from a visited URL, a link, the ticket or a path the tests repo opens; never made up.
 _Avoid_: route param (alone), sample id
 
 **Module route**:
@@ -210,6 +210,13 @@ _Avoid_: test data, seed (noun)
 **Seed recipe**:
 The steps that create one kind of fixture and the steps that remove it again. A probe that changes app data runs only where a seed recipe or a restore recipe exists.
 _Avoid_: factory, setup script
+
+**Discovery**:
+What `admin setup --discover` reads off the local source at no token cost and keeps in `.argus/discovered.json`: repos, code-map names, deny-list candidates and seed recipes. `config.toml` wins over it, and a discovered seed recipe runs only after the deny list was reviewed with it.
+_Avoid_: auto-config, bootstrap
+
+**Seeded locator**:
+A locator read from the tests repo that argus has not yet confirmed on any build.
 
 **Restore recipe**:
 For a designated test record that cannot be created: the read that captures its Baseline and the call that writes the Baseline back after a probe has changed it. A seed recipe for the same call is preferred.
