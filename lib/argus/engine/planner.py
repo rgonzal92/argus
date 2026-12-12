@@ -222,7 +222,7 @@ def replan(
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": hydrator.ticket_hash(ticket)})
         hydrator.ask(conn, ticket.key, amb)
-        for ref in coverage.delete_open(conn, run_id, K.ACCEPTANCE_CRITERION, keep=[a.id for a in ticket.acs]):
+        for ref in coverage.delete_dropped(conn, run_id, K.ACCEPTANCE_CRITERION, keep=[a.id for a in ticket.acs]):
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})
         _apply(conn, run_id, p)
         run_pages.drop_steps(conn, run_id, keep=p.steps)

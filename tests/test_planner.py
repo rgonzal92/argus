@@ -330,6 +330,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     with db.write(conn):
         for ref in (AC[1], AC[2], AC[4]):
             coverage.resolve(conn, ids[ref], ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+        coverage.resolve(conn, ids[AC[3]], ObligationStatus.FAILED, ResolvedBy.EXPLORER)  # it left: it decides nothing
         conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (waiting.value, run.run_id))
         conn.execute("UPDATE run_pages SET status = 'DONE', attempts = 2 WHERE run_id = ?", (run.run_id,))
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides when empty\nAC5: is round", KEY)
@@ -344,7 +345,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     assert acs == {
         AC[1]: (ObligationStatus.VERIFIED, "shows the count"),
         AC[2]: (ObligationStatus.OPEN, "hides when empty"),
-        AC[4]: (ObligationStatus.VERIFIED, "is blue"),  # verified before it left: kept, only OPEN ones go
+        AC[4]: (ObligationStatus.VERIFIED, "is blue"),  # verified before it left: kept as history; the rest go
         AC[5]: (ObligationStatus.OPEN, "is round"),
     }
     (deleted,) = events.of_type(conn, "obligation.deleted", run_id=run.run_id)
