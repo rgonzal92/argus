@@ -749,7 +749,7 @@ def test_release_puts_the_page_back(ctx: Ctx) -> None:
 
 @pytest.mark.parametrize(
     "listed",
-    ['[{"uid": "t1", "type": "tempo"}]', '[{"uid": "a", "type": "loki"}, {"uid": "b", "type": "loki"}]', "not json"],
+    ['[{"uid": "t1", "type": "tempo"}]', '[{"uid": "a", "type": "loki"}, {"uid": "b", "type": "loki"}]'],
 )
 def test_a_sweep_with_no_single_loki_source_is_unverified_at_once_and_asks_nobody(ctx: Ctx, listed: str) -> None:
     run_id, conn = explored(ctx), ctx.db()
@@ -761,6 +761,15 @@ def test_a_sweep_with_no_single_loki_source_is_unverified_at_once_and_asks_nobod
     assert out.startswith(unverified.NO_LOG_SOURCE) and last(out) == f"next: argus run report {run_id}"
     text = view.report_md(conn, run, None)
     assert f"(unverified: {unverified.NO_LOG_SOURCE})" in text, [ln for ln in text.splitlines() if "sweep" in ln]
+
+
+def test_a_grafana_reply_that_is_not_json_is_refused_and_records_nothing(ctx: Ctx) -> None:
+    """A garbled hand-over is the Coordinator's to send again, not a missing log source."""
+    run_id, conn = explored(ctx), ctx.db()
+    err = call(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=b"not json", exit=2).err
+    assert "--grafana" in err
+    (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert sweep.status is ObligationStatus.OPEN and view.run_of(conn, run_id).status is not RunStatus.CLOSED
 
 
 def explored(ctx: Ctx) -> str:

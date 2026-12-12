@@ -335,16 +335,15 @@ def run_close(ctx: Ctx, args: Args) -> str:
         raise Usage("--waive <id> needs a reason, and nothing else takes one")
     try:
         lines = triage.parse_loki_results(args.stdin()) if results else None
+        reply = json.loads(args.stdin()) if listed else None  # garbled: sent again, never "no source"
     except ValueError as e:
-        raise Usage(str(e)) from None
+        raise Usage(f"--grafana: {e}" if listed else str(e)) from None
     with _engine(ctx, run_id) as conn:
         g, facts = ctx.config.grafana, MapFacts(conn)
         plan, left = triage.sweep_plan_for_run(conn, run_id, g.service_label, facts=facts) if sweep else ([], [])
         if listed:  # the Coordinator's list_datasources reply: store its one Loki source, or give the sweep up
-            with suppress(ValueError):
-                found = [s for s, _ in grafana_sources(json.loads(args.stdin()), g.service_label, kinds=("loki",))]
-                with db.write(conn):
-                    grafana.put_sources(conn, found)
+            with suppress(ValueError), db.write(conn):  # none or two Loki sources: nothing stored
+                grafana.put_sources(conn, [s for s, _ in grafana_sources(reply, g.service_label, kinds=("loki",))])
             if grafana.source(conn, "loki") is None:
                 triage.record_sweep(conn, run_id, None, no_source=True)
                 return view.status(conn, run_id, head=unverified.NO_LOG_SOURCE, most=_most(ctx))
