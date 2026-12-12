@@ -13,14 +13,16 @@ from argus.core.enums import (
     ObligationKind,
     ObligationStatus,
     PageReason,
+    PrepassResult,
     QAStatus,
     ResolvedBy,
     RunMode,
     RunStatus,
 )
 from argus.core.models import BugObservation, RunRecord, encode_json
-from argus.engine import fsm, hydrator, leases, planner, unverified
+from argus.engine import fsm, hydrator, leases, planner, prepass, triage, unverified
 from argus.engine.planner import PlanError
+from argus.engine.ports import EnvReport, PageOutcome
 from argus.store import coverage, db, decisions, events, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
@@ -419,6 +421,41 @@ def test_a_replan_plans_a_criterion_whose_question_a_human_answered_before(conn:
     (ac,) = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
     assert (ac.status, ac.waiver_reason) == (ObligationStatus.OPEN, None)
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]
+
+
+def test_a_new_build_after_a_replan_from_the_close_gate_reopens_what_the_gate_settled(
+    conn: sqlite3.Connection, cas: CAS
+) -> None:
+    """The whole path, no status set by hand: nobody explores, so the close Gate settles what has a page; the
+    ticket's criteria change; the re-plan sends the Run back to its pre-pass, and that meets another Build."""
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    run_id = _hydrated(conn, cas, facts, "Badge\nAC1: shows the count\nAC2: is red").run_id
+    planner.plan(conn, cas, run_id, facts)
+    assert prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=True))
+    for task in prepass.pending(conn, run_id):
+        prepass.record(conn, run_id, task.page_id, PageOutcome(result=PrepassResult.CLEAN), facts=facts)
+    prepass.finish(conn, run_id)
+    start = db.now_ms()
+    for n in range(3 * leases.MAX_ATTEMPTS + 1):  # three steps, and no explorer records one: every lease runs out
+        leases.claim(conn, run_id, now=start + 2 * n * leases.LEASE_TTL_MS)
+    new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: is blue", KEY)
+    assert hydrator.check_drift(conn, cas, run_id, new) == "criteria"
+    triage.record_sweep(conn, run_id, [])  # the last thing owed before the close Gate
+
+    def on_page() -> dict[str, tuple[ObligationStatus, ResolvedBy | None]]:
+        return {o.ref: (o.status, o.resolved_by) for o in coverage.for_run(conn, run_id) if o.page_id}
+
+    settled = (ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR)
+    assert on_page() == dict.fromkeys((AC[1], AC[2], "/dashboard"), settled)  # the Gate, for want of an explorer
+    assert planner.replan(conn, cas, run_id, facts, new, personas=["admin"]).status is RunStatus.PREPASS_RUNNING
+    assert on_page()[AC[1]] == settled  # its text did not change: the re-plan keeps what the Gate said
+
+    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
+
+    assert on_page() == dict.fromkeys((AC[1], AC[2], "/dashboard"), (ObligationStatus.OPEN, None))
+    assert {pg.status.value for pg in run_pages.for_run(conn, run_id)} == {"QUEUED"}
+    assert [t.page_id for t in prepass.pending(conn, run_id)] == [p["/dashboard"]]  # its old result is gone
 
 
 # ---------------------------------------------------------------- criterion steps
