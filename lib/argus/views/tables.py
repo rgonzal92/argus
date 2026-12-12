@@ -13,6 +13,7 @@ from argus.codemap.status import MapperRow, MapStatus
 from argus.codemap.sync import SyncReport
 from argus.core.models import Bug, BugHit, Draft, JsonValue, Sighting, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
+from argus.engine import fsm
 from argus.engine.ci_triage import CiFailure
 from argus.store import events, navigation, pages
 from argus.store.approvals import TTL_MS
@@ -139,6 +140,7 @@ def bug_detail(conn: sqlite3.Connection, b: Bug, seen: Sequence[Sighting]) -> st
         *(
             f"seen in {s.run_id} (strike {s.strike}{', own change' if s.own_change else ''}): build {s.build or '-'},"
             f" trace {s.trace_id or '-'}, evidence {s.evidence_cas or '-'}"
+            f"{fsm.placed(conn, s.run_id).get(b.bug_id, '')}"
             for s in seen
         ),
     ]

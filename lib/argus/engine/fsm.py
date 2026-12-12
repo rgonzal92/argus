@@ -14,7 +14,7 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
-from argus.engine.ports import BUG_REVERIFIED, SWEEP_RECORDED
+from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.decisions import Gate
@@ -450,6 +450,16 @@ async def abort_with_teardown(
     return abort(conn, run_id, reason, actor)
 
 
+def placed(conn: Conn, run_id: str) -> dict[str, str]:
+    """By bug id, what placed each bug the Run saw in the code, as a note for the report, the comment and `bug
+    show`: the sighting event's `via`, or that the code map could not place it. A sighting from before `via`
+    existed has no note."""
+    said = [e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id) if "via" in e.payload]
+    return {
+        str(p["bug_id"]): f" (placed by {p['via']})" if p["via"] else " (the code map could not place it)" for p in said
+    }
+
+
 def _comment(conn: Conn, run: RunRecord) -> str:
     obligations, sightings = coverage.for_run(conn, run.run_id), bugs.run_sightings(conn, run.run_id)
     lines = [f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})", "Coverage:"]
@@ -459,6 +469,7 @@ def _comment(conn: Conn, run: RunRecord) -> str:
     for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
         mine = any(s.own_change for s in sightings if s.bug_id == bug.bug_id)
         note = " (to check)" * (bug.status is BugStatus.SUSPECTED) + " [this change]" * mine
+        note += placed(conn, run.run_id).get(bug.bug_id, "")
         lines.append(f"- {bug.jira_key or bug.bug_id} {bug.status}: {bug.title}{note}")
     return "\n".join(lines)
 

@@ -31,6 +31,7 @@ from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.views import run as view
+from argus.views import tables
 
 KEY = "DEMO-7"
 TRACE_A, TRACE_B = (f"{n:032x}" for n in (0xA1, 0xB2))
@@ -247,9 +248,11 @@ def test_own_change_when_the_placed_files_meet_the_touched_files(conn: sqlite3.C
 
 def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
     run = _run(conn)
-    _observe(conn, run.run_id, facts=NOT_OWN)
+    bug_id = _observe(conn, run.run_id, facts=NOT_OWN)
     said = events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"]
     assert said == triage.placed_by(OBS) and f"(placed by {said})" in view.report_md(conn, run, None)
+    assert f"(placed by {said})" in fsm._comment(conn, run)  # the staged Jira comment
+    assert f"(placed by {said})" in tables.bug_detail(conn, _bug(conn, bug_id), bugs.sightings(conn, bug_id))
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
     assert decisions.open_blocking(conn, KEY, run.run_id) == []
 
@@ -263,6 +266,7 @@ def test_without_review_an_unplaceable_bug_blocks_the_run_and_asks_nobody(conn: 
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]  # never FAILED on a guess
     assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"] is None
     assert "(the code map could not place it)" in view.report_md(conn, run, None)
+    assert "(the code map could not place it)" in fsm._comment(conn, run)
     assert fsm.qa_status(conn, run) is QAStatus.BLOCKED  # and never PASSED
 
 

@@ -20,6 +20,7 @@ from argus.core.models import (
     ac_macro_prefix,
 )
 
+BUG_OBSERVED = "bug.observed"  # a sighting; its payload's `via` says what placed the bug (None: nothing could)
 BUG_REVERIFIED = "bug.reverified"
 SWEEP_RECORDED = "sweep.recorded"
 PAGE_RECORDED = "page.recorded"  # an explorer's result for its leased step
