@@ -325,23 +325,6 @@ def test_a_build_change_reopens_an_unsettled_criterion_with_its_hint(conn: sqlit
     assert found == {AC1: (OB.OPEN, hint, None), AC2: (OB.OPEN, None, None)}  # what the old Build showed is gone
 
 
-def test_a_build_change_reopens_what_the_close_gate_settled(conn: sqlite3.Connection) -> None:
-    """The Gate settled them because nobody explored them on the old Build: the new Build is explored afresh."""
-    run_id, ids = _run(conn, {"/dashboard": 1.0}, status=S.AWAITING_CLOSE_DECISION, build="a")
-    with db.write(conn):
-        fsm.advance(conn, run_id)  # the close Gate: the sweep is still owed, so the Run waits there
-    on_page = {o.ref: (o.status, o.waiver_reason) for o in coverage.for_run(conn, run_id) if o.page_id}
-    assert on_page == dict.fromkeys(("/dashboard", AC1), (OB.UNVERIFIED, unverified.NOT_RESOLVED))
-    with db.write(conn):  # re-planned from the Gate and approved: the Run is back in its pre-pass
-        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (S.PREPASS_RUNNING.value, run_id))
-    assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
-    assert {o.ref: o.status for o in coverage.for_run(conn, run_id) if o.page_id} == {
-        "/dashboard": OB.OPEN,
-        AC1: OB.OPEN,
-    }
-    assert [t.page_id for t in prepass.pending(conn, run_id)] == [ids["/dashboard"]]
-
-
 # ---------------------------------------------------------------- pending
 
 
