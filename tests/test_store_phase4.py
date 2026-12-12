@@ -318,7 +318,7 @@ def test_reopen_for_build_and_delete_dropped(conn: sqlite3.Connection, run_id: s
     for ob in (b, d):
         coverage.resolve(conn, ob, ObligationStatus.FAILED, ResolvedBy.EXPLORER)
     coverage.resolve(conn, a, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
-    assert coverage.delete_dropped(conn, run_id, kind, keep={AC1}) == ["AC-2", "AC-3", "AC-4", "AC-5"]  # a: VERIFIED
+    assert coverage.delete_dropped(conn, run_id, kind, keep={AC1}) == [f"AC-{n}" for n in (2, 3, 4, 5)]  # a: VERIFIED
     assert {o.obligation_id for o in coverage.for_run(conn, run_id)} == {a, drift}
     assert c not in {o.obligation_id for o in coverage.for_run(conn, run_id)}
 

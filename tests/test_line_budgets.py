@@ -17,17 +17,18 @@ from conftest import ROOT
 # code-learning work (user decision: ceilings codemap +560, integrations +235, engine +90, surface +70, core +30,
 # views +10 over the caps of that day; the v1 import retired, so store and surface went down), and again for the
 # runtime work (same ceilings): core, store, codemap, integrations; and on 2026-12-12 for the unattended-run work
-# (same ceilings): every layer. Lowered 2026-12-12 to the measured use after the engine refactor: engine, views
+# (same ceilings): every layer. Lowered 2026-12-12 to the measured use after the engine refactor: engine, views;
+# raised 2026-12-12 to the measured use of the audit fixes (within the same signed-off ceilings): every layer
 BUDGETS = {
-    "core": 1171,
-    "store": 1031,
-    "codemap": 2306,
-    "integrations": 3592,
-    "engine": 1881,
-    "views": 599,
-    "surface": 1557,
+    "core": 1172,
+    "store": 1032,
+    "codemap": 2316,
+    "integrations": 3601,
+    "engine": 1900,
+    "views": 600,
+    "surface": 1566,
 }
-LIB_TOTAL = 12_137
+LIB_TOTAL = 12_187
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

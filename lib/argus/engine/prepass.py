@@ -57,7 +57,7 @@ def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 def build_question(run_id: str, old: str, new: str) -> str:
     return (
         f"The Build changed from {old} to {new} since the Run was planned. Answer `yes` to re-check every page on"
-        f" {new} and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
+        f" {new} and reopen what the old Build decided, or run `argus run close --abort {run_id} <reason>`."
     )
 
 

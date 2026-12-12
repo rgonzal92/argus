@@ -249,7 +249,7 @@ def test_with_review_a_build_change_waits_then_continuing_discards_the_prepass(c
     assert (asked.run_id, asked.gate) == (run_id, "plan") and "from a to b" in asked.question
     assert asked.question == (
         "The Build changed from a to b since the Run was planned. Answer `yes` to re-check every page on b"
-        f" and reopen the verified obligations, or run `argus run close --abort {run_id} <reason>`."
+        f" and reopen what the old Build decided, or run `argus run close --abort {run_id} <reason>`."
     )
     fsm.answer(conn, run_id, asked.decision_id, "yes, continue on b")
     fsm.approve(conn, run_id, "human")  # --review holds the Gate after the answer too

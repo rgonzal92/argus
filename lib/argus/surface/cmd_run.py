@@ -351,8 +351,12 @@ def run_close(ctx: Ctx, args: Args) -> str:
             return view.sweep_calls(run_id, plan, left, grafana.source(conn, "loki"), g)
         note = drift_note(ctx, run := view.run_of(conn, run_id))
         with suppress(Refused):  # a Build deployed while explorers worked; no staging base: no check
-            seen = env_report(checked_base(ctx), ctx.config.env).build
-            if seen and run.build and seen != run.build and run.status is not RunStatus.PREPASS_RUNNING:
+            if (
+                run.build
+                and (seen := env_report(checked_base(ctx), ctx.config.env).build)
+                and seen != run.build
+                and run.status is not RunStatus.PREPASS_RUNNING
+            ):
                 with db.write(conn):
                     fsm.build_seen(conn, run, seen, now_ms())
         if sweep:
