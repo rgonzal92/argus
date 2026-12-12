@@ -15,6 +15,7 @@ NOT_RESOLVED = "still open when the Run closed: no explorer verified or failed i
 UNPLACED_TEXT = "Whether this bug is the ticket's own change"
 UNPLACED = "the code map cannot place the bug, so nothing says whether the ticket's change caused it"
 NO_LOG_SOURCE = "the backend sweep did not run: the Grafana server lists no single Loki datasource"
+NOTHING_TO_QUERY = "the backend sweep read no log: no backend service or no trace or fixture id to look up"
 NO_LOG_CHECK = "No backend log check ran ([grafana] sweep = false)."  # no obligation: said where the sweep would be
 
 

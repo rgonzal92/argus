@@ -269,7 +269,7 @@ def test_close_sweep_through_the_cli_says_partial_or_the_outcome(ctx: Ctx) -> No
     run_id, _, _, _ = _run(conn)
     coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
     r = invoke(cmd_run.run_close, ctx, [run_id, "--sweep", "--results", "-"], stdin=b"[]")
-    assert r.exit == 0 and r.out.splitlines()[0] == "sweep VERIFIED", r.out + r.err
+    assert r.exit == 0 and r.out.splitlines()[0] == "sweep UNVERIFIED", r.out + r.err  # nothing to query: no log read
 
 
 # ---------------------------------------------------------------- the runtime, given a session

@@ -358,12 +358,17 @@ def record_sweep(
     findings: Sequence[Finding] | None = None,
     left_out: int = 0,
     no_source: bool = False,
+    planned: int | None = None,
 ) -> ObligationStatus:
     """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
     answer in its own write transaction, and advance the Run's FSM. Returns the outcome. `left_out`: how many ids the
     call cap kept out of the sweep: clean replies then make it UNVERIFIED (PARTIAL), never VERIFIED; error lines
     still FAIL it. The payload holds how many ids were swept and left out. `no_source` (with no results): there is
-    no single Loki datasource to ask, so the sweep is UNVERIFIED at once with that reason and nobody is asked."""
+    no single Loki datasource to ask, so the sweep is UNVERIFIED at once with that reason and nobody is asked.
+    `planned`: how many calls the plan printed; fewer replies than that leave calls unread, so they are refused, and
+    a plan of none (nothing to query) is UNVERIFIED, never VERIFIED: no log was read."""
+    if planned is not None and results is not None and len(results) < planned:
+        raise ValueError(f"{len(results)} replies, but {planned} calls were planned: give one reply per call, in order")
     lines = _lines(results)
     if findings is None:
         if lines and facts is None:
@@ -376,7 +381,7 @@ def record_sweep(
         if lines is None:
             outcome = ObligationStatus.UNVERIFIED if no_source else ObligationStatus.OPEN
         elif not lines:
-            outcome = ObligationStatus.UNVERIFIED if left_out else ObligationStatus.VERIFIED
+            outcome = ObligationStatus.UNVERIFIED if left_out or planned == 0 else ObligationStatus.VERIFIED
         else:
             outcome = ObligationStatus.FAILED
             for page_id, obs, own, via, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own 1st
@@ -394,6 +399,8 @@ def record_sweep(
                 if no_source
                 else unverified.partial(swept - left_out, left_out)
                 if left_out and not lines
+                else unverified.NOTHING_TO_QUERY
+                if planned == 0 and not lines
                 else None
             )
             for ob in coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP):

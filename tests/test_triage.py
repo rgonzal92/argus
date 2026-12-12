@@ -632,6 +632,17 @@ def test_a_sweep_with_no_log_source_to_ask_is_unverified_with_its_reason(conn: s
     assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NO_LOG_SOURCE)
 
 
+def test_a_sweep_that_had_nothing_to_query_is_unverified_never_verified(conn: sqlite3.Connection) -> None:
+    """No backend service or no id to look up: no log was read, so the sweep cannot stand for a clean backend."""
+    run = _run(conn)
+    _sweep_obligation(conn, run.run_id)
+    with pytest.raises(ValueError, match="2 calls were planned"):
+        triage.record_sweep(conn, run.run_id, [[]], planned=2)  # a call with no reply was not read
+    assert triage.record_sweep(conn, run.run_id, [], planned=0) is ObligationStatus.UNVERIFIED
+    [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOTHING_TO_QUERY)
+
+
 # ---------------------------------------------------------------- staging a create_bug Draft
 
 
