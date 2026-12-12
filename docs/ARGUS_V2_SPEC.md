@@ -1159,7 +1159,7 @@ Import costs measured the same day, which set three rules: `msgspec` 9.6 ms, `js
 2. The `--no-daemon` path never imports `asyncio` or `playwright`.
 3. `hooks/guard.py` imports `json`, `os`, `re`, `sys` and `time` only (`json` loads `re` anyway, so it adds no start-up cost).
 
-Run `scripts/test.sh` locally. The parallel workers skip timing checks. The script runs `uv run pytest -q -n0 tests/test_latency_budgets.py` separately and keeps every ceiling. Browser-free CI excludes the timing file. On the laptop, `admin doctor --bench` prints the same table and asserts nothing. It times four rows (`--no-daemon`, impact query, locator cache hit, bug search); the hook, thin CLI and daemon rows print `n/a`.
+Run `scripts/test.sh` locally. The parallel workers skip timing checks. The script runs `uv run --no-build pytest -q -n0 tests/test_latency_budgets.py` separately and keeps every ceiling. Browser-free CI excludes the timing file. On the laptop, `admin doctor --bench` prints the same table and asserts nothing. It times four rows (`--no-daemon`, impact query, locator cache hit, bug search); the hook, thin CLI and daemon rows print `n/a`.
 
 Measured on the laptop on 2026-12-10 (WSL2, Python 3.12.3, two runs): the `--no-daemon` store command took 96.70 ms and 93.67 ms, inside its 120 ms ceiling and over the roadmap's 40 ms. The impact query took 1502.77 ms and 1621 ms against the roadmap's 5 ms; the row times `impact_of_pages` for one page on the real code map (4,098 nodes, 4,759 edges), and the cause is open (issue #1). A locator cache hit took 0.00 ms and 0.65 ms and the bug search 0.02 ms and 0.03 ms, against empty tables (0 cached locators, 0 bugs).
 
