@@ -9,7 +9,7 @@ from conftest import ROOT
 
 # ceil(measured * 1.10 / 25) * 25, measured 2026-12-10 (spec 13); raised 2026-12-11 to the least that fits the
 # zero-config work (user decision): core, store, codemap, integrations, engine, surface; views still fit. Raised
-# 2026-12-12 for snapshot folding (user decision): integrations +25. Raised 2026-12-12 to the least that fits honest
+# 2026-12-11 for snapshot folding (user decision): integrations +25. Raised 2026-12-11 to the least that fits honest
 # verification (user decision: UNVERIFIED, criterion steps, discovered data, the partial sweep): core, store,
 # integrations, engine, views, surface. Raised 2026-12-11 to the least that fits the verify gaps after PR #17 (the
 # user's sign-off on PR #17 covers it): integrations, engine. Raised 2026-12-11 to the least that fits the report's
