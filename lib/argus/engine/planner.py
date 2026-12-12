@@ -51,9 +51,9 @@ class Plan(NamedTuple):
     pages: dict[int, tuple[PageReason, float]]  # page id -> reason, priority
     obligations: list[tuple[ObligationKind, str, str, int | None]]  # kind, ref, text, page id
     steps: list[tuple[str, int]]  # a criterion's own step: AC id, the page it is checked on
-    unsettled: Mapping[
-        str, str
-    ] = {}  # reason by criterion; criteria recorded UNVERIFIED at plan time: an open question, no --review
+    # why, by criterion, for each one with an open question and no --review: one with a hint gets a step whose
+    # result leases.record_page caps at UNVERIFIED; the rest are recorded UNVERIFIED at plan time
+    unsettled: Mapping[str, str] = {}
 
 
 class _Page(NamedTuple):
@@ -132,6 +132,7 @@ def build(
             said = hint(page_id, ac.text) if page_id is not None and not quoted else ""
             quote = f'{COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
             unsettled[ac.id] += quote if quoted else f"{HINTED}{said}" * bool(said)
+            steps += [(ac.id, page_id)] if page_id is not None and (quoted or said) else []  # explored, then capped
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")
@@ -158,7 +159,10 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan) -> None:
         added = coverage.add(conn, run_id, kind, ref, text, page_id=on_page)
         if kind is K.ACCEPTANCE_CRITERION and ref in plan.unsettled:
             why = plan.unsettled[ref]
-            coverage.resolve(conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
+            if any(step == ref for step, _ in plan.steps):  # a hint to check: explored, capped when recorded
+                coverage.note(conn, added, why)
+            else:
+                coverage.resolve(conn, added, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
 
 
 def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:

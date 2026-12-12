@@ -12,7 +12,7 @@ The engine decides alone:
 - The first drift of a Run is re-planned once, and the first Build change restarts the pre-pass once. A second of either waits for a human.
 - A backend sweep with no single Loki datasource is `UNVERIFIED`. `[grafana] sweep = false` plans no sweep, and the report says no log check ran.
 
-What the code or a Jira comment says about an open criterion is a hint. It is printed in the reason and decides nothing.
+What the code or a Jira comment says about an open criterion is a hint. It is printed in the reason, an explorer checks the app against it, and whatever the explorer records stays `UNVERIFIED`: a hint decides nothing.
 
 Still a human's, on purpose: every Jira write (`/argus:publish`, ADR 0001), `admin setup --deny-reviewed`, `auth login`, an unhealthy environment or a dead sign-in, a second drift or Build change, and fixtures that cannot be torn down. `--review` restores every pause. The Coordinator agent never answers, approves, waives, re-queues or aborts on its own; it only runs the command `next:` names.
 

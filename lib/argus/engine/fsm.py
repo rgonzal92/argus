@@ -279,7 +279,8 @@ def _settled(conn: Conn, run: RunRecord) -> RunRecord:
     Never the sweep and never drift: those still hold the Gate."""
     for o in [] if run.review else _open(conn, run.run_id):
         if o.page_id is not None and o.kind is not K.DRIFT:
-            coverage.resolve(conn, o.obligation_id, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=NOT_RESOLVED)
+            why = o.waiver_reason or NOT_RESOLVED  # a hinted criterion keeps its hint
+            coverage.resolve(conn, o.obligation_id, O.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason=why)
     return run
 
 
