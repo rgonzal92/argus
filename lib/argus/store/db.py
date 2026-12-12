@@ -140,6 +140,30 @@ CREATE TABLE route_values (
 INSERT INTO route_values SELECT * FROM old_route_values;
 DROP TABLE old_route_values;
 """,
+    """
+CREATE TEMP TABLE old_signals AS SELECT * FROM signals;
+DROP TABLE signals;
+CREATE TABLE signals(
+  signal_id     INTEGER PRIMARY KEY,
+  page_id       INTEGER NOT NULL REFERENCES pages(page_id),
+  kind          TEXT NOT NULL CHECK(kind IN (
+                  'js_error','console_error','http_error','graphql_error','slow_call','broken_image','bad_text',
+                  'hydration','wcag','overflow','schema_drift','visual_drift','silent_write')),
+  sig_key       TEXT NOT NULL,              -- normalized: what makes two hits the same signal
+  sample        TEXT,
+  status        TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','IGNORED','PROMOTED')),
+  bug_id        TEXT REFERENCES bugs(bug_id),   -- set when PROMOTED
+  first_build   TEXT,
+  last_build    TEXT,
+  seen_runs     INTEGER NOT NULL DEFAULT 1,
+  first_seen_ms INTEGER NOT NULL,
+  last_seen_ms  INTEGER NOT NULL,
+  UNIQUE(page_id, kind, sig_key)
+) STRICT;
+INSERT INTO signals SELECT * FROM old_signals;
+DROP TABLE old_signals;
+CREATE INDEX IF NOT EXISTS signals_status ON signals(status, page_id);
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

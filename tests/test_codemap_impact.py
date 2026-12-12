@@ -1800,3 +1800,14 @@ def test_a_typed_client_reaches_its_action_by_operation_id_or_one_dropped_segmen
     assert ("GET /internal/things", "openapi:ListThings") in served
     assert [str(r[0]) for r in conn.execute("SELECT target_text FROM unresolved_edges")] == ["rest:GET /nowhere/else"]
     conn.close()
+
+
+def test_map_facts_give_the_contract_of_a_rest_call_whatever_its_id_looks_like(tmp_path: Path) -> None:
+    ok = {"schema": {"required": ["id", "name"], "properties": {"id": {}, "name": {}}}}
+    doc = {"swagger": "2.0", "paths": {"/api/Items/{id}": {"get": {"responses": {"200": ok}}}}}
+    conn = _sync_files(tmp_path, {"openapi.json": json.dumps(doc)})
+    facts = impact.MapFacts(conn)
+    assert facts.contract("GET", "/api/items/:id") == ["id", "name"]
+    assert facts.contract("GET", "/api/items/first_item") == ["id", "name"]
+    assert facts.contract("PUT", "/api/items/:id") == [] and facts.contract("GET", "/api/items") == []
+    conn.close()

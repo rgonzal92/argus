@@ -201,3 +201,28 @@ def test_v5_to_v6_migration_lets_route_values_come_from_a_spec_or_an_api_reply(t
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute("INSERT INTO route_values VALUES ('/units/:id', 'guess', '/units/1', '', 7)")
     conn.close()
+
+
+def test_v6_to_v7_migration_adds_the_silent_write_signal_and_keeps_rows_and_the_index(tmp_path: Path) -> None:
+    store = tmp_path / "argus.db"
+    raw = sqlite3.connect(store, autocommit=True)
+    raw.execute("BEGIN")
+    for migration in db.MIGRATIONS[:6]:
+        for stmt in db._statements(migration):
+            raw.execute(stmt)
+    raw.execute("PRAGMA user_version = 6")
+    raw.execute("INSERT INTO pages(route_pattern) VALUES ('/units')")
+    raw.execute(
+        "INSERT INTO signals(page_id, kind, sig_key, first_seen_ms, last_seen_ms) VALUES (1, 'js_error', 'k', 1, 2)"
+    )
+    raw.execute("COMMIT")
+    raw.close()
+
+    conn = db.connect(store)
+    assert db.schema_drift(conn) == ([], [])
+    conn.execute(
+        "INSERT INTO signals(page_id, kind, sig_key, first_seen_ms, last_seen_ms) VALUES (1, 'silent_write', 's', 3, 3)"
+    )
+    assert [r[0] for r in conn.execute("SELECT kind FROM signals ORDER BY signal_id")] == ["js_error", "silent_write"]
+    assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'signals_status'").fetchone()
+    conn.close()

@@ -18,6 +18,7 @@ from argus.codemap.facts import file_key, rest_key, ver_wildcard
 from argus.core.config import Persona
 from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation
+from argus.store.pages import best_route
 
 AUTHORIZE = "Authorize"  # the code map's guard for a C# [Authorize] attribute: 'Authorize' or 'Authorize:<roles>'
 
@@ -432,6 +433,12 @@ def search_nodes(conn: sqlite3.Connection, text: str, *, limit: int = 20) -> lis
     return sorted(((n, f / best) for n, f in fused.items()), key=lambda x: (-x[1], x[0]))[:limit]
 
 
+_CONTRACTS = (
+    "SELECT attrs ->> '$.openapi_rest', attrs ->> '$.response_required' FROM code_nodes"
+    " WHERE kind = 'handler' AND attrs ->> '$.response_required' IS NOT NULL AND attrs ->> '$.openapi_rest' LIKE ?"
+)
+
+
 class MapFacts:
     """engine.ports.CodeFacts over the code map and git; a file is '<repo_id>:<rel_path>'. Read-only: it opens no
     write, and the engine asks it before opening its own. Repo roots are the ones the last `map sync` recorded."""
@@ -449,6 +456,13 @@ class MapFacts:
                 file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)
             }
         return set(self._touched[ticket_key])
+
+    def contract(self, method: str, path: str) -> Sequence[str]:
+        """The top-level fields a 2xx reply of this REST call must carry, from its OpenAPI operation; none when no
+        document describes the call."""
+        rows = self.conn.execute(_CONTRACTS, (f"{method} %",)).fetchall()
+        mine = {str(key).split(" ", 1)[1]: msgspec.json.decode(fields) for key, fields in rows}
+        return list(mine.get(best_route(path.lower(), mine) or "", ()))
 
     def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
         return impact(self.conn, seeds_for_file_keys(self.conn, files))

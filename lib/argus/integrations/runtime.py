@@ -60,6 +60,7 @@ class PageIntel(Protocol):
 
     def oracles(self, page_id: int, personas: Sequence[Persona]) -> probes.Oracles: ...
     def constraints(self, page_id: int) -> Sequence[probes.Bound]: ...
+    def contract(self, method: str, path: str) -> Sequence[str]: ...
 
 
 def look_key(task: PageTask) -> str:
@@ -120,6 +121,9 @@ class BrowserRuntime:
                 constraints=lambda pid: self._intel.constraints(pid) if self._intel is not None else (),
             )
         )
+
+    def _contract(self, method: str, path: str) -> Sequence[str]:
+        return self._intel.contract(method, path) if self._intel is not None else ()
 
     def _oracles(self, page_id: int) -> probes.Oracles:
         return self._intel.oracles(page_id, self._settings.config.auth.personas) if self._intel is not None else {}
@@ -201,7 +205,9 @@ class BrowserRuntime:
         mon: monitors.Monitor | None = None
         async with self.fresh(task.persona) as lease:
             try:
-                mon = monitors.attach(lease, self.conn, self.cas, run_id=task.run_id, build=task.build)
+                mon = monitors.attach(
+                    lease, self.conn, self.cas, run_id=task.run_id, build=task.build, contract=self._contract
+                )
                 page = await lease.page()
                 await page.set_viewport_size(ViewportSize(width=1440, height=900))
                 macro = navigation.macro_by_name(self.conn, task.macro) if task.macro else None
@@ -348,7 +354,7 @@ class BrowserRuntime:
         sink = StoreSink(self.conn, cas=self.cas, run_id=rid, actor=actor, build=bld)
         lease = await pool.lease(lease_id, self.auth.state(run.persona), persona=run.persona, sink=sink)
         try:
-            mon = monitors.attach(lease, self.conn, self.cas, run_id=rid, build=bld)
+            mon = monitors.attach(lease, self.conn, self.cas, run_id=rid, build=bld, contract=self._contract)
             s = Session(
                 lease,
                 self.conn,
@@ -443,7 +449,9 @@ class BrowserRuntime:
         if not (plan.expect_texts or plan.match_keys):
             return None, "nothing was recorded to look for (no --expect-text, no failed call's status or endpoint)"
         async with self.fresh(plan.persona) as lease:
-            mon = monitors.attach(lease, self.conn, self.cas, run_id=plan.run_id, build=plan.build)
+            mon = monitors.attach(
+                lease, self.conn, self.cas, run_id=plan.run_id, build=plan.build, contract=self._contract
+            )
             base = self._settings.config.app.base_url
             try:
                 try:
