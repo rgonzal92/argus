@@ -21,10 +21,11 @@ from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import hydrator
 from argus.engine.ports import NET_TRACE, PAGE_RECORDED, PREPASS_PAGE
-from argus.store import bugs, coverage, decisions, events, navigation, route_values, run_pages, runs
+from argus.store import bugs, coverage, decisions, events, navigation, observed, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
 
 Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
+CANDIDATES_CAP = 160  # characters of observed records one criterion's Brief may carry
 BRIEF_CAP = {BudgetMode.LEAN: 600, BudgetMode.STANDARD: 1200, BudgetMode.DEEP: 1200}
 HISTORY_RUNS = 20
 # Bugs an explorer should know about and leave alone; FIXED and INVALID ones are history.
@@ -112,10 +113,16 @@ def owed(conn: sqlite3.Connection, page: RunPage, *, status: ObligationStatus | 
 def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     """A criterion step's goal, its preconditions and its target, and how to work towards them."""
     goal = next((o.text for o in owed(conn, page)), page.step)
-    pre = "; ".join(hydrator.preconditions(goal)) or "none stated: read them from the goal"
+    stated = "; ".join(hydrator.preconditions(goal))
+    pre = stated or "none stated: read them from the goal"
+    seen = "; ".join(observed.candidates(conn, stated or goal))[:CANDIDATES_CAP]
     return [
         f"Goal: {goal}",
         f"Preconditions (as read from the text): {pre}",
+        *(
+            [f"Records the app's own replies listed that may fit (check one before you rely on it): {seen}"]
+            * bool(seen)
+        ),
         f"Target: {page.route}",
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"

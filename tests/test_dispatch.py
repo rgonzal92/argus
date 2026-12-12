@@ -24,7 +24,19 @@ from argus.core.sanitize import est_tokens
 from argus.engine import dispatcher
 from argus.engine.dispatcher import BRIEF_CAP, PageRow
 from argus.engine.ports import NET_TRACE, PREPASS_PAGE
-from argus.store import bugs, coverage, db, decisions, events, grafana, navigation, route_values, run_pages, runs
+from argus.store import (
+    bugs,
+    coverage,
+    db,
+    decisions,
+    events,
+    grafana,
+    navigation,
+    observed,
+    route_values,
+    run_pages,
+    runs,
+)
 from argus.store.pages import ensure_page
 
 B = BudgetMode
@@ -383,7 +395,14 @@ def test_a_criterion_steps_brief_carries_its_goal_preconditions_and_target_withi
     assert any("several steps to set up the preconditions" in x and "finish on the target page" in x for x in lines)
     assert any(f"--found-by {AC1}=" in x and f"or --no-preconditions {AC1} when it needs no" in x for x in lines)
     assert "reach it through the app's links" in text and "Impacted page" not in text and "Works" not in text
-    assert est_tokens(text) <= BRIEF_CAP[B.LEAN]
+    assert est_tokens(text) <= BRIEF_CAP[B.LEAN] and "own replies listed" not in text  # nothing seen yet
+    with db.write(conn):
+        rows = [("units", f"u{n}", '{"status":"Fault"}') for n in range(9)]
+        observed.record(conn, [*rows, ("zones", "z1", '{"kind":"Indoor"}')])
+        seen = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
+    (line,) = [x for x in seen.splitlines() if "own replies listed" in x]
+    assert 'units u0 {"status":"Fault"}' in line and "zones" not in line and "check one before you rely" in line
+    assert len(line.split(": ", 1)[1]) <= dispatcher.CANDIDATES_CAP and est_tokens(seen) <= BRIEF_CAP[B.LEAN]
     with db.write(conn):
         coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "the count shows", page_id=page_id)
         bare = dispatcher.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
