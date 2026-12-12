@@ -34,7 +34,7 @@ export class PresetStore {
 
   async load(): Promise<void> {
     try {
-      const presets = (await http.get('/api/config-presets')) as ConfigPreset[];
+      const presets = await http.get<ConfigPreset[]>('/api/config-presets');
       runInAction(() => {
         this.presets = presets;
         this.error = null;
