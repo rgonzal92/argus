@@ -126,6 +126,20 @@ CREATE TABLE route_values (
 INSERT INTO route_values SELECT * FROM old_route_values;
 DROP TABLE old_route_values;
 """,
+    """
+CREATE TEMP TABLE old_route_values AS SELECT * FROM route_values;
+DROP TABLE route_values;
+CREATE TABLE route_values (
+  route_pattern TEXT NOT NULL,
+  source        TEXT NOT NULL CHECK(source IN ('discovered','visited','link','ticket','spec','api')),
+  path          TEXT NOT NULL,
+  detail        TEXT NOT NULL DEFAULT '',
+  seen_ms       INTEGER NOT NULL,
+  PRIMARY KEY (route_pattern, source)
+);
+INSERT INTO route_values SELECT * FROM old_route_values;
+DROP TABLE old_route_values;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
