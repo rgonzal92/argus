@@ -7,7 +7,13 @@ import blake3
 
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _HEX_RUN = r"[0-9a-f]{16,}"
-_ID_SEGMENT = re.compile(rf"^(?:\d+|{_UUID}|{_HEX_RUN}|(?=[^/]*\d)[A-Za-z0-9_-]{{24,}})$", re.I)
+_ID_SEGMENT = re.compile(
+    rf"^(?:\d+|{_UUID}|{_HEX_RUN}|(?=[^/]*\d)[A-Za-z0-9_-]{{24,}}"
+    # a record id behind a word prefix: 'unit-02', 'TEST-UNIT-01', 'ord_2024_00017', 'sku-AB12CD'; the last part
+    # needs a digit and 2+ characters, so 'step-2', 'v2', '2024-q3' and 'my-first-post-2' stay words
+    r"|[a-z]{1,12}(?:[-_][a-z]{1,12}){0,2}[-_](?=[a-z]*\d)[a-z0-9]{2,}(?:[-_]\d+)*)$",
+    re.I,
+)
 ID_IN_TEXT = re.compile(rf"\b(?:{_UUID}|{_HEX_RUN})\b", re.I)  # a UUID or a hex id inside free text
 _LINE_COL = re.compile(r":\d+(?::\d+)?(?=\)?$)")
 # A plain lowercase word such as 'settings' is part of the name; only hex or mixed-case/digit runs are hashes.

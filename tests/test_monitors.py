@@ -303,21 +303,21 @@ async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     monkeypatch.setattr(netlayer, "page_for_path", counted)
     mon = _monitor(admin, twin_store)
     assert admin.network.sink is not None and mon.writes is admin.network.sink.writes
-    # Pre-populate route via sink, then verify Monitor reuses the cache with zero extra DB lookups. Numeric ids:
-    # the cache holds normalized routes, and a word id such as unit-02 is no id segment, so each unit has its own
-    assert admin.network.sink.page_id(app_url(twin, "/devices/units/1/overview")) is not None
-    assert lookups == ["/devices/units/1/overview"]
-    for path in ("/devices/units/2/overview", "/nowhere/1", "/nowhere/2"):
+    # Pre-populate route via sink, then verify Monitor reuses the cache with zero extra DB lookups: the cache holds
+    # normalized routes, so every unit's page is one lookup
+    assert admin.network.sink.page_id(app_url(twin, "/devices/units/unit-01/overview")) is not None
+    assert lookups == ["/devices/units/unit-01/overview"]
+    for path in ("/devices/units/unit-02/overview", "/nowhere/1", "/nowhere/2"):
         mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
-    assert lookups == ["/devices/units/1/overview", "/nowhere/1"]
+    assert lookups == ["/devices/units/unit-01/overview", "/nowhere/1"]
 
     # When sink is None, Monitor creates its own StoreSink and still caches once per route
     monkeypatch.setattr(admin.network, "sink", None)
     solo = _monitor(admin, twin_store)
     lookups.clear()
-    for path in ("/devices/units/1/overview", "/devices/units/2/overview", "/missing/1", "/missing/2"):
+    for path in ("/devices/units/unit-01/overview", "/devices/units/unit-02/overview", "/missing/1", "/missing/2"):
         solo._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
-    assert lookups == ["/devices/units/1/overview", "/missing/1"]
+    assert lookups == ["/devices/units/unit-01/overview", "/missing/1"]
 
 
 @BROWSER
