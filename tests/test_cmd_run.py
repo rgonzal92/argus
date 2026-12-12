@@ -892,6 +892,39 @@ def test_with_review_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
 
 
+def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx) -> None:
+    """T1 to T13 through the commands: a page nobody could test and a Grafana server with no Loki source. Every
+    `next:` on the way is a command the Coordinator may run on its own."""
+    run_id, conn = dispatched(ctx), ctx.db()
+    human = ("--answer", "--approve", "--waive", "--requeue", "--abort")
+    said = [ok(ctx, cmd_run.run_status, run_id)]
+    lease, _ = claim(ctx, run_id)
+    said.append(ok(ctx, cmd_run.run_record_page, lease, "--blocked"))  # nothing resolved: its obligations stay OPEN
+    while run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED):
+        lease, page_id = claim(ctx, run_id)
+        said.append(verify(ctx, run_id, lease, page_id).out)
+    said.append(ok(ctx, cmd_run.run_status, run_id))
+    assert last(said[-1]) == f"next: argus run close --sweep {run_id}"
+    said.append(ok(ctx, cmd_run.run_close, run_id, "--sweep"))
+    assert last(said[-1]) == f"next: argus run close --sweep {run_id} --grafana @<file>"
+    tempo_only = b'[{"uid": "t1", "type": "tempo"}]'
+    said.append(ok(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=tempo_only))
+    assert last(said[-1]) == f"next: argus run report {run_id}"
+    said.append(ok(ctx, cmd_run.run_report, run_id))
+    assert not [
+        line for out in said for line in out.splitlines() if line.startswith("next:") and any(h in line for h in human)
+    ]
+
+    run = view.run_of(conn, run_id)
+    assert (run.status, run.qa_status) == (RunStatus.REPORTED, QAStatus.BLOCKED)
+    assert not conn.execute("SELECT 1 FROM decisions WHERE run_id = ?", (run_id,)).fetchall()  # no question asked
+    text = (ctx.views_dir / f"REPORT-{run_id}.md").read_text()
+    assert fsm.NOT_RESOLVED in text and triage.NO_LOG_SOURCE in text and "(waived:" not in text
+    (draft,) = drafts.staged(conn)
+    assert (draft.run_id, draft.action, draft.published_ms) == (run_id, DraftAction.COMMENT, None)
+    assert not conn.execute("SELECT 1 FROM fixtures_ledger WHERE status = 'LIVE'").fetchall()
+
+
 def test_close_checks_drift(ctx: Ctx, acli: Path) -> None:
     run_id = explored(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else", NEW_CRITERIA)))
