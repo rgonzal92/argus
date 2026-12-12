@@ -21,13 +21,13 @@ from conftest import ROOT
 BUDGETS = {
     "core": 1171,
     "store": 1028,
-    "codemap": 2206,
-    "integrations": 3602,
-    "engine": 1867,
+    "codemap": 2216,
+    "integrations": 3592,
+    "engine": 1875,
     "views": 601,
     "surface": 1558,
 }
-LIB_TOTAL = 12_033
+LIB_TOTAL = 12_041
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

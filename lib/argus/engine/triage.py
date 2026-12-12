@@ -34,12 +34,12 @@ from argus.core.models import (
 from argus.core.observability import LogQuery
 from argus.engine import fsm
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
+from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
-BUG_OBSERVED = "bug.observed"
 EXPLORER_ACTOR = "explorer:"
 NEAR_MATCH = 0.8  # tier-3 score (half fused rank, half MinHash) a v1 bug needs to be taken as the same bug
 NEAR_CANDIDATES = 5

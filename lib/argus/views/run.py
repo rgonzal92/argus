@@ -14,7 +14,6 @@ from argus.core.sanitize import clean, fence, mask
 from argus.engine import fsm
 from argus.engine.leases import RECORDED, Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, SWEEP_RECORDED, EnvReport
-from argus.engine.triage import BUG_OBSERVED
 from argus.store import bugs, coverage, events, route_values, run_pages, runs, signals
 
 ROWS = 40  # lines per listing before the rest is counted instead
@@ -247,11 +246,11 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
         rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
     lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
     rows = []
-    via = {e.payload.get("bug_id"): e.payload.get("via") for e in events.of_type(conn, BUG_OBSERVED, run_id=run.run_id)}
+    via = fsm.placed(conn, run.run_id)
     for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
         own = any(s.own_change for s in sightings if s.bug_id == bug.bug_id)
         note = " (to check)" * (bug.status == "SUSPECTED") + " [this change]" * own
-        note += f" (placed by {via[bug.bug_id]})" if via.get(bug.bug_id) else " (the code map could not place it)"
+        note += via.get(bug.bug_id, "")
         rows.append(f"- {bug.jira_key or bug.bug_id} {bug.status} {bug.severity}: {bug.title}{note}")
     lines += ["", "## Bugs seen", "", fence("\n".join(rows)) if rows else "None."]
     found = [s for p in run_pages.for_run(conn, run.run_id) for s in signals.active(conn, p.page_id, limit=10)]
