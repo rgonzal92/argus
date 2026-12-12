@@ -178,7 +178,11 @@ def dispatched(ctx: Ctx) -> str:
 
 
 def claim(ctx: Ctx, run_id: str) -> tuple[str, int]:
-    out = ok(ctx, cmd_run.run_claim_page, run_id)
+    return claim_of(ctx, run_id, ok(ctx, cmd_run.run_claim_page, run_id))
+
+
+def claim_of(ctx: Ctx, run_id: str, out: str) -> tuple[str, int]:
+    """The lease and page id `run claim-page` printed."""
     lease = next(w.rstrip(":,") for w in out.split() if w.startswith("lease_"))
     page = next(p for p in run_pages.for_run(ctx.db(), run_id) if p.lease_id == lease)
     return lease, page.page_id
@@ -609,16 +613,15 @@ def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says
     lease, page_id = claim(ctx, run_id)
     first, *_ = ids = mine(conn, run_id, page_id)
     route = next(p.route for p in run_pages.for_run(conn, run_id) if p.page_id == page_id)
-    argv = [
-        lease,
-        "--done",
-        "--verified",
-        ",".join(map(str, ids)),
-        "--checked",
-        "it looked fine",
-        *bare(conn, run_id, ids),
-    ]
-    out = ok(ctx, cmd_run.run_record_page, *argv)
+    argv = ["--done", "--verified", ",".join(map(str, ids)), "--checked", "it looked fine", *bare(conn, run_id, ids)]
+    out = ok(ctx, cmd_run.run_record_page, lease, *argv)  # a try left: the step is queued again
+    assert f"#{first} not VERIFIED yet, another try is queued: reached no page, leased {route}" in out
+    assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.OPEN}
+    out = ok(ctx, cmd_run.run_claim_page, run_id)
+    assert f"last try: reached no page, leased {route}" in out.splitlines()
+    lease, again = claim_of(ctx, run_id, out)
+    assert again == page_id
+    out = ok(ctx, cmd_run.run_record_page, lease, *argv)
     assert f"#{first} recorded UNVERIFIED, not VERIFIED: reached no page, leased {route}" in out
     assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.UNVERIFIED}
     said = f"#{first} UNVERIFIED acceptance_criterion AC-{1}: reached no page, leased {route}"
