@@ -1663,6 +1663,27 @@ def test_research_before_planning(ctx: Ctx) -> None:
         .fetchone()
     )
     assert path in ok(ctx, cmd_misc.map_dossier, "--find", path)
-    raw = json.dumps([{"kind": "route", "ac": AC1, "note": "/zone-reports", "sources": [[repo, path, line]]}])
+    route = {"kind": "route", "ac": AC1, "note": "/zone-reports", "sources": [[repo, path, line]]}
+    partial = json.dumps(
+        [
+            route,
+            route | {"ac": "absent"},
+            route | {"note": "/unknown"},
+            route | {"serving": {"mode": "popup"}},
+            route | {"kind": "tenant"},
+            route | {"kind": "rule", "sources": [[repo, path, 999999]]},
+        ]
+    )
+    feedback = ok(ctx, cmd_run.run_plan, rid, "--research", partial)
+    for reason in (
+        "Unknown criterion",
+        "indexed route declaration",
+        "Cite serving path",
+        "agency storage",
+        "Stale source",
+    ):
+        assert reason in feedback
+    assert "--research" in last(feedback)
+    raw = json.dumps([route])
     assert "HYDRATED" in ok(ctx, cmd_run.run_plan, rid, "--research", raw)
     assert "PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, rid)
