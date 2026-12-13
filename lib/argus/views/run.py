@@ -8,8 +8,8 @@ from pathlib import Path
 
 from argus.core.config import GrafanaConfig
 from argus.core.enums import ObligationKind, ObligationStatus, RunStatus
-from argus.core.models import Bug, Draft, GrafanaSource, JsonValue, RunPage, RunRecord, encode_json
-from argus.core.observability import MAX_SWEEP_CALLS, LogQuery, bind_loki
+from argus.core.models import Bug, Draft, JsonValue, RunPage, RunRecord, encode_json
+from argus.core.observability import MAX_SWEEP_CALLS
 from argus.core.sanitize import clean, fence, mask
 from argus.engine import dispatcher, fsm, unverified
 from argus.engine.leases import RECORDED, Claim
@@ -199,11 +199,16 @@ def left_out(n: int) -> str:
 
 
 def sweep_calls(
-    run_id: str, queries: Sequence[LogQuery], left: Sequence[str], source: GrafanaSource | None, binding: GrafanaConfig
+    run_id: str,
+    commands: Sequence[str] | None,
+    left: Sequence[str],
+    binding: GrafanaConfig,
+    *,
+    plan_id: str,
 ) -> str:
     """The pre-close sweep as Grafana MCP calls, one per query, with the arguments bound to the configured tool
     names (spec 10.3), and how to hand their results back."""
-    if source is None:
+    if commands is None:
         return ended(
             f"no Loki datasource is stored for the backend sweep of {run_id}.\n"
             f"Call {binding.mcp_name(binding.tools.list_datasources)}, save its reply to a file and give it: argus"
@@ -211,20 +216,19 @@ def sweep_calls(
             " than one.",
             f"argus run close --sweep {run_id} --grafana @<file>",
         )
-    if not queries:
+    if not commands:
         return ended(
             f"the backend sweep of {run_id} has nothing to query (no backend service or no trace or fixture id):"
             " give it no replies, and it is recorded UNVERIFIED, since no log was read",
-            f"argus run close --sweep {run_id} --results '[]'",
+            f"argus run close --sweep {run_id} --plan-id {plan_id} --results '[]'",
         )
-    t, name = binding.tools, binding.mcp_name(binding.tools.query_loki)
     lines = [
-        f"backend sweep of {run_id}: make these {len(queries)} call(s), in order{left_out(len(left))}:",
-        *(f"{name} {encode_json(bind_loki(q, t, source.datasource_uid)).decode()}" for q in queries),
+        f"backend sweep of {run_id}: make these {len(commands)} call(s), in order{left_out(len(left))}:",
+        *commands,
         "Then save one JSON list to a file, one item per call in this order, each the call's reply exactly as"
         " returned (the JSON object or the same JSON as a string; a reply with no lines too), and give it:",
     ]
-    return ended("\n".join(lines), f"argus run close --sweep {run_id} --results @<file>")
+    return ended("\n".join(lines), f"argus run close --sweep {run_id} --plan-id {plan_id} --results @<file>")
 
 
 def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> str:

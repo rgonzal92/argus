@@ -439,7 +439,7 @@ def test_drift_keeps_pages_open_through_replan_and_build_change(conn: sqlite3.Co
         leases.claim(conn, run_id, now=start + 2 * n * leases.LEASE_TTL_MS)
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: is blue", KEY)
     assert hydrator.check_drift(conn, cas, run_id, new) == "criteria"
-    triage.record_sweep(conn, run_id, [])  # the last thing owed before the close Gate
+    triage._record_sweep(conn, run_id, [[]], planned=1)  # the last thing owed before the close Gate
 
     def on_page() -> dict[str, tuple[ObligationStatus, ResolvedBy | None]]:
         return {o.ref: (o.status, o.resolved_by) for o in coverage.for_run(conn, run_id) if o.page_id}

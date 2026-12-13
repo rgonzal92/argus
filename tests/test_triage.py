@@ -438,7 +438,7 @@ def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str,
 def _record(
     conn: sqlite3.Connection, run_id: str, results: list[list[str]] | None, facts: Facts = NOT_OWN
 ) -> ObligationStatus:
-    return triage.record_sweep(conn, run_id, results, facts=facts)
+    return triage._record_sweep(conn, run_id, results, planned=len(results or ()), facts=facts)
 
 
 def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
@@ -471,8 +471,8 @@ def test_sweep_plan_covers_the_hours_its_traces_were_captured_in(conn: sqlite3.C
     assert [TRACE_A in q.logql for q in plans] == [True, False] and all(q.end_ms < 16 * 3_600_000 for q in plans)
 
 
-@pytest.mark.parametrize("results", [[], [[], []]])
-def test_no_ids_or_no_lines_verify_the_sweep(conn: sqlite3.Connection, results: list[list[str]]) -> None:
+@pytest.mark.parametrize("results", [[[]], [[], []]])
+def test_clean_replies_verify_the_sweep(conn: sqlite3.Connection, results: list[list[str]]) -> None:
     run = _run(conn)
     ob = _sweep_obligation(conn, run.run_id)
     assert _record(conn, run.run_id, results) is ObligationStatus.VERIFIED
@@ -609,7 +609,7 @@ def test_error_lines_without_their_findings_are_refused(conn: sqlite3.Connection
     run = _run(conn)
     ob = _sweep_obligation(conn, run.run_id)
     with pytest.raises(ValueError, match="sweep_findings"):
-        triage.record_sweep(conn, run.run_id, [["level=error boom"]], findings=[])
+        triage._record_sweep(conn, run.run_id, [["level=error boom"]], planned=1, findings=[])
     assert coverage.for_run(conn, run.run_id)[0].obligation_id == ob
     assert coverage.for_run(conn, run.run_id)[0].status is ObligationStatus.OPEN
 
@@ -627,7 +627,7 @@ def test_without_a_grafana_source_the_sweep_stays_open(conn: sqlite3.Connection)
 def test_a_sweep_with_no_log_source_to_ask_is_unverified_with_its_reason(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
-    assert triage.record_sweep(conn, run.run_id, None, no_source=True) is ObligationStatus.UNVERIFIED
+    assert triage._record_sweep(conn, run.run_id, None, no_source=True) is ObligationStatus.UNVERIFIED
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NO_LOG_SOURCE)
 
@@ -637,8 +637,8 @@ def test_a_sweep_that_had_nothing_to_query_is_unverified_never_verified(conn: sq
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
     with pytest.raises(ValueError, match="2 calls were planned"):
-        triage.record_sweep(conn, run.run_id, [[]], planned=2)  # a call with no reply was not read
-    assert triage.record_sweep(conn, run.run_id, [], planned=0) is ObligationStatus.UNVERIFIED
+        triage._record_sweep(conn, run.run_id, [[]], planned=2)  # a call with no reply was not read
+    assert triage._record_sweep(conn, run.run_id, [], planned=0) is ObligationStatus.UNVERIFIED
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOTHING_TO_QUERY)
 

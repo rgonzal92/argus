@@ -252,10 +252,11 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     assert next_step(out) == f"argus run close --sweep {run_id}"
 
     calls = ws.out("run", "close", "--sweep", run_id)
-    assert next_step(calls) == f"argus run close --sweep {run_id} --results @<file>"
+    pid = next_step(calls).split("--plan-id ")[1].split()[0]
+    assert next_step(calls) == f"argus run close --sweep {run_id} --plan-id {pid} --results @<file>"
     replies = sweep_replies(calls, twin.logs, twin_ws.grafana)
     assert len(json.loads(replies)) >= 1, calls
-    out = ws.out("run", "close", "--sweep", "--results", "-", run_id, stdin=replies)
+    out = ws.out("run", "close", "--sweep", "--plan-id", pid, "--results", "-", run_id, stdin=replies)
     assert "sweep VERIFIED" in out and f"run {run_id} CLOSED" in out and "QA Status: FAILED" in out, out
     assert next_step(out) == f"argus run report {run_id}"
     again = ws.argus("run", "close", run_id, exit=1)  # closed already: refused, with the step that is left
@@ -330,7 +331,16 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
     calls = ws.out("run", "close", "--sweep", run_id)
     replies = tmp_path / "replies.json"
     replies.write_text(sweep_replies(calls, twin.logs, GrafanaConfig()), encoding="utf-8")
-    out = ws.out("run", "close", "--sweep", run_id, "--results", f"@{replies}")
+    out = ws.out(
+        "run",
+        "close",
+        "--sweep",
+        run_id,
+        "--plan-id",
+        next_step(calls).split("--plan-id ")[1].split()[0],
+        "--results",
+        f"@{replies}",
+    )
     while (step := next_step(out)).startswith("argus run close --waive"):  # what explorers left open, waived
         out = ws.out(*step.split()[1:3], step.split()[3], step.split()[4], "covered", "by", "hand")
     assert step == f"argus run report {run_id}", out

@@ -78,7 +78,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "read the Run's ticket (or pasted text) and find the pages it reaches",
     ),
     "run close": (
-        "<run> [--sweep [--results <json|@path> | --grafana <json|@path>] | --requeue | --waive <id> <reason>]",
+        "<run> [--sweep [--plan-id <id> --results <body> | --results null | --grafana <body>]"
+        " | --requeue | --waive <id> <reason>]",
         "close a Run at its Gate; --results: null (the sweep was not run) or a JSON list, inline or in a file, one"
         " item per printed call in order, each the call's reply as returned (the JSON object, or that JSON as text);"
         " --grafana: the list_datasources reply, to store its one Loki datasource for the sweep",

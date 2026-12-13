@@ -995,7 +995,7 @@ def test_next_step_at_the_close_gate_sweeps_before_a_waiver(conn: sqlite3.Connec
 def test_next_step_offers_a_waiver_once_a_sweep_found_no_log_source(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
     oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    triage.record_sweep(conn, run_id, None)
+    triage._record_sweep(conn, run_id, None)
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
 
 
@@ -1007,7 +1007,7 @@ def test_a_sweep_with_no_log_source_ends_exploring_and_the_close_gate_offers_the
     _page(conn, run_id, "/dashboard", Q.DONE)
     oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
-    triage.record_sweep(conn, run_id, None)
+    triage._record_sweep(conn, run_id, None)
     assert _reasons(conn, "exploration_done", run_id) == []
     run = runs.get(conn, run_id)
     assert run is not None and run.status is S.AWAITING_CLOSE_DECISION
@@ -1026,7 +1026,7 @@ def test_a_sweep_the_call_cap_cut_short_is_partial_and_the_run_closes_blocked(co
     _page(conn, run_id, "/dashboard", Q.DONE)
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     _traced(conn, run_id, 485)
-    assert triage.record_sweep(conn, run_id, [[], [], [], []], left_out=285) is OB.UNVERIFIED
+    assert triage._record_sweep(conn, run_id, [[], [], [], []], planned=4, left_out=285) is OB.UNVERIFIED
     (ev,) = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)
     assert (ev.payload["outcome"], ev.payload["swept"], ev.payload["left_out"]) == ("UNVERIFIED", 200, 285)
     run = runs.get(conn, run_id)
@@ -1040,7 +1040,7 @@ def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connec
     _traced(conn, run_id, 10)
     obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
     found = [triage.Finding(page, obs, None, None, None)]
-    assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=found, left_out=5) is OB.FAILED
+    assert triage._record_sweep(conn, run_id, [["ERROR boom"]], planned=1, findings=found, left_out=5) is OB.FAILED
 
 
 def test_a_pause_says_why_the_run_waits_and_an_older_one_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
@@ -1106,7 +1106,7 @@ def _swept_at_the_close_gate(conn: sqlite3.Connection, *owns: bool) -> tuple[str
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     classes = [f"{run_id}Error{i}" for i in range(len(owns))]
     findings = [_sweep_finding(conn, c, own) for c, own in zip(classes, owns, strict=True)]
-    assert triage.record_sweep(conn, run_id, [["ERROR boom"]], findings=findings) is OB.FAILED
+    assert triage._record_sweep(conn, run_id, [["ERROR boom"]], planned=1, findings=findings) is OB.FAILED
     found = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)[-1].payload["bug_ids"]
     assert isinstance(found, list)
     by_class = {b.error_class: b.bug_id for b in filter(None, (bugs.get(conn, str(i)) for i in found))}
@@ -1167,7 +1167,7 @@ def test_page_stays_open_for_sweep_and_bug_check(conn: sqlite3.Connection) -> No
         fsm.advance(conn, r)
     assert "--sweep" in fsm.next_step(conn, r)
     bug = _bug(conn, r)
-    triage.record_sweep(conn, r, [])
+    triage._record_sweep(conn, r, [])
     assert [o.obligation_id for o in coverage.for_run(conn, r, status=OB.OPEN)] == [oid]
     triage.record_reverify(conn, r, bug, None)
     assert _run(conn, r).status is S.CLOSED

@@ -306,7 +306,7 @@ class RunMachine(RuleBasedStateMachine):
             triage.record_reverify(self.conn, r, unchecked[0], again)
         elif choice == "sweep":
             lines = data.draw(st.sampled_from([None, [], [["ERROR t1 failed"]]]))
-            triage.record_sweep(self.conn, r, lines, facts=self.facts)
+            triage._record_sweep(self.conn, r, lines, planned=len(lines or ()), facts=self.facts)
 
     def _close_gate(self, run: RunRecord, data: st.DataObject) -> None:
         r = run.run_id
@@ -440,6 +440,6 @@ def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_pa
         return PageOutcome(result=PrepassResult.CLEAN, ac_passed=(f"AC-{1}", f"AC-{2}"))
 
     asyncio.run(prepass.run(conn, r, EnvReport(build="a", healthy=True), clean, facts=facts))
-    triage.record_sweep(conn, r, [])
+    triage._record_sweep(conn, r, [[]], planned=1)
     reported, _ = fsm.report(conn, r, "human")
     assert (reported.status, reported.qa_status) == (S.REPORTED, QAStatus.PASSED)
