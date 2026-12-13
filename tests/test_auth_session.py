@@ -39,7 +39,7 @@ from argus.integrations.netlayer import Net
 from argus.integrations.runtime import LeaseRefused
 from argus.store import db
 from argus.surface import admin, browser, cli
-from argus.surface.context import Args, Ctx
+from argus.surface.context import Args, Ctx, Refused, Usage
 from argus.views import setup
 
 ctx, home, runtime = test_admin.ctx, test_admin.home, test_admin.runtime  # fixtures
@@ -493,4 +493,23 @@ async def test_browser_session_resets_failures_and_releases_expired_leases(
     assert not rt.sessions and not rt.fails and not rt._pool.leases()
     with pytest.raises(LeaseRefused, match="not live"):
         await rt.command(lease, "snapshot")
+    await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_verify_restore_uses_fresh_lease_and_reports_refusals(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    (ctx.argus_dir / "config.toml").write_text(f'[app]\nbase_url="{APP}"\n')
+    call(ctx)
+    rt = browser.runtime_for(ctx)
+    fresh = MagicMock()
+    monkeypatch.setattr(rt, "fresh", fresh)
+    with pytest.raises(Usage):
+        await browser.seed_verify_restore(ctx, Args(["run", "x"]))
+    fresh.assert_not_called()
+    with pytest.raises(Refused):
+        await browser.seed_verify_restore(ctx, Args(["run", "1"]))
+    writes = MagicMock(verify_restore=AsyncMock())
+    monkeypatch.setattr(rt, "_writes", lambda policy, run: writes)
+    assert "verified" in await browser.seed_verify_restore(ctx, Args(["run", "2"]))
+    writes.verify_restore.assert_awaited_once_with(fresh.return_value.__aenter__.return_value, 2)
     await rt.close()

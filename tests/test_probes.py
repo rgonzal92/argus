@@ -36,7 +36,7 @@ def test_values_just_outside_each_constraint() -> None:
         return [v for v, _ in probes._outside(Constraint(node="V", field="f", rule=rule, value=value))]
 
     assert outside("max", "10000000000") == [10000000001]
-    assert outside("max_length", "65536") == []
+    assert outside("max_length", "65536") == [] and outside("max_length", "-1") == []
     assert outside("min", "0") == [-1] and outside("min", ">0") == [0]
     assert outside("max", "10") == [11] and outside("max", "<10") == [10]
     assert outside("max_length", "3") == ["xxxx"] and outside("min_length", "2") == ["x"]
@@ -51,6 +51,17 @@ def test_values_just_outside_each_constraint() -> None:
     formats = ("email", "uuid", "date", "date-time", "uri", "URL", "credit_card")
     bad = ["not-an-email", "not-a-uuid", "not-a-date", "not-a-datetime", "not a uri", "not a uri", "0000000000000000"]
     assert [v for t in formats for v in outside("type", t)] == bad and outside("type", "int32") == []
+
+
+@pytest.mark.asyncio
+async def test_oversized_length_is_explained_before_provision() -> None:
+    result = await probes.boundary_inputs(
+        Mock(),
+        Mock(),
+        target="Save",
+        constraints=[Constraint(node="V", field="name", rule="max_length", value="2000000000")],
+    )
+    assert not result.ran and "65536" in result.reason
 
 
 def test_render_lists_findings_and_created_records() -> None:

@@ -602,6 +602,11 @@ def test_cached_pages_and_macro_names(conn: sqlite3.Connection, run_id: str) -> 
     navigation.save_macro(conn, NavMacro(name="other", target_page_id=q, steps=step))
     assert navigation.macro_names(conn, source_run=run_id, prefix="ac:DEMO-7:") == ["to-b", "ac:DEMO-7:x"]
     assert navigation.macro_names(conn, source_run=run_id) == ["to-b"]
+    navigation.save_macro(conn, NavMacro("no-click", q, step, writes=True))
+    assert navigation.macro_for_page(conn, q, submission=True) is None
+    submit = NavMacro("submit", q, (MacroStep(MacroOp.CLICK, "save"),), writes=True)
+    navigation.save_macro(conn, submit)
+    assert navigation.macro_for_page(conn, q, submission=True) == submit
     assert navigation.macro_names(conn, source_run="run_other", prefix="ac:DEMO_7") == []  # '_' is literal
 
 
