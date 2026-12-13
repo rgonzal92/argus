@@ -98,10 +98,12 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
+          server=$(sed -n 's/^serverUrl=//p' .scannerwork/report-task.txt)
+          project=$(sed -n 's/^projectKey=//p' .scannerwork/report-task.txt)
           curl --fail --silent --show-error --retry 3 --max-time 30 --get \
-            --data "component=rgonzal92_argus" --data "pullRequest=$PR" \
+            --data-urlencode "component=${project:?}" --data "pullRequest=$PR" \
             --data "metricKeys=new_coverage,new_lines_to_cover" \
-            https://sonarcloud.io/api/measures/component |
+            "${server:?}/api/measures/component" |
           jq -er --arg pr "$PR" '
             .component
             | if .pullRequest != $pr then error("Unexpected SonarQube PR") else . end
