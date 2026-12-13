@@ -50,7 +50,7 @@ class Ws:
         text = policy if isinstance(policy, str) else json.dumps(policy)
         (self.root / ".argus" / "guard_policy.json").write_text(text, encoding="utf-8")
 
-    def hook(self, event: dict[str, object], gate: bool = False) -> subprocess.CompletedProcess[str]:
+    def hook(self, event: dict[str, object], gate: bool = True) -> subprocess.CompletedProcess[str]:
         argv = ["sh", str(GATE)] if gate else [sys.executable, "-I", "-S", str(GUARD)]
         return subprocess.run(
             argv, input=json.dumps(event), capture_output=True, text=True, env=self.env, cwd=self.root, check=False
@@ -61,6 +61,7 @@ class Ws:
         ev = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, "cwd": str(self.root)}
         res = self.hook({**ev, **extra})
         assert res.returncode == 0, res.stderr
+        assert not res.stderr
         if not res.stdout:
             return None
         out = json.loads(res.stdout)["hookSpecificOutput"]
@@ -86,7 +87,7 @@ def ws(tmp_path: Path) -> Ws:
     for d in (root / ".argus", home, rt):
         d.mkdir(parents=True)
     rt.chmod(0o700)
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_RUNTIME_DIR": str(rt), "ARGUS_WS": str(root)}
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_RUNTIME_DIR": str(rt), "CLAUDE_PROJECT_DIR": str(root)}
     w = Ws(root, env)
     w.write_policy(POLICY)
     return w
@@ -1236,7 +1237,7 @@ def test_subagent_stop_without_argus_on_path_still_exits_0(ws: Ws) -> None:
     agent = {"agent_id": "agent-10", "agent_type": "argus-explorer"}
     ws.bash("argus browser goto --lease L1 /x", **agent)
     ws.env["PATH"] = "/nonexistent"
-    res = ws.hook({"hook_event_name": "SubagentStop", **agent})
+    res = ws.hook({"hook_event_name": "SubagentStop", **agent}, gate=False)
     assert (res.returncode, res.stdout) == (0, "")
 
 
@@ -1441,6 +1442,7 @@ def test_hooks_json_wires_every_event_through_the_gate() -> None:
     for entries in hooks.values():
         for entry in entries:
             assert [h["command"] for h in entry["hooks"]] == ['sh "${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh"']
+    assert hooks["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
     stop = hooks["SubagentStop"][0]
     assert stop["hooks"][0]["timeout"] == 30
     assert all(re.fullmatch(stop["matcher"], t) for t in ("argus-explorer", "argus:argus-explorer"))
@@ -2036,3 +2038,17 @@ def test_waiver_needs_a_human(ws: Ws, option: str) -> None:
     assert ws.bash(cmd, **SUBAGENT) == "deny"
     assert ws.denials()[-1]["rule"] == "run.waiver"
     assert "sensitive reason" not in str(ws.denials())
+
+
+def test_gate_uses_only_nearest_policy(ws: Ws) -> None:
+    child = ws.root / "nested"
+    (child / ".argus").mkdir(parents=True)
+    nested = Ws(child, ws.env)
+    nested.write_policy(POLICY)
+    assert nested.bash("argus bug publish --preview draft_1") is None
+    assert nested.bash("acli jira workitem create") == "deny"
+    assert len(nested.denials()) == 1 and not ws.denials()
+    result = subprocess.run(
+        ["/bin/sh", str(GATE)], cwd=child, env={"PATH": "/missing"}, input=b"{}", capture_output=True
+    )
+    assert result.returncode == 127 and not result.stdout and result.stderr

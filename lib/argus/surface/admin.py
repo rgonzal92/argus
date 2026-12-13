@@ -316,7 +316,7 @@ def _sign_ins(ctx: Ctx, daemon: bool) -> list[DoctorCheck]:
 
 
 def _guard(ctx: Ctx) -> list[DoctorCheck]:
-    """Run hooks/guard.py on a synthetic explorer PreToolUse event: it must deny under agent.scope."""
+    """Run hooks/gate.sh on a synthetic explorer PreToolUse event: it must deny under agent.scope."""
     roots = [Path(r) for r in (os.environ.get("CLAUDE_PLUGIN_ROOT"), CHECKOUT) if r]
     scripts = [r / "hooks" / "guard.py" for r in roots]
     script = next((g for g in scripts if g.is_file()), None)
@@ -331,15 +331,23 @@ def _guard(ctx: Ctx) -> list[DoctorCheck]:
         (Path(tmp) / ".argus" / "guard_policy.json").write_bytes(raw)
         ev = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": _PROBE}, "cwd": tmp}
         ev |= {"agent_id": "argus-doctor", "agent_type": "argus-explorer"}
-        env = {"ARGUS_WS": tmp, "XDG_RUNTIME_DIR": tmp, "PATH": os.environ.get("PATH", "")}
-        argv = [py, "-I", "-S", str(script)]
+        env = {"CLAUDE_PROJECT_DIR": tmp, "XDG_RUNTIME_DIR": tmp, "PATH": os.environ.get("PATH", "")}
+        argv = ["sh", str(script.with_name("gate.sh").resolve())]
         try:
-            r = subprocess.run(argv, input=json.dumps(ev), capture_output=True, text=True, env=env, timeout=10)
-            out = json.loads(r.stdout or "{}").get("hookSpecificOutput", {})
+            r = subprocess.run(argv, input=json.dumps(ev), capture_output=True, text=True, env=env, cwd=tmp, timeout=10)
+            out = json.loads(r.stdout).get("hookSpecificOutput", {}) if not (r.returncode or r.stderr) else {}
         except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
             out = {}
-    said = f"{out.get('permissionDecision')}: {out.get('permissionDecisionReason')}" if out else "no decision"
-    ok = out.get("permissionDecision") == "deny" and "[agent.scope]" in str(out.get("permissionDecisionReason"))
+    said = (
+        f"{out.get('permissionDecision')}: {out.get('permissionDecisionReason')}"
+        if isinstance(out, dict) and out
+        else "no decision"
+    )
+    ok = (
+        isinstance(out, dict)
+        and out.get("permissionDecision") == "deny"
+        and "[agent.scope]" in str(out.get("permissionDecisionReason"))
+    )
     return [chk(K.GUARD_SCRIPT, True, str(script)), chk(K.GUARD_SELF_TEST, ok, _DENIED if ok else said)]
 
 
@@ -350,7 +358,10 @@ def _plugin_copy() -> DoctorCheck:
         msg = "no cached copy (a marketplace added from a local folder loads this checkout in place)"
         return chk(K.PLUGIN_COPY, True, msg)
     try:
-        same = copies[-1].read_bytes() == (CHECKOUT / "hooks" / "guard.py").read_bytes()
+        same = all(
+            copies[-1].with_name(name).read_bytes() == (CHECKOUT / "hooks" / name).read_bytes()
+            for name in ("guard.py", "gate.sh", "hooks.json")
+        )
     except OSError as e:
         return chk(K.PLUGIN_COPY, False, f"not compared: {e}")
     return chk(K.PLUGIN_COPY, same, f"same as this checkout ({copies[-1]})" if same else str(copies[-1]))
