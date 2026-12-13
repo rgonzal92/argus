@@ -87,7 +87,7 @@ def status(
         ]
     )
     if with_events:
-        shown = events.for_run(conn, run_id)[-EVENTS:]
+        shown = events.recent(conn, run_id, EVENTS)
         said = [f"- {e.seq} {e.event_type} {e.actor} {encode_json(e.payload).decode()}" for e in shown]
         lines += ["events:", fence("\n".join(said))] if said else []
     return ended(mask(clean("\n".join(lines))), fsm.next_step(conn, run_id, max_explorers=most))
@@ -245,12 +245,16 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     lines += [f"- {said}"] if said else []
     lines += [f"- {NO_LOG_CHECK}"] * (not coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP))
     if draft:
-        lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} (STAGED, not published)")
+        lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})")
     rows, why, saw = [], doubts(conn, run.run_id), evidence(conn, run.run_id)
     for o in coverage.for_run(conn, run.run_id):
         waived = o.status == "WAIVED" and o.waiver_reason
         note = f" (waived: {o.waiver_reason})" if waived else f" (bug {o.bug_id})" if o.bug_id else ""
-        note += f" ({saw[o.obligation_id]})" if o.status == "VERIFIED" and o.obligation_id in saw else ""
+        note += (
+            f" ({saw[o.obligation_id]})"
+            if o.status == "VERIFIED" and o.resolved_by == "explorer" and o.obligation_id in saw
+            else ""
+        )
         note += f" (unverified: {why[o.obligation_id]})" if o.status == "UNVERIFIED" and o.obligation_id in why else ""
         rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
     lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
@@ -262,7 +266,11 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
         note += via.get(bug.bug_id, "")
         rows.append(f"- {bug.jira_key or bug.bug_id} {bug.status} {bug.severity}: {bug.title}{note}")
     lines += ["", "## Bugs seen", "", fence("\n".join(rows)) if rows else "None."]
-    found = [s for p in run_pages.for_run(conn, run.run_id) for s in signals.active(conn, p.page_id, limit=10)]
+    found = [
+        s
+        for pid in dict.fromkeys(p.page_id for p in run_pages.for_run(conn, run.run_id))
+        for s in signals.active(conn, pid, limit=10)
+    ]
     rows = _rows([f"- {s.route} {s.kind}: {s.sig_key}" for s in found])
     lines += ["", "## Signals", "", fence("\n".join(rows)) if rows else "None."]
     lines += ["", "## By hand", "", "Attachments and ticket status changes are not automated: attach the evidence"]
@@ -273,8 +281,9 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
 def reported(path: Path, draft: Draft | None, conn: sqlite3.Connection, run_id: str) -> str:
     lines = [f"report: {path}"]
     if draft:
-        lines.append(f"draft {draft.draft_id} ({draft.action} on {draft.target_key}) is STAGED")
-        lines.append(f"show it to the human: argus bug publish --preview {draft.draft_id}")
+        lines.append(f"draft {draft.draft_id} ({draft.action} on {draft.target_key}) is {draft.status}")
+        if draft.status == "STAGED":
+            lines.append(f"show it to the human: argus bug publish --preview {draft.draft_id}")
     return ended("\n".join(lines), fsm.next_step(conn, run_id))
 
 

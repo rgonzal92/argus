@@ -15,7 +15,7 @@ from argus.surface.context import Args, Ctx, Reply
 from conftest import ROOT
 
 CLI = ROOT / "lib" / "argus" / "surface" / "cli.py"
-ALLOWED_IMPORTS = {"socket", "struct", "json", "os", "pwd", "sys", "zlib", "time", "importlib"}
+ALLOWED_IMPORTS = {"binascii", "socket", "struct", "json", "os", "pwd", "sys", "zlib", "time", "importlib"}
 BROWSER_VERBS = ("goto", "snapshot", "click", "fill", "select", "press", "wait", "eval", "screenshot")
 DAEMON_ONLY = {
     "seed setup",

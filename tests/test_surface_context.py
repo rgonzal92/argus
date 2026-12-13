@@ -228,7 +228,7 @@ def test_two_threads_draining_the_same_notice_both_reply(ws: Path) -> None:
             return n
 
     ctx = Ctx(ws)
-    ctx.notices = Notices(["upgraded the store"])
+    ctx.upgrades = Notices(["upgraded the store"])
     replies: list[Reply] = []
     threads = [
         threading.Thread(target=lambda: replies.append(context.invoke(lambda c, a: "ok", ctx, []))) for _ in "ab"
@@ -288,3 +288,23 @@ def test_a_broken_discovery_never_blocks_a_command(ws: Path, doc: object) -> Non
     (ws / ".argus" / "config.toml").write_text("[app")
     with pytest.raises(Unavailable):
         _ = ctx.config
+
+
+def test_request_notices_are_isolated(ws: Path) -> None:
+    ctx = Ctx(ws)
+    both = threading.Barrier(2, timeout=4)
+
+    def note(c: Ctx, a: context.Args) -> str:
+        c.notices.append(a.finish()[0])
+        both.wait()
+        return "done"
+
+    replies: list[Reply] = []
+    threads = [
+        threading.Thread(target=lambda name=name: replies.append(context.invoke(note, ctx, [name]))) for name in "ab"
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r.err for r in replies) == ["a\n", "b\n"]

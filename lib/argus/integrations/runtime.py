@@ -25,6 +25,7 @@ from argus.core.models import (
     PageOutcome,
     PageTask,
     ReproPlan,
+    ac_macro_id,
 )
 from argus.integrations import env_seed, locators, macros, monitors, page_check, probes, watch
 from argus.integrations.auth import Auth
@@ -315,8 +316,8 @@ class BrowserRuntime:
         return self.sessions.setdefault(lease_id, s)
 
     async def _heartbeat(self, lease_id: str) -> bool:
-        now = now_ms()
         async with awrite(self.conn):
+            now = now_ms()
             return run_pages.live_lease(self.conn, lease_id, now) is not None and run_pages.heartbeat(
                 self.conn, lease_id, now=now, ttl_ms=run_pages.LEASE_TTL_MS
             )
@@ -443,11 +444,17 @@ class BrowserRuntime:
         s = self.sessions.get(lease_id)
         return (s.page_id, s.path) if s is not None else None
 
-    async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
+    async def finish(
+        self, lease_id: str, ac_macros: Sequence[str], *, source_run: str, assertions: dict[str, str] | None = None
+    ) -> None:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
             if (s := self.sessions.get(lease_id)) is not None:
                 for name in ac_macros:
-                    await s.harvest(name, source_run=source_run)
+                    text = assertions.get(ac_macro_id(name)) if assertions else None
+                    if text:
+                        await s.harvest(name, source_run=source_run, assert_text=text)
+                    else:
+                        await s.harvest(name, source_run=source_run)
             await self.drop(lease_id)
 
     async def drop(self, lease_id: str) -> None:

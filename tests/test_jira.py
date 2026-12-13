@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from argus.core.config import JiraConfig, JiraFields
-from argus.core.enums import DraftAction, DraftStatus, Severity
+from argus.core.enums import BugStatus, DraftAction, DraftStatus, Severity
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.engine import hydrator
 from argus.integrations import jira
@@ -57,7 +57,7 @@ def _stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, name: st
 def _staged(conn: sqlite3.Connection, tmp_path: Path, route: str = "/zone-reports") -> tuple[Draft, Path, str]:
     obs = BugObservation(route_pattern=route, title="Badge shows NaN", symptom="NaN", severity=Severity.MEDIUM)
     with db.write(conn):
-        bug_id = bugs.insert_bug(conn, obs)
+        bug_id = bugs.insert_bug(conn, obs, status=BugStatus.CONFIRMED)
         draft = drafts.stage(conn, DraftAction.CREATE_BUG, "DEMO", PAYLOAD, bug_id=bug_id)
     directory = tmp_path / "approvals"
     token = approvals.mint(directory, draft.draft_id, draft.action, draft.target_key, draft.payload_sha256)

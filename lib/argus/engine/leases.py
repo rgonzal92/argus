@@ -109,8 +109,8 @@ def claim(
     """Claim the Run's highest-priority QUEUED page and return the lease with its brief. None when the Run is
     not dispatched, nothing is QUEUED, max_explorers leases are live across all Runs, or a lean Run already
     holds one. Raises LookupError for an unknown Run."""
-    now = now or now_ms()
     with db.write(conn):
+        now = now or now_ms()
         _expire(conn, now)
         run = runs.get(conn, run_id)
         if run is None:
@@ -149,8 +149,8 @@ def claim(
 def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int | None = None, ttl_ms: int = LEASE_TTL_MS) -> bool:
     """Push a live lease's expiry to now + ttl_ms (every browser command does). False when the lease is not live,
     including one that expired before any claim re-queued it, or one of a terminal Run. Logs nothing."""
-    now = now or now_ms()
     with db.write(conn):
+        now = now or now_ms()
         return run_pages.live_lease(conn, lease_id, now) is not None and run_pages.heartbeat(
             conn, lease_id, now=now, ttl_ms=ttl_ms
         )
@@ -182,8 +182,8 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
     """Give a lease back without a result (the SubagentStop hook): the page returns to QUEUED, or is BLOCKED when
     it has been claimed MAX_ATTEMPTS times, then the Run advances (T10 when that was its last page). Returns the
     page's new status; None when the lease is not held."""
-    now = now or now_ms()
     with db.write(conn):
+        now = now or now_ms()
         page = run_pages.release(conn, lease_id)
         if page is None:
             return None
@@ -264,6 +264,7 @@ def record_page(
     data: Mapping[str, tuple[str, str]] | None = None,
     no_match: Collection[str] = (),
     no_preconditions: Collection[str] = (),
+    assertions: Mapping[str, str] | None = None,
     now: int | None = None,
 ) -> Recorded:
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
@@ -276,14 +277,14 @@ def record_page(
     A criterion is verified only with the `data` used ({AC id: (item, how it was found)}), which is stored and its
     path learned as a `discovered` route value, or when listed in `no_preconditions` (refused for one whose text
     states preconditions); a `no_match` criterion is UNVERIFIED."""
-    now = now or now_ms()
     own, via = (finding.own_change if finding is not None else None), None
     if finding is not None and facts is not None:
-        live = run_pages.live_lease(conn, lease_id, now)
+        live = run_pages.live_lease(conn, lease_id, now or now_ms())
         if live is None:
             raise StaleLease(f"lease {lease_id} is not live")
         own, via = triage.own_change(conn, live.run_id, live.page_id, finding.obs, facts)
     with db.write(conn):
+        now = now or now_ms()
         page = run_pages.live_lease(conn, lease_id, now)
         if page is None:
             raise StaleLease(f"lease {lease_id} is not live")
@@ -294,9 +295,35 @@ def record_page(
         doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
         _acs(mine.values(), [*no_match, *data, *no_preconditions])
         _need_data(mine, resolutions, data, no_preconditions)
+        if assertions:
+            eligible = {
+                o.ref
+                for i, o in mine.items()
+                if o.kind is ObligationKind.ACCEPTANCE_CRITERION
+                and i in resolutions
+                and resolutions[i][0] is ObligationStatus.VERIFIED
+            }
+            steps = [
+                e
+                for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id)
+                if e.payload.get("lease_id") == lease_id
+            ]
+            final = steps[-1] if steps else None
+            for ref, text in assertions.items():
+                if (
+                    ref not in eligible
+                    or not text.strip()
+                    or text == "idle"
+                    or mask(text) != text
+                    or not final
+                    or final.page_id != page.page_id
+                    or final.payload.get("op") != "wait"
+                    or final.payload.get("value") != text
+                ):
+                    raise ValueError(f"--assert-text {ref} needs a matching final browser wait on the leased page")
         for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
             path = item if item.startswith(("/", "http")) else re.sub(r":\w+", item, page.route, count=1)
-            route_values.learn(conn, [path] if ":" not in path else [], "discovered", detail=f"{ref}: {how}", now=now)
+            route_values.learn(conn, [path], "discovered", detail=f"{ref}: {how}", now=now)
         if finding is not None:
             if finding.expect_text:  # bug reverify replays the lease's steps; the last one waits for this text
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
@@ -340,6 +367,7 @@ def record_page(
             "step": page.step,
             "outcome": outcome,
             "resolved": list(said.resolved),
+            "assertions": dict(assertions or {}),
             "result_cas": result_cas,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
             "unverified": {str(i): why for i, why in said.unverified.items()},

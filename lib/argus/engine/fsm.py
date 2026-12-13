@@ -6,6 +6,7 @@ list of reasons to wait; advance() takes the automatic steps. Each command opens
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import Literal
 
 from argus.core import sanitize
@@ -167,8 +168,13 @@ def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
     """SUSPECTED bugs sighted in this Run with no bug.reverified event here at or after their last sighting."""
     sightings = bugs.run_sightings(conn, run.run_id)  # oldest first, so each bug keeps its last sighting
     last = {s.bug_id: s.ts_ms for s in sightings if s.bug_status is BugStatus.SUSPECTED}
-    tries = events.of_type(conn, BUG_REVERIFIED, run_id=run.run_id)
-    return [b for b, ts in last.items() if not any(e.payload.get("bug_id") == b and e.ts_ms >= ts for e in tries)]
+    observed = {str(e.payload.get("bug_id")): e.seq for e in events.of_type(conn, BUG_OBSERVED, run_id=run.run_id)}
+    tried = {str(e.payload.get("bug_id")): e for e in events.of_type(conn, BUG_REVERIFIED, run_id=run.run_id)}
+    return [
+        b
+        for b, ts in last.items()
+        if b not in tried or (tried[b].seq < observed[b] if b in observed else tried[b].ts_ms < ts)
+    ]
 
 
 def _approved(conn: Conn, run: RunRecord) -> bool:
@@ -182,7 +188,7 @@ def _unless(ok: object, reason: str) -> list[str]:
     return [] if ok else [reason]
 
 
-def _busy(conn: Conn, run: RunRecord) -> list[str]:
+def busy(conn: Conn, run: RunRecord) -> list[str]:
     busy = _pages(conn, run.run_id, Q.QUEUED, Q.CLAIMED)
     return _unless(not busy, f"{len(busy)} page(s) still QUEUED or CLAIMED")
 
@@ -196,10 +202,12 @@ def _sweep_not_run(conn: Conn, run_id: str) -> bool:
 def _explored(conn: Conn, run: RunRecord) -> list[str]:
     unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
     swept = not _open(conn, run.run_id, K.BACKEND_SWEEP) or _sweep_not_run(conn, run.run_id)
-    return _busy(conn, run) + unchecked + _unless(swept, "the backend sweep obligation is OPEN")
+    return busy(conn, run) + unchecked + _unless(swept, "the backend sweep obligation is OPEN")
 
 
 def _no_fixtures(conn: Conn, run: RunRecord) -> list[str]:
+    if fixtures.pending(conn, run.run_id):
+        return ["fixture creation in progress"]
     live = fixtures.live(conn, run.run_id)
     return _unless(not live, f"{len(live)} live fixture(s) must be torn down first")
 
@@ -237,9 +245,9 @@ GUARDS: dict[str, Guard] = {
         open_ambiguities(c, r, gate="plan", run_only=True), "no env failure recorded"
     ),
     "page_queued": lambda c, r, a, p: _unless(_pages(c, r.run_id, Q.QUEUED, Q.CLAIMED), "no page is QUEUED"),
-    "nothing_queued": lambda c, r, a, p: _busy(c, r),
+    "nothing_queued": lambda c, r, a, p: busy(c, r),
     "exploration_done": lambda c, r, a, p: _explored(c, r),
-    "close_gate": lambda c, r, a, p: _still_open(_open(c, r.run_id)),
+    "close_gate": lambda c, r, a, p: close_gate(c, r, manual=True),
     "no_live_fixtures": lambda c, r, a, p: _no_fixtures(c, r),
     "abort": lambda c, r, a, p: _unless(str(p.get("reason") or "").strip(), NO_REASON) + _no_fixtures(c, r),
 }
@@ -252,13 +260,15 @@ def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
     return _ask_reasons(_asks(conn, run, "plan")) + drift + _unless(not run.review, REVIEW)
 
 
-def close_gate(conn: Conn, run: RunRecord, *, settling: bool = False) -> list[str]:
+def close_gate(conn: Conn, run: RunRecord, *, settling: bool = False, manual: bool = False) -> list[str]:
     """6.4: an OPEN obligation (drift is one), the Run's own close-Gate blocking question (an unplaced bug), a
     SUSPECTED bug with no second-strike attempt (a sweep at the close Gate finds one), --review."""
     questions = _ask_reasons(open_ambiguities(conn, run, gate="close"))
     unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
     opened = [o for o in _open(conn, run.run_id) if not settling or not obligations.can_settle(o)]
-    return _still_open(opened) + questions + unchecked + _unless(not run.review, REVIEW)
+    if fixtures.pending(conn, run.run_id):
+        return ["fixture creation in progress"]
+    return _still_open(opened) + questions + unchecked + _unless(manual or not run.review, REVIEW)
 
 
 def _result(conn: Conn, run: RunRecord) -> tuple[QAStatus | None, list[str]]:
@@ -312,7 +322,7 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
         elif s is S.AWAITING_PLAN_APPROVAL and not plan_gate(conn, run):
             events.append(conn, run_id, AUTO, AUTO_PASS_EVENT, {"gate": "plan"})
             transition(conn, run_id, S.PREPASS_RUNNING, actor=AUTO)
-        elif (s is S.DISPATCHED and not _busy(conn, run)) or (s is S.EXPLORING and not _explored(conn, run)):
+        elif (s is S.DISPATCHED and not busy(conn, run)) or (s is S.EXPLORING and not _explored(conn, run)):
             transition(conn, run_id, S.AWAITING_CLOSE_DECISION, actor=AUTO)
         elif s is S.AWAITING_CLOSE_DECISION and not close_gate(conn, run, settling=True):
             obligations.closing(conn, run_id)
@@ -338,7 +348,7 @@ def start(
     if mode is RunMode.EXPLORE and not targets:
         raise ValueError("an EXPLORE run needs at least one target page")
     t, body = TRANSITIONS[(None, S.CREATED)], {"signed_in": signed_in}
-    with db.write(conn):
+    with nullcontext() if conn.in_transaction else db.write(conn):
         run = runs.create(
             conn, mode=mode, persona=persona, ticket_key=ticket_key, tenant=tenant, budget=budget, review=review
         )
@@ -422,6 +432,7 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
         pages = sorted({p for p, _ in own})
         if not pages or not run_pages.requeue(conn, run_id, set(own)):
             raise FsmError(f"{run_id}: no OPEN obligation has a page to re-queue")
+        obligations.exploration_resumed(conn, run_id)
         transition(conn, run_id, S.EXPLORING, actor=actor, payload={"pages": list(pages)})
         return advance(conn, run_id)
 
@@ -430,8 +441,6 @@ def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
     """T11 by a human: refused while an obligation is OPEN or the Run's close-Gate blocking question is unanswered."""
     with db.write(conn):
         run = _get(conn, run_id, live=True)
-        if waiting := _ask_reasons(open_ambiguities(conn, run, gate="close")):
-            raise GuardRefused("T11", waiting)
         return _close(conn, run, actor)
 
 
@@ -484,18 +493,29 @@ def comment(conn: Conn, run: RunRecord) -> str:
     lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in obligations]
     lines += [NO_LOG_CHECK] * (not any(o.kind is K.BACKEND_SWEEP for o in obligations))
     lines += ["Bugs seen:"] * bool(sightings)
+    notes = placed(conn, run.run_id)
+    own = {s.bug_id for s in sightings if s.own_change}
     for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
-        mine = any(s.own_change for s in sightings if s.bug_id == bug.bug_id)
+        mine = bug.bug_id in own
         note = " (to check)" * (bug.status is BugStatus.SUSPECTED) + " [this change]" * mine
-        note += placed(conn, run.run_id).get(bug.bug_id, "")
+        note += notes.get(bug.bug_id, "")
         lines.append(f"- {bug.jira_key or bug.bug_id} {bug.status}: {bug.title}{note}")
     return "\n".join(lines)
 
 
-def report(conn: Conn, run_id: str, actor: str) -> tuple[RunRecord, Draft | None]:
+def report(
+    conn: Conn, run_id: str, actor: str, *, restage: bool = False, checked: bool = False
+) -> tuple[RunRecord, Draft | None]:
     """T13; stages a VERIFY Run's comment Draft (section 7 step 1), cleaned and masked; publishes nothing."""
     with db.write(conn):
-        run, draft = _get(conn, run_id, live=True), None
+        run, draft = _get(conn, run_id), None
+        if run.status is S.REPORTED and any(
+            e.payload.get("transition") == "T13" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id)
+        ):
+            return run, drafts.comment(conn, run_id, restage, checked)
+        if restage:
+            raise ValueError("report the Run before restaging")
+        _get(conn, run_id, live=True)
         if run.mode is RunMode.VERIFY and run.ticket_key:
             body: dict[str, JsonValue] = {"body": sanitize.mask(sanitize.clean(comment(conn, run)))}
             draft = drafts.stage(conn, DraftAction.COMMENT, run.ticket_key, body, run_id=run_id)
@@ -578,7 +598,7 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     if s is S.EXPLORING and live:
         return f"argus run record-page {live[0].lease_id}"
     if (closing or s is S.EXPLORING) and (unchecked := _unchecked(conn, run)):
-        return f"argus bug reverify {unchecked[0]}"
+        return f"argus bug reverify {unchecked[0]} --run {r}"
     if (closing or s is S.EXPLORING) and any(o.kind is K.BACKEND_SWEEP for o in opened) and not _sweep_not_run(conn, r):
         return f"argus run close --sweep {r}"
     if (

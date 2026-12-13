@@ -221,6 +221,11 @@ def test_only_the_criteria_whose_macros_replay_pass(conn: sqlite3.Connection, ca
     for name in names[:2]:  # the third has no macro stored
         _macro(conn, name, task.page_id)
     browser = Memory(conn, replays={names[0]: True, names[1]: False})
+    assert not _check(conn, cas, browser, task).ac_passed
+    for name in names[:2]:
+        navigation.save_macro(
+            conn, NavMacro(name, task.page_id, (MacroStep(op=MacroOp.WAIT, value="Saved"),), assert_text="Saved")
+        )
     assert _check(conn, cas, browser, task).ac_passed == (f"AC-{1}",)
 
 

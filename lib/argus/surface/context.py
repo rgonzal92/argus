@@ -2,6 +2,7 @@
 codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on the daemon; `invoke` runs it."""
 
 import contextlib
+import contextvars
 import json
 import os
 import sqlite3
@@ -148,7 +149,9 @@ class BrowserLifecycle(Protocol):
     def warm(self, now: float | None = None) -> list[str]: ...
     async def keep_warm(self, now: float | None = None) -> None: ...
     def reached(self, lease_id: str) -> tuple[int | None, str] | None: ...
-    async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None: ...
+    async def finish(
+        self, lease_id: str, ac_macros: Sequence[str], *, source_run: str, assertions: dict[str, str] | None = None
+    ) -> None: ...
     async def drop_dead(self, now: int) -> list[str]: ...
     async def stop_sessions(self) -> None: ...
     async def close(self) -> None: ...
@@ -183,7 +186,8 @@ class Ctx:
         xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
         self.data_dir = data_dir or Path(xdg) / "argus"
         self._local = local()
-        self.notices: list[str] = []  # what opening the store did; the next reply carries it on stderr
+        self._notices: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("notices", default=None)
+        self.upgrades: list[str] = []
         self._files: dict[str, tuple[object, object]] = {}
         self.discovered_error = ""  # why discovered.json was left out of the config, when it was
         self.browser: BrowserLifecycle | None = None
@@ -234,11 +238,19 @@ class Ctx:
     def policy(self) -> GuardPolicy:
         return self._read("guard_policy.json", parse_policy, "argus admin setup")
 
+    @property
+    def notices(self) -> list[str]:
+        notes = self._notices.get()
+        if notes is None:
+            notes = []
+            self._notices.set(notes)
+        return notes
+
     def db(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is None:
             try:
-                conn = self._local.conn = db.connect(self.argus_dir / STORE_FILE, notice=self.notices.append)
+                conn = self._local.conn = db.connect(self.argus_dir / STORE_FILE, notice=self.upgrades.append)
             except db.SchemaError as e:
                 raise Unavailable(
                     str(e),
@@ -307,26 +319,33 @@ def _failed(e: Exception) -> Reply:
 
 def _noted(ctx: Ctx, r: Reply) -> Reply:
     """The reply with what opening the store did (an upgrade) first on stderr."""
-    notes: list[str] = []
+    notes = ctx.notices.copy()
+    ctx.notices.clear()
     with contextlib.suppress(IndexError):  # pop until empty: another thread's reply may take a notice first
         while True:
-            notes.append(ctx.notices.pop(0))
+            notes.append(ctx.upgrades.pop(0))
     return msgspec.structs.replace(r, err=mask("".join(f"{n}\n" for n in notes)) + r.err) if notes else r
 
 
 def invoke(
     handler: Handler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None
 ) -> Reply:
+    token = ctx._notices.set([])
     try:
         return _noted(ctx, _done(handler(ctx, Args(argv, stdin=stdin, cwd=cwd))))
     except Exception as e:
         return _noted(ctx, _failed(e))
+    finally:
+        ctx._notices.reset(token)
 
 
 async def ainvoke(
     handler: AsyncHandler, ctx: Ctx, argv: Sequence[str], *, stdin: bytes | None = None, cwd: Path | None = None
 ) -> Reply:
+    token = ctx._notices.set([])
     try:
         return _noted(ctx, _done(await handler(ctx, Args(argv, stdin=stdin, cwd=cwd))))
     except Exception as e:
         return _noted(ctx, _failed(e))
+    finally:
+        ctx._notices.reset(token)

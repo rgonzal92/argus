@@ -969,7 +969,7 @@ def test_next_step_while_exploring(conn: sqlite3.Connection) -> None:
     assert fsm.next_step(conn, run_id) == f"argus run record-page {claimed.lease_id}"
     run_pages.set_status_many(conn, run_id, {page: Q.DONE})
     bug = _bug(conn, run_id)
-    assert fsm.next_step(conn, run_id) == f"argus bug reverify {bug}"
+    assert fsm.next_step(conn, run_id) == f"argus bug reverify {bug} --run {run_id}"
     with db.write(conn):
         events.append(conn, run_id, "coordinator", "bug.reverified", {"bug_id": bug, "reproduced": None}, ts_ms=20)
     _ob(conn, run_id, K.BACKEND_SWEEP, "sweep")
@@ -1118,7 +1118,7 @@ def test_a_swept_bug_holds_the_close_gate_until_its_second_strike(conn: sqlite3.
     run = _run(conn, run_id)
     assert (run.status, run.qa_status) == (S.AWAITING_CLOSE_DECISION, None)
     assert fsm.close_gate(conn, run) == [f"suspected bug {bug} has had no second-strike attempt"]
-    assert fsm.next_step(conn, run_id) == f"argus bug reverify {bug}"
+    assert fsm.next_step(conn, run_id) == f"argus bug reverify {bug} --run {run_id}"
     triage.record_reverify(conn, run_id, bug, True)
     assert (_run(conn, run_id).status, _run(conn, run_id).qa_status) == (S.CLOSED, QAStatus.FAILED)
 

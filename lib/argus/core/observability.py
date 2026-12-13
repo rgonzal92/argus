@@ -100,13 +100,19 @@ def sweep(
     before, after = SWEEP_PAD_MS
     padded = sorted((a - before, min(b + after, now_ms), i) for i, a, b in spans if i)  # '' would match every line
     windows: list[tuple[int, int, set[str]]] = []
+    first = 0
     for a, b, i in padded:
-        while a < b:  # a span longer than what is left of its window goes on in the next one
-            if not windows or a >= windows[-1][0] + MAX_RANGE_MS:
+        while first < len(windows) and a >= windows[first][0] + MAX_RANGE_MS:
+            first += 1
+        index = first
+        while a < b:
+            if index == len(windows):
                 windows.append((a, a, set()))
-            start, end, ids = windows[-1]
-            cut = min(b, start + MAX_RANGE_MS)
-            windows[-1], a = (start, max(end, cut), ids | {i}), cut
+            start, end, ids = windows[index]
+            ids.add(i)
+            a = min(b, start + MAX_RANGE_MS)
+            windows[index] = (start, max(end, a), ids)
+            index += 1
     if not windows:
         return [], []
     selector = stream_selector(service_label, services)
@@ -117,7 +123,9 @@ def sweep(
             q = f"{selector} |~ {_quote(ERROR_PATTERN)} |~ {_quote(_re2_alt(batch))}"
             plans.append((batch, LogQuery(q, start, end, 40)))
     kept = sorted(sorted(range(len(plans)), key=lambda k: -len(plans[k][0]))[:MAX_SWEEP_CALLS])
-    covered = {i for k in kept for i in plans[k][0]}
+    covered = {i for k in kept for i in plans[k][0]} - {
+        i for k, (batch, _) in enumerate(plans) if k not in kept for i in batch
+    }
     return [plans[k][1] for k in kept], sorted({i for _, _, i in padded} - covered)
 
 

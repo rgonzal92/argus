@@ -2,6 +2,7 @@
 client. Peers must be this user; a client on another code version makes it drain and exit; it stops when idle."""
 
 import asyncio
+import binascii
 import fcntl
 import inspect
 import os
@@ -21,7 +22,7 @@ import msgspec
 
 from argus.core.enums import TokenKind
 from argus.core.sanitize import est_tokens, mask
-from argus.store import events
+from argus.store import events, fixtures
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
 from argus.surface import cli, context
@@ -37,7 +38,7 @@ class Request(msgspec.Struct, frozen=True):
     op: str
     argv: list[str]
     cwd: str
-    stdin: str | None = None  # the bytes as latin-1 text: JSON has no bytes
+    stdin: str | None = None  # Base64-encoded bytes
 
 
 def peer_uid(sock: socket.socket) -> int:
@@ -101,6 +102,11 @@ class Daemon:
                 os.unlink(self.path)  # stale: whoever made it no longer holds the lock
             try:
                 await asyncio.to_thread(self.ctx.db)  # applies forward migrations before the first request
+                async with awrite(conn := self.ctx.db()):
+                    for run_id in fixtures.interrupted(conn):
+                        warning = f"{run_id}: fixture creation interrupted. Check staging for an untracked record."
+                        events.append(conn, run_id, "daemon", "fixture.orphaned", {"missed": [warning]})
+                        self.ctx.upgrades.append(warning)
             except context.Unavailable as e:  # served all the same, so a client gets the way out at once
                 self._down = e
                 print(mask(f"argusd: {e.reason}"), file=sys.stderr)
@@ -157,12 +163,14 @@ class Daemon:
             body = await reader.readexactly(size)
         try:
             req = msgspec.json.decode(body, type=Request)
-            stdin = None if req.stdin is None else req.stdin.encode("latin-1")
-        except (msgspec.DecodeError, UnicodeEncodeError) as e:
+            if req.v != self.version:
+                self.stop()
+                return Reply(
+                    err="argus: the daemon runs another argus version; restarting it\n", exit=context.EXIT_RELOAD
+                )
+            stdin = None if req.stdin is None else binascii.a2b_base64(req.stdin, strict_mode=True)
+        except (msgspec.DecodeError, ValueError) as e:
             return _refused(f"malformed request: {e}")
-        if req.v != self.version:
-            self.stop()
-            return Reply(err="argus: the daemon runs another argus version; restarting it\n", exit=context.EXIT_RELOAD)
         if self._down is not None and req.op not in ("ping", "admin daemon-stop"):  # the way out starts with a stop
             return context.reply_for(self._down)
         try:
@@ -190,7 +198,13 @@ class Daemon:
             self.stop()
         if isinstance(lease := reply.meta.get("lease"), str) and (rt := self.ctx.browser) is not None:
             names, run = reply.meta.get("ac_macros"), str(reply.meta.get("run"))
-            done = rt.finish(lease, names if isinstance(names, list) else [], source_run=run)
+            assertions = reply.meta.get("assertions")
+            done = rt.finish(
+                lease,
+                names if isinstance(names, list) else [],
+                source_run=run,
+                assertions=cast(dict[str, str] | None, assertions),
+            )
             await _tend(f"finish lease {lease}", done)
         return reply
 

@@ -18,7 +18,7 @@ from argus.codemap.facts import file_key, rest_key, ver_wildcard
 from argus.core.config import Persona
 from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation
-from argus.store.pages import best_route
+from argus.store.pages import best_route, scale_risk
 
 AUTHORIZE = "Authorize"  # the code map's guard for a C# [Authorize] attribute: 'Authorize' or 'Authorize:<roles>'
 
@@ -163,8 +163,8 @@ def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
             check=True,
             timeout=30,
         ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return set()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f"Git history unavailable for {root}") from exc
     return {f.strip("\n") for f in out.split("\0") if f.strip("\n")}
 
 
@@ -428,22 +428,15 @@ def recompute_risk(conn: sqlite3.Connection, churn_by_file: dict[tuple[str, str]
         )
     }
     churn = {p: sum(churn_by_file.get((r[1], r[2]), 0) for r in dependencies(conn, p)) for p in page_ids}
-    top = (
-        max(bugs.values(), default=0.0) or 1.0,
-        max(churn.values(), default=0) or 1,
-        max(heals.values(), default=0.0) or 1.0,
+    conn.executemany("UPDATE pages SET churn_30d=? WHERE page_id=?", [(churn[p], p) for p in page_ids])
+    # Bootstrap old workspaces only until their first completed Run supplies samples.
+    conn.executemany(
+        """UPDATE pages SET bug_ewma=?,heal_ewma=? WHERE page_id=? AND NOT EXISTS(
+        SELECT 1 FROM run_pages rp JOIN runs r USING(run_id) WHERE rp.page_id=pages.page_id
+        AND r.status IN ('CLOSED','REPORTED'))""",
+        [(bugs.get(p, 0.0), heals.get(p, 0.0), p) for p in page_ids],
     )
-    rows = [
-        (
-            bugs.get(p, 0.0),
-            round(heals.get(p, 0.0), 4),
-            churn[p],
-            round(0.5 * bugs.get(p, 0.0) / top[0] + 0.3 * churn[p] / top[1] + 0.2 * heals.get(p, 0.0) / top[2], 4),
-            p,
-        )
-        for p in page_ids
-    ]
-    conn.executemany("UPDATE pages SET bug_ewma = ?, heal_ewma = ?, churn_30d = ?, risk = ? WHERE page_id = ?", rows)
+    scale_risk(conn)
 
 
 def _fts(conn: sqlite3.Connection, table: str, terms: list[str]) -> list[int]:
@@ -483,17 +476,21 @@ class MapFacts:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
-        self._touched: dict[str, set[str]] = {}
+        self._touched: dict[str, set[str] | None] = {}
 
-    def touched_files(self, ticket_key: str) -> set[str]:
+    def touched_files(self, ticket_key: str) -> set[str] | None:
         if not ticket_key:
             return set()
         if ticket_key not in self._touched:
             repos = self.conn.execute("SELECT repo_id, root FROM repos ORDER BY repo_id").fetchall()
-            self._touched[ticket_key] = {
-                file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)
-            }
-        return set(self._touched[ticket_key])
+            try:
+                self._touched[ticket_key] = {
+                    file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)
+                }
+            except OSError:
+                self._touched[ticket_key] = None
+        found = self._touched[ticket_key]
+        return None if found is None else set(found)
 
     def contract(self, method: str, path: str) -> Sequence[str]:
         """The top-level fields a 2xx reply of this REST call must carry, from its OpenAPI operation; none when no

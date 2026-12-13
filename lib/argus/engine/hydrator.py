@@ -88,6 +88,7 @@ class Dossier(Struct, frozen=True):
     mode: RunMode
     ticket: Ticket | None = None
     targets: tuple[PageRef, ...] = ()
+    missing_history: bool = False
     touched_files: tuple[str, ...] = ()
     impact: tuple[PageRef, ...] = ()  # best first: the commits' impact, then what the code search adds
     known_bugs: tuple[Bug, ...] = ()
@@ -146,10 +147,15 @@ def _found(text: str) -> list[tuple[int, str]]:
 
 def _numbered(found: Sequence[tuple[int, str]]) -> tuple[AcceptanceCriterion, ...]:
     """A number already taken (or none) gets the next free one."""
-    taken: list[int] = []
+    taken = []
+    used: set[int] = set()
+    free = 1
     for n, _ in found:
-        free = next(i for i in range(1, 2 * len(found) + 1) if i not in taken)
-        taken.append(n if n >= 1 and n not in taken else free)
+        while free in used:
+            free += 1
+        chosen = n if n >= 1 and n not in used else free
+        used.add(chosen)
+        taken.append(chosen)
     return tuple(AcceptanceCriterion(id=f"AC-{n}", text=body) for n, (_, body) in zip(taken, found, strict=True))
 
 
@@ -301,19 +307,18 @@ def _impact(facts: CodeFacts, ticket: Ticket, touched: Sequence[str]) -> list[Pa
     return refs + [PageRef(page_id=h.page_id, route=h.route, score=round(h.score * scale, 4)) for h in found]
 
 
-def hydrate(
-    conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
-) -> RunRecord:
-    """T2. Builds the dossier, stores it, sets dossier_cas and ticket_hash, asks the ticket's ambiguities and
-    moves the Run to HYDRATED, all in one write. Raises HydrateError (nothing written) or an FsmError."""
-    run = runs.get(conn, run_id)
-    if run is None:
-        raise HydrateError(f"no run {run_id}")
+def discover(
+    conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
+) -> Dossier:
     targets: tuple[PageRef, ...] = ()
+    run_id = run.run_id
+    missing = False
     if run.mode is RunMode.VERIFY:
         if ticket is None or ticket.key != run.ticket_key:
             raise HydrateError(f"{run_id} needs ticket {run.ticket_key}, read through acli or pasted")
-        touched = tuple(sorted(facts.touched_files(ticket.key)))
+        files = facts.touched_files(ticket.key)
+        missing = files is None
+        touched = tuple(sorted(files or ()))
         impact, amb = tuple(_impact(facts, ticket, touched)), tuple(ambiguities(ticket, personas))
     else:
         targets, touched, amb, ticket = _targets(conn, run_id), (), (), None
@@ -322,9 +327,25 @@ def hydrate(
     page_ids = {p.page_id for p in (*targets, *impact)}
     known = tuple(bugs.for_pages(conn, page_ids, statuses=_LIVE_BUGS)[:20])
     d = Dossier(run_id=run_id, mode=run.mode, ticket=ticket, targets=targets, touched_files=touched, impact=impact)
-    d = msgspec.structs.replace(
-        d, known_bugs=known, decisions=tuple(_answered(conn, run, ticket, page_ids)), ambiguities=amb
+    return msgspec.structs.replace(
+        d,
+        missing_history=missing,
+        known_bugs=known,
+        decisions=tuple(_answered(conn, run, ticket, page_ids)),
+        ambiguities=amb,
     )
+
+
+def hydrate(
+    conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
+) -> RunRecord:
+    """T2. Builds the dossier, stores it, sets dossier_cas and ticket_hash, asks the ticket's ambiguities and
+    moves the Run to HYDRATED, all in one write. Raises HydrateError (nothing written) or an FsmError."""
+    run = runs.get(conn, run_id)
+    if run is None:
+        raise HydrateError(f"no run {run_id}")
+    d = discover(conn, run, facts, ticket, personas)
+    ticket, amb = d.ticket, d.ambiguities
     h = cas.put(encode_json(d))
     with db.write(conn):
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": ticket_hash(ticket) if ticket else None})
@@ -342,6 +363,8 @@ def render(dossier: Dossier) -> str:
     """The dossier as fenced evidence for a model, at most RENDER_CAP tokens, most important lines first."""
     t, d = dossier.ticket, dossier
     lines = [f"Ticket {t.key}: {t.summary}", "Acceptance criteria:"] if t else []
+    if d.missing_history:
+        lines.insert(0, "Git history unavailable. Impact based on code search only.")
     lines += [f"  {a.id}: {a.text}" for a in t.acs] if t else []
     lines += [f"Targets: {', '.join(p.route for p in d.targets)}"] if d.targets else []
     lines += [

@@ -10,6 +10,7 @@ from argus.core.enums import BudgetMode, RunMode, RunStatus
 from argus.core.ids import new_id
 from argus.core.models import RunRecord
 from argus.store.db import now_ms
+from argus.store.pages import finish_risk
 
 _COLS = (
     "run_id, mode, status, budget, review, ticket_key, ticket_hash, persona, tenant, build, qa_status, dossier_cas,"
@@ -62,6 +63,8 @@ def set_status(
         " WHERE run_id = :run AND status = :frm",
         {"to": to.value, "frm": frm.value, "run": run_id, "ts": ts_ms or now_ms()},
     )
+    if cur.rowcount and to is RunStatus.CLOSED:
+        finish_risk(conn, run_id)
     return cur.rowcount == 1
 
 

@@ -2,6 +2,7 @@
 sys, zlib, time, importlib; a test pins the list) and nothing else of argus, so a command the daemon serves starts
 fast. Without a daemon it loads the op's handler named in OPS through importlib, the one place that is allowed."""
 
+import binascii
 import importlib
 import json
 import os
@@ -62,7 +63,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run claim-page": ("<run>", "claim the Run's next page for an explorer"),
     "run brief": ("<lease>", "a live lease's brief again, as the store stands now; the lease and its tries stay"),
     "run record-page": (
-        "--lease <lease> [--verified <ids> --checked <what was asserted>] [--data <AC>=<item> --found-by <AC>=<how>] "
+        "--lease <lease> [--verified <ids> --checked <what was asserted>] [--assert-text"
+        " <AC>=<text>] [--data <AC>=<item> --found-by <AC>=<how>] "
         "[--no-preconditions <AC>] [--no-match <AC>] "
         "[--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
@@ -70,7 +72,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "record an explorer's page and end its lease",
     ),
     "run status": ("[<run>] [--events]", "a Run's state and next step (the newest open Run by default)"),
-    "run report": ("<run>", "a Run's report"),
+    "run report": ("<run> [--restage-comment [--confirmed-absent]]", "a Run's report"),
     "run compile-spec": ("[<run>] [--macro <name>]", "a Playwright spec from a Run's or the named macros"),
     "inbox": ("", "your tickets, open Runs and staged drafts (INBOX.md)"),
     "plan hydrate": (
@@ -89,7 +91,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run prepass": ("<run> [--max-s <seconds>]", "the zero-token browser pre-pass over the Run's pages"),
     "run abort": ("<run> <reason>", "abort a Run and remove its test records (also: run close --abort)"),
     "probe": ("<name> --lease <lease> [--form <form>]", "run one named probe on the lease's page"),
-    "bug reverify": ("<bug>", "replay a bug's steps in a fresh browser"),
+    "bug reverify": ("<bug> [--run <run>]", "replay a bug's steps in a fresh browser"),
     "auth login": ("<persona>", "sign a persona in, in a browser window; close it when the app has loaded"),
     "auth status": ("[--json] [<persona>]", "check each persona's sign-in"),
     "browser goto": ("<route> --lease <lease>", "open a route"),
@@ -117,7 +119,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     ),
     "bug show": ("<bug>", "one bug in full: title, symptom, the failed call, and each time it was seen"),
     "bug update": (
-        "<bug> --status <status> | <bug> --stage | --ignore <signal>",
+        "<bug> --status <status> | <bug> --stage [--confirmed-absent] | --ignore <signal>",
         "set a bug's status, stage its Jira draft, or ignore a signal",
     ),
     "bug publish": (
@@ -292,7 +294,9 @@ def usage(op: str | None) -> str:
 def version() -> str:
     """The code version (spec 12.1): the commit id and schema.sql's size and mtime. A daemon on another one reloads."""
     st = os.stat(os.path.join(PKG, "store", "schema.sql"))
-    return f"{zlib.crc32(f'{head(os.path.dirname(os.path.dirname(PKG)))}:{st.st_size}:{st.st_mtime_ns}'.encode()):08x}"
+    return (
+        f"{zlib.crc32(f'b64:{head(os.path.dirname(os.path.dirname(PKG)))}:{st.st_size}:{st.st_mtime_ns}'.encode()):08x}"
+    )
 
 
 SANDBOXED = "argus: Claude Code's Bash sandbox blocks the daemon's socket"  # main adds why, and the next step
@@ -378,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     stdin = sys.stdin.buffer.read() if stdin is None and reads_stdin(op) and "-" in rest else stdin
     folder = os.path.dirname(path := socket_path(ws))
     if not local and os.path.isdir(os.path.join(ws, ".argus")) and (not os.path.lexists(folder) or private(folder)):
-        text = None if stdin is None else stdin.decode("latin-1")  # JSON has no bytes; latin-1 maps each byte
+        text = None if stdin is None else binascii.b2a_base64(stdin, newline=False).decode("ascii")
         request = json.dumps({"v": version(), "op": op, "argv": rest, "cwd": os.getcwd(), "stdin": text}).encode()
         if op == "auth login":
             sys.stdout.write(LOGIN_HINT)

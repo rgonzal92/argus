@@ -12,8 +12,6 @@ import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
-import msgspec
-
 from argus.core.enums import BudgetMode, ObligationKind, PageReason, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
 from argus.core.sanitize import clean, mask
@@ -121,7 +119,7 @@ def build(
         for ac in acs
         if hydrator.criterion_question(run.ticket_key or "", ac) in asked  # this text's question: an edit settles it
     }
-    prior = {(o.ref, o.text): o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    prior = {(o.ref, o.text): o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION, active=True)}
     existing = {(p.step, p.page_id) for p in run_pages.for_run(conn, run.run_id) if p.step}
     for ac in acs:
         old = prior.get((ac.id, ac.text))
@@ -217,8 +215,8 @@ def replan(
     run = _run(conn, run_id)
     if ticket.key != run.ticket_key:
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
-    amb = tuple(hydrator.ambiguities(ticket, personas))
-    dossier = msgspec.structs.replace(hydrator.load(cas, run), ticket=ticket, ambiguities=amb)
+    dossier = hydrator.discover(conn, run, facts, ticket, personas)
+    amb = dossier.ambiguities
     p = build(conn, run, dossier, facts, (), sweep, hint)
     h = cas.put(encode_json(dossier))
     with db.write(conn):
@@ -227,10 +225,11 @@ def replan(
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": hydrator.ticket_hash(ticket)})
         hydrator.ask(conn, ticket.key, amb)
-        previous = {(o.ref, o.text) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)}
+        previous = {(o.ref, o.text) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION, active=True)}
         unchanged = {
             ref for kind, ref, text, _ in p.obligations if kind is K.ACCEPTANCE_CRITERION and (ref, text) in previous
         }
+        obligations.exploration_resumed(conn, run_id)
         run_pages.drop_steps(conn, run_id, keep=[step for step in p.steps if step[0] in unchanged])
         for ref in _apply(conn, run_id, p, replan=True):
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})

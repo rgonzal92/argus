@@ -14,6 +14,7 @@ apply_env puts the pages the expiry left in error back in the queue. The only en
 
 import asyncio
 import sqlite3
+from types import EllipsisType
 
 import msgspec
 
@@ -126,7 +127,14 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
 
 
 def record(
-    conn: sqlite3.Connection, run_id: str, page_id: int, outcome: PageOutcome, *, facts: CodeFacts, now: int = 0
+    conn: sqlite3.Connection,
+    run_id: str,
+    page_id: int,
+    outcome: PageOutcome,
+    *,
+    facts: CodeFacts,
+    build: str | EllipsisType | None = ...,
+    now: int = 0,
 ) -> bool:
     """Store one page's outcome in one write; False (nothing written) unless the Run is PREPASS_RUNNING and the page
     has no result yet. A hit or a finding makes a clean page an anomaly. Clean: its impacted_page obligation is
@@ -145,7 +153,8 @@ def record(
     owns = [triage.own_change(conn, run_id, page_id, f, facts) for f in outcome.findings]
     service = next(iter(facts.services(page_id)), None)
     with db.write(conn):
-        if _run(conn, run_id).status is not S.PREPASS_RUNNING:
+        current = _run(conn, run_id)
+        if current.status is not S.PREPASS_RUNNING or (build is not ... and current.build != build):
             return False
         if not any(p.page_id == page_id and p.prepass is None and not p.step for p in run_pages.for_run(conn, run_id)):
             return False
@@ -221,7 +230,7 @@ async def run(
                     else f"{type(e).__name__}: {e}"
                 )
                 outcome = PageOutcome(result=PrepassResult.ERROR, error=why[:500])
-            record(conn, run_id, task.page_id, outcome, facts=facts)
+            record(conn, run_id, task.page_id, outcome, facts=facts, build=task.build)
             if outcome.auth_expired:
                 stop.set()
 

@@ -79,7 +79,7 @@ def render(r: Report) -> str:
     if r.lease_expiries:
         hints.append(f"{_n(r.lease_expiries, 'lease')} expired: explorers overran 180 s; split heavy pages up.")
     if r.blocked_pages:
-        hints.append(f"{_n(r.blocked_pages, 'page')} BLOCKED after two attempts: check by hand.")
+        hints.append(f"{_n(r.blocked_pages, 'step')} BLOCKED: check by hand.")
     if r.net_blocked:
         n = sum(r.net_blocked.values())
         hints.append(

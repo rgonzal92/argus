@@ -239,15 +239,19 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
             ws.out("browser", "eval", "document.title.length > 0", "--lease", lease, "--scope", frame)  # the check
             said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
             said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
+            if route == "/devices/units" and f"AC-{2}" in acs:
+                ws.out("browser", "wait", "Units", "--lease", lease)
+                said += ["--assert-text", f"AC-{2}=Units"]
             out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
 
-    assert bug_id and step == f"argus bug reverify {bug_id}"
+    assert bug_id and step == f"argus bug reverify {bug_id} --run {run_id}"
     with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:  # the daemon kept the verified lease's steps
         (ac2,) = [o for o in coverage.for_run(conn, run_id) if o.ref == f"AC-{2}"]
         macro = navigation.macro_by_name(conn, ac_macro_name(KEY, ac2.ref, ac2.text))
         assert macro is not None and [s.target for s in macro.steps][:1] == ["/devices/units"]
-    out = ws.out("bug", "reverify", bug_id)
+        assert macro.assert_text == "Units"
+    out = ws.out("bug", "reverify", bug_id, "--run", run_id)
     assert f"bug {bug_id}: CONFIRMED, reproduced\n" in out, out
     assert next_step(out) == f"argus run close --sweep {run_id}"
 

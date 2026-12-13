@@ -2,6 +2,7 @@
 version, idle exit and SIGTERM. Handlers for the tests live here and are put in cli.OPS with monkeypatch."""
 
 import asyncio
+import binascii
 import json
 import os
 import shutil
@@ -130,7 +131,9 @@ class FakeRuntime:
     def reached(self, lease_id: str) -> tuple[int | None, str] | None:
         return None
 
-    async def finish(self, lease_id: str, ac_macros: Sequence[str], *, source_run: str) -> None:
+    async def finish(
+        self, lease_id: str, ac_macros: Sequence[str], *, source_run: str, assertions: dict[str, str] | None = None
+    ) -> None:
         self.calls.append(("finish", lease_id, list(ac_macros), source_run))
         if self.broken:
             raise RuntimeError("the browser is gone")
@@ -239,7 +242,7 @@ def test_each_reply_books_its_tokens_except_ping(ws: Path) -> None:
 def test_stdin_bytes_survive_the_frame(ws: Path) -> None:
     raw = bytes(range(256))
     with running(ws) as (d, _):
-        reply = ask(d.path, request("test stdin", "-", stdin=raw.decode("latin-1")))
+        reply = ask(d.path, request("test stdin", "-", stdin=binascii.b2a_base64(raw, newline=False).decode()))
     assert reply and reply["out"] == raw.hex() + "\n"
 
 
@@ -454,3 +457,9 @@ def test_a_store_it_cannot_open_leaves_ping_and_stop_and_refuses_the_rest(
         assert stopped and stopped["out"] == "argus daemon stopping\n" and stopped["exit"] == 0
         wait_for(lambda: bool(result))
     assert result == [0] and "older argus" in capsys.readouterr().err
+
+
+def test_old_wire_format_requests_reload_before_decoding_input(ws: Path) -> None:
+    with running(ws) as (d, _):
+        reply = ask(d.path, request("test stdin", "-", v="old", stdin="plain text"))
+        assert reply and reply["exit"] == 75

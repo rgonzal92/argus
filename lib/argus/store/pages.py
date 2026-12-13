@@ -7,6 +7,27 @@ from urllib.parse import urlsplit
 from argus.core.fingerprint import normalize_route
 
 
+def scale_risk(conn: sqlite3.Connection) -> None:
+    conn.execute("""UPDATE pages SET risk=round(
+        0.5*bug_ewma/coalesce(nullif((SELECT max(bug_ewma) FROM pages),0),1)
+        +0.3*churn_30d/coalesce(nullif((SELECT max(churn_30d) FROM pages),0),1)
+        +0.2*heal_ewma/coalesce(nullif((SELECT max(heal_ewma) FROM pages),0),1),4)""")
+
+
+def finish_risk(conn: sqlite3.Connection, run_id: str) -> None:
+    """Fold this Run's distinct bugs and locator repair rate into each tested page once."""
+    conn.execute(
+        """UPDATE pages SET
+        bug_ewma=0.7*bug_ewma+0.3*(SELECT count(DISTINCT b.bug_id) FROM bug_sightings s JOIN bugs b USING(bug_id)
+          WHERE s.run_id=? AND b.page_id=pages.page_id AND b.status!='INVALID'),
+        heal_ewma=coalesce((SELECT 0.7*heal_ewma+0.3*heals/(hits+heals) FROM run_locator_counts u
+          WHERE u.run_id=? AND u.page_id=pages.page_id),heal_ewma)
+        WHERE page_id IN (SELECT page_id FROM run_pages WHERE run_id=?)""",
+        (run_id, run_id, run_id),
+    )
+    scale_risk(conn)
+
+
 def best_route(path: str, patterns: Iterable[str]) -> str | None:
     """The route pattern a visited path is on: segment by segment, a ':param' taking any one segment, the most
     literal segments winning (ties by earliest literal). Splat routes ('*') are containers, skipped."""

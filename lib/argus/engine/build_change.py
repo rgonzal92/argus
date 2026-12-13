@@ -47,9 +47,13 @@ def seen(conn: sqlite3.Connection, run_id: str, build: str | None, now: int) -> 
         raise fsm.FsmError(f"no run {run_id}")
     new = build if build and run.build and build != run.build else None
     if run.status is not RunStatus.PREPASS_RUNNING:
-        if new:  # the Run's results are from its Build: with this one they are from two
-            events.append(conn, run_id, "env", CHANGED, {"from": run.build, "to": new, "continued": False}, ts_ms=now)
-            obligations.builds_mixed(conn, run_id, str(run.build), new)
+        if run.status in fsm.BEFORE_CLOSED and build and run.build:
+            changes = events.of_type(conn, CHANGED, run_id=run_id)
+            last = changes[-1].payload["to"] if changes else run.build
+            if build != last:
+                events.append(conn, run_id, "env", CHANGED, {"from": last, "to": build, "continued": False}, ts_ms=now)
+                if new:
+                    obligations.builds_mixed(conn, run_id, run.build, new)
         return True
     if new:
         went_on = [e.seq for e in events.of_type(conn, CHANGED, run_id=run_id) if e.payload.get("continued")]

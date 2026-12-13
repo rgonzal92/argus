@@ -61,7 +61,7 @@ def test_render_is_a_few_short_hints(conn: sqlite3.Connection) -> None:
     assert 1 < len(lines) <= 8 and all(len(line) <= 160 for line in lines)
     assert "3 locator heals" in text and "save button" in text and "1 lost role" in text
     assert "open item" in text and "failed 2" in text
-    assert "1 lease expired" in text and "1 page BLOCKED" in text and "deny" in text
+    assert "1 lease expired" in text and "1 step BLOCKED" in text and "deny" in text
     assert "2,000 spent" in text and "3,000" in text and "60%" in text
 
 

@@ -94,7 +94,14 @@ async def check(
     passed = [
         ac_macro_id(name)
         for name in task.ac_macros
-        if (found := navigation.macro_by_name(conn, name)) and (await browser.replay(found, settle=False))[0]
+        if (found := navigation.macro_by_name(conn, name))
+        and (await browser.replay(found, settle=False))[0]
+        and found.target_page_id == task.page_id
+        and found.assert_text
+        and found.assert_text != "idle"
+        and found.steps
+        and found.steps[-1].op == "wait"
+        and found.steps[-1].value == found.assert_text
     ]
     bad = await browser.findings(None if unset or section else path)
     hits, calls = tuple(await browser.hits()), browser.calls()
@@ -167,6 +174,8 @@ class LeasePage:
         done = await macros.replay(self.conn, self.lease, macro, base_url=self.base_url, build=t.build, run_id=t.run_id)
         if settle:
             await self.lease.network.idle(**IDLE)
+        if done.ok and not settle and macro.assert_text and macros.page_id_of(self.conn, self.page) != t.page_id:
+            return False, "assertion ended on another page"
         return done.ok, done.error
 
     async def screenshot(self) -> bytes:

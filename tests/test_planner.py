@@ -546,3 +546,15 @@ def test_replan_preserves_a_hinted_step_and_its_attempts(conn: sqlite3.Connectio
     step = next(pg for pg in run_pages.for_run(conn, run.run_id) if pg.step == AC[1])
     ac = next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
     assert (step.page_id, step.attempts, ac.hint) == (p["/dashboard"], 1, original)
+
+
+def test_replan_refreshes_search_and_retires_old_question(conn: sqlite3.Connection, cas: CAS) -> None:
+    ids = _pages(conn, "/one", "/two")
+    facts = FakeFacts([_hit(ids["/one"], "/one", 1)])
+    run = _hydrated(conn, cas, facts, "Badge\nAC1: TBD?", review=True)
+    planner.plan(conn, cas, run.run_id, facts)
+    facts.hits = [_hit(ids["/two"], "/two", 1)]
+    new = hydrator.ticket_from_paste("Badge\nAC1: Always ready", KEY)
+    updated = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    assert hydrator.load(cas, updated).impact[0].route == "/two"
+    assert not fsm.open_ambiguities(conn, updated, gate="plan")

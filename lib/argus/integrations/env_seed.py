@@ -20,8 +20,9 @@ import msgspec
 from playwright.async_api import APIResponse, Error, Response
 
 from argus.core.config import ANON, GuardPolicy, RestoreRecipe, SeedCall, SeedRecipe
-from argus.core.enums import FixtureStatus
+from argus.core.enums import FixtureStatus, RunStatus
 from argus.core.fingerprint import normalize_route
+from argus.core.ids import new_id
 from argus.core.jsondoc import (
     MISSING,
     SeedError,
@@ -39,6 +40,7 @@ from argus.integrations.macros import first_line
 from argus.integrations.netlayer import Blocked, Net
 from argus.store import events, fixtures, runs
 from argus.store.cas import CAS
+from argus.store.db import now_ms
 from argus.store.signals import sensitive_calls
 from argus.store.write_queue import awrite
 
@@ -190,6 +192,7 @@ async def aenter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, b
     args: dict[str, JsonValue] = {
         "method": call.method,
         "url": url,
+        "persona": recipe.persona,
         "body": resolve_baseline(call.body, MISSING, remote_id),
     }
     fx = Fixture(run_id, recipe.kind, remote_id, f"{call.method} {url}", args)
@@ -214,6 +217,20 @@ async def send(net: Net, method: str, url: str, body: JsonValue = None) -> tuple
 
 async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, base_url: str, run_id: str) -> Fixture:
     """Create one record as the recipe says, on a Lease of the recipe's Persona, and enter it in the ledger."""
+    token = new_id("seed", now_ms())
+    async with awrite(conn):
+        run = runs.get(conn, run_id)
+        if not run or run.status in (RunStatus.ABORTED, RunStatus.REPORTED, RunStatus.CLOSED):
+            raise WriteRefused(f"no active Run {run_id}")
+        conn.execute("INSERT INTO pending_seeds VALUES(?,?)", (run_id, token))
+    try:
+        return await _create(conn, lease, recipe, base_url, run_id)
+    finally:
+        async with awrite(conn):
+            conn.execute("DELETE FROM pending_seeds WHERE token=?", (token,))
+
+
+async def _create(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, base_url: str, run_id: str) -> Fixture:
     await _warm(lease, base_url, recipe.warm_route)
     call: SeedCall = recipe.create
     url = urljoin(base_url, call.url)
@@ -229,7 +246,10 @@ async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, ba
         if accepted(status, raw):
             await _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} returned no id")
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")
-    return await aenter(conn, recipe, remote_id, base_url, run_id)
+    try:
+        return await aenter(conn, recipe, remote_id, base_url, run_id)
+    except sqlite3.Error as e:
+        raise SeedError(f"failed to register {recipe.kind} {remote_id} for cleanup: {e}") from e
 
 
 async def _warm(lease: Lease, base_url: str, route: str) -> None:

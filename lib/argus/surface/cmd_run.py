@@ -158,7 +158,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
             raise Refused(f"persona {p} is not signed in", next_step=f"argus auth login {p}")
     except VaultError as e:
         raise Refused(str(e)) from None
-    with _engine(ctx) as conn:
+    with _engine(ctx) as conn, db.write(conn):
         mode = RunMode.EXPLORE if explore else RunMode.VERIFY
         b = BudgetMode(budget)
         key = next(iter(keys), None)
@@ -280,6 +280,12 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
     trace, reason, checked = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or "", args.opt("--checked")
+    assertions: dict[str, str] = {}
+    for pair in args.values("--assert-text"):
+        ref, _, value = pair.partition("=")
+        if not value.strip() or value == "idle" or ref in assertions or not verified:
+            raise Usage("--assert-text needs one <AC>=<visible text> per verified criterion")
+        assertions[ref] = value
     pairs = [dict(v.partition("=")[::2] for v in args.values(f)) for f in ("--data", "--found-by")]
     no_match, bare = args.many("--no-match"), args.many("--no-preconditions")
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
@@ -343,7 +349,10 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             data={ref: (item, pairs[1][ref]) for ref, item in pairs[0].items()},
             no_match=no_match,
             no_preconditions=bare,
+            assertions=assertions,
         )
+        if assertions:
+            meta["assertions"] = dict(assertions)
         meta["ac_macros"] = list(rec.ac_macros)
         head = view.recorded(
             lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded, rec.retried
@@ -370,6 +379,17 @@ def run_close(ctx: Ctx, args: Args) -> str:
         raise Usage(f"--grafana: {e}" if listed else str(e)) from None
     with _engine(ctx, run_id) as conn:
         g, facts = ctx.config.grafana, MapFacts(conn)
+        note = drift_note(ctx, run := view.run_of(conn, run_id))
+        with suppress(Refused):  # a Build deployed while explorers worked; no staging base: no check
+            if run.build and run.status is not RunStatus.PREPASS_RUNNING:
+                report = env_report(checked_base(ctx), ctx.config.env)
+                if served := report.build:
+                    with db.write(conn):
+                        build_change.seen(conn, run_id, served, now_ms())
+                else:  # shortcut: no session here, so a version page behind a sign-in is never read at close
+                    note += f"\nBuild not re-checked at close: {report.warning or report.detail}"
+        if sweep and results is None:
+            sweeps.open_run(conn, run_id)
         if listed:  # the Coordinator's list_datasources reply: store its one Loki source, or give the sweep up
             with suppress(ValueError), db.write(conn):  # none or two Loki sources: nothing stored
                 grafana.put_sources(conn, [s for s, _ in grafana_sources(reply, g.service_label, kinds=("loki",))])
@@ -383,18 +403,6 @@ def run_close(ctx: Ctx, args: Args) -> str:
                     return view.sweep_calls(run_id, None, [], g, plan_id="")
                 plan = sweeps.pending(conn, run_id, g, facts)
             return view.sweep_calls(run_id, plan.commands, plan.left, g, plan_id=plan.id)
-        note = drift_note(ctx, run := view.run_of(conn, run_id))
-        with suppress(Refused):  # a Build deployed while explorers worked; no staging base: no check
-            if (
-                run.build
-                and run.status is not RunStatus.PREPASS_RUNNING
-                and (served := (report := env_report(checked_base(ctx), ctx.config.env)).build) != run.build
-            ):
-                if served:
-                    with db.write(conn):
-                        build_change.seen(conn, run_id, served, now_ms())
-                else:  # shortcut: no session here, so a version page behind a sign-in is never read at close
-                    note += f"\nBuild not re-checked at close: {report.warning or report.detail}"
         if sweep:
             try:
                 outcome, left_out = triage.record_sweep(conn, run_id, lines, facts=facts, config=g, plan_id=plan_id)
@@ -416,9 +424,12 @@ def run_status(ctx: Ctx, args: Args) -> str:
 
 
 def run_report(ctx: Ctx, args: Args) -> str:
+    restage, checked = args.flag("--restage-comment"), args.flag("--confirmed-absent")
+    if checked and not restage:
+        raise Usage("--confirmed-absent needs --restage-comment")
     (run_id,) = args.finish(1, 1)
     with _engine(ctx, run_id) as conn:
-        run, draft = fsm.report(conn, run_id, fsm.HUMAN)
+        run, draft = fsm.report(conn, run_id, fsm.HUMAN, restage=restage, checked=checked)
         path = write_file(ctx.views_dir / f"REPORT-{run_id}.md", view.report_md(conn, run, draft))
         return view.reported(path, draft, conn, run_id)
 

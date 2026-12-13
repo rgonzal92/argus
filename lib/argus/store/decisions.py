@@ -107,7 +107,13 @@ def open_blocking(
     """Unanswered blocking questions for `run_id` (and `ticket_key` unless `run_only` or `gate == 'close'`)."""
     with_ticket = not run_only and gate != "close" and ticket_key is not None
     run_match = "run_id = :run AND gate = :gate" if gate else "run_id = :run"
-    scope = f"((run_id IS NULL AND ticket_key = :key) OR ({run_match}))" if with_ticket else run_match
+    scope = run_match
+    if with_ticket:
+        scope = f"""(({run_match}) OR (run_id IS NULL AND ticket_key=:key AND (
+        question NOT GLOB :key || ' AC-* is not settled: *' OR EXISTS (
+        SELECT 1 FROM coverage_obligations o WHERE o.run_id=:run AND o.kind='acceptance_criterion'
+          AND o.archived=0 AND question=:key || ' ' || o.ref || ' is not settled: ' || o.text)
+        OR NOT EXISTS(SELECT 1 FROM coverage_obligations o WHERE o.run_id=:run))))"""
     rows = conn.execute(
         f"SELECT {_COLS} FROM decisions WHERE answer IS NULL AND blocking = 1 AND {scope} ORDER BY decision_id",
         {"key": ticket_key, "run": run_id, "gate": gate},

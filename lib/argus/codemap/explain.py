@@ -204,7 +204,10 @@ def build(
             dropped[name] = len(rows) - most
         return list(rows[:most])
 
-    files = sorted((commits_for or MapFacts(conn).touched_files)(target)) if mode == "ticket" else []
+    touched = (commits_for or MapFacts(conn).touched_files)(target) if mode == "ticket" else []
+    if touched is None:
+        notes.append("Git history unavailable. Impact based on code search only.")
+    files = sorted(touched or ())
     text = " ".join(ticket or ())
     if mode == "page":
         page = pages.resolve_page(conn, target)
