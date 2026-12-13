@@ -11,7 +11,7 @@ from argus.core.enums import ObligationKind, ObligationStatus, RunStatus
 from argus.core.models import Bug, Draft, GrafanaSource, JsonValue, RunPage, RunRecord, encode_json
 from argus.core.observability import MAX_SWEEP_CALLS, LogQuery, bind_loki
 from argus.core.sanitize import clean, fence, mask
-from argus.engine import fsm, unverified
+from argus.engine import dispatcher, fsm, unverified
 from argus.engine.leases import RECORDED, Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, SWEEP_RECORDED, EnvReport
 from argus.engine.unverified import NO_LOG_CHECK
@@ -66,8 +66,12 @@ def status(
     why = {e.page_id: str(e.payload.get("error") or "") for e in events.of_type(conn, PREPASS_PAGE, run_id=run_id)}
     failed = [f"- {p.route}: {why[p.page_id]}" for p in pages if p.prepass == "error" and why.get(p.page_id)]
     lines += ["pre-pass errors:", fence("\n".join(failed))] if failed else []
-    told = {e.page_id: str(e.payload.get("reason") or "") for e in events.of_type(conn, RECORDED, run_id=run_id)}
-    stuck = [f"- {p.route}: {told[p.page_id]}" for p in pages if p.status == "BLOCKED" and told.get(p.page_id)]
+    blocked = [p for p in pages if p.status == "BLOCKED"]
+    results = dispatcher.step_results(conn, run_id) if blocked else {}
+    stuck = [
+        f"- {p.route}{f' [{p.step}]' if p.step else ''}: {dispatcher.blocked_reason(results.get((p.page_id, p.step)))}"
+        for p in blocked
+    ]
     lines += ["blocked pages (the step that failed):", fence("\n".join(stuck))] if stuck else []
     got = route_values.learned(conn, [p.route for p in pages if ":" in p.route])
     said = [f"- {r}: {path} ({src}: {how})" for r, (path, src, how) in got.items()]

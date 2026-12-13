@@ -89,7 +89,7 @@ def _expire(conn: sqlite3.Connection, now: int) -> None:
         to = BLOCKED if p.attempts >= MAX_ATTEMPTS else Q
         if to is BLOCKED:
             _block(conn, p, now)
-        payload: dict[str, JsonValue] = {"lease_id": p.lease_id, "attempts": p.attempts, "to": to.value}
+        payload: dict[str, JsonValue] = {"step": p.step, "lease_id": p.lease_id, "attempts": p.attempts, "to": to.value}
         events.append(conn, p.run_id, "daemon", EXPIRED, payload, page_id=p.page_id, ts_ms=now)
     for run_id in dict.fromkeys(p.run_id for p in expired):
         fsm.advance(conn, run_id)
@@ -192,6 +192,7 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
             _block(conn, page, now)
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
+            "step": page.step,
             "attempts": page.attempts,
             "to": to.value,
             "reason": reason,
@@ -332,7 +333,7 @@ def record_page(
         )
         if done is None:
             raise StaleLease(f"lease {lease_id} is not held")
-        if outcome == "blocked":  # the clean pre-pass load does not stand for a page its explorer could not test
+        if outcome == "blocked" and not page.step:
             obligations.page_blocked(conn, page.run_id, page.page_id, now=now)
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,

@@ -16,7 +16,7 @@ from argus.core.enums import (
     PrepassResult,
     TokenKind,
 )
-from argus.core.models import Obligation, RouteParams, RunPage, RunRecord, Struct, encode_json, sample_path
+from argus.core.models import Event, Obligation, RouteParams, RunPage, RunRecord, Struct, encode_json, sample_path
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import hydrator
@@ -139,14 +139,35 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     ]
 
 
+def step_results(conn: sqlite3.Connection, run_id: str, page_id: int | None = None) -> dict[tuple[int, str], Event]:
+    """Last attempt per step. Legacy recordings predate criterion steps."""
+    latest: dict[tuple[int, str], Event] = {}
+    for kind in (PAGE_RECORDED, "lease.expired", "lease.released"):
+        for e in events.of_type(conn, kind, run_id=run_id, page_id=page_id):
+            if e.page_id is None or (kind != PAGE_RECORDED and "step" not in e.payload):
+                continue
+            key = e.page_id, str(e.payload.get("step", ""))
+            if key not in latest or latest[key].seq < e.seq:
+                latest[key] = e
+    return latest
+
+
+def blocked_reason(event: Event | None) -> str:
+    if event and event.payload.get("to") == "BLOCKED":
+        return (
+            "Lease expired on last attempt" if event.event_type == "lease.expired" else "Lease released on last attempt"
+        )
+    if event and event.payload.get("outcome") == "blocked" and event.payload.get("reason"):
+        return str(event.payload["reason"])
+    return "No reason recorded"
+
+
 def _last_try(conn: sqlite3.Connection, page: RunPage) -> list[str]:
-    """Why the step's last VERIFIED did not stand, when its last record sent it back to the queue."""
-    last = [
-        e.payload.get("retry")
-        for e in events.of_type(conn, PAGE_RECORDED, run_id=page.run_id, page_id=page.page_id)
-        if e.payload.get("step", "") == page.step
-    ][-1:]
-    return [f"last try: {why}" for retry in last if isinstance(retry, dict) for why in dict.fromkeys(retry.values())]
+    if page.attempts < 2:
+        return []
+    last = step_results(conn, page.run_id, page.page_id).get((page.page_id, page.step))
+    retry = last.payload.get("retry") if last else None
+    return [f"last try: {why}" for why in dict.fromkeys(retry.values())] if isinstance(retry, dict) else []
 
 
 def _trace_lines(
