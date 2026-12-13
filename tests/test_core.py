@@ -158,7 +158,9 @@ def test_the_sweep_covers_only_the_hours_a_trace_was_captured_in() -> None:
         (t - PAD[0], t + 1_000 + PAD[1]),
         (t + 5 * HOUR - PAD[0], t + 5 * HOUR + PAD[1]),
     ]  # hours 11 to 14 had no capture: no call
-    assert plans[0].logql.startswith('{service_name=~"a|b"}') and plans[0].logql.endswith('|~ "t1"')
+    assert plans[0].logql.startswith('{service_name=~"a|b"}') and plans[0].logql.endswith(
+        '|~ "(^|[^A-Za-z0-9_-])(t1)([^A-Za-z0-9_-]|$)"'
+    )
     assert observability.sweep("service_name", ["a"], [], 10) == ([], [])
 
 
@@ -167,7 +169,7 @@ def test_captures_either_side_of_an_hour_boundary_make_one_call() -> None:
     plans, _ = observability.sweep(
         "svc", ["a"], [("t1", t - 60_000, t - 60_000), ("t2", t + 60_000, t + 60_000)], 20 * HOUR
     )
-    assert len(plans) == 1 and plans[0].logql.endswith('|~ "t1|t2"')
+    assert len(plans) == 1 and plans[0].logql.endswith('|~ "(^|[^A-Za-z0-9_-])(t1|t2)([^A-Za-z0-9_-]|$)"')
 
 
 def test_a_capture_never_ends_after_now() -> None:
@@ -216,7 +218,7 @@ def test_a_line_break_in_a_label_value_is_escaped() -> None:
 def test_the_sweep_skips_an_empty_id() -> None:
     """An empty alternative would match every error line."""
     (plan,), _ = observability.sweep("svc", ["a"], [("", 0, 0), ("abc", 0, 0)], 10)
-    assert plan.logql.endswith('|~ "abc"')
+    assert plan.logql.endswith('|~ "(^|[^A-Za-z0-9_-])(abc)([^A-Za-z0-9_-]|$)"')
     assert observability.sweep("svc", ["a"], [("", 0, 0)], 10) == ([], [])
 
 
@@ -953,3 +955,11 @@ def test_a_set_staging_hosts_key_is_used_as_written() -> None:
         parse_config("[app]\n")
     with pytest.raises(ValueError, match=r"not in app\.staging_hosts"):
         parse_config('[app]\nbase_url = "https://app.staging.example.com"\nstaging_hosts = ["other.example.com"]\n')
+
+
+def test_sweep_matches_only_complete_ids() -> None:
+    from synthetic_twin.grafana_stub import query_loki
+
+    (plan,), _ = observability.sweep("svc", ["a"], [("42", 0, 0)], 10)
+    logs = [{"svc": "a", "ts_ms": 1, "line": "error id=" + v} for v in ("42", "1420", "a-42", "42_a")]
+    assert query_loki(logs, plan.logql, 0, 10, 40) == ["error id=42"]

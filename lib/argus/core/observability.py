@@ -120,7 +120,8 @@ def sweep(
     for start, end, ids in windows:
         uniq = sorted(ids)
         for batch in (uniq[k : k + MAX_IDS_PER_QUERY] for k in range(0, len(uniq), MAX_IDS_PER_QUERY)):
-            q = f"{selector} |~ {_quote(ERROR_PATTERN)} |~ {_quote(_re2_alt(batch))}"
+            ids_pattern = f"(^|[^A-Za-z0-9_-])({_re2_alt(batch)})([^A-Za-z0-9_-]|$)"
+            q = f"{selector} |~ {_quote(ERROR_PATTERN)} |~ {_quote(ids_pattern)}"
             plans.append((batch, LogQuery(q, start, end, 40)))
     kept = sorted(sorted(range(len(plans)), key=lambda k: -len(plans[k][0]))[:MAX_SWEEP_CALLS])
     covered = {i for k in kept for i in plans[k][0]} - {

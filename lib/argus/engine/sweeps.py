@@ -74,8 +74,9 @@ def _pending(
     run_id = run.run_id
     pages = run_pages.for_run(conn, run_id)
     services = sorted({s for pid in {p.page_id for p in pages} for s in facts.services(pid)})
-    spans = events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id)
-    key = content_hash(encode_json((config, source.datasource_uid, services, spans, run.build)))
+    spans = events.trace_spans(conn, run_id)
+    records = fixtures.remote_records(conn, run_id)
+    key = content_hash(encode_json(("sweep-v2", config, source.datasource_uid, services, spans, records, run.build)))
     plans = events.of_type(conn, PLANNED, run_id=run_id)
     if plans:
         last = plans[-1]
@@ -94,7 +95,9 @@ def _pending(
             )
     if submit is not None:
         raise ValueError("missing or stale --plan-id; print the Sweep again")
-    calls, left = observability.sweep(config.service_label, services, spans, db.now_ms()) if services else ([], [])
+    now = db.now_ms()
+    spans.extend((rid, start, end if end is not None else now) for rid, start, end, _ in records)
+    calls, left = observability.sweep(config.service_label, services, spans, now) if services else ([], [])
     printed = commands(config, source.datasource_uid, calls)
     seq = events.append(
         conn,
@@ -128,7 +131,7 @@ def _log_lines(reply: JsonValue) -> list[str]:
     if isinstance(reply, list):
         return [line for r in reply for line in _log_lines(r)]
     if not isinstance(reply, dict):
-        return [] if reply is None else [str(reply)]
+        raise ValueError("--results: invalid scalar Loki reply")
     if reply.get("isError") or reply.get("status") == "error":
         raise ValueError("log query failed")
     if reply.get("type") == "text" and not isinstance(reply.get("text"), str):
@@ -142,7 +145,7 @@ def _log_lines(reply: JsonValue) -> list[str]:
             raise ValueError("invalid Loki entry")
         return [str(v[1]) for v in pairs]
     if "data" in reply and isinstance(data := reply["data"], list | None):  # Go writes an empty list as null
-        return _log_lines(data)
+        return _log_lines(data or [])
     text = "text" if reply.get("type") == "text" else None  # an MCP content item
     if key := next((k for k in ("content", "result", "streams") if k in reply), text):
         return _log_lines(reply[key])
@@ -160,10 +163,6 @@ def parse_loki_results(data: bytes) -> list[list[str]] | None:
     return None if raw is None else [_log_lines(r) for r in raw]
 
 
-def _lines(results: Sequence[Sequence[str]] | None) -> list[str] | None:
-    return None if results is None else [line for r in results for line in r if line.strip()]
-
-
 def record(
     conn: sqlite3.Connection,
     run_id: str,
@@ -179,7 +178,7 @@ def record(
         raise ValueError("null takes no --plan-id")
     if results is not None and not plan_id:
         raise ValueError("print the Sweep first and supply --plan-id")
-    lines = _lines(results)
+    lines = sum(1 for group in results or () for line in group if line.strip())
     findings = triage.sweep_findings(conn, run_id, results, facts=facts) if lines else []
     if lines and not findings:
         raise ValueError(f"{run_id}: error lines without their findings")
@@ -200,7 +199,7 @@ def record(
                     f"{len(results)} replies, but {planned} calls were planned: give one reply per call, in order"
                 )
         found: list[str] = []
-        if lines is None:
+        if results is None:
             outcome = ObligationStatus.UNVERIFIED if no_source else ObligationStatus.OPEN
         elif not lines:
             outcome = ObligationStatus.UNVERIFIED if left_out or planned == 0 else ObligationStatus.VERIFIED
@@ -236,9 +235,9 @@ def record(
         payload: dict[str, JsonValue] = {
             "outcome": outcome.value,
             "queries": len(results or ()),
-            "lines": len(lines or ()),
+            "lines": lines,
             "left_out": left_out,
-            "swept": swept - left_out,
+            "swept": swept - left_out if planned else 0,
         }
         if plan_id:
             payload["plan_id"] = plan_id
