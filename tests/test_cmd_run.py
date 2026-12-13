@@ -16,7 +16,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -38,7 +38,7 @@ from argus.core.enums import (
     Severity,
     SignalKind,
 )
-from argus.core.models import BugObservation, Draft, JsonValue
+from argus.core.models import BugObservation, Draft, Fixture, JsonValue
 from argus.core.observability import LogQuery, bind_loki
 from argus.engine import dispatcher, fsm, prepass, sweeps, triage, unverified
 from argus.engine.ports import (
@@ -1299,7 +1299,7 @@ def test_sweep_results_read_raw_mcp_replies() -> None:
 
     entries = json.dumps([{"line": "a", "timestamp": "t", "labels": {"x": "y"}}, {"line": "b"}])
     loki = {"status": "success", "data": {"result": [{"stream": {"s": "1"}, "values": [["17", "c"], ["18", "d"]]}]}}
-    replies = [mcp("[]"), mcp(entries), mcp("error one\n\nerror two"), loki, [], None, "e"]
+    replies = [mcp("[]"), mcp(entries), mcp("error one\n\nerror two"), loki, [], {"data": None}, "e"]
     assert sweeps.parse_loki_results(json.dumps(replies).encode()) == [
         [],
         ["a", "b"],
@@ -1310,7 +1310,16 @@ def test_sweep_results_read_raw_mcp_replies() -> None:
         ["e"],
     ]
     assert sweeps.parse_loki_results(b"null") is None
-    for bad in (b'{"lines": 1}', b'[{"status": "success"}]', b"not json"):
+    for bad in (
+        b"[null]",
+        b"[false]",
+        b"[42]",
+        b'[{"content":null}]',
+        b'[{"result":[true]}]',
+        b'{"lines": 1}',
+        b'[{"status": "success"}]',
+        b"not json",
+    ):
         with pytest.raises(ValueError):
             sweeps.parse_loki_results(bad)
     q = LogQuery('{svc="api"}', 1_000, 61_000, 20)
@@ -1486,12 +1495,32 @@ def test_incomplete_jira_comments_give_safe_notice(
     assert "private text" not in str(ctx.notices)
 
 
+def test_live_fixture_window_is_frozen_until_teardown(ctx: Ctx) -> None:
+    from argus.store import fixtures
+
+    run, conn = explored(ctx), ctx.db()
+    with db.write(conn):
+        fid = fixtures.register(conn, Fixture(run, "unit", "remote42", "DELETE", {}))
+        conn.execute("UPDATE fixtures_ledger SET created_ms=created_ms-7200000 WHERE fixture_id=?", (fid,))
+    now = db.now_ms()
+    pid = printed_id(ctx, run)
+    plan = events.of_type(conn, sweeps.PLANNED, run_id=run)[-1]
+    calls = cast(list[dict[str, Any]], plan.payload["calls"])
+    assert max(q["end_ms"] for q in calls if "remote42" in q["logql"]) >= now
+    ctx.close()
+    assert printed_id(ctx, run) == pid
+    with db.write(ctx.db()):
+        ctx.db().execute("UPDATE fixtures_ledger SET status='TORN_DOWN',torn_down_ms=? WHERE fixture_id=?", (now, fid))
+    assert printed_id(ctx, run) != pid
+
+
 def test_sweep_survives_reconnect_but_rejects_new_trace_inputs(ctx: Ctx) -> None:
     run_id = explored(ctx)
     pid = printed_id(ctx, run_id)
     out = ok(ctx, cmd_run.run_close, run_id, "--sweep")
     ctx.close()
     assert printed_id(ctx, run_id) == pid
+    call(ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", pid, "--results", "-", stdin=b"[null]", exit=2)
     call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"null", exit=2)
     assert ok(ctx, cmd_run.run_close, run_id, "--sweep") == out
     with db.write(ctx.db()):

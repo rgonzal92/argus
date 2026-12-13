@@ -47,15 +47,19 @@ def live(conn: sqlite3.Connection, run_id: str, *, status: FixtureStatus = Fixtu
 
 
 def remote_spans(conn: sqlite3.Connection, run_id: str) -> list[tuple[str, int, int]]:
-    """(remote id, created ms, torn down ms or created ms) of every fixture the Run created, live or torn down, oldest
-    first. A restore row's id is a designated record argus did not create (a short pinned id would match any log
-    line), so it is left out."""
+    """Created records remain in scope until removed or until the query is printed."""
+    now = now_ms()
+    return [(rid, start, end if end is not None else now) for rid, start, end, _ in remote_records(conn, run_id)]
+
+
+def remote_records(conn: sqlite3.Connection, run_id: str) -> list[tuple[str, int, int | None, str]]:
+    """Raw lifetimes for plan identity. Designated restore targets were never created by this Run."""
     rows = conn.execute(
-        "SELECT remote_id, created_ms, coalesce(torn_down_ms, created_ms) FROM fixtures_ledger WHERE run_id = ?"
+        "SELECT remote_id, created_ms, torn_down_ms,status FROM fixtures_ledger WHERE run_id = ?"
         " AND json_extract(teardown_args, '$.restore') IS NOT 1 ORDER BY fixture_id",
         (run_id,),
     )
-    return [(str(r[0]), r[1], r[2]) for r in rows]
+    return [(str(r[0]), r[1], r[2], r[3]) for r in rows]
 
 
 def live_target(conn: sqlite3.Connection, kind: str, remote_id: str) -> bool:
