@@ -25,6 +25,7 @@ from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
 from argus.store import bugs, coverage, db, events, run_pages, runs
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
+from argus.views import run as view
 
 S, P = RunStatus, PageQueueStatus
 TTL = leases.LEASE_TTL_MS
@@ -731,3 +732,24 @@ def test_a_criterion_step_out_of_attempts_blocks_only_itself(conn: sqlite3.Conne
     assert got == {AC1: P.BLOCKED, "": P.QUEUED}
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.VERIFIED, "a criterion's step says nothing about the page's own load"
+
+
+def test_criterion_blocks_are_independent_of_the_page_and_each_other(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0}, review=True)
+    pid = ids["/a"]
+    page = coverage.add(conn, run_id, ObligationKind.IMPACTED_PAGE, "/a", "works", page_id=pid)
+    coverage.resolve(conn, page, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+    for step, reason in [(AC1, "first issue"), (f"AC-{2}", "second issue")]:
+        run_pages.add(conn, run_id, pid, PageReason.TICKET, 2.0, step=step)
+        claim = _claim(conn, run_id, 1000)
+        leases.record_page(conn, claim.lease_id, outcome="blocked", resolutions={}, reason=reason, now=1001)
+    out = view.status(conn, run_id)
+    assert f"/a [{AC1}]: first issue" in out and f"/a [AC-{2}]: second issue" in out
+    assert coverage.for_run(conn, run_id)[0].status is ObligationStatus.VERIFIED
+    with db.write(conn):
+        run_pages.requeue(conn, run_id, [(pid, AC1)])
+    for n in range(leases.MAX_ATTEMPTS):
+        claim = _claim(conn, run_id, 2000 + n)
+        leases.release(conn, claim.lease_id, reason="SubagentStop", now=2000 + n)
+    out = view.status(conn, run_id)
+    assert "first issue" not in out and f"/a [{AC1}]: Lease released on last attempt" in out
