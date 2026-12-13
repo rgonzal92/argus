@@ -11,10 +11,10 @@ import pytest
 
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
-from argus.core.enums import ResolvedBy, RunMode
+from argus.core.enums import PageReason, ResolvedBy, RunMode
 from argus.core.models import Obligation
 from argus.engine import obligations, unverified
-from argus.store import coverage, runs
+from argus.store import coverage, run_pages, runs
 from argus.store.pages import ensure_page
 
 LIB = Path(__file__).resolve().parents[1] / "lib" / "argus"
@@ -246,8 +246,10 @@ def test_a_blocked_page_owes_its_page_check_again_unless_an_explorer_verified_it
     obligations.prepass_checked(conn, run_id, units, clean=True)
     mine = _owed(conn, run_id)["/other"]
     obligations.explored(conn, [mine], {mine.obligation_id: (O.VERIFIED, None, None)})
-    obligations.page_blocked(conn, run_id, units, now=9)
-    obligations.page_blocked(conn, run_id, other, now=9)
+    for pid in (units, other):
+        run_pages.add(conn, run_id, pid, PageReason.TICKET, 1)
+    for page in run_pages.for_run(conn, run_id):
+        obligations.step_blocked(conn, page, now=9)
     got = _owed(conn, run_id)
     assert (got["/units"].status, got["/units"].resolved_by, got["/units"].updated_ms) == (O.OPEN, None, 9)
     assert (got["/other"].status, got["/other"].resolved_by) == (O.VERIFIED, BY.EXPLORER)

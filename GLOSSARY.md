@@ -45,10 +45,10 @@ One thing a Run owes a check before it may close: an acceptance criterion, an im
 _Avoid_: case, test case, check
 
 **Page step**:
-A check of a **Page** itself. It cannot resolve an acceptance criterion that has its own **Criterion step**.
+A check of a **Page** itself. It owns the **Coverage obligations** on that Page except criteria with their own **Criterion step**.
 
 **Criterion step**:
-A separate queue step for one acceptance criterion on the **Page** where its result is checked. The **Explorer** may visit other pages to meet the preconditions but must finish on that Page.
+A separate queue step that owns just one acceptance criterion on the **Page** where its result is checked. The **Explorer** may visit other pages to meet the preconditions but must finish on that Page.
 _Avoid_: AC page, criterion page
 
 **Blocked step**:

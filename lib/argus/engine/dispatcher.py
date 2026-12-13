@@ -20,8 +20,9 @@ from argus.core.models import Event, Obligation, RouteParams, RunPage, RunRecord
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import hydrator
+from argus.engine import obligations as ledger
 from argus.engine.ports import NET_TRACE, PAGE_RECORDED, PREPASS_PAGE
-from argus.store import bugs, coverage, decisions, events, navigation, observed, route_values, run_pages, runs
+from argus.store import bugs, decisions, events, navigation, observed, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
 
 Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
@@ -73,15 +74,13 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
     run = runs.get(conn, run_id)
     if run is None:
         raise LookupError(f"no run {run_id}")
-    queued, stepped = run_pages.for_run(conn, run_id, status=Q), {p.step for p in run_pages.for_run(conn, run_id)}
-    open_acs = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.ACCEPTANCE_CRITERION)
-    open_ac = {o.page_id for o in open_acs if o.ref not in stepped}  # a criterion with a step of its own has it
-    open_refs = {o.ref for o in open_acs}
+    queued = run_pages.for_run(conn, run_id, status=Q)
+    opened = ledger.by_step(conn, run_id, status=ObligationStatus.OPEN)
     rows = [
         PageRow(
             page_id=p.page_id,
             prepass=p.prepass,
-            open_ac=p.page_id in open_ac,
+            open_ac=any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in opened.get((p.page_id, ""), [])),
             navigation=navigation.has_navigation(conn, p.page_id),
         )
         for p in queued
@@ -90,7 +89,7 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
     decided = decide(run.budget, rows)
     run_pages.set_status_many(conn, run_id, decided)
     for p in (p for p in queued if p.step):  # every budget explores an open criterion's step, and only that
-        run_pages.set_status_many(conn, run_id, {p.page_id: Q if p.step in open_refs else C}, step=p.step)
+        run_pages.set_status_many(conn, run_id, {p.page_id: Q if (p.page_id, p.step) in opened else C}, step=p.step)
     cleared = [page_id for page_id, s in decided.items() if s is C]
     if cleared:
         value = _saved_value(conn)
@@ -102,12 +101,7 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
 def owed(conn: sqlite3.Connection, page: RunPage, *, status: ObligationStatus | None = None) -> list[Obligation]:
     """The obligations a step checks: a criterion step's criterion; a page step's page's, but no criterion that has a
     step of its own."""
-    found = coverage.for_run(conn, page.run_id, status=status)
-    if page.step:
-        return [o for o in found if o.kind is ObligationKind.ACCEPTANCE_CRITERION and o.ref == page.step]
-    stepped = {p.step for p in run_pages.for_run(conn, page.run_id) if p.step}
-    ac = ObligationKind.ACCEPTANCE_CRITERION
-    return [o for o in found if o.page_id == page.page_id and not (o.kind is ac and o.ref in stepped)]
+    return ledger.by_step(conn, page.run_id, status=status).get((page.page_id, page.step), [])
 
 
 def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
