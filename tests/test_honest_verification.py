@@ -393,6 +393,11 @@ def test_a_replay_says_its_verdict_why_and_the_matching_hits_evidence() -> None:
         page_check.reproduce(browser, msgspec.structs.replace(plan, match_keys=(), expect_texts=("NaN",)))
     ) == (False, "", None)
     shown.append(True)
+    assert asyncio.run(page_check.reproduce(browser, msgspec.structs.replace(plan, expect_texts=("NaN",)))) == (
+        False,
+        "",
+        None,
+    )
     assert asyncio.run(
         page_check.reproduce(browser, msgspec.structs.replace(plan, match_keys=(), expect_texts=("NaN",)))
     ) == (

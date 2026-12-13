@@ -213,9 +213,9 @@ def repro_plan(
                 texts.append(str(s.get("value")))
             elif op in _STEP_OPS:
                 path = str((s.get("frame") if op == "wait" else s.get("path")) or "")
-                if path != observed_path:
+                if not ev.payload.get("path") and path and path != observed_path:
                     observed_path, graphql = path, ""
-                if isinstance(keys_seen := s.get("graphql"), list) and len(keys_seen) == 1:
+                if not graphql and isinstance(keys_seen := s.get("graphql"), list) and len(keys_seen) == 1:
                     graphql = str(keys_seen[0])
                 steps.append(
                     MacroStep(op=MacroOp(op), target=str(s.get("target") or ""), value=str(s.get("value") or ""))
@@ -224,7 +224,9 @@ def repro_plan(
     elif ev.actor == SWEEP_ACTOR:
         why = f"the backend sweep found it in the logs, which no page shows: read `argus bug show {bug_id}` and decide"
     elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
-        path, unset = route_values.resolve(conn, route, route_params or {}, ev.run_id)
+        path, unset = (
+            (observed_path, ()) if observed_path else route_values.resolve(conn, route, route_params or {}, ev.run_id)
+        )
         steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
         names = ", ".join(f":{n}" for n in unset)
         why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""

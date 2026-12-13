@@ -648,7 +648,12 @@ class Net:
     async def observe(
         self, method: str, url: str, body: bytes | None, resp: APIResponse, headers: dict[str, str]
     ) -> None:
-        raw = await resp.body() if urlsplit(url).path.rstrip("/").lower().endswith("/graphql") else b""
+        path = urlsplit(url).path
+        raw = (
+            await resp.body()
+            if path.rstrip("/").lower().endswith("/graphql") or (self.lookup.agency and self.lookup.agency.path == path)
+            else b""
+        )
         self.lookup.observe(method, url, body, resp.status, raw, headers)
 
     def _excused(self, block: Block, request: Request) -> bool:
@@ -791,6 +796,7 @@ class Net:
     def incomplete(self) -> bool:
         return (
             self.pending_reads
+            or bool(self.lookup.pages)
             or any(self.lookup.failures.values())
             or bool(self.lookup.agency and not self.lookup.proven)
         )

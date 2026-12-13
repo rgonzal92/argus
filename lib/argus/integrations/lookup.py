@@ -1,6 +1,7 @@
 """Read-only traffic. Proof and failures live longer than the browser event queues."""
 
 import json
+import re
 from collections import Counter
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -86,7 +87,11 @@ def allowed(method: str, url: str, body: bytes | None, party: bool, mutations: f
     if (
         method in ("GET", "HEAD", "OPTIONS")
         and not body
-        and not ({"query", "operationName", "extensions"} & dict(parse_qsl(parts.query, keep_blank_values=True)).keys())
+        and not any(
+            k in ("operationName", "extensions", "variables")
+            or (k == "query" and re.search(r"[{}]|\b(?:mutation|subscription|query)\b", v, re.I))
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        )
         and (not gql or method == "OPTIONS")
     ):
         return True
@@ -114,6 +119,7 @@ class Lookup:
         self.failures: Counter[str] = Counter()
         self.agency: Agency | None = None
         self.expected, self.blocked_sockets, self.proven = "", 0, False
+        self.pages: dict[str, str] = {}
         self.used: set[str] = set()
         self.streams: dict[WebSocketRoute, dict[str, set[str]]] = {}
 
@@ -132,6 +138,27 @@ class Lookup:
     def fail(self, why: str) -> None:
         self.failures[why] += 1
 
+    def _page(self, doc: dict[str, Any], data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        params = dict(doc.get("variables", {}))
+        cursor = params.pop("after", None)
+        key = scope(json.dumps(doc | {"variables": params}, sort_keys=True))
+        info = [v.get("pageInfo") for v in data.values() if isinstance(v, dict) and "pageInfo" in v]
+        if not info and not cursor and key not in self.pages:
+            return
+        if len(info) != 1 or not isinstance(info[0], dict) or self.pages.get(key) != cursor:
+            raise ValueError
+        page = info[0]
+        if page.get("hasNextPage") is False:
+            self.pages.pop(key, None)
+        elif (
+            page.get("hasNextPage") is True and isinstance(end := page.get("endCursor"), str) and end and end != cursor
+        ):
+            self.pages[key] = end
+        else:
+            raise ValueError
+
     def observe(
         self, method: str, url: str, body: bytes | None, status: int, response: bytes, headers: dict[str, str]
     ) -> None:
@@ -143,7 +170,7 @@ class Lookup:
         a, path = self.agency, urlsplit(url).path
         try:
             if path.rstrip("/").lower().endswith("/graphql"):
-                reply = json.loads(response, object_pairs_hook=lambda pairs: unique(pairs, complete=True))
+                reply = json.loads(response, object_pairs_hook=unique)
                 if (
                     not isinstance(reply, dict)
                     or reply.get("errors")
@@ -162,6 +189,8 @@ class Lookup:
                     )
                     self.fail("GraphQL response error" if completed else "GraphQL errors or incomplete data")
                     return
+                if b"pageInfo" in response or self.pages:
+                    self._page(payload(method, url, body), reply["data"])
             if a and path == a.path:
                 doc = payload(method, url, body) if a.operation else {}
                 if a.operation and (
@@ -182,12 +211,24 @@ class Lookup:
                     if a.header
                     else (doc["variables"] if a.operation else unique(parse_qsl(urlsplit(url).query))).get(a.field)
                 )
-                if type(value) not in (int, str) or str(value) != self.expected:
+                selected = reply["data"][root] if a.operation else json.loads(response, object_pairs_hook=unique)
+                rows = selected if isinstance(selected, list) else [selected]
+                if (
+                    type(value) not in (int, str)
+                    or str(value) != self.expected
+                    or any(
+                        not isinstance(row, dict)
+                        or str(row.get(a.field, self.expected if a.operation else None)) != self.expected
+                        for row in rows
+                    )
+                ):
                     self.proven = False
                     self.fail("conflicting agency")
                 else:
                     self.proven = True
-        except (ValueError, KeyError, RecursionError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            if a and path == a.path:
+                self.proven = False
             self.fail("incomplete response")
 
     async def socket(self, ws: WebSocketRoute, mutations: frozenset[str], denied: Any) -> None:

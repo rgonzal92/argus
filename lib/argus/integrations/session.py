@@ -12,7 +12,6 @@ call went out since, are kept for `harvest`; goto never replays a macro that wri
 Probes are run through the `run_probe` callback passed to `Session`; with none given, `probe` says so."""
 
 import json
-import re
 import secrets
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -29,6 +28,9 @@ from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, Struct, 
 from argus.core.sanitize import MASK, mask
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
+from argus.integrations.macros import (
+    RENDERED as RENDERED,
+)
 from argus.integrations.macros import (
     Replay,
     Taken,
@@ -140,16 +142,6 @@ def _errors(operation: str = "") -> Iterator[None]:
         yield
     except (Error, TimeoutError) as e:
         raise SessionError(operation + first_line(e)) from None
-
-
-RENDERED = r"""el => {
-    const row = el.closest('[data-id],[data-itemid],a[href]');
-    const overlay = el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
-    const ids = row ? [row.dataset.id || row.dataset.itemid, row.origin === location.origin && row.pathname] : [];
-    const label = overlay && (overlay.getAttribute("aria-label") ||
-        overlay.querySelector('h1,h2,h3,[role="heading"]')?.innerText || overlay.innerText);
-    return [label, ids.filter(Boolean), el.innerText.trim().replace(/\s+/g, " ")];
-}"""
 
 
 @dataclass
@@ -328,29 +320,21 @@ class LeaseBrowser:
             if not await self.lease.network.idle(timeout_ms=self.timeout_ms):
                 self.lease.network.lookup.fail("incomplete read")
                 raise SessionError("Reads are still pending")
+            frame, match = await wait_for_text(page, what, self.timeout_ms, exact=True, scope=target)
             if target:
-                target = (
-                    target.get_by_text(what, exact=True)
-                    .or_(target.filter(has_text=re.compile("^" + re.escape(what) + "$")))
-                    .filter(visible=True)
-                    .first
-                )
-                await target.wait_for(timeout=self.timeout_ms)
-                frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame()
-                if not frame:
+                owner = await (await match.element_handle(timeout=self.timeout_ms)).owner_frame()
+                if not owner:
                     raise SessionError("Wait for the exact rendered text")
-            else:
-                frame = await wait_for_text(page, what, self.timeout_ms, exact=True)
+                frame = owner
             if not is_staging(self.lease.network.cfg, frame.url):
                 raise SessionError("Unconfirmed assertion origin")
-            match = target or frame.get_by_text(what, exact=True).filter(visible=True).first
             overlay, identity, rendered = snapshot = await match.evaluate(RENDERED)
             if rendered != what:
                 raise SessionError("Wait for the exact rendered text")
             self.proof, self.frame_url = (page, frame, page.url, frame.url, match, snapshot), frame.url
             self.mode = (
                 "overlay:" + research.scope(overlay.strip())
-                if overlay and target
+                if overlay
                 else "frame"
                 if frame is not page.main_frame
                 else "popup"
@@ -479,6 +463,8 @@ class Session:
         """Wait for visible text in any frame, or for the network to settle ('idle'); then a snapshot."""
         self.last_steps = []
         started, notes = now_ms(), []
+        if isinstance(driver := self.browser, LeaseBrowser):
+            driver.proof, driver.live, driver.records, driver.frame_url, driver.mode = None, (), (), "", ""
         if what == "idle":
             if not await self.browser.settle(quiet_ms=None):
                 if isinstance(self.browser, LeaseBrowser) and self.browser.lease.network.research:
@@ -508,6 +494,8 @@ class Session:
                         args.append(target)
                     await getattr(self, op)(*args)  # goto, click, fill, select, press or wait
                 except SessionError as e:
+                    if isinstance(self.browser, LeaseBrowser):
+                        self.browser.proof = None
                     notes.append(f"batch stopped at step {done + 1} of {len(steps)} ({op}): {first_line(e)}")
                     break
                 taken += self.last_steps

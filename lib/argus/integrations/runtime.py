@@ -678,7 +678,7 @@ class BrowserRuntime:
             await self.drop(lease_id)
 
     async def drop(self, lease_id: str) -> None:
-        for cache in (self.sessions, self._locks, self.fails):
+        for cache in (self.sessions, self.fails):
             cache.pop(lease_id, None)
         if settle := self._settle.pop(lease_id, None):
             with contextlib.suppress(Exception):
@@ -692,6 +692,8 @@ class BrowserRuntime:
         ]
         for lease_id in dead:
             await self.drop(lease_id)
+            if not self.record_lock(lease_id).locked():
+                self._locks.pop(lease_id, None)
         return dead
 
     async def stop_sessions(self) -> None:

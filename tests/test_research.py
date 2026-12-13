@@ -596,9 +596,12 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     frame = Mock(url=BASE + "/units/u7")
     shell.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=0)
     frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    frame.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
     frame.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(side_effect=["heading", "red"])
     page = Mock(url=shell.url, frames=[shell, frame])
     row = Mock(inner_text=AsyncMock(return_value="u7 red"), get_attribute=AsyncMock(side_effect=["u7", "/units/u7"]))
+    row.get_by_text.return_value.or_.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    row.get_by_text.return_value.or_.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
     match = row.get_by_text.return_value.or_.return_value.filter.return_value.first
     match.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
     match.inner_text = AsyncMock(return_value="red")
@@ -672,7 +675,7 @@ async def test_preparation_refresh_and_missing_source(
     monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
 
     async def load(url: str) -> None:
-        net.lookup.observe("GET", url + "/current?agencyId=north", None, 200, b"{}", {})
+        net.lookup.observe("GET", url + "/current?agencyId=north", None, 200, b'{"agencyId":"north"}', {})
 
     page = Mock(url=BASE, goto=load)
     lease = Lease("L", Mock(pages=[page]), net, Mock())
@@ -715,7 +718,7 @@ async def test_research_redirects_and_failure_accounting() -> None:
     net.research = True
     net.lookup.agency = research.Agency(key="agency", storage=("localStorage",), path="/current", field="agencyId")
     net.lookup.expected = "north"
-    proof = Mock(status=200, headers={}, dispose=AsyncMock())
+    proof = Mock(status=200, headers={}, body=AsyncMock(return_value=b'{"agencyId":"north"}'), dispose=AsyncMock())
     ctx.request.fetch = AsyncMock(return_value=proof)
     await net.request("GET", BASE + "/current?agencyId=north")
     assert net.lookup.proven
@@ -916,6 +919,7 @@ async def test_replay_requires_current_screen_agency_and_complete_reads(conn: sq
     page = Mock(url=url, goto=AsyncMock())
     page.frames = [page]
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    page.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
     page.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="red")
     net = Net(Mock(), CFG)
     net.research = True
@@ -1271,6 +1275,7 @@ async def test_saved_checks_require_a_visible_result_in_the_right_frame_after_a_
     page = Mock(url=BASE + "/units/u7", goto=AsyncMock())
     page.frames = [page]
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    page.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
     page.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="red")
     net = Net(Mock(), CFG)
     net.research = True
@@ -1495,3 +1500,59 @@ def test_agency_query_requires_contiguous_citation(conn: sqlite3.Connection, tmp
     save(3, "")
     stored = research.agency(conn)
     assert stored and stored.root == "viewer"
+
+
+def test_search_cursors_are_independent_and_never_clear_errors() -> None:
+    net = Net(Mock(), CFG)
+    assert netlayer.read_only(CFG, "GET", BASE + "/search?query=New+York", None)
+    assert not netlayer.read_only(CFG, "GET", BASE + "/search?query=mutation%20M%7Bsave%7D", None)
+
+    def observe(term: str, cursor: str | None, more: bool) -> None:
+        body = {
+            "query": "query List { rows { pageInfo { hasNextPage endCursor } } }",
+            "variables": {"filter": term, "after": cursor},
+        }
+        data = {"data": {"rows": {"pageInfo": {"hasNextPage": more, "endCursor": "next"}}}}
+        net.lookup.observe("POST", BASE + "/graphql", json.dumps(body).encode(), 200, json.dumps(data).encode(), {})
+
+    observe("one", None, True)
+    observe("two", None, True)
+    observe("one", "next", False)
+    assert net.incomplete
+    observe("two", "next", False)
+    assert not net.incomplete
+    observe("other", "skipped", False)
+    observe("other", None, False)
+    assert net.incomplete
+
+
+def test_wrong_response_agency_invalidates_request_proof() -> None:
+    state = Net(Mock(), CFG).lookup
+    state.agency = research.Agency(key="agency", storage=("localStorage",), path="/current", field="agencyId")
+    state.expected = "north"
+    for reply in ("north", "south"):
+        state.observe("GET", BASE + "/current?agencyId=north", None, 200, json.dumps({"agencyId": reply}).encode(), {})
+        assert state.proven == (reply == "north")
+
+
+@BROWSER
+async def test_rendered_panel_and_enclosing_record(pool: Pool) -> None:
+    from argus.integrations import macros
+
+    ctx, _ = await pool.context()
+    try:
+        page = await ctx.new_page()
+        await page.set_content("""<span style="opacity:0">Ready</span>
+        <button aria-controls="live" aria-expanded="true">Open</button>
+        <div id="live" data-id="u1"><a href="/units/u1">Ready</a></div>""")
+        _, target = await macros.wait_for_text(page, "Ready", 500, exact=True, section=True)
+        assert "u1" in (await target.evaluate(macros.RENDERED))[1]
+        await page.locator("button").evaluate("el=>el.setAttribute('aria-expanded','false')")
+        with pytest.raises(TimeoutError):
+            await macros.wait_for_text(page, "Ready", 50, exact=True, section=True)
+        await page.locator("#live").evaluate("el=>el.style.color='transparent'")
+        await page.locator("a").evaluate("el=>el.style.color='transparent'")
+        with pytest.raises(TimeoutError):
+            await macros.wait_for_text(page, "Ready", 50, exact=True)
+    finally:
+        await ctx.close()
