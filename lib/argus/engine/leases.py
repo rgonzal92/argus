@@ -283,7 +283,7 @@ def brief(
         + '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
         * (not page.step and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in owed_rows)),
         *(_criterion(conn, page) if page.step and not target else []),
-        f"Ticket {run.ticket_key or '-'}, tenant {run.tenant or '-'}, build {run.build or '-'}",
+        f"Ticket {run.ticket_key or '-'}, requested tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
         *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),
         "Open obligations:",

@@ -73,16 +73,37 @@ def _judge(a: Answer, session: bool) -> tuple[str, str]:
     return ("ok", "") if 200 <= a.status < 300 else ("failed", f"{a.url}: HTTP {a.status}")
 
 
+def _build(version: Answer, value: object) -> tuple[str | None, str]:
+    if version.status is None:
+        return None, "No reply from the version endpoint."
+    if version.sign_in:
+        return None, "The version endpoint requires you to sign in again with argus auth login."
+    if not 200 <= version.status < 300:
+        return None, f"The version endpoint returned HTTP {version.status}."
+    if value is MISSING:
+        return None, "The configured build field is missing from the version response."
+    if value is ...:
+        return None, "The version response must be a JSON object or array."
+    if not isinstance(value, str | int | float) or isinstance(value, bool):
+        return None, "The build field has an invalid value. Use a string or number."
+    if not str(value).strip():
+        return None, "The build field is empty."
+    return str(value), ""
+
+
 def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, session: bool) -> EnvReport:
-    """Judge version and health answers into an EnvReport. A 404 on the health path is a warning, never a hold, and
-    so is a missing Build: only no reply, a failing health check or a sign-in redirect with the session holds."""
-    down, warn, build, why = list[str](), list[str](), None, "env.version_path is empty"
+    """Report Build detection separately from health. VERIFY requires both checks before testing."""
+    down, warn, build, why = list[str](), list[str](), None, ""
     out = any(a is not None and a.sign_in and a.status is not None and 300 <= a.status < 400 for a in (version, health))
+    build_error = "The [env] version_path setting is empty."
     if version is not None:
         level, why = _judge(version, session)
-        doc = raw_at(_json(version), env.build_key) if level == "ok" else None
-        build = None if doc is MISSING or doc is None or isinstance(doc, dict | list) else str(doc)
-        what = f"JSON with no {env.build_key!r}" if _json(version) is not None else "a page, not JSON"
+        doc = _json(version) if level == "ok" else None
+        value = raw_at(doc, env.build_key) if doc is not None else ...
+        build, build_error = _build(version, value)
+        what = f"JSON with no {env.build_key!r}" if value is MISSING else build_error
+        if doc is None:
+            what = "a page, not JSON"
         why = why or ("" if build else f"{version.url}: HTTP {version.status} with {what}")
         if level == "down":
             down.append(why)
@@ -94,11 +115,13 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
             level, said = "warn", f'{said}: health not checked; set [env] health_path to the app\'s health path, or ""'
         if said:
             (warn if level == "warn" else down).append(said)
-    fix = '; set [env] version_path to the app\'s version endpoint, or "" to skip it'
+    fix = ". VERIFY requires a Build. Please set [env] version_path and check build_key"
     warn = ([] if build or version is None else [f"build unknown ({why}): {OFF}{fix}"]) + warn
     silent = any(a is not None and a.status is None for a in (version, health))
     detail, warning = "; ".join(down)[:400], "; ".join(warn)[:400]
-    return EnvReport(build, not down, detail=detail, warning=warning, no_reply=silent, signed_out=out)
+    return EnvReport(
+        build, not down, detail=detail, warning=warning, no_reply=silent, signed_out=out, build_error=build_error
+    )
 
 
 def env_report(base_url: str, env: EnvConfig, *, timeout_s: float = 5.0) -> EnvReport:

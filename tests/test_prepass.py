@@ -27,7 +27,7 @@ from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, R
 from argus.engine import decisions as policy
 from argus.engine import fsm, prepass, summary, unverified
 from argus.engine.ports import ENV_WARNING, NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
-from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, navigation, research, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.views.run import report_md
 from twin_workspace import reusable_check, static_result
@@ -164,9 +164,9 @@ def test_the_env_hold_says_when_the_app_gave_no_reply(conn: sqlite3.Connection) 
 UNKNOWN = "build unknown (https://app.staging.example.com/version: HTTP 404): build tracking is off"
 
 
-def test_an_unknown_build_is_a_warning_and_the_prepass_goes_on(conn: sqlite3.Connection) -> None:
-    """A work PC: /version was a 404 page signed in, and every Run held on it."""
-    run_id, _ = _run(conn, {"/dashboard": 1.0})
+def test_explore_keeps_going_with_an_unknown_build(conn: sqlite3.Connection) -> None:
+    run_id = runs.create(conn, mode=RunMode.EXPLORE, budget=BudgetMode.STANDARD).run_id
+    conn.execute("UPDATE runs SET status='PREPASS_RUNNING' WHERE run_id=?", (run_id,))
     env = EnvReport(build=None, healthy=True, warning=UNKNOWN)
     assert prepass.apply_env(conn, run_id, env, now=1_000)
     assert prepass.apply_env(conn, run_id, env, now=2_000)  # a rerun: the same warning is logged once
@@ -179,23 +179,72 @@ def test_an_unknown_build_is_a_warning_and_the_prepass_goes_on(conn: sqlite3.Con
     assert _get(conn, run_id).build == "a"
 
 
+def test_a_previous_env_waiver_cannot_cover_an_unknown_build(conn: sqlite3.Connection) -> None:
+    rid, _ = _run(conn, {"/a": 1.0}, build="old")
+    env = EnvReport(build=None, healthy=False, detail="offline")
+    with db.write(conn):
+        fsm.pause(conn, rid, "env", "Continue?", None, 100, env.detail)
+    (asked,) = decisions.open_blocking(conn, KEY, rid)
+    fsm.answer(conn, rid, asked.decision_id, "yes")
+    assert policy.env_waved_on(conn, _get(conn, rid), env)
+    assert not prepass.apply_env(conn, rid, env)
+    assert _get(conn, rid).build == "old" and _get(conn, rid).prepass_started_ms is None
+    assert "VERIFY stopped" in fsm.next_step(conn, rid)
+    with pytest.raises(fsm.FsmError):
+        fsm.approve(conn, rid, "human")
+    assert research.issue(conn, rid)
+    assert prepass.apply_env(conn, rid, EnvReport(build="new", healthy=True))
+    assert _get(conn, rid).build == "new" and not research.issue(conn, rid)
+
+
+def test_build_recovery_preserves_tenant_block_and_research(conn: sqlite3.Connection) -> None:
+    rid, _ = _run(conn, {"/a": 1.0})
+    conn.execute("INSERT INTO investigation VALUES(?, 'pending', 'tenant mismatch', 'prior')", (rid,))
+    for build in (None, "", "  "):
+        assert not prepass.apply_env(conn, rid, EnvReport(build=build, healthy=True))
+        assert "VERIFY stopped" in fsm.next_step(conn, rid)
+    prepass.apply_env(conn, rid, EnvReport(build="a", healthy=True))
+    row = conn.execute("SELECT pending,blocked,agency FROM investigation WHERE run_id=?", (rid,)).fetchone()
+    assert tuple(row) == ("pending", "tenant mismatch", "prior")
+    assert "tenant mismatch" in fsm.next_step(conn, rid)
+
+
+@pytest.mark.parametrize("env", [EnvReport("b", True), EnvReport("a", False)])
+def test_tenant_recovery_waits_for_health_or_build_decision(conn: sqlite3.Connection, env: EnvReport) -> None:
+    rid, _ = _run(conn, {"/a": 1.0}, build="a", review=True)
+    conn.execute("INSERT INTO investigation(run_id,blocked) VALUES(?, 'tenant mismatch')", (rid,))
+    assert not prepass.apply_env(conn, rid, EnvReport(None, True))
+    assert not prepass.apply_env(conn, rid, env)
+    (asked,) = decisions.open_blocking(conn, KEY, rid)
+    assert "--answer" in fsm.next_step(conn, rid)
+    fsm.answer(conn, rid, asked.decision_id, "yes")
+    assert "--approve" in fsm.next_step(conn, rid)
+    fsm.approve(conn, rid, "human")
+    assert "tenant mismatch" in fsm.next_step(conn, rid)
+
+
 @pytest.mark.asyncio
-async def test_a_version_404_or_302_no_longer_holds_the_run(conn: sqlite3.Connection) -> None:
-    """The user's loop: env check failed on build unknown, they answered yes and approved, it held again. Now the
-    Run goes on with build unknown."""
-    run_id, _ = _run(conn, {"/a": 1.0})
+@pytest.mark.parametrize("status", [S.PREPASS_RUNNING, S.DISPATCHED, S.EXPLORING])
+async def test_tenant_retry_needs_a_build_and_tenant_confirmation(conn: sqlite3.Connection, status: RunStatus) -> None:
+    rid, _ = _run(conn, {"/a": 1.0}, status=status, build="a")
+    research.set_block(conn, rid, tenant="tenant mismatch")
+
+    async def confirm() -> None:
+        assert research.blocks(conn, rid) == ("", "tenant mismatch")
+        research.set_block(conn, rid, tenant="")
 
     async def check(task: PageTask) -> PageOutcome:
+        assert status is S.PREPASS_RUNNING and not research.issue(conn, rid)
         return CLEAN
 
-    for why in ("HTTP 404", "HTTP 302 to https://app.staging.example.com/home"):
-        warning = f"build unknown (https://app.staging.example.com/version: {why}): build tracking is off"
-        run = await prepass.run(conn, run_id, EnvReport(build=None, healthy=True, warning=warning), check, facts=FACTS)
-        assert run.status is S.DISPATCHED and run.build is None, why
-        with db.write(conn):  # back to the pre-pass for the second answer
-            conn.execute("UPDATE runs SET status = 'PREPASS_RUNNING' WHERE run_id = ?", (run_id,))
-            conn.execute("UPDATE run_pages SET prepass = NULL WHERE run_id = ?", (run_id,))
-    assert "T7" not in _log(conn, run_id)
+    with pytest.raises(prepass.PrepassError, match="known build"):
+        await prepass.run(conn, rid, EnvReport(None, True), check, facts=FACTS, prepare=confirm)
+    with pytest.raises(prepass.PrepassError, match="agency"):
+        await prepass.run(conn, rid, EnvReport("a", True), check, facts=FACTS)
+    await prepass.run(conn, rid, EnvReport("b", True), check, facts=FACTS, prepare=confirm)
+    assert not research.issue(conn, rid)
+    if status is not S.PREPASS_RUNNING:
+        assert [o.ref for o in coverage.for_run(conn, rid, kind=K.DRIFT)] == ["build b"]
 
 
 def test_a_yes_to_a_held_env_failure_does_not_hold_again_on_it(conn: sqlite3.Connection) -> None:

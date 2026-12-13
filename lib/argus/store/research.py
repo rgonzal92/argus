@@ -77,6 +77,32 @@ def issue(conn: sqlite3.Connection, run_id: str) -> str:
     return (row and row[0]) or ""
 
 
+_BUILD = "Build: "
+
+
+def blocks(conn: sqlite3.Connection, run_id: str) -> tuple[str, str]:
+    """Build and tenant reasons. Older Runs have just a tenant reason."""
+    saved = issue(conn, run_id)
+    if saved.startswith(_BUILD):
+        build, _, tenant = saved.removeprefix(_BUILD).partition("\n")
+        return build, tenant
+    return "", saved
+
+
+def set_block(conn: sqlite3.Connection, run_id: str, *, build: str | None = None, tenant: str | None = None) -> None:
+    """Reserve the first line for a Build failure. Keep any existing tenant block underneath."""
+    old_build, old_tenant = blocks(conn, run_id)
+    build = old_build if build is None else build
+    tenant = old_tenant if tenant is None else tenant
+    if (old_build, old_tenant) != (build, tenant):
+        blocked = "\n".join(filter(None, (_BUILD + build if build else "", tenant)))
+        conn.execute(
+            """INSERT INTO investigation(run_id,blocked) VALUES(?,?)
+            ON CONFLICT(run_id) DO UPDATE SET blocked=excluded.blocked""",
+            (run_id, blocked or None),
+        )
+
+
 def agency(conn: sqlite3.Connection) -> Agency | None:
     rows = [n for k, n, _ in facts(conn, "") if k == "tenant"]
     return msgspec.json.decode(rows[0], type=Agency) if len(rows) == 1 else None

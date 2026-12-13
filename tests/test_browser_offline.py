@@ -23,15 +23,49 @@ from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.recorder import Recorder
 from argus.integrations.session import SessionError
-from argus.store import runs
+from argus.store import research, runs
 from argus.store.cas import CAS
 from argus.store.navigation import save_locator, save_macro
 from argus.store.pages import ensure_page
-from argus.surface import browser
-from argus.surface.context import Args, Ctx, Failure, Refused, Unavailable, Usage
+from argus.surface import browser, cmd_run
+from argus.surface.context import EXIT_FAILED, Args, Ctx, Failure, Refused, Unavailable, Usage, ainvoke
 
 offline, vault_seed, acli = cli.offline, cli.vault_seed, cli.acli
 pytestmark = pytest.mark.asyncio
+
+
+async def test_verify_build_stop_is_persistent_and_status_never_retries(offline: Ctx) -> None:
+    path = offline.argus_dir / "config.toml"
+    path.write_text(cli._config("http://127.0.0.1:1", version_path=""))
+    rid = cli.planned(offline)
+    assert offline.browser is None
+    path.write_text(path.read_text().replace("[app]\n", '[app]\nqa_tenant_id = "north"\n'))
+    rt = MagicMock(spec=runtime.BrowserRuntime)
+    offline.browser = rt
+    rt.env_check.return_value = EnvReport(build=None, healthy=True, build_error="Missing version_path.")
+    for _ in range(2):
+        failure = await ainvoke(browser.run_prepass, offline, [rid])
+        assert failure.exit == EXIT_FAILED and "VERIFY stopped" in failure.err
+    refused = cli.call(offline, cmd_run.run_plan, rid, "--approve", exit=EXIT_FAILED)
+    assert "VERIFY stopped" in refused.err
+    for _ in range(2):
+        status = cli.ok(offline, cmd_run.run_status, rid)
+        assert "QA tenant configured. Confirmation required." in status
+        assert "Missing version_path." in status and "[env] version_path and build_key" in status
+        assert "argus env check" in status and "next: argus run prepass" not in status
+        assert "Check authentication" not in status
+    assert rt.env_check.await_count == 2
+    rt.confirm_run.assert_not_awaited()
+    rt.page_check.assert_not_awaited()
+    offline.db().execute("UPDATE investigation SET agency=? WHERE run_id=?", (research.scope("north"), rid))
+    status = cli.ok(offline, cmd_run.run_status, rid)
+    assert "Confirmed on this Run." in status and "VERIFY stopped" in status
+    rt.env_check.return_value = EnvReport(build="a", healthy=True)
+    rt.page_check.return_value = pre.CLEAN
+    await browser.run_prepass(offline, Args([rid]))
+    rt.confirm_run.assert_awaited_once_with(rid)
+    assert rt.page_check.await_count and not research.issue(offline.db(), rid)
+    assert "Confirmed on this Run." in cli.ok(offline, cmd_run.run_status, rid)
 
 
 async def test_prepass_and_teardown_commands(offline: Ctx) -> None:

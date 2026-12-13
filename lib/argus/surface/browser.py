@@ -12,13 +12,13 @@ from argus.core.config import SYSTEM_CLOCK, Clock
 from argus.core.enums import FixtureStatus
 from argus.core.models import Fixture, RunRecord, encode_json
 from argus.core.sanitize import fence, mask
-from argus.engine import fsm, hydrator, prepass, summary, triage
+from argus.engine import fsm, hydrator, prepass, triage
 from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, NotSignedIn, SignInWaiter
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
 from argus.integrations.session import batch_steps
-from argus.store import pages, research, runs
+from argus.store import pages, runs
 from argus.surface.context import (
     EXIT_FAILED,
     Args,
@@ -191,11 +191,6 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
             n = cfg.browser.max_explorers
             with _errors(), rt.cached_states():
                 facts = MapFacts(conn)
-                if research.issue(conn, run_id) and run.status in ("EXPLORING", "DISPATCHED"):
-                    if not cfg.app.qa_tenant_id:
-                        raise Refused("Restore the configured QA agency before resuming")
-                    await rt.confirm_run(run_id)
-                    return view.status(summary.status(conn, run_id, max_explorers=n))
                 run = await prepass.run(
                     conn,
                     run_id,
@@ -212,7 +207,7 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
         raise Refused(str(e), next_step=fsm.next_step(conn, run_id, max_explorers=cfg.browser.max_explorers)) from None
     said = fence(env.detail) if env.detail else "healthy"
     head = f"{lead}run {run_id}: {run.status}, build {run.build or 'unknown'}, {said}"
-    return view.status(summary.status(conn, run_id, max_explorers=ctx.config.browser.max_explorers), head=head)
+    return view.status(ctx.run_summary(run_id), head=head)
 
 
 def _torn(done: _Torn, *, orphans_only: bool = False) -> str:
@@ -267,9 +262,7 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
             run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, teardown)
     except fsm.FsmError as e:
         raise Refused(str(e), next_step=f'argus run close --abort {run_id} "<why>"') from None
-    return _torn(done, orphans_only=True) + view.status(
-        summary.status(conn, run_id, max_explorers=ctx.config.browser.max_explorers), head=f"run {run_id}: {run.status}"
-    )
+    return _torn(done, orphans_only=True) + view.status(ctx.run_summary(run_id), head=f"run {run_id}: {run.status}")
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
@@ -287,9 +280,7 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     with _errors():
         again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
     status = triage.record_reverify(conn, plan.run_id, bug_id, again, evidence_cas=blob)  # no verdict: Gate moves on
-    return view.reverified(
-        bug_id, status, again, why, summary.status(conn, plan.run_id, max_explorers=ctx.config.browser.max_explorers)
-    )
+    return view.reverified(bug_id, status, again, why, ctx.run_summary(plan.run_id))
 
 
 async def auth_login(ctx: Ctx, args: Args) -> Reply:

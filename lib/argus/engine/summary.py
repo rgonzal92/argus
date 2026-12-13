@@ -12,7 +12,7 @@ from argus.engine import fsm, leases, obligations, sweeps, triage
 from argus.engine.leases import Claim as Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, TRANSITION_EVENT
 from argus.engine.unverified import NO_LOG_CHECK
-from argus.store import bugs, coverage, db, drafts, events, route_values, run_pages, signals
+from argus.store import bugs, coverage, db, drafts, events, research, route_values, run_pages, signals
 
 Conn = sqlite3.Connection
 EVENTS = 30
@@ -43,6 +43,7 @@ class RunVerdict(Struct, frozen=True):
 
 class StatusSummary(Struct, frozen=True):
     verdict: RunVerdict
+    tenant_confirmed: bool | None
     env_warning: str
     gate_waits: tuple[str, ...]
     pages: tuple[RunPage, ...]
@@ -114,7 +115,12 @@ def env_warning(conn: sqlite3.Connection, run_id: str) -> str:
 
 
 def status(
-    conn: Conn, run_id: str, *, with_events: bool = False, max_explorers: int = fsm.MAX_EXPLORERS
+    conn: Conn,
+    run_id: str,
+    *,
+    with_events: bool = False,
+    max_explorers: int = fsm.MAX_EXPLORERS,
+    qa_tenant_id: str | None = None,
 ) -> StatusSummary:
     run = fsm.require(conn, run_id)
     rows = coverage.for_run(conn, run_id)
@@ -126,8 +132,15 @@ def status(
     pages = run_pages.for_run(conn, run_id)
     blocked = [(p.page_id, p.step) for p in pages if p.status == "BLOCKED"]
     results = leases.step_results(conn, run_id) if blocked else {}
+    confirmed = None
+    if qa_tenant_id:
+        proof = conn.execute(
+            "SELECT 1 FROM investigation WHERE run_id=? AND agency=?", (run_id, research.scope(qa_tenant_id))
+        ).fetchone()
+        confirmed = bool(proof) and not research.blocks(conn, run_id)[1]
     return StatusSummary(
         verdict=_verdict(conn, run, rows),
+        tenant_confirmed=confirmed,
         env_warning=env_warning(conn, run_id),
         gate_waits=tuple(waits),
         pages=tuple(pages),

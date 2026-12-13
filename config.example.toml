@@ -91,13 +91,12 @@ check_method = "GET"                           # GET | POST; a GraphQL-only API 
 keep_warm_hours = 10                           # 1 to 24: how long the daemon keeps the account's browser profile open
                                                # after its last sign-in or use; it stays up meanwhile
 
-# Optional. Read by `env check` before a pre-pass, through the Run's session (a single sign-on edge
-# redirects a request without one). Neither path is requested unless set. Only an unhealthy app holds a Run: no
-# reply, a redirect to sign-in with the session, or a health path that fails (a 404 there is only a warning). A
-# version path with no Build in its JSON is a warning: the Run goes on with the Build unknown, and build tracking
-# (Build-change drift) is off for it.
+# VERIFY requires a Build before testing. EXPLORE can continue without one.
+# Set version_path for your app. The signed-in request must return JSON with a nonblank
+# string or number at build_key. Check the result with `argus env check`.
+# The health check is optional. An empty path skips that request.
 [env]
-# version_path = "/version"          # set when the app publishes its Build as JSON
+# version_path = "/version"          # example only, use your app's actual path
 build_key = "build"                  # dotted path to the Build id in the version JSON
 # health_path = "/health"            # set when the app has a health path
 

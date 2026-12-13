@@ -1,6 +1,8 @@
 """integrations/envcheck.py: how an env check's answers are judged (assess), and the cookie-less check over a local
-server: a redirect is reported, never followed. Only an unhealthy app holds a Run; an unknown Build is a warning.
+server: a redirect is reported, never followed. Build detection is independent of service health.
 Neither path is requested unless set."""
+
+import pytest
 
 from argus.core.config import EnvConfig
 from argus.integrations.envcheck import OFF, Answer, assess, env_report
@@ -33,6 +35,35 @@ def test_no_env_path_is_requested_by_default() -> None:
     with serving("127.0.0.1") as srv:
         r = env_report(srv.origin, EnvConfig())
     assert srv.hits == [] and (r.build, r.healthy, r.detail, r.warning) == (None, True, "", "")
+    assert "version_path" in r.build_error
+
+
+@pytest.mark.parametrize(
+    ("version", "reason"),
+    [
+        (Answer(url=V, body=b"{", status=200), "JSON"),
+        (Answer(url=V, body=b'{"meta":{}}', status=200), "missing"),
+        (Answer(url=V, body=b'{"meta":{"id":"  "}}', status=200), "empty"),
+        (Answer(url=V, body=b'{"meta":{"id":""}}', status=200), "empty"),
+        (Answer(url=V, body=b'{"meta":{"id":false}}', status=200), "invalid"),
+        (Answer(url=V, body=b'{"meta":{"id":null}}', status=200), "invalid"),
+        (Answer(url=V, body=b'{"meta":{"id":{}}}', status=200), "invalid"),
+        (Answer(url=V, status=503), "503"),
+        (Answer(url=V, error="sensitive detail"), "reply"),
+        (Answer(url=V, status=302, sign_in=True), "sign in"),
+    ],
+)
+def test_build_failure_gives_a_safe_reason_for_verify(version: Answer, reason: str) -> None:
+    report = assess(EnvConfig(version_path="/version", build_key="meta.id"), version, OK, session=True)
+    assert report.build is None and reason in report.build_error
+    assert "sensitive detail" not in report.build_error and V not in report.build_error
+
+
+@pytest.mark.parametrize("build", [0, 1.5])
+def test_numeric_builds_are_preserved(build: float) -> None:
+    response = Answer(url=V, status=200, body=f'{{"build":{build}}}'.encode())
+    report = assess(SET, response, OK, session=True)
+    assert report.build == str(build) and not report.build_error
 
 
 def test_only_an_unhealthy_app_holds() -> None:
