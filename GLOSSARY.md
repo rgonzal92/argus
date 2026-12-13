@@ -276,6 +276,9 @@ _Avoid_: submit, file
 The folder that holds `.argus/` for one staging app. Its sources may also live in nearby folders.
 _Avoid_: project dir
 
+**Workspace update**
+An approved change that brings an existing Workspace and its CLI into sync with the installed plugin.
+
 **Brain**:
 The local-only store of authorized facts about the work app, kept on the personal machine and never in this repo.
 

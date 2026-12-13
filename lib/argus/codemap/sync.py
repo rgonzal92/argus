@@ -40,7 +40,6 @@ adds the repos up.
 import json
 import os
 import re
-import subprocess
 import time
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -54,6 +53,7 @@ import msgspec
 from argus.codemap import csharp, graphql, openapi, pwtest, typescript
 from argus.codemap.facts import FileFacts, file_key, route_join, ver_wildcard
 from argus.codemap.impact import recompute_risk
+from argus.codemap.sources import SKIP_DIRS, _git, _listed, _regular, files_in
 from argus.codemap.status import pair_sources, reapply_pairs, rekey_pairs
 from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
@@ -71,7 +71,6 @@ LANGS = {
     ".gql": "graphql",
     ".json": "json",  # an OpenAPI document only (openapi.is_openapi)
 }
-SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 POOL_THRESHOLD = 64
 RULES_VERSION = 6  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
@@ -93,15 +92,6 @@ class _Task(msgspec.Struct, frozen=True):
     path: str
     ts: typescript.TsContext
     tests: bool = False  # the repo's role is 'tests': its spec files are read by the pw-test rule
-
-
-def _git(root: Path, *args: str) -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True, check=True, timeout=30
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
 
 
 def _parse(task: _Task) -> tuple[str, str, str, str, FileFacts] | None:
@@ -151,29 +141,8 @@ def _wanted(rel: str) -> bool:
     return ext in LANGS and (ext != ".json" or openapi.is_openapi(rel)) and SKIP_DIRS.isdisjoint(rel.split("/")[:-1])
 
 
-def _regular(root: Path, rel: str) -> bool:
-    """A regular file, or a link to one inside the repo. Dangling and escaping links are skipped."""
-    real = os.path.realpath(root / rel)
-    return real.startswith(os.path.realpath(root) + os.sep) and os.path.isfile(real)  # a root may be a link
-
-
-def _listed(root: Path, *paths: str) -> set[str] | None:
-    """Those of `paths` that git tracks or would track (not ignored); None outside git."""
-    out = _git(
-        root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths
-    )
-    return None if out is None else set(out.split("\0"))
-
-
 def walk(root: Path) -> set[str]:
-    """Every file to index: what git tracks or would track, or the whole tree outside git."""
-    paths = _listed(root, ".")
-    if paths is None:
-        paths = set()
-        for d, dirs, files in os.walk(root):
-            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
-            paths |= {os.path.relpath(os.path.join(d, f), root) for f in files}
-    return {p for p in paths if _wanted(p) and _regular(root, p)}
+    return files_in(root, _wanted)
 
 
 def _changed(root: Path, since: str) -> set[str] | None:

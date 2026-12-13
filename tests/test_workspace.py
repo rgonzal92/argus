@@ -1,0 +1,233 @@
+"""Exercise the setup preview, conversion, failure recovery and update without touching a real installation."""
+
+import json
+import os
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from argus.core import channels
+from argus.core.config import parse_config
+from argus.store import db, runs
+from argus.store.preflight import Unfinished
+from argus.surface import admin, workspace
+from argus.surface.context import Args, Ctx
+from conftest import ROOT
+
+URL = "https://app.example.org"
+OLD = f"""# keep this
+[app]
+base_url = "{URL}"
+[auth]
+check_path = "/me" # custom
+[[auth.personas]]
+name = "login"
+roles = ["viewer"]
+[seed]
+allowed_tenants = ["north"]
+[[seed.recipes]]
+kind = "unit"
+persona = "login"
+create = {{method="POST",url="/units"}}
+id_path = "id"
+teardown = {{method="DELETE",url="/units/{{id}}"}}
+"""
+
+
+@pytest.fixture
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    ws = tmp_path / "project"
+    ws.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(workspace, "find_channel", lambda preferred="chrome": "msedge")
+    return ws
+
+
+def preview(
+    ws: Path, *, new: bool = False, runtime: str = "r1", indexer: str = "map1", settings: bool | None = None
+) -> workspace.Plan:
+    return workspace.plan(ws, runtime, indexer, "", url=URL if new else None, sources=None, settings=settings)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "app.test",
+        "ftp://app.test",
+        "https://app.test:0",
+        "https://app.test:bad",
+        "https://user:pw@app.test",
+        "https://app.test?token=x",
+        "https://app.test#fragment",
+        "https://app.test/..",
+        "https://app.test\\b",
+        "https://app.test\nb",
+    ],
+)
+def test_url_validation(bad: str) -> None:
+    with pytest.raises(ValueError):
+        workspace.target(bad)
+
+
+def test_preview_is_read_only_and_settings_are_additive(root: Path) -> None:
+    (root / "web").mkdir()
+    (root / "web" / "a.tsx").write_text("export const A = 1")
+    settings = root / workspace.SETTINGS
+    settings.parent.mkdir()
+    settings.write_text('{"permissions":{"allow":["Read"]},"sandbox":{"excludedCommands":["other"]}}')
+    first = preview(root, new=True)
+    assert not (root / ".argus").exists() and first.preview["browser"] == "msedge"
+    assert first.selected == [{"id": "web", "role": "frontend", "root": "web"}] and first.discover
+    assert first.approval() != preview(root, new=True, settings=False).approval()
+    admin.apply_workspace(first, Path("/bin/true"))
+    ctx = Ctx(root)
+    assert ctx.config.auth.origins == (URL,) and ctx.config.browser.channel == "msedge"
+    assert ctx.config.source_repos[0].id == "web"
+    merged = json.loads(settings.read_text())
+    assert merged["permissions"]["allow"][:2] == ["Read", "Bash(argus:*)"]
+    assert merged["sandbox"]["excludedCommands"] == ["other", "argus", "argus *"]
+    assert not ctx.policy.deny.reviewed_ms
+    admin.admin_setup(ctx, Args(["--deny-reviewed"]))
+    assert ctx.policy.deny.reviewed_ms
+    ctx.close()
+    assert preview(root).preview["changes"] == []
+    assert not preview(root, runtime="r2").discover
+    assert preview(root, indexer="map2").discover
+    with pytest.raises(ValueError, match="already"):
+        preview(root, new=True)
+    settings.write_text("{}")
+    assert preview(root).preview["changes"] == ["settings"]
+    (root / ".argus/config.toml").write_text(first.config + "\n# user edit\n")
+    assert not preview(root).discover
+    (root / ".argus/config.toml").write_text(first.config + '\n[deny]\nroutes=["/billing"]\n')
+    assert preview(root).discover
+
+
+def test_skip_settings_and_no_sources_stay_skipped(root: Path) -> None:
+    first = preview(root, new=True, settings=False)
+    assert not first.selected and not first.discover and first.preview["warnings"]
+    admin.apply_workspace(first, Path("/bin/true"))
+    assert not (root / workspace.SETTINGS).exists()
+    assert not preview(root).settings
+    assert preview(root).preview["changes"] == []
+
+
+def legacy(root: Path) -> Path:
+    folder = root / ".argus"
+    folder.mkdir()
+    (folder / "config.toml").write_text(OLD)
+    with sqlite3.connect(folder / "argus.db") as raw:
+        for migration in db.MIGRATIONS[:10]:
+            raw.executescript(migration)
+        raw.execute("PRAGMA user_version=10")
+        raw.execute(
+            "INSERT INTO runs(run_id,mode,status,persona,created_ms,updated_ms)"
+            " VALUES ('old', 'EXPLORE','REPORTED','login',1,1)"
+        )
+    return folder
+
+
+def test_conversion_keeps_history_and_requires_a_new_login(root: Path) -> None:
+    folder = legacy(root)
+    vault = folder / "vault"
+    vault.mkdir(mode=0o700)
+    (vault / "login.bin").write_bytes(b"old")
+    with pytest.raises(ValueError, match="update"):
+        parse_config(OLD)
+    before = preview(root)
+    assert not (folder / "argus.db-shm").exists()
+    assert before.preview["backup_and_convert"] and before.preview["login_required"]
+    assert (folder / "config.toml").read_text() == OLD
+    admin.apply_workspace(before, Path("/bin/true"))
+    (backup,) = folder.glob("config.toml.*.bak")
+    assert backup.read_text() == OLD and backup.stat().st_mode & 0o777 == 0o600
+    assert "# custom" in (folder / "config.toml").read_text()
+    ctx = Ctx(root)
+    assert ctx.config.seed.allowed_tenants == ("north",) and ctx.config.seed.recipes[0].kind == "unit"
+    assert not ctx.policy.deny.reviewed_ms
+    assert ctx.vault.names() == [] and (vault / "login.bin").read_bytes() == b"old"
+    old = runs.get(ctx.db(), "old")
+    assert old and old.historical
+    assert ctx.profile != Ctx(root.parent).profile
+    ctx.close()
+    assert not preview(root).preview["changes"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE runs SET status='EXPLORING'",
+        "INSERT INTO pending_seeds VALUES('old','token')",
+        "INSERT INTO fixtures_ledger(run_id,kind,remote_id,teardown_op,teardown_args,created_ms)"
+        " VALUES('old','unit','1','delete','{}',1)",
+    ],
+)
+def test_unfinished_work_blocks_both_preview_and_direct_upgrade(root: Path, sql: str) -> None:
+    folder = legacy(root)
+    path = folder / "argus.db"
+    with sqlite3.connect(path) as raw:
+        raw.execute(sql)
+    with pytest.raises(Unfinished, match="old"):
+        preview(root)
+    with pytest.raises(Unfinished, match="old"):
+        db.connect(path)
+    with sqlite3.connect(path) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 10
+    assert (folder / "config.toml").read_text() == OLD and not (folder / "setup.json").exists()
+
+
+def test_inline_accounts_convert_and_unsupported_layout_stops() -> None:
+    assert workspace.convert('[auth]\npersonas = [\n{name="a"},\n]\n# note\n') == "[auth]\n# note\n"
+    with pytest.raises(ValueError, match="safely"):
+        workspace.convert('auth = {personas=[{name="a"}]}\n')
+
+
+def test_interrupted_apply_has_no_success_stamp_and_can_retry(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = legacy(root)
+    with monkeypatch.context() as patch:
+
+        def interrupt(*args: object, **kw: object) -> None:
+            raise OSError("no space")
+
+        patch.setattr(admin, "admin_setup", interrupt)
+        with pytest.raises(OSError, match="no space"):
+            admin.apply_workspace(preview(root), Path("/bin/true"))
+    assert not (folder / "setup.json").exists()
+    admin.apply_workspace(preview(root), Path("/bin/true"))
+    assert not preview(root).preview["changes"]
+    assert len(list(folder.glob("*.bak"))) == 1
+
+
+def test_missing_browser_and_newer_workspace_stop(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(workspace, "find_channel", lambda preferred="chrome": None)
+    with pytest.raises(ValueError, match="Chrome"):
+        preview(root, new=True)
+    folder = legacy(root)
+    (folder / "setup.json").write_text('{"format":999}')
+    with pytest.raises(ValueError, match="format"):
+        preview(root)
+
+
+@pytest.mark.skipif(not channels.find_channel(), reason="needs a system browser")
+def test_preview_and_stale_approval_do_not_install(root: Path) -> None:
+    command = [str(ROOT / "scripts/workspace.py"), "setup", "--url", URL, "--sources", "[]"]
+    home = Path.home()
+    home.mkdir()
+    fake = home / "uv"
+    fake.write_text('#!/bin/sh\ntouch "$HOME/attempted"\nexit 1\n')
+    fake.chmod(0o700)
+    env = dict(os.environ, PATH=f"{home}:{os.environ['PATH']}")
+    output = subprocess.check_output(command, text=True, cwd=root, env=env)
+    approval = json.loads(output)["preview_id"]
+    denied = subprocess.run(
+        [*command, "--no-settings", "--apply", approval], text=True, capture_output=True, cwd=root, env=env
+    )
+    assert denied.returncode and "preview changed" in denied.stderr
+    assert not (home / "attempted").exists()
+    failed = subprocess.run([*command, "--apply", approval], cwd=root, env=env)
+    assert failed.returncode and (home / "attempted").exists() and not (home / ".local/bin/argus").exists()
+    assert not (root / ".argus").exists()

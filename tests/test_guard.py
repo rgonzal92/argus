@@ -1041,6 +1041,12 @@ def test_the_guard_policy_is_off_limits_and_admin_setup_asks(ws: Ws) -> None:
     assert ws.bash("sed -i s/a/b/ $PWD/.argus/guard_policy.json") == "deny"
     assert {d["rule"] for d in ws.denials()} == {"secrets.path"}
     assert ws.bash("argus admin setup --deny-reviewed") == "ask"
+    command = '"/cache/argus/scripts/workspace.py" update'
+    assert ws.bash(command) is None
+    assert ws.bash(command + " --apply a1") == "ask"
+    assert ws.bash("env " + command + " --apply=a1") == "ask"
+    assert ws.bash(command + " --apply a1 && argus bug publish d --approve-token bad") == "deny"
+    assert ws.bash(command + " --apply a1", **EXPLORER) == "deny"
     assert ws.bash("argus --no-daemon admin setup --write-settings") == "ask"
     assert ws.bash("argus admin setup", agent_id="a1", agent_type="general-purpose") == "deny"
     assert ws.bash("argus admin doctor") is None

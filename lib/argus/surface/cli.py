@@ -262,6 +262,8 @@ def _text(path: str) -> str:
 
 def head(root: str) -> str:
     """The checkout's commit id read from .git, no subprocess: a worktree's `.git` file names its git folder."""
+    if runtime := _text(os.path.join(root, ".runtime-id")):
+        return runtime
     git = os.path.join(root, ".git")
     git = os.path.join(root, _text(git).removeprefix("gitdir: ")) if os.path.isfile(git) else git
     common, ref = os.path.join(git, _text(os.path.join(git, "commondir"))), _text(os.path.join(git, "HEAD"))
@@ -277,7 +279,8 @@ def about() -> str:
         for ln in _text(os.path.join(root, "pyproject.toml")).splitlines()
         if ln.startswith("version = ")
     ]
-    return f"argus {''.join(found[:1]) or 'unknown'} (commit {head(root)[:12] or 'unknown'})"
+    label = "runtime" if os.path.isfile(os.path.join(root, ".runtime-id")) else "commit"
+    return f"argus {''.join(found[:1]) or 'unknown'} ({label} {head(root)[:12] or 'unknown'})"
 
 
 def usage(op: str | None) -> str:

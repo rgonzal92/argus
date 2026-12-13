@@ -19,7 +19,6 @@ own recipes, and are used only after that same review (core.config.SeedConfig.fo
 
 import difflib
 import json
-import os
 import re
 from collections.abc import Iterator, Mapping
 from fnmatch import fnmatchcase
@@ -29,14 +28,10 @@ from typing import Any
 import msgspec
 from ast_grep_py import SgNode
 
-from argus.codemap import pwtest, sync, typescript
+from argus.codemap import sync, typescript
+from argus.codemap.sources import repos as repos
 from argus.core.config import CodemapNames, RepoConfig, WorkspaceConfig
 
-ROLES = (  # on a tie the earlier role wins: a front end with as many unit specs as components is a front end
-    ("frontend", lambda p: p.endswith(".tsx")),
-    ("backend", lambda p: p.endswith(".cs")),
-    ("tests", pwtest.is_spec),
-)
 _HOOK = re.compile(r"use[A-Z]\w*")
 _CHILD = re.compile(r"\bchildren\b|<Outlet\b")
 _STRING_PROP = re.compile(r"(\w+)\??\s*:\s*string\b")
@@ -54,21 +49,6 @@ _CALLS = (
     "SELECT attrs ->> '$.rest' FROM code_nodes WHERE kind = 'handler' AND attrs ->> '$.rest' IS NOT NULL"
     " UNION SELECT name FROM code_nodes WHERE kind = 'api_client'"
 )
-
-
-def repos(workspace: Path) -> list[dict[str, str]]:
-    """The source folders of the workspace with their roles, or the git repos next to it when it holds none."""
-    out: list[dict[str, str]] = []
-    for base in (workspace, workspace.parent):
-        for root in sorted(p for p in base.iterdir() if p.is_dir() and p != workspace and not p.name.startswith(".")):
-            files = sync.walk(root) if base == workspace or (root / ".git").exists() else ()
-            counts = {role: sum(map(test, files)) for role, test in ROLES}
-            if root.name not in sync.SKIP_DIRS and any(counts.values()):
-                role = max(counts, key=lambda r: counts[r])
-                out.append({"id": root.name, "root": os.path.relpath(root, workspace), "role": role})
-        if out:
-            break
-    return out
 
 
 def _functions(root: SgNode) -> Iterator[tuple[str, SgNode]]:
@@ -125,9 +105,13 @@ def deny(conn: Any) -> dict[str, Any]:
     return {k: v for k, v in (("graphql_operations", operations), ("http", http)) if v}
 
 
-def learn(conn: Any, workspace: Path, mine: WorkspaceConfig) -> dict[str, Any]:
+def learn(
+    conn: Any, workspace: Path, mine: WorkspaceConfig, *, selected: list[dict[str, str]] | None = None
+) -> dict[str, Any]:
     """The document for discovered.json, given config.toml alone (`mine`); syncs the code map on the way."""
-    doc: dict[str, Any] = {} if mine.source_repos else {"source_repos": repos(workspace)}
+    doc: dict[str, Any] = (
+        {} if mine.source_repos else {"source_repos": repos(workspace) if selected is None else selected}
+    )
     found = mine.source_repos or tuple(msgspec.convert(r, RepoConfig) for r in doc["source_repos"])
     sources = {
         f"{r.id}/{rel}": (workspace / r.root / rel).read_text(encoding="utf-8", errors="replace")
