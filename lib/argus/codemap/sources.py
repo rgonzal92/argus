@@ -72,3 +72,22 @@ def repos(workspace: Path) -> list[dict[str, str]]:
         if out:
             break
     return out
+
+
+def nested_roots(roots: dict[str, Path]) -> dict[str, dict[str, str]]:
+    """Child prefixes in each repo, deepest first. Roots must already be resolved."""
+    if len(set(roots.values())) != len(roots):
+        raise ValueError("Two source ids refer to the same folder. Select it only once.")
+    ordered = sorted(roots, key=lambda key: len(roots[key].parts), reverse=True)
+    return {
+        repo: {str(roots[k].relative_to(root)) + "/": k for k in ordered if root in roots[k].parents}
+        for repo, root in roots.items()
+    }
+
+
+def ownership_notes(nested: dict[str, dict[str, str]]) -> list[str]:
+    return [
+        f"Deepest source owns each file. Use {child}:file.js for {parent}:{prefix}file.js."
+        for parent, children in nested.items()
+        for prefix, child in children.items()
+    ]

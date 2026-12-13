@@ -297,7 +297,7 @@ def inherit_page_objects(
     conn: sqlite3.Connection,
     e2e_nodes: Sequence[tuple[int, str, str, dict[str, Any]]],
     modules: Mapping[tuple[str, str], Mapping[str, Any]],
-    resolve: Callable[[str, str, str], str | None],
+    resolve: Callable[[str, str, str], tuple[str, str] | None],
 ) -> dict[int, list[tuple[str, str, str]]]:
     """Walk up to 3 import hops from each spec file, update changed `$.pom_test_ids` on its `e2e_test` nodes,
     and return each node's inherited `covers` refs (routes and operations) for edge resolution."""
@@ -307,14 +307,12 @@ def inherit_page_objects(
     @cache
     def walk(repo_id: str, rel: str) -> dict[str, list[str]]:
         out: dict[str, set[str]] = {}
-        seen, frontier = {rel}, {rel}
+        seen, frontier = {(repo_id, rel)}, {(repo_id, rel)}
         for _ in range(3):
-            specs = [(f, s) for f in frontier for s in modules.get((repo_id, f), {}).get("imports", ())]
-            frontier = {p for f, s in specs if (p := resolve(repo_id, f, s))} - seen
+            specs = [(f, s) for f in frontier for s in modules.get(f, {}).get("imports", ())]
+            frontier = {p for f, s in specs if (p := resolve(*f, s))} - seen
             seen |= frontier
-            for key, values in (
-                kv for f in frontier for kv in modules.get((repo_id, f), {}).get("pw_refs", {}).items()
-            ):
+            for key, values in (kv for f in frontier for kv in modules.get(f, {}).get("pw_refs", {}).items()):
                 out.setdefault(key, set()).update(values)
         return {k: sorted(v) for k, v in out.items()}
 

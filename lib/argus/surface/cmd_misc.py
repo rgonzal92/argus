@@ -62,14 +62,40 @@ def map_sync(ctx: Ctx, args: Args) -> str:
     drop, resolve = args.opt("--drop"), args.opt("--resolve")
     kind, repo = args.opt("--kind"), args.opt("--repo")
     after = _row_id(args, "--after")
+    mark, reopen = _row_id(args, "--mark-unresolvable"), _row_id(args, "--reopen")
+    reason, show = args.opt("--reason"), args.flag("--unresolvable")
     args.finish(0, 0)
+    if (mark is not None or reopen is not None or reason is not None or show) and (
+        not status
+        or full
+        or drop is not None
+        or resolve is not None
+        or kind is not None
+        or repo is not None
+        or (after is not None and not show)
+        or sum((show, mark is not None, reopen is not None)) != 1
+        or (mark is None) != (reason is None)
+    ):
+        raise Usage("Use --status with --mark-unresolvable ID --reason REASON, --reopen ID or --unresolvable")
     if not status and (kind, repo, after) != (None, None, None):
         raise Usage("--kind, --repo and --after narrow the batch of --status")
     conn = ctx.db()
     if status:
         cfg = ctx.config
+        uid = mark if mark is not None else reopen
+        if uid is not None:
+            with _refused("argus map sync --status"), db.write(conn):
+                sync.mark_row(conn, uid, reason)
+            return f"marked {uid} unresolvable ({reason})" if reason else f"reopened {uid}"
         snap = sync.map_status(
-            conn, cfg.source_repos, ctx.workspace, cfg.codemap.names, kind=kind, repo=repo, after=after
+            conn,
+            cfg.source_repos,
+            ctx.workspace,
+            cfg.codemap.names,
+            kind=kind,
+            repo=repo,
+            after=after,
+            show_excluded=show,
         )
         return tables.map_status(snap)
     if resolve is not None:
@@ -77,7 +103,8 @@ def map_sync(ctx: Ctx, args: Args) -> str:
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))
     cfg = ctx.config
     repos = tuple(r for r in cfg.source_repos if r.id != drop)  # sync drops every repo it is not given
-    report = sync.sync(conn, repos, ctx.workspace, cfg.codemap.names, full=full)
+    with _refused():
+        report = sync.sync(conn, repos, ctx.workspace, cfg.codemap.names, full=full)
     return tables.sync_report(report, unresolved_by_repo_kind(conn))
 
 

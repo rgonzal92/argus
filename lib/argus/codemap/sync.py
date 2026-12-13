@@ -21,7 +21,7 @@ rule records: a node, a ref, a constraint, an import spec) and misses (its synta
 needs is not static, so it records nothing or a nameless fact). A target that does not resolve across files is not
 a miss: it is an unresolved edge. Misses, by rule: route-jsx and route-object, a non-literal `path` or an element
 naming nothing imported or declared; route-lazy, a non-literal `import()` inside `lazy(...)`; route-nesting, a
-child of a route whose `path` is not literal; component-def, an anonymous default export rendering JSX;
+child of a route whose `path` is not literal;
 component-use, a capitalized tag neither imported nor declared; import, a non-literal `import()`; store-mobx, a
 makeObservable call outside a class declaration; store-read and flag-read, a computed member (`store[key]`);
 gql-document, an anonymous operation or a `gql` call without a template; gql-hook, a hook whose document is not
@@ -31,8 +31,8 @@ attribute; cs-rest-client, an HTTP call with a non-literal path or verb; cs-medi
 `new X(...)`, or outside a controller or resolver) in a file that names MediatR, IMediator, Mediator or ISender,
 elsewhere only a `*mediator*.Send(` (another Send, as HttpClient's, is no trigger); cs-fluent, a rule outside the
 catalog or a RuleFor or RuleForEach lambda that is not a member (modifiers such as WithMessage or When are neither);
-pw-test, a test or suite title that is not a static string. overlay, ts-type, guard-branch, cs-resolver, gql-input
-and schema-openapi never miss; the three other inactive rules never run. Counts are kept per file in
+pw-test, a test or suite title that is not a static string. component-def, overlay, ts-type, guard-branch, cs-resolver,
+gql-input and schema-openapi never miss; the three other inactive rules never run. Counts are kept per file in
 indexed_files.module and summed into meta `rule_counts:<repo>` at each sync that changes the map; rule_counts()
 adds the repos up.
 """
@@ -55,7 +55,8 @@ import msgspec
 from argus.codemap import csharp, graphql, openapi, pwtest, typescript
 from argus.codemap.facts import FileFacts, file_key, route_join, ver_wildcard
 from argus.codemap.impact import recompute_risk
-from argus.codemap.sources import SKIP_DIRS, files_in, git, listed, regular
+from argus.codemap.modules import Modules, mapper_graph, pair_targets
+from argus.codemap.sources import SKIP_DIRS, files_in, git, listed, nested_roots, ownership_notes, regular
 from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
@@ -74,7 +75,7 @@ LANGS = {
     ".json": "json",  # an OpenAPI document only (openapi.is_openapi)
 }
 POOL_THRESHOLD = 64
-RULES_VERSION = 7  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 8  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -86,6 +87,7 @@ class SyncReport(msgspec.Struct, frozen=True):
     edges: int
     unresolved: int
     elapsed_ms: float
+    excluded: int = 0
 
 
 class _Task(msgspec.Struct, frozen=True):
@@ -194,6 +196,7 @@ def sync(
     `base` is the folder relative repo roots are taken from."""
     t0 = time.perf_counter()
     names = names or CodemapNames()
+    children = nested_roots({r.id: (base / r.root).resolve() for r in repos})
     ids = _encode([r.id for r in repos]).decode()
     with write(conn):  # a dropped repo's nodes go with its files, by cascade
         dropped = conn.execute(
@@ -224,12 +227,18 @@ def sync(
         indexed = dict(
             conn.execute("SELECT rel_path, blake3_hash FROM indexed_files WHERE repo_id = ?", (repo.id,)).fetchall()
         )
-        rules = new_meta[f"rules:{repo.id}"] = content_hash(_encode([RULES_VERSION, str(root), repo.role, names]))
+        rules = new_meta[f"rules:{repo.id}"] = content_hash(
+            _encode([RULES_VERSION, str(root), repo.role, names, sorted(children[repo.id].items())])
+        )
         reread = full or meta.get(f"rules:{repo.id}") != rules  # what the rules read, or the rules, changed
         if reread:
             indexed = dict.fromkeys(indexed, "")
         since = None if reread or row is None else row[0]
         present, gone, dirty = _pick(root, since, head, indexed, json.loads(meta.get(f"dirty:{repo.id}", "[]")))
+        if children[repo.id]:
+            prefixes = tuple(children[repo.id])
+            present = {p for p in present if not p.startswith(prefixes)}
+            gone.update(p for p in indexed if p.startswith(prefixes))
         removed += [(repo.id, p) for p in sorted(gone)]
         ctx = contexts[repo.id] = typescript.ts_context(root, repo.id, names)
         new_meta[f"dirty:{repo.id}"] = _encode(sorted(dirty)).decode()
@@ -273,6 +282,7 @@ def sync(
             _invalidate_contracts(conn)
             resolve_all(conn, contexts)
             _reapply_pairs(conn)  # the mapper's pairs outlive a re-resolve
+            _restore_marks(conn)
             sync_pages(conn)
             pwtest.seed(conn)
             stale_meta += [(f"rule_counts:{r.id}", _encode(_repo_counts(conn, r.id)).decode()) for r in repos]
@@ -293,6 +303,7 @@ def sync(
         " (SELECT count(*) FROM unresolved_edges)"
     ).fetchone()
     return SyncReport(
+        excluded=len(_meta(conn, "map_marks", {})),
         parsed=len(results),
         removed=len(removed),
         nodes=counts[0],
@@ -367,77 +378,46 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
     """Rebuild code_edges and unresolved_edges from the refs stored on every node and the import specs
     stored on every file. Specs resolve against the files indexed now; a symbol a file does not declare
     is looked for through its re-exports, at most 5 hops."""
-    files: dict[str, set[str]] = {}
-    modules: dict[tuple[str, str], dict[str, Any]] = {}
-    for repo_id, rel, module in conn.execute("SELECT repo_id, rel_path, module FROM indexed_files"):
-        files.setdefault(repo_id, set()).add(rel)
-        if module:
-            modules[(repo_id, rel)] = json.loads(module)
+    graph = Modules(conn, contexts)
+    modules, by, resolve, exported = graph.modules, graph.by, graph.resolve, graph.exported
     rows = conn.execute("SELECT node_id, repo_id, rel_path, kind, name, attrs FROM code_nodes ORDER BY node_id")
-    by: dict[tuple[str, ...], list[int]] = {}
-    resolved: dict[tuple[str, str, str], tuple[str | None, str | None]] = {}
 
     def add(key: tuple[str, ...], node_id: int) -> None:
         by.setdefault(key, []).append(node_id)
 
-    def resolve(repo_id: str, rel: str, spec: str) -> tuple[str | None, str | None]:
-        key = (repo_id, os.path.dirname(rel) if spec.startswith(".") else "", spec)
-        if key not in resolved:
-            ctx = contexts.get(repo_id)
-            resolved[key] = typescript.resolve_spec(spec, rel, ctx, files.get(repo_id, set())) if ctx else (None, None)
-        return resolved[key]
-
-    @cache  # a name missing from a large barrel would otherwise walk its whole re-export tree per ref
-    def exported(tag: str, repo_id: str, rel: str, sym: str, hops: int = 0) -> list[int]:
-        found = by.get((tag, file_key(repo_id, rel), sym), [])
-        reexports = modules.get((repo_id, rel), {}).get("reexports", {})
-        if found or hops >= 5:
-            return found
-        via = [reexports[sym]] if sym in reexports else []
-        via += [[spec, sym] for spec in reexports.get("*", []) if sym != "default"]
-        for spec, orig in via:
-            path = resolve(repo_id, rel, spec)[0]
-            if path and (found := exported(tag, repo_id, path, orig, hops + 1)):
-                return found
-        doc = sym.removesuffix("Document")  # graphql-codegen names the document of operation X `XDocument`
-        return by.get(("operation", doc), []) if tag == "opconst" and doc != sym else []
-
     @cache
-    def validation(repo: str, source: str, spec: str, sym: str, hops: int = 0) -> set[tuple[str, str]]:
+    def validation(repo: str, source: str, spec: str, sym: str, hops: int = 0) -> set[tuple[tuple[str, str], str]]:
         path = resolve(repo, source, spec)[0]
         if not path or hops >= 5:
             return set()
-        mod = modules.get((repo, path), {})
+        mod = modules.get(path, {})
         if sym in mod.get("exports", {}):
             return {(path, mod["exports"][sym])}
         via = mod.get("reexports", {})
         if sym in via:
             target, original = via[sym]
-            return validation(repo, path, target, original, hops + 1)
+            return validation(*path, target, original, hops + 1)
         return {
-            pair
-            for target in via.get("*", [])
-            if sym != "default"
-            for pair in validation(repo, path, target, sym, hops + 1)
+            pair for target in via.get("*", []) if sym != "default" for pair in validation(*path, target, sym, hops + 1)
         }
 
     def rules(repo: str, source: str, attrs: dict[str, Any]) -> list[tuple[str, str, str]]:
-        groups = [(source, attrs.get("local_rules", []))]
+        groups = [((repo, source), attrs.get("local_rules", []))]
         for spec, sym in attrs.get("schema_imports", []):
             targets = validation(repo, source, spec, sym)
             if len(targets) == 1:
                 path, name = next(iter(targets))
-                groups.append((path, modules[repo, path].get("schemas", {}).get(name, [])))
+                groups.append((path, modules[path].get("schemas", {}).get(name, [])))
         result = []
         for path, rows in groups:
             for field, rule, value in rows:
                 if rule == "pattern_ref":
                     spec, _, sym = value.rpartition("#")
-                    targets = validation(repo, path, spec, sym)
+                    targets = validation(*path, spec, sym)
                     if len(targets) != 1:
                         continue
                     file, local = next(iter(targets))
-                    rule, value = "regex", modules[repo, file].get("patterns", {}).get(local)
+                    rule, value = "regex", modules[file].get("patterns", {}).get(local)
                     if not value:
                         continue
                 result.append((field, rule, value))
@@ -454,7 +434,7 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
         add((kind, name), node_id)
         if kind == "component":
             add(("comp", fk, name), node_id)
-            if a.get("default"):
+            if a.get("default") and name != "default":
                 add(("comp", fk, "default"), node_id)
         for attr, tag in (
             ("const", "opconst"),
@@ -504,13 +484,15 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 if not fk.startswith("@"):
                     dsts = by.get((tag, fk, sym), [])
                 elif path := resolve(repo_id, rel, fk[1:])[0]:
-                    dsts = exported(tag, repo_id, path, sym)
+                    dsts = exported(tag, *path, sym)
+                    if tag == "comp" and len(dsts) > 1:
+                        dsts = []
                 else:
                     continue  # an external package, or an import reported below from the file's specs
             elif tag == "hook":  # hook:<file>#<use<Name>Query>: the document a wrapper passes, else operation <Name>
                 fk, _, sym = rest.rpartition("#")
-                path = resolve(repo_id, rel, fk[1:])[0] if fk.startswith("@") else rel
-                dsts = exported("opconst", repo_id, path, sym) if path else []
+                path = resolve(repo_id, rel, fk[1:])[0] if fk.startswith("@") else (repo_id, rel)
+                dsts = exported("opconst", *path, sym) if path else []
                 op = typescript.GENERATED_HOOK.match(sym)
                 dsts = dsts or (by.get(("operation", op.group(1)), []) if op else [])
             elif tag == "url":  # a path an e2e test visits: the route pattern it is on
@@ -547,9 +529,18 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
             ]
             unresolved += [(src, "imports", text, reason) for text, reason in module.get("unresolved", [])]
     conn.execute("DELETE FROM code_edges")
+    # A stale Mapper batch must never answer a different row after a rebuild.
+    last = max(
+        _meta(conn, "map_last_id", 0), conn.execute("SELECT coalesce(max(id),0) FROM unresolved_edges").fetchone()[0]
+    )
+    _save(conn, "map_last_id", last + len(unresolved))
+    _save(conn, "map_answered", [])
     conn.execute("DELETE FROM unresolved_edges")
     conn.executemany("INSERT OR IGNORE INTO code_edges(src, dst, kind, variant) VALUES (?,?,?,?)", sorted(edges))
-    conn.executemany("INSERT INTO unresolved_edges(src, kind, target_text, reason) VALUES (?,?,?,?)", unresolved)
+    conn.executemany(
+        "INSERT INTO unresolved_edges(id,src, kind, target_text, reason) VALUES (?,?,?,?,?)",
+        ((i, *row) for i, row in enumerate(unresolved, last + 1)),
+    )
     return len(edges), len(unresolved)
 
 
@@ -650,6 +641,9 @@ class MapStatus(msgspec.Struct, frozen=True):
     scope: str = ""  # '' when no filter was given
     generated: tuple[tuple[str, int], ...] = ()  # (repo, imports of git-ignored files)
 
+    notes: tuple[str, ...] = ()
+    excluded: list[MapperRow] | None = None
+
 
 def _where(kind: str | None, repo: str | None, after: int | None) -> tuple[str, list[str | int]]:
     tests = [("u.kind = ?", kind), ("n.repo_id = ?", repo), ("u.id > ?", after)]
@@ -719,6 +713,7 @@ def map_status(
     kind: str | None = None,
     repo: str | None = None,
     after: int | None = None,
+    show_excluded: bool = False,
 ) -> MapStatus:
     """Gather Code map totals, unresolved breakdown, generated-import hints, and one Mapper batch."""
     where, params = _where(kind, repo, after)
@@ -734,7 +729,21 @@ def map_status(
     scope = ", ".join(f"{k} {v}" for k, v in (("kind", kind), ("repo", repo), ("id after", after)) if v is not None)
     rows = unresolved_rows(conn, kind=kind, repo=repo, after=after)
     gen = generated_imports(conn, repos, base, names)
-    return MapStatus(pages.map_counts(conn), unresolved_by_repo_kind(conn), rows, total, reasons, scope, gen)
+    marks = _meta(conn, "map_marks", {})
+    notes = ownership_notes(nested_roots({r: Path(root) for r, root in conn.execute("SELECT repo_id,root FROM repos")}))
+    if marks:
+        notes.append(f"{len(marks)} unresolvable excluded. See --status --unresolvable")
+    excluded: list[MapperRow] | None = None
+    if show_excluded:
+        excluded = [
+            (int(uid), file_key(data[0], data[1]), "served_by", data[5], data[-1])
+            for uid, data in marks.items()
+            if int(uid) > (after or 0)
+        ]
+        excluded.sort()
+    return MapStatus(
+        pages.map_counts(conn), unresolved_by_repo_kind(conn), rows, total, reasons, scope, gen, tuple(notes), excluded
+    )
 
 
 class ResolvePair(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=True):
@@ -749,10 +758,59 @@ PAIRS_KEY = "resolved_pairs"  # meta: [src node, its file's hash, kind, target t
 Pair = tuple[int, str, str, str, str, str]
 
 
-def _targets(conn: sqlite3.Connection, src: int, file: str, name: str) -> list[int]:
-    repo, colon, rel = file.partition(":")
-    sql = "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path = ? AND ? IN ('', name) AND node_id != ?"
-    return [r[0] for r in conn.execute(sql, (repo, rel, name, src))] if colon else []
+def _meta(conn: sqlite3.Connection, key: str, default: Any) -> Any:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def _save(conn: sqlite3.Connection, key: str, value: Any) -> None:
+    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", (key, _encode(value).decode()))
+
+
+_MARK_ROW = """SELECT n.repo_id,n.rel_path,n.kind,n.name,f.blake3_hash,u.target_text,u.reason
+ FROM unresolved_edges u JOIN code_nodes n ON n.node_id=u.src JOIN indexed_files f USING(repo_id,rel_path)
+ WHERE u.kind='served_by'"""
+
+
+def mark_row(conn: sqlite3.Connection, uid: int, reason: str | None) -> None:
+    marks = _meta(conn, "map_marks", {})
+    if reason is None:
+        if str(uid) not in marks:
+            raise ValueError("No such exclusion. Check --status --unresolvable")
+        repo, rel, kind, name, digest, text, original, _ = marks.pop(str(uid))
+        conn.execute(
+            """INSERT INTO unresolved_edges(id,src,kind,target_text,reason)
+        SELECT ?,node_id,'served_by',?,? FROM code_nodes JOIN indexed_files USING(repo_id,rel_path)
+        WHERE repo_id=? AND rel_path=? AND kind=? AND name=? AND blake3_hash=?""",
+            (uid, text, original, repo, rel, kind, name, digest),
+        )
+    else:
+        if reason not in ("external_service", "test_client"):
+            raise ValueError("Use external_service or test_client")
+        row = conn.execute(_MARK_ROW + " AND u.id=?", (uid,)).fetchone()
+        if not row:
+            raise ValueError("Only pending served_by rows can be marked unresolvable")
+        marks[str(uid)] = [*row, reason]
+        conn.execute("DELETE FROM unresolved_edges WHERE id=?", (uid,))
+    _save(conn, "map_marks", marks)
+
+
+def _restore_marks(conn: sqlite3.Connection) -> None:
+    marks = _meta(conn, "map_marks", {})
+    if not marks:
+        return
+    kept = {}
+    for data in marks.values():
+        row = conn.execute(
+            """SELECT u.id FROM unresolved_edges u JOIN code_nodes n ON n.node_id=u.src
+        JOIN indexed_files f USING(repo_id,rel_path) WHERE u.kind='served_by' AND n.repo_id=? AND n.rel_path=?
+        AND n.kind=? AND n.name=? AND f.blake3_hash=? AND u.target_text=? AND u.reason=? LIMIT 1""",
+            data[:-1],
+        ).fetchone()
+        if row:
+            kept[str(row[0])] = data
+            conn.execute("DELETE FROM unresolved_edges WHERE id=?", (row[0],))
+    _save(conn, "map_marks", kept)
 
 
 def _link(conn: sqlite3.Connection, src: int, dsts: list[int], kind: str) -> int:
@@ -771,22 +829,30 @@ def _pairs(conn: sqlite3.Connection, keep: list[Pair] | None = None) -> list[Pai
     return msgspec.json.decode(row[0], type=list[Pair]) if row else []
 
 
-def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tuple[int, list[int]]:
+def resolve_pairs(conn: sqlite3.Connection, pairs: Sequence[ResolvePair]) -> tuple[int, list[tuple[int, str]]]:
     """Store Mapper pairs inside caller's write: add edges, delete resolved rows, and persist in meta."""
     added, refused, kept = 0, [], _pairs(conn)
+    graph = mapper_graph(conn)
+    answered = set(_meta(conn, "map_answered", []))
     for p in pairs:
         row = conn.execute(
             "SELECT u.src, u.kind, u.target_text, f.blake3_hash FROM unresolved_edges u JOIN code_nodes n"
             " ON n.node_id = u.src JOIN indexed_files f USING (repo_id, rel_path) WHERE u.id = ?",
             (p.id,),
         ).fetchone()
-        if not (dsts := _targets(conn, row[0], p.file, p.name) if row else []):
-            refused.append(p.id)
+        if not row:
+            refused.append((p.id, "already_resolved" if p.id in answered else "unknown_row"))
             continue
+        dsts, reason = pair_targets(graph, row[0], p.file, p.name, row[2])
+        if not dsts:
+            refused.append((p.id, reason))
+            continue
+        answered.add(p.id)
         added += _link(conn, row[0], dsts, row[1])
         conn.execute("DELETE FROM unresolved_edges WHERE id = ?", (p.id,))
         kept.append((row[0], row[3], row[1], row[2], p.file, p.name))
     _pairs(conn, kept)
+    _save(conn, "map_answered", sorted(answered))
     return added, refused
 
 
@@ -810,13 +876,20 @@ def _rekey_pairs(conn: sqlite3.Connection, sources: dict[int, tuple[str, str, st
 def _reapply_pairs(conn: sqlite3.Connection) -> int:
     """After a re-resolve, inside caller's write: re-apply surviving Mapper pairs and drop stale ones."""
     kept = []
-    for src, digest, kind, text, file, name in _pairs(conn):
+    pairs = _pairs(conn)
+    if not pairs:
+        return 0
+    graph = mapper_graph(conn)
+    for src, digest, kind, text, file, name in pairs:
         same = conn.execute(
             "SELECT 1 FROM code_nodes n JOIN indexed_files f USING (repo_id, rel_path)"
             " WHERE n.node_id = ? AND f.blake3_hash = ?",
             (src, digest),
         ).fetchone()
-        if same and (dsts := _targets(conn, src, file, name)):
+        pending = conn.execute(
+            "SELECT 1 FROM unresolved_edges WHERE src=? AND kind=? AND target_text=?", (src, kind, text)
+        ).fetchone()
+        if same and pending and (dsts := pair_targets(graph, src, file, name, text)[0]):
             _link(conn, src, dsts, kind)
             conn.execute(
                 "DELETE FROM unresolved_edges WHERE src = ? AND kind = ? AND target_text = ?", (src, kind, text)

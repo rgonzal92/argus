@@ -55,3 +55,8 @@ def test_two_strikes_share_one_placement_read(conn: sqlite3.Connection) -> None:
         assert len(reads) == 1
     finally:
         conn.set_trace_callback(None)
+
+
+def test_health_boundary_includes_five_percent() -> None:
+    assert "within it" in tables.unresolved(19, 1, [])[0]
+    assert "above it" in tables.unresolved(18, 1, [])[0]

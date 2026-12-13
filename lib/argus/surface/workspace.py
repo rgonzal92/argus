@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from argus.codemap.sources import repos
+from argus.codemap.sources import nested_roots, ownership_notes, repos
 from argus.core.channels import find_channel
 from argus.store.preflight import check_idle
 
@@ -215,6 +215,8 @@ def plan(
         "settings": "merge permissions and sandbox exclusions" if write else "leave unchanged",
         "backup_and_convert": legacy,
         "login_required": legacy or not old,
-        "warnings": [] if sources else ["No sources. Code mapping and automatic discovery will be limited."],
+        "warnings": ownership_notes(nested_roots({r["id"]: (root / r["root"]).resolve() for r in sources}))
+        if sources
+        else ["No sources. Code mapping and automatic discovery will be limited."],
     }
     return Plan(root, old, config, sources, write, refresh, state, preview)

@@ -9,7 +9,7 @@ from pathlib import Path
 import msgspec
 
 from argus.codemap.impact import ImpactHit
-from argus.codemap.sync import MapperRow, MapStatus, SyncReport
+from argus.codemap.sync import MAPPER_BATCH, MapperRow, MapStatus, SyncReport
 from argus.core.models import Bug, BugHit, Draft, JsonValue, Sighting, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine import triage
@@ -53,6 +53,8 @@ def unresolved(edges: int, missing: int, by: Sequence[tuple[str, str, int]]) -> 
 def sync_report(r: SyncReport, by: Sequence[tuple[str, str, int]] = ()) -> str:
     head = f"map synced: {_n(r.parsed, 'file')} parsed, {r.removed} removed"
     head = f"{head}; {r.nodes} nodes, {r.edges} edges, {r.unresolved} unresolved ({r.elapsed_ms:.0f} ms)"
+    if r.excluded:
+        head += f", {r.excluded} unresolvable excluded"
     return "\n".join([head, *unresolved(r.edges, r.unresolved, by)])
 
 
@@ -85,6 +87,13 @@ def map_status(s: MapStatus) -> str:
     head = f"map: {', '.join(f'{v} {k}' for k, v in s.totals.items())}"
     by = unresolved(s.totals["edges"], s.totals["unresolved_edges"], s.by_repo_kind)
     lines = [head, *by, *_reason_lines(s.reasons)]
+    lines.extend(mask(clean(note)) for note in s.notes)
+    if s.excluded is not None:
+        shown = _mapper_rows(s.excluded[:MAPPER_BATCH])
+        lines.append(f"unresolvable: {len(shown)} of {len(s.excluded)} rows. Use --status --reopen ID to undo")
+        if shown:
+            lines.append(fence("\n".join(shown)))
+        return "\n".join(lines)
     why = "generated code not generated yet: run the app's code generation, then argus map sync"
     lines += [f"{repo} imports: {_n(n, 'import')} of git-ignored files, {why}" for repo, n in s.generated]
     if not s.rows:
@@ -98,8 +107,10 @@ def map_status(s: MapStatus) -> str:
     return "\n".join([*lines, head, fence("\n".join(found)), tail])
 
 
-def resolved(added: int, refused: Sequence[int]) -> str:
-    return f"resolved: {_n(added, 'edge')} added" + (f"; refused ids {', '.join(map(str, refused))}" if refused else "")
+def resolved(added: int, refused: Sequence[tuple[int, str]]) -> str:
+    return "\n".join(
+        [f"resolved: {_n(added, 'edge')} added", *(f"refused {uid} {mask(clean(reason))}" for uid, reason in refused)]
+    )
 
 
 def impact_hits(key: str, files: Sequence[str], hits: Sequence[ImpactHit]) -> str:

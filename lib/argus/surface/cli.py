@@ -146,7 +146,9 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "admin gc": ("", "remove stored data past its retention"),
     "admin clean-diag": ("", "counts-only diagnostics to share (CLEAN_DIAG.json)"),
     "map sync": (
-        "[--full] [--drop <repo>] | --status [--kind <kind>] [--repo <repo>] [--after <id>] | --resolve <json|@path>",
+        "[--full] [--drop <repo>] | --status [--kind <kind>] [--repo <repo>] [--after <id>] | --resolve <json|@path>"
+        " | --status --mark-unresolvable <id> --reason <external_service|test_client>"
+        " | --status --unresolvable [--after <id>] | --status --reopen <id>",
         "build or refresh the code map; --status: totals and the next batch of unresolved edges",
     ),
     "bug attach-logs": ("<bug> @<path> [--run <run>]", "attach masked logs (a file, or inline) to a bug"),

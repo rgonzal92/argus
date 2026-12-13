@@ -231,3 +231,13 @@ def test_preview_and_stale_approval_do_not_install(root: Path) -> None:
     failed = subprocess.run([*command, "--apply", approval], cwd=root, env=env)
     assert failed.returncode and (home / "attempted").exists() and not (home / ".local/bin/argus").exists()
     assert not (root / ".argus").exists()
+
+
+def test_preview_shows_nested_source_keys_and_rejects_equal_roots(root: Path) -> None:
+    (root / "api/web").mkdir(parents=True)
+    sources = [{"id": "api", "role": "backend", "root": "api"}, {"id": "ui", "role": "frontend", "root": "api/web"}]
+    plan = workspace.plan(root, "r", "i", "", url=URL, sources=sources, settings=False)
+    assert "ui:file.js" in plan.preview["warnings"][0]
+    sources[1]["root"] = "api/web/.."
+    with pytest.raises(ValueError, match="same folder"):
+        workspace.plan(root, "r", "i", "", url=URL, sources=sources, settings=False)
