@@ -268,7 +268,7 @@ def test_record_page_through_the_cli_says_which_ids_were_recorded_unverified(ctx
         r = invoke(cmd_run.run_record_page, ctx, [*argv, "--no-preconditions", AC1])
         assert r.exit == 0, r.err
         assert r.out.splitlines()[:2] == [f"lease {lease}: page {UNIT} {head}", f"#{ac} {said}: {why}"]
-        assert r.meta["ac_macros"] == []
+        assert r.meta["ac_macros"] == {}
 
 
 def test_close_sweep_through_the_cli_says_partial_or_the_outcome(ctx: Ctx) -> None:

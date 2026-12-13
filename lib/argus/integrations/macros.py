@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -127,6 +127,7 @@ async def replay(
     quiet_ms: int = REPLAY_QUIET_MS,
     timeout_ms: float = STEP_TIMEOUT_MS,
     allow_writes: bool = False,
+    landed: Callable[[], Awaitable[bool]] | None = None,
 ) -> Replay:
     """Run the macro's steps in the lease's page, stopping at the first that fails, and book the outcome. A macro
     that writes is refused, unbooked, unless `allow_writes`: only a write probe, inside `watch_creates`, sets it."""
@@ -148,9 +149,11 @@ async def replay(
             )
             await lease.network.idle(quiet_ms=quiet_ms, timeout_ms=int(timeout_ms))
             done += 1
+        if landed and not await landed():
+            error = "macro ended on another page"
     except (LocatorMiss, Error, TimeoutError) as e:
         error = mask(first_line(e))
-    ok = done == len(macro.steps)
+    ok = done == len(macro.steps) and not error
     async with awrite(conn):
         record_replay(conn, macro.name, ok, build)
         if run_id is not None:

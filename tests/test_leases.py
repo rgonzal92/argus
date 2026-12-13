@@ -399,7 +399,7 @@ def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn
         now=1_001,
     )
     (ob,) = coverage.for_run(conn, run_id)
-    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == ()
+    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == {}
     assert rec.downgraded == {ac: "reached /b, leased /a"}
     (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
     assert ev.payload["unverified"] == {str(ac): "reached /b, leased /a"}
@@ -508,7 +508,7 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
         now=2_000,
     )
     page = rec.page
-    assert (rec.bug_id, rec.ac_macros) == (None, ())  # no finding; an explore Run has no ticket to name macros by
+    assert (rec.bug_id, rec.ac_macros) == (None, {})  # no finding; an explore Run has no ticket to name macros by
     assert (page.status, page.result_cas, page.lease_id) == (P.DONE, "cas_result", None)
     got = {o.obligation_id: (o.status, o.resolved_by, o.bug_id, o.evidence_cas) for o in coverage.for_run(conn, run_id)}
     assert got == {
@@ -577,7 +577,7 @@ def test_what_an_explorer_records_for_a_hinted_unsettled_criterion_is_capped_at_
         now=1_001,
     )
     (ob,) = [o for o in coverage.for_run(conn, run_id) if o.obligation_id == ac]
-    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == ()  # never FAILED (nor VERIFIED) on a hint
+    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == {}  # never FAILED (nor VERIFIED) on a hint
     assert rec.downgraded == {ac: "not settled. A hint: Limit max 200; recorded FAILED"}
     assert rec.bug_id is not None  # the bug it found is kept and listed
 
@@ -630,7 +630,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
         data={AC1: ("/a", "the badge list")},
         now=1_001,
     )
-    assert rec.bug_id is not None and rec.ac_macros == (ac_macro_name("DEMO-7", AC1, "Saves"),)
+    assert rec.bug_id is not None and rec.ac_macros == {ac_macro_name("DEMO-7", AC1, "Saves"): None}
     assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}
     (_, step) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (

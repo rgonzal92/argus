@@ -13,7 +13,7 @@ import msgspec
 
 from argus.core.config import GrafanaConfig
 from argus.core.enums import ObligationKind, ObligationStatus, PageQueueStatus, RunStatus
-from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
+from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct, matches_assertion
 from argus.core.sanitize import mask
 from argus.engine import dispatcher, fsm, hydrator, obligations, triage
 from argus.engine.ports import BROWSER_EVIDENCE, BROWSER_STEP, EXPECT_OP, PAGE_RECORDED, CodeFacts, ac_macro_name
@@ -57,7 +57,7 @@ class Finding(Struct, frozen=True):
 class Recorded(Struct, frozen=True):
     page: RunPage
     bug_id: str | None  # the finding's bug, which each FAILED resolution without a bug of its own takes
-    ac_macros: tuple[str, ...]  # ac_macro_name of each criterion verified now: the lease's steps are stored as these
+    ac_macros: dict[str, str | None]  # Macro name to optional final assertion
     own_change: bool | None = None  # whether the finding's bug was placed on the ticket's own change
     # obligation id -> why it was recorded UNVERIFIED: a VERIFIED that did not stand, or a criterion with no match
     downgraded: dict[int, str] = msgspec.field(default_factory=dict)
@@ -312,13 +312,9 @@ def record_page(
             for ref, text in assertions.items():
                 if (
                     ref not in eligible
-                    or not text.strip()
-                    or text == "idle"
-                    or mask(text) != text
                     or not final
                     or final.page_id != page.page_id
-                    or final.payload.get("op") != "wait"
-                    or final.payload.get("value") != text
+                    or not matches_assertion(text, final.payload.get("op"), final.payload.get("value"))
                 ):
                     raise ValueError(f"--assert-text {ref} needs a matching final browser wait on the leased page")
         for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
@@ -384,5 +380,5 @@ def record_page(
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         key = run.ticket_key if run else None
         verified = [mine[i] for i in said.verified if mine[i].kind is ac]
-        macros = tuple(ac_macro_name(key, o.ref, o.text) for o in verified if key)
+        macros = {ac_macro_name(key, o.ref, o.text): (assertions or {}).get(o.ref) for o in verified if key}
         return Recorded(done, found, macros, own_change=own, downgraded=said.unverified, retried=said.retry)

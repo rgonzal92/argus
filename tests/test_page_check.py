@@ -215,8 +215,9 @@ def test_only_the_criteria_whose_macros_replay_pass(conn: sqlite3.Connection, ca
     task = _task(conn, "/orders", ac=names)
     for name in names[:2]:  # the third has no macro stored
         _macro(conn, name, task.page_id)
+    # Memory refuses unexpected replays.
+    assert not _check(conn, cas, Memory(conn), task).ac_passed
     browser = Memory(conn, replays={names[0]: True, names[1]: False})
-    assert not _check(conn, cas, browser, task).ac_passed
     for name in names[:2]:
         navigation.save_macro(
             conn, NavMacro(name, task.page_id, (MacroStep(op=MacroOp.WAIT, value="Saved"),), assert_text="Saved")
@@ -287,8 +288,7 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
         "lease",
         "page",
         "viewport 1440x900",
-        "replay",
-        "idle 300",  # the macro did not get through: the page is opened by its URL
+        "replay",  # the macro did not get through: the page is opened by its URL
         f"goto {BASE}/orders",
         "idle 300",
         "not_found",

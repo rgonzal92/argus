@@ -24,7 +24,6 @@ from argus.core.models import (
     PageOutcome,
     PageTask,
     ReproPlan,
-    ac_macro_id,
 )
 from argus.integrations import env_seed, locators, macros, monitors, page_check, probes
 from argus.integrations.auth import Auth
@@ -405,17 +404,11 @@ class BrowserRuntime:
         s = self.sessions.get(lease_id)
         return (s.page_id, s.path) if s is not None else None
 
-    async def finish(
-        self, lease_id: str, ac_macros: Sequence[str], *, source_run: str, assertions: dict[str, str] | None = None
-    ) -> None:
+    async def finish(self, lease_id: str, ac_macros: dict[str, str | None], *, source_run: str) -> None:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
             if (s := self.sessions.get(lease_id)) is not None:
-                for name in ac_macros:
-                    text = assertions.get(ac_macro_id(name)) if assertions else None
-                    if text:
-                        await s.harvest(name, source_run=source_run, assert_text=text)
-                    else:
-                        await s.harvest(name, source_run=source_run)
+                for name, text in ac_macros.items():
+                    await s.harvest(name, source_run=source_run, assert_text=text)
             await self.drop(lease_id)
 
     async def drop(self, lease_id: str) -> None:

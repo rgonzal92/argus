@@ -23,7 +23,7 @@ from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro, encode_json
-from argus.core.sanitize import MASK
+from argus.core.sanitize import MASK, mask
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import REF, LocatorMiss, Resolved, anchors_from_ref, claim, resolve
 from argus.integrations.macros import (
@@ -329,8 +329,8 @@ class Session:
                 await self.browser.wait_text(page, what)
             except TimeoutError as e:
                 raise SessionError(str(e)) from None
-        step = MacroStep(op=MacroOp.WAIT, value=what)
-        self.steps.append(Taken(step, started))
+        step = MacroStep(op=MacroOp.WAIT, value=mask(what))
+        self.steps.append(Taken(step, started, secret=step.value != what))
         self.last_steps = [step]
         return await self._output(page, await self._snap(page), notes)
 

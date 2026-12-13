@@ -220,6 +220,8 @@ def test_the_prepass_verifies_a_clean_pages_obligation_and_each_criterion_whose_
     row = _owed(conn, run_id)[AC1]
     assert (row.resolved_by, row.evidence_cas, row.updated_ms) == (BY.PREPASS, "cd" * 32, 5)
     obligations.prepass_checked(conn, run_id, other, clean=False, passed=[AC2])  # a page with an anomaly
+    assert _statuses(conn, run_id, "/other", AC2) == [O.OPEN, O.OPEN]
+    obligations.prepass_checked(conn, run_id, units, clean=False, passed=[AC2])
     assert _statuses(conn, run_id, "/other", AC2) == [O.OPEN, O.VERIFIED]
 
 

@@ -198,13 +198,7 @@ class Daemon:
             self.stop()
         if isinstance(lease := reply.meta.get("lease"), str) and (rt := self.ctx.browser) is not None:
             names, run = reply.meta.get("ac_macros"), str(reply.meta.get("run"))
-            assertions = reply.meta.get("assertions")
-            done = rt.finish(
-                lease,
-                names if isinstance(names, list) else [],
-                source_run=run,
-                assertions=cast(dict[str, str] | None, assertions),
-            )
+            done = rt.finish(lease, names if isinstance(names, dict) else {}, source_run=run)
             await _tend(f"finish lease {lease}", done)
         return reply
 
