@@ -219,3 +219,13 @@ shellcheck hooks/gate.sh scripts/wsl2_setup.sh
 ```
 
 Layer statement budgets are checked in `tests/test_line_budgets.py` and described in section 13 of the specification.
+
+### Check the installed runtime
+
+Run `argus admin doctor` and use the exact absolute path on the
+`runtime directory` line. For example, set `runtime` to that path and run
+`ls -l "$runtime/hooks"`. A wildcard such as `cd ~/.local/lib/argus/*` can
+match several installations. If the command fails, later relative reads
+use the old working directory. A shell error alone does not show that
+Argus denied the command. Keep vault restrictions in place and run doctor
+as the coordinator. Use `/argus:update` to preview any repair before approval.

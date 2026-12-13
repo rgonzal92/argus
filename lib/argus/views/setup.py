@@ -103,6 +103,7 @@ class CheckKind(StrEnum):
     GIT_IGNORE = "git ignore"
     GUARD_SCRIPT = "guard script"
     GUARD_SELF_TEST = "guard self-test"
+    COPY_UNKNOWN = "plugin comparison"
     PLUGIN_COPY = "plugin copy"
     SANDBOX = "sandbox"
     SANDBOX_EXCLUSION = "sandbox exclusion"
@@ -138,7 +139,8 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
     CheckKind.PERMISSION_MODE: ("WARN", "defaultMode bypassPermissions: the mint prompt may be skipped"),
     CheckKind.GIT_IGNORE: ("WARN", "run argus admin setup, which adds it to .git/info/exclude"),
     CheckKind.GUARD_SCRIPT: ("WARN", "not found: the guard self-test is skipped"),
-    CheckKind.GUARD_SELF_TEST: ("FAIL", "the guard let an explorer run a coordinator command (agent.scope)"),
+    CheckKind.GUARD_SELF_TEST: ("FAIL", "expected one agent.scope denial"),
+    CheckKind.COPY_UNKNOWN: ("WARN", "comparison unavailable"),
     CheckKind.PLUGIN_COPY: (
         "WARN",
         "differs from this checkout: claude plugin marketplace update argus && claude plugin update argus@argus,"
