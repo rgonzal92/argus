@@ -79,7 +79,9 @@ def test_repeat(conn: sqlite3.Connection) -> None:
     assert fsm._unchecked(conn, m._run(conn, r)) == [bug]
     with db.write(conn):
         bugs.set_status(conn, bug, BugStatus.CONFIRMED)
-        assert triage.stage(conn, bug, project_key="D") == triage.stage(conn, bug, project_key="D")
+        first = triage.stage(conn, bug, project_key="D")
+        assert triage.stage(conn, bug, project_key="D") == first
+        assert len(drafts.staged(conn)) == 1
 
 
 def test_report_twice(conn: sqlite3.Connection) -> None:
