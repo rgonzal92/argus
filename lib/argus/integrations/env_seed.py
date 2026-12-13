@@ -408,7 +408,9 @@ async def _restore_one(conn: sqlite3.Connection, net: Net, fx: Fixture) -> Fixtu
     async with awrite(conn):
         fixtures.mark(conn, fx.fixture_id, status)
     if status is FixtureStatus.ORPHANED and fx.teardown_args.get("restore") is True:
-        await _orphaned(conn, fx.run_id, f"{fx.kind} {fx.remote_id}: restore failed ({fx.teardown_op})")
+        await _orphaned(
+            conn, fx.run_id, f"{fx.kind} {fx.remote_id}: fixture {fx.fixture_id} restore failed ({fx.teardown_op})"
+        )
     return status
 
 
@@ -489,7 +491,8 @@ class WriteEnv:
         async with _target_lock(fx.kind, fx.remote_id):
             await self.live(lease)
             current = await _restore_args(lease, matches[0], self.base_url)
-            if encode_json(current) != encode_json(fx.teardown_args):
+            encode = msgspec.json.Encoder(order="sorted").encode
+            if encode(current) != encode(fx.teardown_args):
                 raise WriteRefused("record does not match its original baseline")
             async with awrite(self.conn):
                 if not fixtures.confirm_restore(self.conn, run, fixture_id):
@@ -570,7 +573,12 @@ class WriteEnv:
                     if (
                         restored := await _restore_finally(self.conn, lease.network, fx, timeout_s=self.restore_s)
                     ) is not FixtureStatus.TORN_DOWN:
-                        out.warnings.append(f"{fx.kind} {fx.remote_id} not restored: {restored}")
+                        next_step = (
+                            f"repair by hand, then argus seed verify-restore {run} {fx.fixture_id}"
+                            if restored is FixtureStatus.ORPHANED
+                            else f"argus seed teardown {run}"
+                        )
+                        out.warnings.append(f"{fx.kind} {fx.remote_id} not restored: {restored}. {next_step}")
             else:
                 try:
                     fx = await seed(self.conn, lease, recipe, base_url=self.base_url, run_id=run)

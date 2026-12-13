@@ -190,7 +190,7 @@ def _response(body: bytes, sent: object = None, ctype: str = "application/json",
         return body
 
     request = SimpleNamespace(
-        url="https://app/graphql",
+        url="https://app.example.com/graphql",
         resource_type="fetch",
         post_data="x" if sent is not None else None,
         post_data_json=sent,

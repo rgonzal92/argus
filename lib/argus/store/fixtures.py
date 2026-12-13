@@ -26,7 +26,7 @@ def register(conn: sqlite3.Connection, fx: Fixture) -> int:
 
 
 def live(conn: sqlite3.Connection, run_id: str, *, status: FixtureStatus = FixtureStatus.LIVE) -> list[Fixture]:
-    """LIVE fixtures of a Run in teardown order: last created, first removed."""
+    """Fixtures with the requested status for a Run in teardown order: last created, first removed."""
     rows = conn.execute(
         "SELECT fixture_id, run_id, kind, remote_id, tenant, teardown_op, teardown_args FROM fixtures_ledger"
         " WHERE run_id = ? AND status = ? ORDER BY fixture_id DESC",
@@ -35,6 +35,7 @@ def live(conn: sqlite3.Connection, run_id: str, *, status: FixtureStatus = Fixtu
     return [
         Fixture(
             fixture_id=r[0],
+            status=status,
             run_id=r[1],
             kind=r[2],
             remote_id=r[3],

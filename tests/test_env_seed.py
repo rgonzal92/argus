@@ -446,6 +446,10 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
             body={"operationName": "UpdateItem", "variables": {"branch": "south", "id": "42", "name": "x"}},
             operation="UpdateItem",
         )
+        with pytest.raises(WriteRefused, match="no captured call"):
+            async with env.provision(primary, "UpdateItem", page_id=9999):
+                pass
+        assert net.sent == 0
         async with env.provision(primary, "UpdateItem") as aimed:
             assert aimed.url == gql and aimed.created_ids == ("105",)
             assert aimed.body == {
@@ -567,13 +571,18 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
             ):
                 pass
         [orphan] = fixtures.live(conn, run_fail, status=FixtureStatus.ORPHANED)
-        assert orphan.fixture_id
+        assert orphan.fixture_id and orphan.status is FixtureStatus.ORPHANED
+        assert f"seed verify-restore {run_fail} {orphan.fixture_id}" in aimed.warnings[0]
         with pytest.raises(WriteRefused, match="baseline"):
             await restore_env(run_fail).verify_restore(
                 _lease(_FakeNet(200, UNIT.replace(b"120", b"121"))), orphan.fixture_id
             )
         repaired = _FakeNet(200, UNIT)
+        with pytest.raises(WriteRefused, match="matching restore recipe"):
+            await WriteEnv(conn, cas, REVIEWED, [], BASE, run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
         await restore_env(run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
+        with pytest.raises(WriteRefused, match="no such orphaned restore"):
+            await restore_env(run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
         assert repaired.sent == 1 and not fixtures.live_target(conn, "unit_settings", LIVE_UNIT)
 
         # 3. Racing writer between pre-check and ledger insert is caught inside awrite
@@ -914,3 +923,18 @@ def test_restore_requires_unique_matching_paths(
     with pytest.raises(WriteRefused, match="airflowLimit"):
         asyncio.run(run())
     assert net.sent == 0
+
+
+@pytest.mark.parametrize("error", [asyncio.CancelledError, sqlite3.OperationalError])
+def test_seed_interrupted_before_registration_keeps_id(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, error: type[BaseException]
+) -> None:
+    def interrupt(*_: object) -> None:
+        raise error
+
+    run = _new_run(conn, "run_interrupted")
+    monkeypatch.setattr(fixtures, "register", interrupt)
+    with pytest.raises(asyncio.CancelledError if error is asyncio.CancelledError else SeedError):
+        asyncio.run(seed(conn, _lease(_FakeNet(200, PARTIAL)), _create_recipe(), base_url=BASE, run_id=run))
+    [warning] = [e for e in events.for_run(conn, run) if e.event_type == "fixture.orphaned"]
+    assert "item 9" in str(warning.payload["missed"]) and not fixtures.pending(conn, run)
