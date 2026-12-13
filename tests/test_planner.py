@@ -527,3 +527,22 @@ def test_answer_after_plan_does_not_create_step_on_replan(conn: sqlite3.Connecti
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[2]]
     ac = next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
     assert ac.status is ObligationStatus.UNVERIFIED and "plan time" in (ac.waiver_reason or "")
+
+
+def test_replan_preserves_a_hinted_step_and_its_attempts(conn: sqlite3.Connection, cas: CAS) -> None:
+    p = _pages(conn, "/dashboard")
+    facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
+    body = "Badge\nAC1: the limit is TBD"
+    run = _hydrated(conn, cas, facts, body)
+    planner.plan(conn, cas, run.run_id, facts, hint=lambda *_: "old hint")
+    original = next(o.hint for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
+    assert original and "old hint" in original
+    with db.write(conn):
+        conn.execute("UPDATE runs SET status='AWAITING_CLOSE_DECISION' WHERE run_id=?", (run.run_id,))
+        conn.execute("UPDATE run_pages SET attempts=1 WHERE run_id=? AND step=?", (run.run_id, AC[1]))
+    _pages(conn, "/limit")
+    new = hydrator.ticket_from_paste(body + "\nAC2: red", KEY)
+    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    step = next(pg for pg in run_pages.for_run(conn, run.run_id) if pg.step == AC[1])
+    ac = next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
+    assert (step.page_id, step.attempts, ac.hint) == (p["/dashboard"], 1, original)

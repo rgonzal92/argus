@@ -14,11 +14,11 @@ from typing import NamedTuple
 
 import msgspec
 
-from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageReason, RunMode, RunStatus
+from argus.core.enums import BudgetMode, ObligationKind, PageReason, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
 from argus.core.sanitize import clean, mask
 from argus.engine import fsm, hydrator, obligations, unverified
-from argus.engine.hydrator import ACTOR, UNSETTLED, AcceptanceCriterion, Dossier, Ticket
+from argus.engine.hydrator import ACTOR, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
 from argus.store import coverage, db, decisions, events, pages, run_pages, runs
 from argus.store.cas import CAS
@@ -119,19 +119,21 @@ def build(
     unsettled = {
         ac.id: unverified.NOT_SETTLED
         for ac in acs
-        if f"{run.ticket_key} {ac.id} {UNSETTLED}: {ac.text}" in asked  # this text's question: an edit settles it
+        if hydrator.criterion_question(run.ticket_key or "", ac) in asked  # this text's question: an edit settles it
     }
-    settled = {
-        (o.ref, o.text)
-        for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
-        if o.status is ObligationStatus.UNVERIFIED and o.resolved_by is None
-    }
+    prior = {(o.ref, o.text): o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
+    existing = {(p.step, p.page_id) for p in run_pages.for_run(conn, run.run_id) if p.step}
     for ac in acs:
-        page_id = _ac_page(conn, ac, table, ranked or list(named))
+        old = prior.get((ac.id, ac.text))
+        page_id = old.page_id if old else _ac_page(conn, ac, table, ranked or list(named))
         obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
-        if (ac.id, ac.text) in settled:
+        if old:
+            # A later Decision or a new source of hints applies on the next Run.
+            unsettled.pop(ac.id, None)
+            if page_id is not None and (ac.id, page_id) in existing:
+                steps.append((ac.id, page_id))
             continue
         if page_id is not None and ac.id not in unsettled:
             steps.append((ac.id, page_id))
@@ -225,10 +227,11 @@ def replan(
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": hydrator.ticket_hash(ticket)})
         hydrator.ask(conn, ticket.key, amb)
+        previous = {(o.ref, o.text) for o in coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)}
+        unchanged = {
+            ref for kind, ref, text, _ in p.obligations if kind is K.ACCEPTANCE_CRITERION and (ref, text) in previous
+        }
+        run_pages.drop_steps(conn, run_id, keep=[step for step in p.steps if step[0] in unchanged])
         for ref in _apply(conn, run_id, p, replan=True):
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})
-        run_pages.drop_steps(conn, run_id, keep=p.steps)
-        if not run.review:  # nobody re-queues at the close Gate: a criterion left OPEN here is explored again
-            owed = coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=K.ACCEPTANCE_CRITERION)
-            run_pages.requeue(conn, run_id, [(o.page_id, o.ref) for o in owed if o.page_id is not None])
         return fsm.advance(conn, run_id)
