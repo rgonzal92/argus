@@ -80,11 +80,15 @@ async def check(
         reached, error = await browser.replay(macro, settle=True)
         if not reached and section:
             return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {error}")
+    if up and not reach.declared(conn, up):
+        up = None
     if not reached and unset and up is not None:  # a link on the page above may hold the values
         await browser.open(urljoin(base_url, up))
         await browser.learn()
         path, unset = sample_path(task.route, route_values.known(conn, route_params))
     if not reached:
+        if not unset and not reach.declared(conn, path):
+            return PageOutcome(PrepassResult.ERROR, error="No current route declaration. Follow a link from the app.")
         if unset:  # never a made-up id: a page that loads for it would pass as this one
             names, where = ", ".join(f":{n}" for n in unset), f"no link on {up}" if up else "no page above"
             why = f"no value for {names}: no URL visited, {where} and no URL in the ticket names one"
@@ -164,12 +168,14 @@ class LeasePage:
         look_key: str,
     ) -> None:
         self.conn, self.lease, self.page, self.mon, self.task = conn, lease, page, mon, task
+        self.requested = ""
         self.base_url, self.look_key = base_url, look_key
 
     async def open(self, url: str) -> str:
+        self.requested = url
         response: Response | None = await self.page.goto(url)
         await self.lease.network.idle(**IDLE)
-        return await reach.not_found(self.page, response)
+        return await reach.checked_missing(self.lease, self.page, response)
 
     async def learn(self) -> list[str]:
         return await reach.learn(self.conn, self.page, self.lease.network.cfg)
@@ -182,7 +188,10 @@ class LeasePage:
                 await self.lease.network.idle(**IDLE)
                 if pages.is_section(self.conn, t.page_id):
                     return True
-            return macros.page_id_of(self.conn, self.page) == t.page_id
+            self.requested = next(
+                (urljoin(self.base_url, s.target) for s in reversed(macro.steps) if s.op.value == "goto"), ""
+            )
+            return self.on_target()
 
         done = await macros.replay(
             self.conn, self.lease, macro, base_url=self.base_url, build=t.build, run_id=t.run_id, landed=landed
@@ -193,7 +202,17 @@ class LeasePage:
         return await audits.screenshot(self.page)
 
     def on_target(self) -> bool:
-        return macros.page_id_of(self.conn, self.page) == self.task.page_id
+        return (
+            reach.arrival(
+                self.conn,
+                self.lease.network.cfg,
+                self.base_url,
+                self.requested,
+                self.page.url,
+                macros.page_id_of(self.conn, self.page),
+            )
+            == self.task.page_id
+        )
 
     def at_sign_in(self) -> bool:
         return is_auth_call(self.lease.network.cfg.policy, self.page.url)

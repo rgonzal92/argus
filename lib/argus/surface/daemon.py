@@ -61,7 +61,7 @@ async def _tend(chore: str, call: Awaitable[object]) -> None:
     try:
         await call
     except Exception as e:
-        print(mask(f"argusd: {chore}: {type(e).__name__}: {e}"), file=sys.stderr)
+        print(mask(f"argusd: {chore}: {type(e).__name__}"), file=sys.stderr)
 
 
 class Daemon:
@@ -96,7 +96,7 @@ class Daemon:
                     break
                 await asyncio.sleep(0.02)
             else:
-                print(f"argusd: another daemon serves {self.ctx.workspace}", file=sys.stderr)
+                print("argusd: another daemon serves this workspace", file=sys.stderr)
                 return 0
             with suppress(FileNotFoundError):
                 os.unlink(self.path)  # stale: whoever made it no longer holds the lock
@@ -109,7 +109,7 @@ class Daemon:
                         self.ctx.upgrades.append(warning)
             except context.Unavailable as e:  # served all the same, so a client gets the way out at once
                 self._down = e
-                print(mask(f"argusd: {e.reason}"), file=sys.stderr)
+                print("argusd: store unavailable" + " (older argus)" * ("older argus" in e.reason), file=sys.stderr)
             if threading.current_thread() is threading.main_thread():  # before listening: a client may signal at once
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     asyncio.get_running_loop().add_signal_handler(sig, self.stop)
@@ -208,8 +208,8 @@ def main(argv: list[str]) -> int:
         sys.exit("usage: python -m argus.surface.daemon <workspace>")
     try:
         return asyncio.run(Daemon(Path(argv[0])).serve())
-    except PermissionError as e:
-        print(f"argusd: {e}", file=sys.stderr)
+    except PermissionError:
+        print("argusd: permission denied", file=sys.stderr)
         return 1
 
 

@@ -95,6 +95,7 @@ def explored(
     unsound: str = "",
     tries_left: bool = False,
     no_match: Collection[str] = (),
+    missing: dict[int, str] | None = None,
     bug_id: str | None = None,
     now: int | None = None,
 ) -> Explored:
@@ -108,6 +109,7 @@ def explored(
     fell = {i: unsound for i, r in said.items() if r[0] is O.VERIFIED and unsound}
     retry, why = (fell, {}) if tries_left else ({}, fell)  # with tries left it is a slip: the step is tried again
     why |= {acs[ref]: "no matching item" for ref in no_match}
+    why.update(missing or {})
     resolved, verified, reasons = [], [], dict[int, str]()
     for i, (status, bug, evidence) in {**dict.fromkeys(why, (O.UNVERIFIED, None, None)), **said}.items():
         if i in retry:

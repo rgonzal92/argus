@@ -208,6 +208,10 @@ ALTER TABLE runs DROP COLUMN persona;
 ALTER TABLE runs ADD COLUMN historical INTEGER NOT NULL DEFAULT 0;
 UPDATE runs SET historical = 1;
 """,
+    """
+CREATE TABLE research(scope TEXT, kind TEXT, note TEXT, sources TEXT CHECK(json_valid(sources)),
+ PRIMARY KEY(scope,kind,note)) STRICT, WITHOUT ROWID;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

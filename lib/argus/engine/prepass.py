@@ -33,7 +33,7 @@ from argus.engine.ports import (
     ac_macro_name,
 )
 from argus.engine.ports import PREPASS_PAGE as PREPASS_PAGE  # its home; the name tests and callers know it by
-from argus.store import coverage, db, events, navigation, run_pages, runs
+from argus.store import coverage, db, events, navigation, research, run_pages, runs
 from argus.store.db import now_ms
 
 ACTOR = fsm.PREPASS
@@ -110,7 +110,9 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None and not p.step):
         macro = navigation.macro_for_page(conn, p.page_id)
         key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
-        names = [ac_macro_name(key, o.ref, o.text) for o in mine] if key else []
+        names = (
+            [ac_macro_name(key, o.ref, o.text) for o in mine if not research.needs_live(conn, o.text)] if key else []
+        )
         acs = tuple(n for n in names if navigation.macro_by_name(conn, n))
         task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build)
         tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))

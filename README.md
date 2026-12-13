@@ -106,6 +106,26 @@ Use these skills in Claude Code from the Workspace.
 | `/argus:publish <draft>` | Preview and approve one Jira ticket or verification comment. |
 | `/argus:feedback --days 7` | Review delays, retries and costs using counts. |
 
+### Read-only criterion research
+
+Verification refreshes the code map when the configured checkouts are available.
+The Mapper traces each criterion to the rendering code, its settings and the list
+that supplies the data. The Coordinator saves cited facts with `run plan --research`.
+Only the local index holds file and commit references. A new source commit or a
+changed file invalidates the old facts at sync. The Explorer reads live values again.
+
+Set `app.qa_tenant_id` in the private workspace config to require a particular tenant.
+Argus supports a source-confirmed native select with a test id and local persistence.
+An unknown switch, a server-side switch or an unexpected active ID blocks browsing.
+This setting grants no write permission. For a known redirect, add an exact pair to
+`app.expected_redirects` as shown in `config.example.toml`.
+
+Use `browser goto --lookup` to keep a lease read-only through subsequent browser commands.
+Browser writes, probes and arbitrary script evaluation are unavailable in that mode.
+Use `--rule` on the record to describe the current values and the rule they select.
+Use `--missing` for an unresolved dependency or `--no-match` with `--found-by` for an
+unsuccessful search. Either leaves the criterion unverified.
+
 ### Verify, review and report
 
 1. Start with `/argus:verify PROJ-123`. Add `--review` to pause for plan approval and decisions at close.

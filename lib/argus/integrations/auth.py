@@ -497,7 +497,7 @@ class Auth:
             saved = json.loads(self._vault.get(SESSION))
             state, checks, fresh = await self._driver.keep_alive(auth.origins, auth, saved)
         except (Error, ProfileError, VaultError, ValueError) as e:
-            self._emit(f"argusd: session: keep-alive failed ({first_line(e)}); the next tick tries again")
+            self._emit(f"argusd: session: keep-alive failed ({type(e).__name__}); the next tick tries again")
             return False
         if any(c.verdict == SIGNED_OUT for c in checks):
             await self._driver.close_profile()

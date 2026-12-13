@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 
+from argus.codemap import research
 from argus.codemap.impact import MapFacts
 from argus.core.config import SESSION
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
@@ -109,11 +110,20 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
             ticket = hydrator.ticket_from_paste(raw, key) if paste else ctx.ticket(key)
             if not paste:
                 _field_list(ctx, key)
+        research.refresh(conn, ctx.config, ctx.workspace)
         run = hydrator.hydrate(
             conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, base_url=ctx.config.app.base_url
         )
         return view.status(
-            summary.status(conn, run_id, max_explorers=_most(ctx)), head=hydrator.render(hydrator.load(ctx.cas, run))
+            summary.status(conn, run_id, max_explorers=_most(ctx)),
+            head=(
+                f"research mapper: {ctx.agent('mapper')}"
+                + " (include tenant discovery)" * bool(ctx.config.app.qa_tenant_id)
+                + "\n"
+                if ctx.config.source_repos
+                else ""
+            )
+            + hydrator.render(hydrator.load(ctx.cas, run)),
         )
 
 
@@ -180,6 +190,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
     if (question := args.opt("--ask")) is not None:
         return _park(ctx, args, question.strip())
     approve, replan = args.flag("--approve"), args.flag("--replan")
+    trace = args.opt("--research")
     extra = args.many("--page")
     answer = args.opt("--answer")
     run_id, *text = args.finish(1)
@@ -191,11 +202,18 @@ def run_plan(ctx: Ctx, args: Args) -> str:
         raise Usage("give one of --approve, --replan or --answer <id> <answer>; only --answer takes text")
     with _engine(ctx, run_id) as conn:
         facts, run = MapFacts(conn), fsm.require(conn, run_id)
+        if trace is not None:
+            if run.status != "HYDRATED" or approve or replan or answer or extra:
+                raise Usage("Submit research separately before planning")
+            dossier = hydrator.load(ctx.cas, run)
+            research.save(conn, trace, {a.id: a.text for a in dossier.ticket.acs} if dossier.ticket else {})
+            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif approve:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
+            research.refresh(conn, ctx.config, ctx.workspace)
             ticket = ctx.ticket(run.ticket_key or "")
             planner.replan(
                 conn,
@@ -251,6 +269,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     title, symptom, severity, expect = (args.opt(f"--{o}") for o in ("bug", "symptom", "severity", "expect-text"))
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
     trace, reason, checked = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or "", args.opt("--checked")
+    rule, gap = args.opt("--rule"), args.opt("--missing")
     assertions: dict[str, str] = {}
     for pair in args.values("--assert-text"):
         ref, _, value = pair.partition("=")
@@ -262,7 +281,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     rest = args.finish(0, 0 if lease else 1)  # always: an option nobody asked for is a usage error
     lease = lease or next(iter(rest), None)
     if (
-        pairs[0].keys() != pairs[1].keys()
+        pairs[0].keys() != pairs[1].keys() - set(no_match)
         or not all(v for p in pairs for v in p.values())
         or len(set(refs := [*pairs[0], *no_match, *bare])) < len(refs)  # each criterion takes one
     ):
@@ -276,6 +295,11 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         raise Usage("--failed and a failed call's details need --bug <title> and --symptom <what the page shows>")
     if status is not None and not (status.isascii() and status.isdigit() and 100 <= int(status) <= 599):
         raise Usage(f"--http-status takes an HTTP status from 100 to 599, not {status!r}")
+    if no_match and (checked is not None or verified) and not pairs[0] and not bare:
+        raise Usage(
+            f"no matching item: argus run record-page --lease {lease} --done --no-match {no_match[0]}"
+            "\nOmit --verified and --checked"
+        )
     if bool(verified) != bool(checked and checked.strip()):
         raise Usage('--verified needs --checked "<what you asserted, naming the content or interaction>", and only it')
     if reason and outcome != ["blocked"]:
@@ -317,9 +341,12 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             facts=MapFacts(conn),
             reason=reason,
             checked=checked or "",
+            rule=rule or "",
+            gap=gap or "",
             reached=ctx.browser.reached(lease) if ctx.browser is not None else None,
             data={ref: (item, pairs[1][ref]) for ref, item in pairs[0].items()},
             no_match=no_match,
+            searches=pairs[1],
             no_preconditions=bare,
             assertions=assertions,
         )

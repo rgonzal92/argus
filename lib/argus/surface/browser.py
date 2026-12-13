@@ -105,6 +105,7 @@ def _verb(op: str, argc: int) -> AsyncHandler:
     async def verb(ctx: Ctx, args: Args) -> str:
         """`browser <op> <args> --lease L` (or the lease first); snapshot, screenshot: [--scope S]; snapshot: --depth;
         eval: --scope S as an option only, so that a scope never takes the expression's place"""
+        lookup = op == "goto" and args.flag("--lookup")
         scoped = op in ("snapshot", "screenshot")
         lease = args.opt("--lease")
         scope = args.opt("--scope") if scoped or op == "eval" else None
@@ -115,7 +116,9 @@ def _verb(op: str, argc: int) -> AsyncHandler:
         if scoped and scope is None and rest:
             scope = rest.pop(0)
         with _errors():
-            return await runtime_for(ctx).command(lease_id, op, *rest, scope=scope, depth=depth or None)
+            return await runtime_for(ctx).command(
+                lease_id, "lookup" if lookup else op, *rest, scope=scope, depth=depth or None
+            )
 
     return verb
 

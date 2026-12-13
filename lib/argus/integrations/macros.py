@@ -22,6 +22,7 @@ from argus.core.models import JsonValue, MacroStep, NavMacro
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import LocatorMiss, resolve
+from argus.integrations.reach import declared
 from argus.store import events
 from argus.store.navigation import record_replay, save_macro
 from argus.store.pages import page_for_path
@@ -101,6 +102,8 @@ async def run_step(
 ) -> None:
     page = await lease.page()
     if step.op is MacroOp.GOTO:
+        if not declared(conn, step.target):
+            raise LocatorMiss("No current route declaration")
         await page.goto(urljoin(base_url, step.target), timeout=timeout_ms)
     elif step.op is MacroOp.PRESS:
         await page.keyboard.press(step.value)

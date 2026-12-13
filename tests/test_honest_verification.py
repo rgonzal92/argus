@@ -245,6 +245,10 @@ def ctx(tmp_path: Path) -> Ctx:
 @pytest.mark.parametrize(
     ("argv", "said"),
     [
+        (
+            ["--no-match", AC1, "--checked", "searched"],
+            f"argus run record-page --lease lease_x --done --no-match {AC1}",
+        ),
         (["--verified", "1"], "--verified needs --checked"),
         (["--checked", "red"], "--verified needs --checked"),
         (["--data", f"{AC1}=u7"], 'each --data <AC>=<item id or path> needs its --found-by <AC>="'),

@@ -215,6 +215,7 @@ class Lease:
     context: BrowserContext  # a Share, with a persistent profile
     network: Net  # not "net": the clean-room check would read "<name> dot net" as a host name
     recorder: Recorder
+    tenant_matches: Callable[[], Awaitable[bool]] | None = None
     tenants: set[str] = field(default_factory=set)  # the session's own, once a write gate has read them
 
     async def page(self) -> Page:

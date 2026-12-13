@@ -98,6 +98,11 @@ class RepoConfig(Struct, frozen=True):
     service_name: str | None = None
 
 
+class Redirect(Struct, frozen=True):
+    source: str
+    destination: str
+
+
 class AppConfig(Struct, frozen=True):
     # 'host' or 'host:port' (see host_allowed). Unset: base_url's host and those of auth.origins (see _derive).
     staging_hosts: tuple[str, ...]
@@ -106,10 +111,18 @@ class AppConfig(Struct, frozen=True):
     api_origins: tuple[str, ...] | None = None
     base_url: str = ""  # where routes are opened, e.g. 'https://app.staging.example.com'
     ignore_noise: tuple[str, ...] = ()  # '/path-glob' or 'METHOD /path-glob': background calls no page waits on
+    qa_tenant_id: str | None = None
+    expected_redirects: tuple[Redirect, ...] = ()
     # values for a route's ':name' parts (see sample_path): name = "value", or '/a/route/:pattern' = its own table
     route_params: dict[str, str | dict[str, str]] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.qa_tenant_id is not None and not self.qa_tenant_id.strip():
+            raise ValueError("app.qa_tenant_id must be nonempty")
+        for pair in self.expected_redirects:
+            for path in (pair.source, pair.destination):
+                if not path.startswith("/") or "//" in path or set(path) & set("*?#:") or ambiguous_url(path):
+                    raise ValueError("app.expected_redirects requires exact local paths")
         _check_hosts("app.staging_hosts", self.staging_hosts)
         _check_hosts("app.auth_hosts", self.auth_hosts or ())
         _check_origins("app.api_origins", self.api_origins or ())

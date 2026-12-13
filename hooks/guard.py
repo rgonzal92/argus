@@ -31,12 +31,6 @@ _MASKS = [  # setup's: a header's whole value up to its quote (Basic b64, every 
     r"""(?i)(authorization|cookie|set-cookie|x-api-key)["']?\s*[:=]\s*["']?[^'"\n]*""",
     r"(?i)bearer\s+[a-z0-9._~+/=-]+",
 ]
-_LOG_MASKS = [
-    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
-    r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@]+:[^/\s@]+@",
-    r"""(?<!\S)(?:-[ub]|--user|--proxy-user|--password|--cookie)[ =]*(?:'[^']*'|"[^"]*"|\S+)""",  # -uuser:pw too
-    r"""(?i)(?:token|api_?key|passw(?:or)?d|pwd|secret)\w*["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)""",
-]  # always on; a key is found inside a longer name (GITHUB_TOKEN=) and through JSON quotes ("password": "x")
 _LISTS = {
     "jira.acli_read_commands": _ACLI,
     "jira.mcp_tool_patterns": ["mcp__*jira*", "mcp__*atlassian*"],
@@ -773,19 +767,9 @@ class Call:
         return "deny", "breaker", f"too many failures; run `argus run record-page --lease {lease} --blocked`"
 
     def log(self, event: str, rule: str) -> None:
-        """A line in .argus/guard/denials.log; of the input, the cwd and its first 200 characters, masked (or none):
-        with mask_patterns, and always for JWTs, URL credentials and token=, api_key=, password=, secret= values."""
-        text = (self.text or field(self.inp, "file_path") or field(self.inp, "path"))[:4096]  # where a match ends
-        try:
-            spans = [
-                m.span() for p in [*_LOG_MASKS, *self.pol.lists["secrets.mask_patterns"]] for m in re.finditer(p, text)
-            ]
-        except (re.error, OverflowError):
-            spans = [(0, len(text))]
-        hide = {k for a, b in spans for k in range(a, b)}  # overlapping matches make one masked run
-        preview = "".join("[masked]" * (k - 1 not in hide) if k in hide else ch for k, ch in enumerate(text))[:200]
-        rec = {"ts": int(time.time() * 1000), "event": event, "tool": self.tool, "rule": rule, "cwd": self.cwd}
-        line = json.dumps({**rec, "preview": preview}) + "\n"
+        """Count denials without recording command text or workspace names."""
+        rec = {"ts": int(time.time() * 1000), "event": event, "tool": self.tool, "rule": rule}
+        line = json.dumps({**rec, "cwd": "[masked]", "preview": "[masked]"}) + "\n"
         try:
             os.makedirs(d := os.path.join(self.ws, ".argus", "guard"), mode=0o700, exist_ok=True)
             path = os.path.join(d, "denials.log")
