@@ -54,11 +54,6 @@ SaveState = Callable[[StorageState], None]
 WaitForHuman = Callable[[Page], Awaitable[None]]
 Log = Callable[[str], None]
 
-ANCHOR = (
-    "<!doctype html><title>argus sign-in</title><p>argus: sign in in the other window, then close that window when"
-    " the app has loaded. This one closes by itself.</p>"
-)
-
 
 class SignInWaiter(Protocol):
     @property
@@ -230,7 +225,8 @@ async def _human(
     blocked: list[Block] | None,
     seen: list[str] | None,
 ) -> StorageState:
-    jar: list[list[Cookie]] = []
+    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    jar: list[Cookie] | None = None
     nudge, done = asyncio.Event(), asyncio.Event()
     wanted, found = {origin_of(o) for o in origins}, dict[str, str]()
 
@@ -238,31 +234,37 @@ async def _human(
         req, parts = resp.request, urlsplit(resp.url)
         ours = req.method == "GET" and 200 <= resp.status < 300 and origin_of(resp.url) in wanted
         if ours and not is_auth_call(net.cfg.policy, resp.url):
+            if req.resource_type == "document":
+                nudge.set()
             found.setdefault(f"{parts.scheme}://{parts.netloc}{parts.path or '/'}", req.resource_type)
 
     async def poll() -> None:
-        while not done.is_set():
+        nonlocal jar
+        while not done.is_set() and not page.is_closed():
             with contextlib.suppress(Error):
-                jar[:] = [await ctx.cookies()]
+                cookies = await ctx.cookies()
+                if not page.is_closed() or (cookies and not jar):
+                    jar = cookies
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(nudge.wait(), POLL_S)
             nudge.clear()
 
     poller = asyncio.create_task(poll())
     try:
-        if ctx.pages:
-            await ctx.pages[0].set_content(ANCHOR)
-        page = await ctx.new_page()
         page.on("load", lambda _: nudge.set())
         ctx.on("response", heard)
         await page.goto(origins[0])
         await wait(page)
         try:
-            return await ctx.storage_state(indexed_db=True)
+            state = await ctx.storage_state(indexed_db=True)
         except Error:
-            if not jar:
+            if jar is None:
                 raise
-            return cast(StorageState, {"cookies": jar[0], "origins": []})
+            state = {"cookies": [], "origins": []}
+        # Closing Chrome's last tab can drop session cookies even when storage_state succeeds.
+        if jar and (page.is_closed() or not state.get("cookies")):
+            state["cookies"] = [*jar]
+        return state
     finally:
         done.set()
         nudge.set()

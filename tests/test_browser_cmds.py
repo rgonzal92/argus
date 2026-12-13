@@ -1183,8 +1183,10 @@ async def test_a_page_check_requires_an_explicit_assertion(ctx: Ctx) -> None:
 
 
 async def _signs_in_and_closes(page: Page) -> None:
+    tabs = page.context.pages
     await click_sign_in("readonly")(page)
     await page.close()
+    assert tabs == [page]
 
 
 async def _closes_on(page: Page, url: str | None) -> None:
@@ -1198,6 +1200,9 @@ async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(
     browser.runtime_for(ctx, waiter=ScriptedSignIn(_signs_in_and_closes, wait_close=True))
     ctx.vault.delete("login")
     await _ok(browser.auth_login, ctx)
+    assert ctx.browser is not None
+    await ctx.browser.close()
+    ctx.browser = None  # rebuild the daemon runtime from the workspace
     out = await _ok(browser.auth_status, ctx)  # the shell's and each module's origin
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
 

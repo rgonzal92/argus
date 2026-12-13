@@ -252,6 +252,36 @@ async def test_sign_in_observes_get_requests_and_exports_only_readable_frames(
     await pool.stop()
 
 
+@pytest.mark.parametrize("browser_closed", [False, True])
+async def test_last_tab_close_keeps_the_latest_login_snapshot(cfg: NetConfig, browser_closed: bool) -> None:
+    ctx = context()
+    page = ctx.new_page.return_value
+    ctx.pages = [page]
+    saved = asyncio.Event()
+
+    async def snapshot() -> list[dict[str, str]]:
+        if ctx.cookies.await_count == 1:
+            return []
+        saved.set()
+        return [{"name": "session"}]
+
+    ctx.cookies.side_effect = snapshot
+    if browser_closed:
+        ctx.storage_state.side_effect = Error("closed")
+
+    async def close_after_load(tab: Page) -> None:
+        assert tab == page
+        await asyncio.sleep(0)
+        ctx.on.call_args.args[1](Mock(request=Mock(method="GET", resource_type="document"), url=page.url, status=200))
+        await saved.wait()
+        page.is_closed.return_value = True
+
+    async with asyncio.timeout(2):
+        state = await auth._human(ctx, Mock(cfg=cfg), [page.url], close_after_load, blocked=None, seen=None)
+    ctx.new_page.assert_not_awaited()
+    assert state.get("cookies") == [{"name": "session"}]
+
+
 async def test_sign_in_window_requires_a_completed_navigation(cfg: NetConfig) -> None:
     page = context().new_page.return_value
     waiter = auth.WindowSignIn(timeout_s=0)
