@@ -15,6 +15,7 @@ from pathlib import Path
 import msgspec
 
 from argus.codemap.facts import file_key, rest_key, ver_wildcard
+from argus.codemap.sources import nested_roots
 from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation
 from argus.store.pages import best_route, scale_risk
@@ -455,7 +456,13 @@ _CONTRACTS = (
 
 def _ticket_files(repos: list[tuple[str, str]], ticket_key: str) -> set[str] | None:
     try:
-        return {file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)}
+        children = nested_roots({repo: Path(root) for repo, root in repos})
+        return {
+            file_key(repo, rel)
+            for repo, root in repos
+            for rel in files_for_ticket(Path(root), ticket_key)
+            if not rel.startswith(tuple(children[repo]))
+        }
     except OSError:
         return None
 

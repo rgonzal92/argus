@@ -77,7 +77,7 @@ def test_typescript_counts_each_match_and_each_trigger_it_could_not_read() -> No
     assert _counts(counts, "import") == (3, 1)  # react, ./Badge, ./Lazy; import(name)
     assert _counts(counts, "route-lazy") == (1, 1)
     assert _counts(counts, "route-object") == (2, 1)  # path: P
-    assert _counts(counts, "component-def") == (1, 1)  # the anonymous default export
+    assert _counts(counts, "component-def") == (2, 0)  # the anonymous default export
     assert _counts(counts, "component-use") == (1, 1)  # <Unknown /> is neither imported nor declared
     assert _counts(counts, "query-param") == (1, 1)
     assert _counts(counts, "storage-key") == (1, 1)

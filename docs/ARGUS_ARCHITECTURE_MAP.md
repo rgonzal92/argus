@@ -110,14 +110,16 @@ A layer imports only from layers of a lower level, and surface also from views
   - public: `Operation`, `InputType`, `GraphQLFile`, `parse`
 - `argus.codemap.impact`: map impact: which pages a change can reach, ranked, plus what a page depends on.
   - public: `AUTHORIZE`, `MAX_DEPTH`, `DECAY`, `COVER_ABOVE`, `COVER_GROUPS`, `DARK_KINDS`, `RRF_K`, `SEARCH_CANDIDATES`, `Adjacency`, `Hit`, `Node`, `ImpactHit`, `Constraint`, `seeds_for_files`, `seeds_for_file_keys`, `walk_nodes`, `files_for_ticket`, `impact`, `Masks`, `Deps`, `dependencies`, `dark_nodes_in_files`, `dark_features`, `constraints_for_nodes`, `constraints`, `drift`, `services`, `recompute_risk`, `search_nodes`, `MapFacts`
+- `argus.codemap.modules`: Shared file ownership and export lookup for automatic links and Mapper pairs.
+  - public: `Modules`, `mapper_graph`, `pair_targets`
 - `argus.codemap.openapi`: The schema-openapi rule (spec 9.2): an OpenAPI 3.x or Swagger 2.0 document in JSON, read with the standard library.
   - public: `VERBS`, `is_openapi`, `extract`
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
   - public: `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `LOCATES`, `ACTS`, `NAV_ROLES`, `NARROWS`, `Key`, `Ref`, `is_spec`, `parse_locator`, `harvest`, `seed`, `pom_refs`, `extract`, `inherit_page_objects`, `e2e_tests_for`
 - `argus.codemap.sources`: Source repository detection shared by discovery and the read-only setup preview.
-  - public: `SPEC_SUFFIXES`, `SKIP_DIRS`, `git`, `regular`, `listed`, `files_in`, `ROLES`, `repos`
+  - public: `SPEC_SUFFIXES`, `SKIP_DIRS`, `git`, `regular`, `listed`, `files_in`, `ROLES`, `repos`, `nested_roots`, `ownership_notes`
 - `argus.codemap.sync`: Code map sync, status and Mapper resolution (spec section 9.4).
-  - public: `LANGS`, `POOL_THRESHOLD`, `RULES_VERSION`, `SyncReport`, `walk`, `sync`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`, `MAPPER_BATCH`, `MapperRow`, `MapStatus`, `unresolved_rows`, `unresolved_by_repo_kind`, `generated_imports`, `map_status`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `resolve_pairs`
+  - public: `LANGS`, `POOL_THRESHOLD`, `RULES_VERSION`, `SyncReport`, `walk`, `sync`, `resolve_all`, `rule_counts`, `sync_pages`, `churn`, `MAPPER_BATCH`, `MapperRow`, `MapStatus`, `unresolved_rows`, `unresolved_by_repo_kind`, `generated_imports`, `map_status`, `ResolvePair`, `PAIRS_KEY`, `Pair`, `mark_row`, `resolve_pairs`
 - `argus.codemap.typescript`: TypeScript and TSX extraction (spec 9.2, dimensions 1-4).
   - public: `DOCUMENT_KEYS`, `SCOPES`, `GQL_HOOKS`, `GENERATED_HOOK`, `HTTP_VERBS`, `OVERLAYS`, `OPEN_PROPS`, `STORE_INIT`, `STORAGE`, `RESOLVE_EXTS`, `JSX`, `TsContext`, `ts_context`, `Imported`, `parse`, `string_literal`, `callee`, `call_args`, `spec_paths`, `resolve_spec`, `read_imports`, `add_operation`, `extract`
 
@@ -242,10 +244,11 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.codemap.csharp` | `argus.codemap.facts` |
 | `argus.codemap.discover` | `argus.codemap.sources`, `argus.codemap.sync`, `argus.codemap.typescript`, `argus.core.config` |
 | `argus.codemap.explain` | `argus.codemap.impact`, `argus.codemap.pwtest`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.bugs`, `argus.store.decisions`, `argus.store.navigation`, `argus.store.pages`, `argus.store.signals` |
-| `argus.codemap.impact` | `argus.codemap.facts`, `argus.core.fingerprint`, `argus.core.models`, `argus.store.pages` |
+| `argus.codemap.impact` | `argus.codemap.facts`, `argus.codemap.sources`, `argus.core.fingerprint`, `argus.core.models`, `argus.store.pages` |
+| `argus.codemap.modules` | `argus.codemap.facts`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.config` |
 | `argus.codemap.openapi` | `argus.codemap.facts` |
 | `argus.codemap.pwtest` | `argus.codemap.facts`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.enums`, `argus.core.models`, `argus.store.navigation`, `argus.store.pages`, `argus.store.route_values` |
-| `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
+| `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.modules`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
 | `argus.core.auth` | `argus.core.models` |
 | `argus.core.config` | `argus.core.channels`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models` |

@@ -680,3 +680,43 @@ def test_reconcile_claim_only_after_publisher_stops(ctx: Ctx, acli: Path) -> Non
     assert recover("--published", "DEMO-6").exit == 1
     assert recover("--published", "DEMO-5").exit == 0
     assert _writes(acli) == []
+
+
+def test_status_exclusions_and_undo(ctx: Ctx) -> None:
+    _seed_unresolved(ctx, "web", "served_by", 1)
+    uid = str(sync.unresolved_rows(ctx.db(), kind="served_by")[0][0])
+    other = str(sync.unresolved_rows(ctx.db(), kind="imports")[0][0])
+
+    def status(*args: str) -> str:
+        result = call(ctx, cmd_misc.map_sync, "--status", *args)
+        assert result.exit == 0, result.err
+        return result.out
+
+    for row, reason in [(other, "test_client"), (uid, "other")]:
+        assert call(ctx, cmd_misc.map_sync, "--status", "--mark-unresolvable", row, "--reason", reason).exit == 1
+    assert call(ctx, cmd_misc.map_sync, "--status", "--reopen", uid, "--drop", "web").exit == 2
+    assert "test_client" in status("--mark-unresolvable", uid, "--reason", "test_client")
+    assert "1 unresolvable excluded" in status() and "served_by" not in status()
+    assert "unresolved: 1 of" in status()
+    assert "test_client" in status("--unresolvable")
+    assert "test_client" not in status("--unresolvable", "--after", uid)
+    assert "reopened" in status("--reopen", uid)
+    assert "served_by" in status() and "unresolved: 2 of" in status()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--reopen", "1"],
+        ["--status", "--mark-unresolvable", "1"],
+        ["--status", "--reason", "external_service"],
+        ["--status", "--reopen", "1", "--unresolvable"],
+        ["--status", "--unresolvable", "--kind", "imports"],
+        ["--status", "--reopen", "1", "--after", "1"],
+        ["--status", "--unresolvable", "--repo", "web"],
+        ["--status", "--reopen", "1", "--full"],
+        ["--status", "--reopen", "1", "--resolve", "-"],
+    ],
+)
+def test_exclusion_flags_require_one_status_action(ctx: Ctx, flags: list[str]) -> None:
+    assert call(ctx, cmd_misc.map_sync, *flags).exit == 2

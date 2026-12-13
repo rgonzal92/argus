@@ -386,7 +386,10 @@ def test_inherit_page_objects_walks_three_hops_handles_cycles_and_persists_pom_t
             ("pom/nav.ts", "./far"): "pom/far.ts",
         }
         inherited = pwtest.inherit_page_objects(
-            conn, [(nid, "e2e", "tests/shop.spec.ts", {})], modules, lambda _r, f, s: edges.get((f, s))
+            conn,
+            [(nid, "e2e", "tests/shop.spec.ts", {})],
+            modules,
+            lambda r, f, s: (r, edges[f, s]) if (f, s) in edges else None,
         )
         assert inherited == {nid: [("covers", "?url:/catalog", ""), ("covers", "?op:DashboardStats", "")]}
         attrs = json.loads(conn.execute("SELECT attrs FROM code_nodes WHERE node_id = ?", (nid,)).fetchone()[0])

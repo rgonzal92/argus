@@ -266,6 +266,8 @@ class _File:
     def declarations(self) -> None:
         tops: list[tuple[SgNode, bool]] = []
         defaults: set[str] = set()
+        anonymous = []
+
         for child in self.root.children():
             if child.kind() == "export_statement":
                 for s in [] if child.field("source") else child.find_all(kind="export_specifier"):
@@ -277,12 +279,20 @@ class _File:
                     if c.kind() == "identifier" and is_default:
                         defaults.add(c.text())
                     elif c.kind() == "call_expression" and is_default:  # observer(X), a(b(X)), connect(m)(X)
-                        defaults |= {a.text() for a in _wrapped(c) if a.kind() == "identifier"}
-                        tops += [(a, True) for a in _wrapped(c) if a.kind() == "function_expression"]
+                        wrapped = _wrapped(c)
+                        defaults |= {a.text() for a in wrapped if a.kind() == "identifier"}
+                        tops += [(a, True) for a in wrapped if a.kind() == "function_expression" and a.field("name")]
+                        if (
+                            len(wrapped) == 1
+                            and wrapped[0].kind() in ("arrow_function", "function_expression")
+                            and not wrapped[0].field("name")
+                            and _jsx(wrapped[0], self.tsx)
+                        ):
+                            anonymous.append(wrapped[0])
                         if (f := c.field("function")) is not None and f.text() == "gql":
                             self._gql(c, ["default"])
                     elif is_default and c.kind() in ("arrow_function", "function_expression") and _jsx(c, self.tsx):
-                        self.facts.tally("component-def", False)  # anonymous: no name for the node
+                        anonymous.append(c)
                     else:
                         tops.append((c, is_default))
             else:
@@ -295,10 +305,14 @@ class _File:
                     if body.kind() == "regex" and (pattern := _pattern(body)):
                         self.facts.patterns[name] = pattern
                 tsx = self.tsx and (_jsx(body, True) or _calls_hook(body))
-                if name[:1].isupper() and (tsx or _styled(body) is not None):
+                if (name[:1].isupper() or (is_default and name == "default")) and (tsx or _styled(body) is not None):
                     self.local_components.add(name)
                     if is_default:
                         defaults.add(name)
+        for body in anonymous:
+            comp = self.facts.node("component", "default", self.line(body), default=True)
+            self.facts.tally("component-def")
+            self._component_body(comp, body)
         for node, _ in tops:
             k = node.kind()
             if k == "class_declaration":
@@ -322,7 +336,16 @@ class _File:
     def _named(self, node: SgNode) -> list[tuple[str, SgNode]]:
         if node.kind() in ("function_declaration", "function_expression") and node.field("name"):
             return [(node.field("name").text(), node)]  # type: ignore[union-attr]
-        if node.kind() == "lexical_declaration":
+        if node.kind() in ("class", "class_declaration") and self.tsx:
+            name = node.field("name")
+            heritage = next((c for c in node.children() if c.kind() == "class_heritage"), None)
+            if heritage and re.match(r"extends\s+(?:React\.)?(?:Pure)?Component\b", heritage.text()):
+                return [
+                    (name.text() if name else "default", m)
+                    for m in (node.field("body") or node).children()
+                    if m.kind() == "method_definition" and (m.field("name") or m).text() == "render" and _jsx(m, True)
+                ]
+        if node.kind() in ("lexical_declaration", "variable_declaration"):
             return [
                 (d.field("name").text(), d.field("value"))  # type: ignore[union-attr,misc]
                 for d in node.find_all(kind="variable_declarator")

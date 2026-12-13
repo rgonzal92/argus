@@ -468,6 +468,9 @@ def test_the_guards_command_words_are_the_tables() -> None:
     [
         "map sync --status",
         "map sync --status --kind import --repo web --after 12",
+        "map sync --status --mark-unresolvable 12 --reason external_service",
+        "map sync --status --reopen 12",
+        "map sync --status --unresolvable",
         "--no-daemon map sync --status",
         'map sync --resolve \'[{"id": 12, "file": "web:src/pages/Orders.tsx", "name": "OrdersPage"}]\'',
         "map sync --resolve=@pairs.json",

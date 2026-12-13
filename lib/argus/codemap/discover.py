@@ -29,6 +29,7 @@ import msgspec
 from ast_grep_py import SgNode
 
 from argus.codemap import sync, typescript
+from argus.codemap.sources import nested_roots
 from argus.codemap.sources import repos as repos
 from argus.core.config import CodemapNames, RepoConfig, WorkspaceConfig
 
@@ -113,12 +114,13 @@ def learn(
         {} if mine.source_repos else {"source_repos": repos(workspace) if selected is None else selected}
     )
     found = mine.source_repos or tuple(msgspec.convert(r, RepoConfig) for r in doc["source_repos"])
+    children = nested_roots({r.id: (workspace / r.root).resolve() for r in found})
     sources = {
         f"{r.id}/{rel}": (workspace / r.root / rel).read_text(encoding="utf-8", errors="replace")
         for r in found
         if r.role == "frontend"
         for rel in sync.walk((workspace / r.root).resolve())
-        if rel.endswith((".ts", ".tsx"))
+        if not rel.startswith(tuple(children[r.id])) and rel.endswith((".ts", ".tsx"))
     }
     if named := names(sources):
         doc["codemap"] = {"names": named}

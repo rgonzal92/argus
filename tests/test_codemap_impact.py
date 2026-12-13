@@ -1579,7 +1579,7 @@ def test_resolve_pairs_turn_unresolved_rows_into_edges(twin: sqlite3.Connection,
         sync.ResolvePair(id=999, file=target),  # no such row
     ]
     with db.write(conn):
-        assert sync.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
+        assert sync.resolve_pairs(conn, pairs) == (1, [(row["id"], "already_resolved"), (999, "unknown_row")])
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
     dst = conn.execute("SELECT node_id FROM code_nodes WHERE name = 'FleetStore'").fetchone()[0]
     edge = conn.execute(
@@ -1599,7 +1599,10 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
         sync.ResolvePair(id=uid, file="no-colon"),
     ]
     with db.write(conn):
-        assert sync.resolve_pairs(conn, bad) == (0, [uid, uid, uid])
+        assert sync.resolve_pairs(conn, bad) == (
+            0,
+            [(uid, "name_not_found"), (uid, "file_not_indexed"), (uid, "invalid_file_key")],
+        )
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1
     repo, _, rel = target.partition(":")
     n = conn.execute("SELECT count(*) FROM code_nodes WHERE repo_id = ? AND rel_path = ?", (repo, rel)).fetchone()[0]
@@ -2130,3 +2133,111 @@ def test_gateway_prefix_on_handler_must_be_unique(tmp_path: Path) -> None:
     sync.sync(conn, [RepoConfig(id="r", root="repo", role="frontend")], tmp_path, NAMES, full=True)
     assert not _edges(conn, "served_by")
     conn.close()
+
+
+def test_mapper_nested_ownership_and_export_lookup(tmp_path: Path) -> None:
+    parent = RepoConfig(id="r", root="repo", role="backend")
+    child = RepoConfig(id="ui", root="repo/ui", role="frontend")
+    conn = _sync_files(
+        tmp_path,
+        {
+            "App.js": "import {Icon} from './ui'; import Missing from './missing'; export const App=()=> <Icon/>",
+            "ui/index.tsx": "export {default as Icon} from './Icon'; export * from './Loop'",
+            "ui/Loop.ts": "export * from './index'",
+            "ui/Icon.js": "export default class Icon extends React.PureComponent { render(){return <i/>} }",
+            "ui/Empty.ts": "export const useItem = () => useContext(Item)",
+            "ui/A.tsx": "export const Same=()=> <i/>",
+            "ui/B.tsx": "export const Same=()=> <b/>",
+            "ui/all.ts": "export * from './A'; export * from './B'",
+            "ui/Other.js": "import App from '../App'; import Missing from './nope'; export default () => <p/>",
+        },
+    )
+    for repos in ([parent, child], [child, parent]):
+        report = sync.sync(conn, repos, tmp_path, full=repos[0] == child)
+        assert report.unresolved == 2 and _edge(conn, "App", "Icon", "renders")
+        assert not conn.execute("SELECT 1 FROM indexed_files WHERE repo_id='r' AND rel_path LIKE 'ui/%'").fetchone()
+        assert any("ui:file.js" in n for n in sync.map_status(conn, repos, tmp_path).notes)
+    uid = next(r[0] for r in sync.unresolved_rows(conn) if r[1].startswith("r:"))
+    bad = [
+        ("unknown:Icon.js", "Icon", "unknown_repo"),
+        ("r:ui/Icon.js", "", "wrong_root use ui:Icon.js"),
+        ("ui:Empty.ts", "", "no_nodes"),
+        ("ui:index.tsx", "Missing", "name_not_found"),
+        ("ui:index.tsx", "", "name_required"),
+        ("ui:all.ts", "Same", "ambiguous_target"),
+        ("r:App.js", "App", "self_reference"),
+    ]
+    with db.write(conn):
+        pairs = [sync.ResolvePair(id=uid, file=f, name=n) for f, n, _ in bad]
+        pairs.append(sync.ResolvePair(id=uid, file="ui:index.tsx", name="Icon"))
+        assert sync.resolve_pairs(conn, pairs) == (1, [(uid, r) for _, _, r in bad])
+    assert sync.sync(conn, [child, parent], tmp_path, full=True).unresolved == 1
+    assert _edge(conn, "App", "Icon", "imports")
+    with db.write(conn):
+        assert sync.resolve_pairs(conn, [pairs[-1]]) == (0, [(uid, "unknown_row")])
+    assert sync.sync(conn, [parent], tmp_path).unresolved == 2
+    assert _edge(conn, "App", "Icon", "renders")
+
+
+@pytest.mark.parametrize(
+    ("body", "name"),
+    [
+        ("export default () => <p/>", "default"),
+        ("export default function(){return <p/>}", "default"),
+        ("export default memo(() => <p/>)", "default"),
+        ("export default function Card(){return <p/>}", "Card"),
+        ("export default class extends React.Component {render(){return <p/>}}", "default"),
+        ("export default class Card extends Component {render(){return <p/>}}", "Card"),
+        ("var Card=()=> <p/>; export default Card", "Card"),
+    ],
+)
+def test_default_jsx_targets(tmp_path: Path, body: str, name: str) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {"Card.js": body, "Page.jsx": "import C from './Card';import X from './missing';export const Page=()=> <C/>"},
+    )
+    assert _edge(conn, "Page", name, "renders")
+    uid = sync.unresolved_rows(conn)[0][0]
+    with db.write(conn):
+        assert sync.resolve_pairs(conn, [sync.ResolvePair(id=uid, file="r:Card.js", name="default")]) == (1, [])
+    assert _edge(conn, "Page", name, "imports")
+
+
+def test_marks_follow_unchanged_sources_until_a_handler_appears(tmp_path: Path) -> None:
+    client = 'public class DemoClient { private HttpClient _http; public Task Get() => _http.GetAsync("/outside"); }'
+    conn = _sync_files(tmp_path, {"Client.cs": client})
+    repos = [RepoConfig(id="r", root="repo", role="frontend")]
+
+    def exclude() -> None:
+        with db.write(conn):
+            sync.mark_row(conn, sync.unresolved_rows(conn)[0][0], "external_service")
+
+    exclude()
+    report = sync.sync(conn, repos, tmp_path, full=True)
+    assert report.excluded == 1 and report.unresolved == 0
+    (tmp_path / "repo/Client.cs").write_text(client + "\n")
+    assert sync.sync(conn, repos, tmp_path).unresolved == 1
+    exclude()
+    (tmp_path / "repo/Api.cs").write_text(
+        '[Route("outside")] public class DemoController: ControllerBase { [HttpGet] public IActionResult Get()=>Ok(); }'
+    )
+    report = sync.sync(conn, repos, tmp_path)
+    assert report.excluded == report.unresolved == 0 and _edges(conn, "served_by")
+
+
+def test_barrel_uses_row_symbol_and_refuses_ambiguous_wildcards(tmp_path: Path) -> None:
+    conn = _sync_files(
+        tmp_path,
+        {
+            "Page.tsx": "import {Tag} from './all'; export const Page = () => <Tag/>",
+            "all.ts": "export * from './a'; export * from './b'",
+            "a.tsx": "const Chip=()=> <i/>; export {Chip as Tag}",
+            "b.tsx": "export const Tag=()=> <b/>",
+            "chosen.ts": "export {Tag} from './a'; export {Tag as Other} from './b'",
+        },
+    )
+    (row,) = sync.unresolved_rows(conn)
+    assert row[2] == "renders"
+    with db.write(conn):
+        assert sync.resolve_pairs(conn, [sync.ResolvePair(id=row[0], file="r:chosen.ts")]) == (1, [])
+    assert _edges(conn, "renders") == {("Page", "Chip")}
