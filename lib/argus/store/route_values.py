@@ -111,7 +111,11 @@ def forget(conn: sqlite3.Connection, route: str, run_id: str | None = None) -> N
 
 
 def learned(
-    conn: sqlite3.Connection, routes: Iterable[str] | None = None, run_id: str | None = None
+    conn: sqlite3.Connection,
+    routes: Iterable[str] | None = None,
+    run_id: str | None = None,
+    *,
+    rules: dict[str, research.Serving | None] | None = None,
 ) -> dict[str, tuple[str, str, str]]:
     """Per route, the path chosen (source order, then newest) with its source and detail."""
     order = " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(SOURCES))
@@ -125,14 +129,14 @@ def learned(
     )
     out: dict[str, tuple[str, str, str]] = {}
     frontend = (
-        {route: serving for route, _, serving in hosts(conn, declared=True).values()}
+        {route: serving for route, _, serving in hosts(conn, declared=True, rules=rules).values()}
         if run_id and conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone()
         else None
     )
     for route, path, source, detail in rows:
         if route in out:
             continue
-        if frontend is not None and source in ("spec", "ticket"):
+        if frontend is not None:
             serving = frontend.get(route)
             mounted = serving.prefix(route) + path if serving else path
             if route not in frontend or not valid(conn, route, mounted, run_id, serving):
@@ -142,13 +146,18 @@ def learned(
 
 
 def known(
-    conn: sqlite3.Connection, configured: RouteParams, run_id: str | None = None, routes: Iterable[str] | None = None
+    conn: sqlite3.Connection,
+    configured: RouteParams,
+    run_id: str | None = None,
+    routes: Iterable[str] | None = None,
+    *,
+    rules: dict[str, research.Serving | None] | None = None,
 ) -> RouteParams:
     """[app.route_params] with each learned route's values added as its own table, under every configured value (a
     configured value, by name or by route, still wins)."""
     named = {k: v for k, v in configured.items() if isinstance(v, str)}
     out: dict[str, str | Mapping[str, str]] = dict(configured)
-    for route, (path, _, _) in learned(conn, routes, run_id=run_id).items():
+    for route, (path, _, _) in learned(conn, routes, run_id=run_id, rules=rules).items():
         own = configured.get(route)
         out[route] = values(route, path) | named | (dict(own) if isinstance(own, Mapping) else {})
     return out
@@ -161,8 +170,9 @@ def resolve(
     run_id: str | None,
     binding: dict[str, str] | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    path, missing = sample_path(route, known(conn, configured, run_id, [route]))
-    serving = research.serving(conn, route)
+    rules = research.servings(conn)
+    path, missing = sample_path(route, known(conn, configured, run_id, [route], rules=rules))
+    serving = rules.get(research.scope("route:" + route))
     if binding and (not serving or any(v not in serving.tabs.get(k, ()) for k, v in binding.items())):
         return path, ("unconfirmed screen parameters",)
     if not serving:
@@ -182,6 +192,8 @@ def resolve(
         if fields.get(key) not in ids:
             fields[key] = ids[0] if ids else ":" + key
     path, missing = sample_path(route, {k: v for k, v in fields.items() if not v.startswith(":")})
+    if not serving.allows(fields):
+        return path, ("unconfirmed screen parameters",)
     if serving.mode in ("frame", "overlay", "popup"):
         return path, (serving.mode + " via " + serving.entry,)
     return serving.prefix(route) + path, missing
@@ -224,7 +236,7 @@ def valid(
     ).fetchone()
     configured_path, missing = sample_path(route, configured or {})
     trusted = not missing and path == (serving.prefix(route) if serving else "") + configured_path
-    return all(
+    return (not serving or serving.allows(fields)) and all(
         v in serving.tabs[k]
         if serving and k in serving.tabs
         else bool(
@@ -240,12 +252,19 @@ def valid(
 
 
 def on_screen(conn: sqlite3.Connection, route: str, run_id: str, ref: str, path: str, mode: str) -> bool:
-    serving = research.serving(conn, route)
-    params = research.binding(conn, run_id, ref)
+    strict = bool(conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone())
+    routes = hosts(conn, declared=strict)
+    if not (hit := best_route(path, routes)) or routes[hit][0] != route:
+        return False
+    serving, params = routes[hit][2], research.binding(conn, run_id, ref)
     if not serving:
-        return not params and not research.facts(conn, "route:" + route, stale=True) and direct(conn, path, run_id)
+        return not params and (not strict or valid(conn, route, path, run_id, None))
     return (
-        (mode == serving.mode or (mode == "shell" and serving.mode == "module"))
+        (
+            mode == "overlay:" + serving.marker and bool(serving.marker)
+            if serving.mode == "overlay"
+            else mode == serving.mode or (mode == "shell" and serving.mode == "module")
+        )
         and valid(conn, route, path, run_id, serving)
         and params.items() <= values(serving.prefix(route) + route, path).items()
     )

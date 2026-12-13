@@ -960,7 +960,8 @@ async def test_the_prepass_opens_no_route_whose_parts_have_no_value_unless_a_mac
             conn, NavMacro(name="open-unit", target_page_id=page_id, steps=(step,)), source_run=run_id
         )
     reached = await rt.page_check(msgspec.structs.replace(unset, macro="open-unit"))
-    assert reached.result is not PrepassResult.ERROR, "the macro opens a real page: the check goes on"
+    assert reached.result is PrepassResult.ERROR, "the macro reached the unit, not its widget"
+    assert (await rt.page_check(msgspec.structs.replace(known, macro="open-unit"))).result is not PrepassResult.ERROR
 
 
 @BROWSER

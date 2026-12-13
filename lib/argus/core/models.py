@@ -1,7 +1,7 @@
 """Structs that cross layer boundaries."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
 import msgspec
@@ -372,6 +372,25 @@ def missing_settings(settings: set[str], rule: str, prior: list[Event], record: 
     claimed = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
     missing = sorted(k for k in settings | claimed.keys() if not claimed.get(k) or seen.get(k) != claimed[k])
     return "missing scoped setting wait for " + (", ".join(missing) or "name=value") if missing or not claimed else ""
+
+
+def best_route(path: str, patterns: Iterable[str]) -> str | None:
+    """The route pattern a visited path is on: segment by segment, a ':param' taking any one segment, the most
+    literal segments winning (ties by earliest literal). Splat routes ('*') are containers, skipped."""
+    segs = [s for s in path.split("/") if s]
+    best: tuple[int, tuple[bool, ...], str | None] | None = None
+    for pattern in patterns:
+        pat = [s for s in pattern.split("/") if s]
+        if "*" in pattern or len(pat) != len(segs):
+            continue
+        if any(p != s and not p.startswith(":") for p, s in zip(pat, segs, strict=True)):
+            continue
+        literal = tuple(not p.startswith(":") for p in pat)
+        if best is None or (sum(literal), literal) > best[:2]:
+            best = (sum(literal), literal, pattern)
+        elif (sum(literal), literal) == best[:2] and pattern != best[2]:
+            best = (sum(literal), literal, None)
+    return best[2] if best else None
 
 
 def mount_prefix(mount: str, route: str) -> str:
