@@ -233,6 +233,10 @@ def ticket_hash(ticket: Ticket) -> str:
     return content_hash("\n".join(_norm(p) for p in parts).encode())
 
 
+def criterion_question(key: str, ac: AcceptanceCriterion) -> str:
+    return f"{key} {ac.id} {UNSETTLED}: {ac.text}"
+
+
 def ambiguities(ticket: Ticket, personas: Sequence[str]) -> list[Ambiguity]:
     """TBD or a question mark in a criterion blocks; a vague word or a role no persona has does not, and comes
     with the assumption the Run makes meanwhile."""
@@ -242,7 +246,7 @@ def ambiguities(ticket: Ticket, personas: Sequence[str]) -> list[Ambiguity]:
     as_whom = f"Check as persona '{personas[0]}'" if personas else "Check as the Run's persona"
     for ac in ticket.acs:
         if _UNSETTLED.search(_URL_QUERY.sub("", ac.text)):
-            out.append(Ambiguity(f"{k} {ac.id} {UNSETTLED}: {ac.text}", True, None))
+            out.append(Ambiguity(criterion_question(k, ac), True, None))
         elif m := _VAGUE.search(ac.text):
             q = f"{k} {ac.id} says '{m[1]}', which is vague: {ac.text}"
             out.append(Ambiguity(q, False, f"'{m[1]}' means no worse than the page behaves today"))
