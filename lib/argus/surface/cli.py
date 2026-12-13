@@ -32,7 +32,11 @@ _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.
     ),
     ("browser", DAEMON_ONLY | UNBOOKED, "probe," + ",".join(f"browser {v}" for v in _VERBS.split()[:-1])),
     ("browser", DAEMON_ONLY | UNBOOKED | READS_STDIN | BODY_WORD, "browser batch"),
-    ("cmd_misc", 0, "map impact,map dossier,bug search,bug show,bug update,bug publish,nav stats,feedback analyze"),
+    (
+        "cmd_misc",
+        0,
+        "map impact,map dossier,bug search,bug show,bug update,bug publish,bug reconcile,nav stats,feedback analyze",
+    ),
     ("cmd_misc", UNBOOKED, "map explain,ping,admin quota,admin gc,admin clean-diag"),
     ("cmd_misc", READS_STDIN, "map sync,ci triage"),
     ("cmd_misc", READS_STDIN | BODY_WORD, "bug attach-logs"),
@@ -126,6 +130,10 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "bug update": (
         "<bug> --status <status> | <bug> --stage [--confirmed-absent] | --ignore <signal>",
         "set a bug's status, stage its Jira draft, or ignore a signal",
+    ),
+    "bug reconcile": (
+        "<draft> --published <key> | <draft> --confirmed-absent",
+        "record a human check after interrupted publication",
     ),
     "bug publish": (
         "--preview <draft> | --mint <draft> --sha <hash> | <draft> --approve-token <token>",
@@ -296,7 +304,7 @@ def usage(op: str | None) -> str:
         said = [(o, *USAGE.get(o, ("", ""))) for o in mine]  # an op with no entry: its name alone
         return "".join(f"usage: argus {o} {synopsis}".rstrip() + f"\n{summary}\n" for o, synopsis, summary in said)
     lines = [about(), "usage: argus <command> [options]; argus <command> --help shows its options", "commands:"]
-    return "\n".join([*lines, *(f"  {op:<19} {USAGE.get(op, ('', ''))[1]}" for op in OPS)]) + "\n"
+    return "\n".join([*lines, *(f"  {op:<19}  {USAGE.get(op, ('', ''))[1]}" for op in OPS)]) + "\n"
 
 
 def version() -> str:

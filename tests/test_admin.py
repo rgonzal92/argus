@@ -152,7 +152,11 @@ def test_write_settings_merges_and_never_removes(ctx: Ctx) -> None:
     doc = json.loads(path.read_text())
     assert doc["x"] == 1 and doc["permissions"]["deny"][0] == "Read(./secret)"
     assert doc["permissions"]["allow"][0] == "Bash(ls:*)" and "Bash(argus:*)" in doc["permissions"]["allow"]
-    assert doc["permissions"]["ask"] == ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"]
+    assert doc["permissions"]["ask"] == [
+        "Bash(argus bug publish --mint:*)",
+        "Bash(argus admin setup:*)",
+        "Bash(argus bug reconcile:*)",
+    ]
     call(ctx, "--write-settings")
     again = json.loads(path.read_text())
     assert again == doc

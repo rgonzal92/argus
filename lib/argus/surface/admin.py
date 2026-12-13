@@ -77,7 +77,11 @@ def settings_rules(cfg: WorkspaceConfig, argus_dir: Path, data_dir: Path) -> dic
     allow = ["Bash(argus:*)", g.mcp_name(g.tools.list_datasources), g.mcp_name(g.tools.query_loki)]
     secret = [argus_dir / "vault", argus_dir / "approvals", data_dir]
     deny = [f"Read(/{d.resolve()}/**)" for d in secret] + [f"Read(/{(argus_dir / 'guard_policy.json').resolve()})"]
-    return {"allow": allow, "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)"], "deny": deny}
+    return {
+        "allow": allow,
+        "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)", "Bash(argus bug reconcile:*)"],
+        "deny": deny,
+    }
 
 
 def merge_settings(existing: object, rules: Mapping[str, list[str]]) -> dict[str, Any]:

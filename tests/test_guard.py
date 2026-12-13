@@ -339,6 +339,8 @@ def test_jira_mcp_tools_are_denied_unless_listed_as_reads(ws: Ws) -> None:
 
 
 def test_mint_asks_the_human_and_is_denied_in_a_subagent(ws: Ws) -> None:
+    assert ws.bash("argus bug reconcile draft_1 --confirmed-absent") == "ask"
+    assert ws.bash("argus --no-daemon bug reconcile draft_1 --published DEMO-1", agent_id="a1") == "deny"
     assert ws.bash("argus bug publish --mint draft_1") == "ask"
     assert ws.bash("uv run --project /opt/argus argus bug publish --mint draft_1") == "ask"
     assert ws.bash(f"{sys.executable} -m argus.surface.cli bug publish --mint draft_1") == "ask"
@@ -1255,6 +1257,8 @@ def test_malformed_policy_denies_fenced_calls_and_steps_aside_on_others(ws: Ws, 
     assert ws.bash("acli jira workitem create --summary x") == "deny"
     assert ws.bash(f"curl -X POST https://{STAGING}/x") == "deny"
     assert ws.bash(f"argus bug publish draft_1 --approve-token {_mint(ws)}") == "deny"
+    assert ws.bash("argus bug reconcile draft_1 --confirmed-absent") == "deny"
+    assert ws.bash("argus --no-daemon bug reconcile draft_1 --published DEMO-1", agent_id="a1") == "deny"
     assert ws.bash("argus bug publish --mint draft_1") == "deny"
     assert ws.pre(LOKI, {"limit": 5, **RANGE}) == "deny"
     assert ws.pre("Read", {"file_path": str(ws.root / ".argus" / "vault" / "x")}) == "deny"

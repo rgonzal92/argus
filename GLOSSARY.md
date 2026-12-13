@@ -129,7 +129,7 @@ A route of a module app that a shell mounts under a splat route, opened at the U
 _Avoid_: micro-frontend route
 
 **Sweep**:
-The backend log search before the close **Gate**, covering the times the **Run** captured trace or **Fixture** IDs, in at most four calls.
+The backend log search before the close **Gate**, covering trace captures and the lifetime of each temporary **Fixture** through teardown or the time the plan was printed, in at most four calls.
 _Avoid_: log scan
 
 **Sweep plan**:
@@ -270,7 +270,7 @@ A single-use, short-lived permission for one draft, minted only after the human 
 _Avoid_: confirm hash, approval (alone)
 
 **Publish**:
-Sending one approved draft to Jira. If Jira accepts the write but local recording fails, the draft stays claimed. Check Jira before staging another draft.
+Sending one approved draft to Jira. If Jira accepts the write but local recording fails, the draft stays claimed. A human checks Jira, then uses `argus bug reconcile` to record the result locally. A missing write needs a fresh draft and approval.
 _Avoid_: submit, file
 
 ### Building argus

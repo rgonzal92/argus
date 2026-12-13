@@ -488,6 +488,9 @@ def test_crash_after_jira_write_keeps_claim(
             jira.publish(conn, directory, draft.draft_id, token)
     with pytest.raises(approvals.ApprovalError, match="cut short"):
         jira.publish(conn, directory, draft.draft_id, retry.token_id)
+    jira.reconcile(conn, directory, draft.draft_id, "DEMO-100")
+    assert _draft(conn, draft.draft_id).result_key == "DEMO-100"
+    assert conn.execute("SELECT jira_key FROM bugs WHERE bug_id=?", (draft.bug_id,)).fetchone()[0] == "DEMO-100"
     assert len(_writes(fake_dir)) == 1
 
 

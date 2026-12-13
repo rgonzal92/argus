@@ -652,3 +652,31 @@ def test_admin_gc_sweeps_expired_approval_tokens(ctx: Ctx, monkeypatch: pytest.M
     monkeypatch.setattr(approvals, "now_ms", lambda: db.now_ms() + approvals.TTL_MS + 1)
     assert call(ctx, cmd_misc.admin_gc).exit == 0
     assert list(ctx.approvals_dir.iterdir()) == []
+
+
+def test_reconcile_claim_only_after_publisher_stops(ctx: Ctx, acli: Path) -> None:
+    did = _staged_draft(ctx)
+    conn = ctx.db()
+
+    def recover(*args: str) -> Reply:
+        return call(ctx, cmd_misc.bug_reconcile, did, *args)
+
+    assert recover().exit == 2
+    assert recover("--confirmed-absent", "--published", "DEMO-1").exit == 2
+    assert recover("--confirmed-absent").exit == 1
+    with db.write(conn):
+        assert drafts.claim(conn, did)
+    with jira._publication_lock(ctx.approvals_dir):
+        assert recover("--confirmed-absent").exit == 1
+    assert recover("--published", "PROJ-42").exit == 1
+    assert "bug reconcile" in call(ctx, cmd_misc.bug_publish, "--preview", did).out
+    assert "claimed" in call(ctx, cmd_misc.bug_publish, "--mint", did, "--sha", "x").err
+    assert "--stage --confirmed-absent" in recover("--confirmed-absent").out
+    assert recover("--published", "DEMO-42").exit == 1
+    assert (draft := drafts.get(conn, did)) and draft.status is DraftStatus.FAILED
+    with db.write(conn):
+        did = drafts.stage(conn, DraftAction.COMMENT, "DEMO-5", {"body": "hello"}).draft_id
+        assert drafts.claim(conn, did)
+    assert recover("--published", "DEMO-6").exit == 1
+    assert recover("--published", "DEMO-5").exit == 0
+    assert _writes(acli) == []

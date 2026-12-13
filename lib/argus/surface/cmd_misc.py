@@ -223,6 +223,15 @@ def bug_update(ctx: Ctx, args: Args) -> str:
     return f"signal {ignore} ignored" if ignore else f"{rest[0]} is now {status and status.upper()}"
 
 
+def bug_reconcile(ctx: Ctx, args: Args) -> str:
+    key, absent = args.opt("--published"), args.flag("--confirmed-absent")
+    (draft_id,) = args.finish(1, 1)
+    if (key is not None) == absent:
+        raise Usage("after checking Jira, give exactly one of --published KEY or --confirmed-absent")
+    with _refused():
+        return jira.reconcile(ctx.db(), ctx.approvals_dir, draft_id, ticket_key(key) if key is not None else None)
+
+
 def bug_publish(ctx: Ctx, args: Args) -> str:
     """Spec section 7: --preview, then --mint (the human's approval, a permission prompt), then the publish."""
     preview, mint = args.flag("--preview"), args.flag("--mint")
@@ -238,6 +247,8 @@ def bug_publish(ctx: Ctx, args: Args) -> str:
         raise Refused(f"no STAGED draft {draft_id}")
     if preview:
         return tables.preview(draft)
+    if draft.published_ms is not None:
+        raise Refused(f"claimed draft. Check Jira before argus bug reconcile {draft_id}")
     if sha != drafts.payload_sha256(draft.payload) or sha != draft.payload_sha256:  # recomputed: the store is no secret
         raise Refused(f"draft {draft_id} is not the payload with hash {sha}: preview it again and show the human")
     t = approvals.mint(ctx.approvals_dir, draft_id, draft.action, draft.target_key, sha)
