@@ -1057,7 +1057,8 @@ def test_overlay_needs_its_source_and_a_scoped_dialog(
     mapper.save(conn, json.dumps([overlay]), {AC1: FAULT})
     assert not route_values.direct(conn, "/orders")
     assert not route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "shell")
-    assert route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "overlay")
+    assert not route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "overlay")
+    assert route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "overlay:" + research.scope("Details"))
 
 
 @pytest.mark.asyncio
@@ -1168,6 +1169,7 @@ def test_route_resolution_has_a_bounded_query_count(conn: sqlite3.Connection, de
     finally:
         conn.set_trace_callback(None)
     assert len(sql) < 20
+    assert sum("FROM research WHERE kind='serving'" in query for query in sql) == 2
 
 
 @BROWSER
@@ -1197,6 +1199,10 @@ async def test_chromium_scopes_proof_to_the_visible_record_and_detects_a_later_s
             )
             await page.locator("aside").evaluate("""el => el.innerHTML = "related <span hidden>red</span>" """)
             driver.timeout_ms = 1200
+            from argus.integrations import macros
+
+            with pytest.raises(TimeoutError):
+                await macros.wait_for_text(page, "green", 100, exact=True, section=True)
             with pytest.raises(session.SessionError):
                 await driver.assertion("related red", "row", "")
             await page.locator("aside").evaluate("""el => el.innerHTML = "related u7 <b>red</b>" """)
@@ -1372,3 +1378,37 @@ def test_incomplete_pagination(conn: sqlite3.Connection) -> None:
         _step(conn, rid, lid, pid, op, value=value, frame="/units")
     with pytest.raises(ValueError, match="--missing"):
         leases.record_page(conn, lid, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "/units | Fault"})
+
+
+def test_partial_tab_literal(conn: sqlite3.Connection, declared_screens: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Cite serving"):
+        mapper.save(conn, json.dumps([declared_screens | {"serving": {"tabs": {"tabId": ["view"]}}}]), {AC1: FAULT})
+
+
+def test_ambiguous_owner(conn: sqlite3.Connection) -> None:
+    pages.ensure_page(conn, "/orders/:order")
+    pages.ensure_page(conn, "/orders/:id")
+    assert pages.page_for_path(conn, "/orders/7") is None
+
+
+def test_tab_pairs_remain_together(conn: sqlite3.Connection) -> None:
+    from argus.store import route_values
+
+    route = "/orders/:type/:view"
+    pages.ensure_page(conn, route)
+    for kind, tab in [("archived", "summary"), ("current", "edit")]:
+        detail = research.Serving(tabs={"type": (kind,), "view": (tab,)})
+        conn.execute(
+            "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+            (research.scope("route:" + route), msgspec.json.encode(detail).decode()),
+        )
+    assert route_values.on_screen(conn, route, "r", "ac", "/orders/current/edit", "shell")
+    assert not route_values.on_screen(conn, route, "r", "ac", "/orders/archived/edit", "shell")
+
+
+def test_wrong_path_without_serving(conn: sqlite3.Connection) -> None:
+    from argus.store import route_values
+
+    pages.ensure_page(conn, "/orders")
+    pages.ensure_page(conn, "/units")
+    assert not route_values.on_screen(conn, "/orders", "r", "ac", "/units", "shell")

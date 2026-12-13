@@ -1,10 +1,11 @@
 """Pages and Sections. A Section's route is '<host route>#<section path>'."""
 
 import sqlite3
-from collections.abc import Iterable
+from collections import Counter
 from urllib.parse import urlsplit
 
 from argus.core.fingerprint import normalize_route
+from argus.core.models import best_route as best_route
 from argus.store import research
 
 
@@ -29,23 +30,6 @@ def finish_risk(conn: sqlite3.Connection, run_id: str) -> None:
     scale_risk(conn)
 
 
-def best_route(path: str, patterns: Iterable[str]) -> str | None:
-    """The route pattern a visited path is on: segment by segment, a ':param' taking any one segment, the most
-    literal segments winning (ties by earliest literal). Splat routes ('*') are containers, skipped."""
-    segs = [s for s in path.split("/") if s]
-    best: tuple[int, tuple[bool, ...], str] | None = None
-    for pattern in patterns:
-        pat = [s for s in pattern.split("/") if s]
-        if "*" in pattern or len(pat) != len(segs):
-            continue
-        if any(p != s and not p.startswith(":") for p, s in zip(pat, segs, strict=True)):
-            continue
-        literal = tuple(not p.startswith(":") for p in pat)
-        if best is None or (sum(literal), literal) > best[:2]:
-            best = (sum(literal), literal, pattern)
-    return best[2] if best else None
-
-
 def section_route(host_route: str, section_path: str) -> str:
     return f"{host_route}#{section_path.strip('/')}"
 
@@ -62,21 +46,25 @@ def ensure_page(conn: sqlite3.Connection, route_pattern: str) -> int:
     return int(row[0])
 
 
-def hosts(conn: sqlite3.Connection, *, declared: bool = False) -> dict[str, tuple[str, int, research.Serving | None]]:
-    rules = research.servings(conn)
+def hosts(
+    conn: sqlite3.Connection, *, declared: bool = False, rules: dict[str, research.Serving | None] | None = None
+) -> dict[str, tuple[str, int, research.Serving | None]]:
+    rules = research.servings(conn) if rules is None else rules
     rows = conn.execute(
         """SELECT route_pattern,page_id FROM pages WHERE host_route IS NULL AND
         (NOT ? OR EXISTS (SELECT 1 FROM page_nodes pn JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
         WHERE pn.page_id=pages.page_id AND role='frontend' AND head_sha IS NOT NULL AND kind='route'))""",
         (declared,),
     )
-    return {
-        (serving.prefix(pattern) if serving else "") + pattern: (pattern, pid, serving)
+    candidates = [
+        ((serving.prefix(pattern) if serving else "") + pattern, (pattern, pid, serving))
         for pattern, pid in rows
         for key in [research.scope("route:" + pattern)]
         for serving in [rules.get(key)]
         if key not in rules or serving is not None
-    }
+    ]
+    counts = Counter(path for path, _ in candidates)
+    return {path: row for path, row in candidates if counts[path] == 1}
 
 
 def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
@@ -87,8 +75,7 @@ def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
     patterns = hosts(conn)
     if matched := best_route(clean, patterns):
         return patterns[matched][1]
-    row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (normalize_route(path),)).fetchone()
-    return int(row[0]) if row else None
+    return page_id(conn, normalize_route(path)) if "#" in path else None
 
 
 def resolve_page(conn: sqlite3.Connection, target: str) -> int | None:

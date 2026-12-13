@@ -144,9 +144,11 @@ def _errors(operation: str = "") -> Iterator[None]:
 
 RENDERED = r"""el => {
     const row = el.closest('[data-id],[data-itemid],a[href]');
-    const overlay = !!el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
+    const overlay = el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
     const ids = row ? [row.dataset.id || row.dataset.itemid, row.origin === location.origin && row.pathname] : [];
-    return [overlay, ids.filter(Boolean), el.innerText.trim().replace(/\s+/g, " ")];
+    const label = overlay && (overlay.getAttribute("aria-label") ||
+        overlay.querySelector('h1,h2,h3,[role="heading"]')?.innerText || overlay.innerText);
+    return [label, ids.filter(Boolean), el.innerText.trim().replace(/\s+/g, " ")];
 }"""
 
 
@@ -347,8 +349,8 @@ class LeaseBrowser:
                 raise SessionError("Wait for the exact rendered text")
             self.proof, self.frame_url = (page, frame, page.url, frame.url, match, snapshot), frame.url
             self.mode = (
-                "overlay"
-                if overlay
+                "overlay:" + research.scope(overlay.strip())
+                if overlay and target
                 else "frame"
                 if frame is not page.main_frame
                 else "popup"

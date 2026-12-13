@@ -8,7 +8,7 @@ from argus.core.enums import BugStatus, DraftAction, RunMode
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import RunStatus as S
 from argus.core.models import Bug, Draft, Event, JsonValue, Obligation, RunPage, RunRecord, Struct
-from argus.engine import fsm, leases, sweeps, triage
+from argus.engine import fsm, leases, obligations, sweeps, triage
 from argus.engine.leases import Claim as Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, TRANSITION_EVENT
 from argus.engine.unverified import NO_LOG_CHECK
@@ -85,7 +85,8 @@ def _verdict(conn: Conn, run: RunRecord, rows: list[Obligation]) -> RunVerdict:
 
 
 def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, ...]:
-    groups: dict[str, dict[str, set[str]]] = {}
+    groups: dict[str, set[str]] = {}
+    satisfied = obligations.alternatives(conn, rid)
     lines = []
     checks_by_ref = {o.ref: o for o in rows if o.kind is K.ACCEPTANCE_CRITERION}
     for ac, group, ref, params in conn.execute(
@@ -96,16 +97,10 @@ def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, .
         route = pages.route(conn, o.page_id) if o.page_id else "unknown"
         route = str(route) + "".join(f" {k}={v}" for k, v in json.loads(params).items())
         status = o.status.value
-        groups.setdefault(ac, {}).setdefault(group or ref, set()).add(status)
+        groups.setdefault(ac, set()).add("VERIFIED" if ref in satisfied else status)
         lines.append(f"{ac} {route} {status}" + (f" (alternative {group})" if group else ""))
     for ac, checks in groups.items():
-        status = (
-            "FAILED"
-            if any("FAILED" in v and "VERIFIED" not in v for v in checks.values())
-            else "VERIFIED"
-            if all("VERIFIED" in v for v in checks.values())
-            else "UNVERIFIED"
-        )
+        status = "FAILED" if "FAILED" in checks else "VERIFIED" if checks == {"VERIFIED"} else "UNVERIFIED"
         lines.append(f"{ac} overall {status}")
     return tuple(lines)
 

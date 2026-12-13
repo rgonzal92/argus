@@ -30,15 +30,24 @@ class Serving(Struct, frozen=True):
     tabs: dict[str, tuple[str, ...]] = msgspec.field(default_factory=dict)
     entities: dict[str, str] = msgspec.field(default_factory=dict)
     alternative: str = ""
+    marker: str = ""
+    groups: tuple[dict[str, tuple[str, ...]], ...] = ()
+
+    def allows(self, fields: dict[str, str]) -> bool:
+        return any(all(fields.get(k) in vals for k, vals in group.items()) for group in self.groups or (self.tabs,))
 
     def prefix(self, route: str) -> str:
         return mount_prefix(self.mount, route)
 
     def merge(self, other: "Serving") -> "Serving":
-        if self.tabs.keys() != other.tabs.keys() or self != msgspec.structs.replace(other, tabs=self.tabs):
+        if self.tabs.keys() != other.tabs.keys() or self != msgspec.structs.replace(
+            other, tabs=self.tabs, groups=self.groups
+        ):
             raise ValueError("Conflicting route mode, entry or parameters")
         return msgspec.structs.replace(
-            self, tabs={k: tuple(dict.fromkeys(v + other.tabs[k])) for k, v in self.tabs.items()}
+            self,
+            groups=(*(self.groups or (self.tabs,)), other.tabs),
+            tabs={k: tuple(dict.fromkeys(v + other.tabs[k])) for k, v in self.tabs.items()},
         )
 
 
@@ -56,7 +65,7 @@ def live(conn: sqlite3.Connection, run_id: str | None) -> str:
     WHERE r.run_id=?""",
         (run_id,),
     ).fetchone()
-    return scope(json.dumps([row[1] or run_id, row[0] or run_id, row[2]])) if row else ""
+    return scope(json.dumps(["v3", row[1] or run_id, row[0] or run_id, row[2]])) if row else ""
 
 
 def issue(conn: sqlite3.Connection, run_id: str) -> str:

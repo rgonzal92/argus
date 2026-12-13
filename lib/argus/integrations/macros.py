@@ -73,6 +73,7 @@ async def wait_for_text(
     timeout_ms: float = STEP_TIMEOUT_MS,
     *,
     exact: bool = False,
+    section: bool = False,
     accepts: Callable[[str], bool] | None = None,
 ) -> Frame:
     """Wait until visible text appears in any frame of the page. Raises TimeoutError."""
@@ -83,6 +84,12 @@ async def wait_for_text(
                 if (
                     (not accepts or accepts(frame.url))
                     and await (matches := frame.get_by_text(text, exact=exact).filter(visible=True)).count()
+                    and (
+                        not section
+                        or await matches.first.evaluate("""el => !!el.closest(
+                      'dialog[open],[role="dialog"],[role="alertdialog"],details[open],[role="tabpanel"],[aria-expanded="true"],[aria-selected="true"]'
+                    )""")
+                    )
                     and (
                         not exact or " ".join((await matches.first.inner_text(timeout=timeout_ms or 1)).split()) == text
                     )
@@ -149,6 +156,7 @@ async def run_step(
                 timeout_ms,
                 exact=bool(accepts) or (isinstance(lease, Lease) and lease.network.research),
                 accepts=accepts,
+                section=bool(accepts and "#" in (route(conn, fallback_page_id) or "")),
             )
     else:
         page_id = page_id_of(conn, page) or fallback_page_id

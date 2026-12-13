@@ -126,10 +126,22 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
         return [(research.scope(""), "tenant", encode_json(a).decode(), src, "{}")]
     if f.settings and (
         f.kind != "rule"
-        or any(not re.fullmatch(r"[\w. -]+", k) or k not in evidence or mask(k) != k for k in f.settings)
+        or any(
+            not re.fullmatch(r"[\w. -]+", k)
+            or not re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", evidence)
+            or mask(k) != k
+            for k in f.settings
+        )
     ):
         raise ValueError("Cite each setting name in the rule")
     route = f.serving or research.Serving()
+    if route.marker:
+        raise ValueError("Overlay identity must come from the renderer")
+    if route.mode == "overlay":
+        markers = re.findall(r"<(?:Dialog|Modal|Popover)\b[^>]*>\s*([^<>{}]+?)\s*</", evidence)
+        if len(markers) != 1:
+            raise ValueError("Cite one literal overlay heading")
+        route = msgspec.structs.replace(route, marker=research.scope(markers[0]))
     settings = sorted(set(f.settings).union(re.findall(r"\bsettings\??\.(\w+)", evidence)))
     detail = encode_json({"settings": settings} if f.kind == "rule" else route).decode()
     if f.kind == "independent":
@@ -145,7 +157,8 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
     ]
     if f.kind == "route":
         if (
-            (route.mode in ("popup", "frame", "overlay") and not route.entry)
+            route.groups
+            or (route.mode in ("popup", "frame", "overlay") and not route.entry)
             or (route.mode == "module" and not route.mount)
             or (route.mount and not re.fullmatch(r"/[\w/-]+", route.mount))
             or route.mount.startswith("//")
@@ -158,7 +171,7 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             )
             or math.prod(map(len, route.tabs.values())) > 256
             or any(
-                not v or v not in evidence
+                not v or not re.search(r"(?<![\w.-])" + re.escape(v) + r"(?![\w.-])", evidence)
                 for v in [
                     *route.entities.values(),
                     *(v for vals in route.tabs.values() for v in vals),
@@ -201,9 +214,12 @@ def validate_agency(a: research.Agency, evidence: str) -> None:
         or not re.search("agency|tenant|org", a.key, re.I)
         or re.search("auth|password|token|secret|session", a.key, re.I)
         or not re.fullmatch(r"/[\w/-]+", a.path)
-        or a.path not in evidence
+        or not re.search(re.escape(a.path) + r"(?![\w/-])", evidence)
         or not re.fullmatch(r"[\w-]+", a.field)
-        or any(v not in evidence for v in (a.field, a.operation, a.header, a.subscription))
+        or any(
+            v and not re.search(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])", evidence)
+            for v in (a.field, a.operation, a.header, a.subscription)
+        )
         or not re.search("agency|tenant|org", a.field, re.I)
         or any(not re.search(r"\b" + s + r"\.setItem\(\s*" + arg + r"\s*,", evidence) for s in a.storage)
     ):
