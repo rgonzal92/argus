@@ -1,6 +1,7 @@
 """The code map against the synthetic twin's source repos (Atlas Ops: web, gateway, services, e2e): every rule family,
 cross-repo resolution, impact ranking and its in-process budget, dark features and constraints."""
 
+import asyncio
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1900,6 +1902,10 @@ def test_map_facts_give_the_contract_of_a_rest_call_whatever_its_id_looks_like(t
     assert facts.contract("GET", "/api/items/:id", 202) == ["other"]
     assert facts.contract("GET", "/api/items/first_item") == ["id", "name"]
     assert facts.contract("PUT", "/api/items/:id") == [] and facts.contract("GET", "/api/items") == []
+    other = db.connect(tmp_path / "s.db")
+    sync.sync(other, [], tmp_path)
+    other.close()
+    assert facts.contract("GET", "/api/items/:id") == []
     conn.close()
 
 
@@ -2056,4 +2062,62 @@ export function Form(){schema.parse(data);conditional.parse(data);return <form/>
     assert [tuple(row) for row in conn.execute("SELECT field,rule,value FROM schema_constraints")] == [
         ("title", "min_length", "3")
     ]
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_single_file_read_and_background_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reads = []
+    original = Path.read_bytes
+
+    def read(path: Path) -> bytes:
+        if path.name == "item.ts":
+            reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    conn = _sync_files(tmp_path, {"item.ts": "export const item=1"})
+    assert len(reads) == 1
+    owner = threading.get_ident()
+    calls = []
+
+    def files(root: Path, key: str) -> set[str]:
+        assert threading.get_ident() != owner
+        calls.append(key)
+        return {"item.ts"}
+
+    monkeypatch.setattr(impact, "files_for_ticket", files)
+    facts = impact.MapFacts(conn)
+    await asyncio.to_thread(facts.history_loader("T-1"))
+    assert facts.touched_files("T-1") == {"r:item.ts"} and calls == ["T-1"]
+    conn.close()
+
+
+def test_many_page_impact_uses_one_walk(tmp_path: Path) -> None:
+    conn = _graph(tmp_path / "graph.db", random.Random(7), 4000, 5000, 100)  # noqa: S311 - reproducible test graph
+    ids = [r[0] for r in conn.execute("SELECT page_id FROM pages")]
+    expected = impact.impact(conn, [d[0] for p in ids for d in impact.dependencies(conn, p)])
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    assert impact.MapFacts(conn).impact_of_pages(ids) == expected
+    assert len(statements) < 25
+    conn.close()
+
+
+def test_gateway_prefix_on_handler_must_be_unique(tmp_path: Path) -> None:
+    client = (
+        "public class DeviceClient {\n  private readonly HttpClient _http;\n"
+        '  public Task Get(string id) => _http.GetAsync($"/api/units/{id}");\n}\n'
+    )
+    api = (
+        '[Route("device/api/units")]\npublic class UnitsController : ControllerBase {\n'
+        '  [HttpGet("{id}")] public IActionResult Get(string id) => Ok();\n}\n'
+    )
+    conn = _sync_files(tmp_path, {"Client.cs": client, "Api.cs": api})
+    assert ("GET /api/units/:p", "UnitsController.Get") in _edges(conn, "served_by")
+    (tmp_path / "repo" / "Other.cs").write_text(
+        api.replace("device/", "other/").replace("UnitsController", "OtherController")
+    )
+    sync.sync(conn, [RepoConfig(id="r", root="repo", role="frontend")], tmp_path, NAMES, full=True)
+    assert not _edges(conn, "served_by")
     conn.close()

@@ -176,6 +176,10 @@ def _terms(name: str) -> str:
     return " ".join(w.lower() for w in _WORDS.findall(name)) or name.lower()
 
 
+def _invalidate_contracts(conn: Any) -> None:
+    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('map_revision', hex(randomblob(16)))")
+
+
 def sync(
     conn: Any,
     repos: Sequence[RepoConfig],
@@ -196,6 +200,8 @@ def sync(
         changed = dropped.rowcount > 0
         dropped = conn.execute("DELETE FROM repos WHERE repo_id NOT IN (SELECT value FROM json_each(?))", (ids,))
         changed |= dropped.rowcount > 0
+        if changed:
+            _invalidate_contracts(conn)
         conn.execute(
             "DELETE FROM meta WHERE (key GLOB 'dirty:*' OR key GLOB 'tsctx:*' OR key GLOB 'rule_counts:*'"
             " OR key GLOB 'rules:*')"
@@ -229,11 +235,11 @@ def sync(
         for rel in sorted(present):
             path = root / rel
             try:
-                digest = content_hash(path.read_bytes())
+                digest = content_hash(path.read_bytes()) if indexed.get(rel) else None
             except OSError:  # deleted or locked since the walk: as good as gone
                 removed.append((repo.id, rel))
                 continue
-            if indexed.get(rel) != digest:
+            if digest is None or indexed.get(rel) != digest:
                 tasks.append(_Task(repo_id=repo.id, rel=rel, path=str(path), ts=ctx, tests=repo.role == "tests"))
         with write(conn):
             conn.execute(
@@ -262,6 +268,7 @@ def sync(
         if results:
             rekey_pairs(conn, sources)
         if changed:
+            _invalidate_contracts(conn)
             resolve_all(conn, contexts)
             reapply_pairs(conn)  # the mapper's pairs outlive a re-resolve
             sync_pages(conn)
@@ -337,12 +344,11 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
         )
 
 
-def _near(known: str, wanted: str) -> bool:
-    """The same method and path but for one leading segment either side has and the other lacks: a gateway's
-    '/device/api/units' for a service's '/api/units'."""
-    (method, path), (verb, want) = known.split(" ", 1), wanted.split(" ", 1)
-    long, short = sorted((path, want), key=len, reverse=True)
-    return method == verb and long.endswith(short) and long.count("/") == short.count("/") + 1
+def _shorter(key: str) -> str:
+    """Drop one gateway prefix from a method and route."""
+    method, path = key.split(" ", 1)
+    _, sep, suffix = path[1:].partition("/")
+    return f"{method} /{suffix}" if sep else ""
 
 
 def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[int, int]:
@@ -455,7 +461,10 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 for v in values if isinstance(values, list) else [values]:
                     add((tag, fk, v) if tag in ("opconst", "fn") else (tag, v), node_id)
     routes = [key[1] for key in by if len(key) == 2 and key[0] == "route"]
-    rest_keys = [key[1] for key in by if len(key) == 2 and key[0] == "rest"]
+    gateways: dict[str, set[str]] = {}
+    for key in by:
+        if len(key) == 2 and key[0] == "rest":
+            gateways.setdefault(_shorter(key[1]), set()).add(key[1])
     splats = [(n[0], n[4]) for n in nodes if n[3] == "route" and n[4].endswith("/*")]
     edges: set[tuple[int, int, str, str]] = set()
     unresolved: list[tuple[int, str, str, str]] = []
@@ -503,8 +512,14 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
                 dsts = next((by[k] for k in keys if k in by), [])
                 if not dsts and not soft:  # a typed client: its method named like an operationId, then a near route
                     named = [by.get(("handler", f"openapi:{m.rsplit('.', 1)[-1]}"), []) for m in a.get("cs_method", [])]
-                    near = {k for k in rest_keys if _near(k, rest)}
-                    dsts = next(filter(None, named), by[("rest", near.pop())] if len(near) == 1 else [])
+                    dsts = next(filter(None, named), [])
+                    if not dsts:
+                        near = set(gateways.get(rest, ()))
+                        shorter = _shorter(rest)
+                        if ("rest", shorter) in by:
+                            near.add(shorter)
+                        if len(near) == 1:
+                            dsts = by[("rest", near.pop())]
             else:
                 dsts = by.get((tag, rest), [])
             dsts = [d for d in dsts if d != node_id]

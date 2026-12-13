@@ -223,7 +223,7 @@ CODE_MAP = (
     "indexed_files",
 )
 # What says the code map already holds a repo's files: cleared with it, so the next sync reads every file again.
-_CODE_MAP_META = ("tsctx:%", "dirty:%", "rules:%", "rule_counts:%", "resolved_pairs")
+_CODE_MAP_META = ("tsctx:%", "dirty:%", "rules:%", "rule_counts:%", "resolved_pairs", "map_revision")
 
 
 class SchemaError(RuntimeError):

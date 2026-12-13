@@ -14,6 +14,7 @@ apply_env puts the pages the expiry left in error back in the queue. The only en
 
 import asyncio
 import sqlite3
+from collections.abc import Callable
 from types import EllipsisType
 
 import msgspec
@@ -199,7 +200,14 @@ def finish(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 
 
 async def run(
-    conn: sqlite3.Connection, run_id: str, env: EnvReport, check: PageCheck, *, facts: CodeFacts, concurrency: int = 1
+    conn: sqlite3.Connection,
+    run_id: str,
+    env: EnvReport,
+    check: PageCheck,
+    *,
+    facts: CodeFacts,
+    concurrency: int = 1,
+    history_loader: Callable[[str], Callable[[], None]] | None = None,
 ) -> RunRecord:
     """`run prepass`: the env check, then up to `concurrency` page checks at once, each awaited outside any write
     and recorded as it completes (a check that raises or runs past PAGE_CHECK_S records an error), then finish()
@@ -212,7 +220,11 @@ async def run(
         return _run(conn, run_id)
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
 
+    ticket_key = _run(conn, run_id).ticket_key
+    history: asyncio.Task[None] | None = None
+
     async def one(task: PageTask) -> None:
+        nonlocal history
         async with gate:
             if stop.is_set():
                 return
@@ -229,6 +241,10 @@ async def run(
                     else f"{type(e).__name__}: {e}"
                 )
                 outcome = PageOutcome(result=PrepassResult.ERROR, error=why[:500])
+            if history_loader and ticket_key and outcome.findings and not outcome.auth_expired:
+                if history is None:
+                    history = asyncio.create_task(asyncio.to_thread(history_loader(ticket_key)))
+                await history
             record(conn, run_id, task.page_id, outcome, facts=facts, build=task.build)
             if outcome.auth_expired:
                 stop.set()

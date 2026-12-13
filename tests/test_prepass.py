@@ -3,7 +3,7 @@ T6 with the dispatch policy, and the async run that checks pages outside any wri
 
 import asyncio
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 import msgspec
 import pytest
@@ -533,3 +533,21 @@ async def test_run_stops_checking_pages_once_the_sign_in_expired(conn: sqlite3.C
     assert seen == ["/a"]
     assert run.status is S.AWAITING_PLAN_APPROVAL
     assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.ERROR, None, None]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_findings_share_history(conn: sqlite3.Connection) -> None:
+    run_id, _ = _run(conn, {"/a": 1.0, "/b": 2.0}, build="a")
+    calls: list[str] = []
+
+    def history(key: str) -> Callable[[], None]:
+        assert not conn.in_transaction
+        return lambda: calls.append(key)
+
+    async def check(task: PageTask) -> PageOutcome:
+        return PageOutcome(result=PrepassResult.CLEAN, findings=(OBS,))
+
+    await prepass.run(
+        conn, run_id, EnvReport(build="a", healthy=True), check, facts=FACTS, concurrency=2, history_loader=history
+    )
+    assert calls == [KEY]
