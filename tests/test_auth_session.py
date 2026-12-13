@@ -478,11 +478,16 @@ async def test_browser_session_resets_failures_and_releases_expired_leases(
     with pytest.raises(LeaseRefused, match="unknown probe"):
         await rt.probe(lease, "unknown")
     assert "name the call" in await rt.probe(lease, "network_fault")
-    for _ in range(2):
-        with pytest.raises(LeaseRefused, match="unknown probe"):
-            await rt.probe(lease, "unknown")
+    with pytest.raises(LeaseRefused, match="unknown probe"):
+        await rt.probe(lease, "unknown")
+    async with rt._locks[lease]:
+        failing = asyncio.create_task(rt.probe(lease, "unknown"))
+        queued = asyncio.create_task(rt.command(lease, "snapshot"))
+        await asyncio.sleep(0)
+    with pytest.raises(LeaseRefused, match="unknown probe"):
+        await failing
     with pytest.raises(LeaseRefused, match="in a row"):
-        await rt.command(lease, "snapshot")
+        await queued
     leases.release(conn, lease, reason="test")
     assert await rt.drop_dead(db.now_ms()) == [lease]
     assert not rt.sessions and not rt.fails and not rt._pool.leases()

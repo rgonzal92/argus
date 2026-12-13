@@ -35,6 +35,8 @@ def test_values_just_outside_each_constraint() -> None:
     def outside(rule: str, value: str) -> list[object]:
         return [v for v, _ in probes._outside(Constraint(node="V", field="f", rule=rule, value=value))]
 
+    assert outside("max", "10000000000") == [10000000001]
+    assert outside("max_length", "65536") == []
     assert outside("min", "0") == [-1] and outside("min", ">0") == [0]
     assert outside("max", "10") == [11] and outside("max", "<10") == [10]
     assert outside("max_length", "3") == ["xxxx"] and outside("min_length", "2") == ["x"]

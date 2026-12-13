@@ -432,7 +432,15 @@ class Monitor:
                 return
             sent, got = response.request.post_data_json if response.request.post_data else None, json.loads(body)
             call = shape.call_key
-            for kind, key, message in self.watch.saw(shape.method, shape.path_pattern, call, shape.is_write, sent, got):
+            for kind, key, message in self.watch.saw(
+                shape.method,
+                shape.path_pattern,
+                call,
+                shape.is_write,
+                sent,
+                got,
+                request_path=urlsplit(response.request.url).path,
+            ):
                 self._hit(page_of(response.request), kind, key, message)
             if rows := [(k, rid, encode_json(f).decode()) for (k, rid), f in self.watch.seen.items()]:
                 self.watch.seen.clear()
