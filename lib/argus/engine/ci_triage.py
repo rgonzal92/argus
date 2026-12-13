@@ -67,13 +67,13 @@ _ROLE = (
 )
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
 # Playwright list reporter: '  1) [chromium] › tests/a.spec.ts:5:7 › suite › title ────', then '  1 flaky' lists.
-_PW_TEST = re.compile(r"^\s*(?P<n>\d+\) )?(?:\[\S+\] › )?(?P<file>[^\s:]+):(?P<line>\d+):\d+ › (?P<title>.+)$")
+_PW_TEST = re.compile(r"^\s*(?P<n>\d+\) )?(?:\[[^\]]+\] › )?(?P<file>.+?):(?P<line>\d+):\d+ › (?P<title>.+)$")
 _PW_PAD = " \t─"  # a title's trailing padding and the reporter's box rule
 _PW_SUMMARY = re.compile(r"^\s*\d+ (?P<what>failed|flaky|passed|skipped|did not run|interrupted)\b")
 # pytest: '=== FAILURES ===', '___ test_x ___', 'FAILED tests/a.py::test_x - Err', 'RERUN tests/a.py::test_x'.
 _PY_SECTION = re.compile(r"^=+ (?P<name>.+?) =+$")
 _PY_BLOCK = re.compile(r"^_{2,} (?:ERROR at (?:setup|teardown) of )?(?P<title>\S.*?) _{2,}$")
-_PY_RESULT = re.compile(r"^(?P<kind>FAILED|ERROR|RERUN) (?P<id>\S+::\S+)(?: - (?P<msg>.*))?")
+_PY_RESULT = re.compile(r"^(?P<kind>FAILED|ERROR|RERUN) (?P<id>.+?::.+?)(?: - (?P<msg>.*))?$")
 _PY_WHERE = re.compile(r"^(?P<file>[\w./\\-]+\.py):(?P<line>\d+): \w+")
 _AT = re.compile(r"(?P<file>[\w./\\-]+\.(?:py|[cm]?[jt]sx?)):(?P<line>\d+)")  # a stack frame's file:line
 _DTD = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.I)
@@ -147,8 +147,14 @@ def _pytest(lines: list[str]) -> list[CiFailure]:
     failed = {i for i, kinds in results.items() if kinds & {"FAILED", "ERROR"}}
     out = []
     for title, body in blocks:
-        test = next((i for i in sorted(failed) if i.split("::", 1)[1].replace("::", ".") == title), None)
         where = [m for line in body if (m := _PY_WHERE.match(line))]
+        matches = [i for i in sorted(failed) if i.split("::", 1)[1].replace("::", ".") == title]
+        test = next(
+            (i for m in reversed(where) for i in matches if i.split("::")[0] == m["file"]),
+            matches[0] if len(matches) == 1 else None,
+        )
+        if test:
+            failed.remove(test)
         file = test.split("::")[0] if test else (where[-1]["file"] if where else "")
         at = next((int(m["line"]) for m in reversed(where) if m["file"] == file), None)
         e_lines = [line[1:].strip() for line in body if line.startswith("E ")]
@@ -243,11 +249,15 @@ def suggest_patch(conn: sqlite3.Connection, failure: CiFailure, tests_root: Path
     pattern = _VALUE.sub(lambda v: re.escape(g[v[1]]), _TEST_ID if "id" in g else _ROLE)  # this call, any quotes
     text = path.read_text(encoding="utf-8")
     lo, hi = 0, len(text)  # the call's one occurrence, or each one in the failing test when the file repeats it
-    if failure.line and len(re.findall(pattern, text)) > 1:
+    if len(re.findall(pattern, text)) > 1:
+        if not failure.line or not 1 <= failure.line <= len(text.splitlines()):
+            return None
         at = len("".join(text.splitlines(keepends=True)[: failure.line - 1]))
         decls = [d.start() for d in _TEST_DECL.finditer(text)]
-        if before := [d for d in decls if d <= at]:
-            lo, hi = before[-1], next((d for d in decls if d > before[-1]), hi)
+        before = [d for d in decls if d <= at]
+        if not before:
+            return None
+        lo, hi = before[-1], next((d for d in decls if d > before[-1]), hi)
     new = re.sub(pattern, lambda s: (_expression(s["f"], s["q"], loc) or s[0]) if lo <= s.start() < hi else s[0], text)
     rel = path.relative_to(root).as_posix()
     return "".join(difflib.unified_diff(_lines(text), _lines(new), f"a/{rel}", f"b/{rel}")) or None
