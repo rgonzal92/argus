@@ -74,6 +74,15 @@ def has_navigation(conn: sqlite3.Connection, page_id: int) -> bool:
     return bool(row[0])
 
 
+def record_usage(conn: sqlite3.Connection, run_id: str | None, page_id: int, *, healed: bool) -> None:
+    if run_id:
+        conn.execute(
+            "INSERT INTO run_locator_counts VALUES(?,?,?,?) ON CONFLICT(run_id,page_id) "
+            "DO UPDATE SET hits=hits+excluded.hits,heals=heals+excluded.heals",
+            (run_id, page_id, int(not healed), int(healed)),
+        )
+
+
 def record_hit(conn: sqlite3.Connection, page_id: int, intent: str) -> None:
     conn.execute(
         "UPDATE locator_cache SET hit_count = hit_count + 1 WHERE page_id = ? AND intent = ?", (page_id, intent)
@@ -93,10 +102,20 @@ def record_heal(conn: sqlite3.Connection, healed: Locator, build: str | None, *,
 def save_macro(conn: sqlite3.Connection, macro: NavMacro, *, source_run: str | None = None) -> int:
     """A new macro starts unverified (no verified_build) until a pre-pass replays it cleanly."""
     cur = conn.execute(
-        "INSERT INTO nav_macros(name, target_page_id, steps, writes, source_run, created_ms) VALUES (?,?,?,?,?,?)"
+        "INSERT INTO nav_macros(name, target_page_id, steps, writes, source_run,"
+        " created_ms, assert_text) VALUES (?,?,?,?,?,?,?)"
         " ON CONFLICT(name) DO UPDATE SET target_page_id = excluded.target_page_id, steps = excluded.steps,"
-        " writes = excluded.writes, verified_build = NULL, source_run = excluded.source_run RETURNING macro_id",
-        (macro.name, macro.target_page_id, encode_json(macro.steps).decode(), int(macro.writes), source_run, now_ms()),
+        " writes = excluded.writes, verified_build = NULL, source_run ="
+        " excluded.source_run, assert_text=excluded.assert_text RETURNING macro_id",
+        (
+            macro.name,
+            macro.target_page_id,
+            encode_json(macro.steps).decode(),
+            int(macro.writes),
+            source_run,
+            now_ms(),
+            macro.assert_text,
+        ),
     )
     return int(cur.fetchone()[0])
 
@@ -115,10 +134,14 @@ def macro_for_page(conn: sqlite3.Connection, page_id: int, *, verified_only: boo
 
 
 def macro_by_name(conn: sqlite3.Connection, name: str) -> NavMacro | None:
-    row = conn.execute("SELECT target_page_id, steps, writes FROM nav_macros WHERE name = ?", (name,)).fetchone()
+    row = conn.execute(
+        "SELECT target_page_id, steps, writes,assert_text FROM nav_macros WHERE name = ?", (name,)
+    ).fetchone()
     if not row:
         return None
-    return NavMacro(name=name, target_page_id=row[0], steps=_decode_steps(row[1]), writes=bool(row[2]))
+    return NavMacro(
+        name=name, target_page_id=row[0], steps=_decode_steps(row[1]), writes=bool(row[2]), assert_text=row[3]
+    )
 
 
 def cached_page_ids(conn: sqlite3.Connection) -> list[int]:

@@ -7,7 +7,7 @@ import msgspec
 
 from argus.core import observability
 from argus.core.config import GrafanaConfig
-from argus.core.enums import ObligationKind, ObligationStatus
+from argus.core.enums import ObligationKind, ObligationStatus, RunStatus
 from argus.core.fingerprint import content_hash
 from argus.core.models import RunRecord, encode_json
 from argus.engine import fsm
@@ -33,7 +33,8 @@ def open_run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
     run = runs.get(conn, run_id)
     if (
         not run
-        or run.status not in fsm.BEFORE_CLOSED
+        or run.status not in (RunStatus.EXPLORING, RunStatus.AWAITING_CLOSE_DECISION)
+        or fsm.busy(conn, run)
         or not coverage.for_run(conn, run_id, status=ObligationStatus.OPEN, kind=ObligationKind.BACKEND_SWEEP)
     ):
         raise ValueError("no open Sweep")
@@ -49,7 +50,7 @@ def pending(
     if not source:
         raise ValueError("no Loki source")
     pages = run_pages.for_run(conn, run_id)
-    services = sorted({s for p in pages for s in facts.services(p.page_id)})
+    services = sorted({s for pid in {p.page_id for p in pages} for s in facts.services(pid)})
     spans = events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id)
     key = content_hash(encode_json((config, source.datasource_uid, services, spans, run.build)))
     plans = events.of_type(conn, PLANNED, run_id=run_id)

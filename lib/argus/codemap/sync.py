@@ -583,6 +583,7 @@ def sync_pages(conn: Any) -> None:
     them on (route_join(mount, route), unless the route already starts with the mount). A splat route with no such
     routes is planned as its owning shell page, the mount itself."""
     mounted = _mounted(conn)
+    conn.execute("DELETE FROM page_nodes")
     for node_id, name in conn.execute("SELECT node_id, name FROM code_nodes WHERE kind = 'route'").fetchall():
         if "*" not in name:
             mount = mounted.get(node_id, "/")

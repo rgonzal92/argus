@@ -275,6 +275,9 @@ def test_close_sweep_through_the_cli_says_partial_or_the_outcome(ctx: Ctx) -> No
     conn = ctx.db()
     run_id, _, _, _ = _run(conn)
     coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
+    assert invoke(cmd_run.run_close, ctx, [run_id, "--sweep"]).exit != 0
+    conn.execute("UPDATE run_pages SET status='DONE'")
+    conn.execute("UPDATE runs SET status='EXPLORING'")
     printed = invoke(
         cmd_run.run_close, ctx, [run_id, "--sweep", "--grafana", "-"], stdin=b'[{"uid":"test","type":"loki"}]'
     )

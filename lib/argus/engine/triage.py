@@ -33,14 +33,12 @@ from argus.core.models import (
     RunRecord,
     sample_path,
 )
-from argus.core.observability import LogQuery
 from argus.engine import fsm, obligations, sweeps, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
 from argus.store import bugs, db, decisions, drafts, events, fixtures, grafana, pages, route_values, run_pages, runs
-from argus.store.db import now_ms
 
 EXPLORER_ACTOR = "explorer:"
 NEAR_MATCH = 0.8  # tier-3 score (half fused rank, half MinHash) a v1 bug needs to be taken as the same bug
@@ -117,7 +115,8 @@ def own_change(
     placed = facts.place(page_id, obs)
     if placed is None:
         return None, None
-    return bool(placed[0] & facts.touched_files(run.ticket_key)), placed[1]
+    touched = facts.touched_files(run.ticket_key)
+    return (None, None) if touched is None else (bool(placed[0] & touched), placed[1])
 
 
 def observe(
@@ -161,6 +160,8 @@ def observe(
         obligations.bug_unplaced(conn, run_id, bug_id, page_id)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
     payload: dict[str, JsonValue] = {"bug_id": bug_id, "tier": tier, "lease_id": lease_id, "own_change": own_change}
+    if evidence_cas:
+        payload["cas"] = [evidence_cas]
     payload["via"] = via
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
     return bug_id
@@ -238,16 +239,6 @@ def record_reverify(
         return status
 
 
-def sweep_plan(
-    conn: sqlite3.Connection, run_id: str, services: list[str], service_label: str, *, now: int | None = None
-) -> tuple[list[LogQuery], list[str]]:
-    """The pre-close sweep's Loki queries (error lines of the services that name the Run's trace or fixture ids, over
-    the hours they were captured in) and the ids left out past the call cap. Empty when the Run has no ids."""
-    _run(conn, run_id)
-    spans = events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id)  # a torn-down record still logs
-    return observability.sweep(service_label, services, spans, now or now_ms())
-
-
 class Finding(NamedTuple):
     """A bug the sweep found, with its own_change asked before the write that records it."""
 
@@ -273,12 +264,18 @@ def _log_lines(reply: JsonValue) -> list[str]:
         return [line for r in reply for line in _log_lines(r)]
     if not isinstance(reply, dict):
         return [] if reply is None else [str(reply)]
+    if reply.get("isError") or reply.get("status") == "error":
+        raise ValueError("log query failed")
+    if reply.get("type") == "text" and not isinstance(reply.get("text"), str):
+        raise ValueError("missing log text")
     if _RECORD & reply.keys():
         return [json.dumps(reply, separators=(",", ":"), ensure_ascii=False)]
     if isinstance(line := reply.get("line"), str):
         return [line]
     if isinstance(pairs := reply.get("values"), list):
-        return [str(v[1]) for v in pairs if isinstance(v, list) and len(v) == 2]
+        if any(not isinstance(v, list) or len(v) != 2 or not isinstance(v[1], str) for v in pairs):
+            raise ValueError("invalid Loki entry")
+        return [str(v[1]) for v in pairs]
     if "data" in reply and isinstance(data := reply["data"], list | None):  # Go writes an empty list as null
         return _log_lines(data)
     text = "text" if reply.get("type") == "text" else None  # an MCP content item
@@ -452,12 +449,16 @@ def fixed_in_jira(conn: sqlite3.Connection, done_keys: Sequence[str]) -> list[Bu
     return [b for b in found if bugs.set_status(conn, b.bug_id, BugStatus.FIXED, frm=[BugStatus.FILED])]
 
 
-def stage(conn: sqlite3.Connection, bug_id: str, *, project_key: str) -> str:
+def stage(conn: sqlite3.Connection, bug_id: str, *, project_key: str, checked: bool = False) -> str:
     """Stage a create_bug Draft for a CONFIRMED or REGRESSED bug and return its id; call inside a write. The text
     is cleaned, masked and capped. Publishing needs the human's approval token (jira.publish); nothing calls acli."""
     bug = _bug(conn, bug_id)
     if bug.status not in (BugStatus.CONFIRMED, BugStatus.REGRESSED):
         raise ValueError(f"only a CONFIRMED or REGRESSED bug is staged for Jira; {bug_id} is {bug.status}")
+    if draft := drafts.for_bug(conn, bug_id, checked):
+        if draft.target_key != project_key:
+            raise ValueError("bug already staged for a different project")
+        return draft.draft_id
     found = {f: getattr(bug, f) for f in _FIELDS}
     body = "\n".join([bug.symptom, "", *(f"{k}: {v}" for k, v in found.items() if v not in (None, ""))])
     payload: dict[str, JsonValue] = {

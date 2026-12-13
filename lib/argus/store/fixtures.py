@@ -7,6 +7,15 @@ from argus.core.models import Fixture, decode_json_object, encode_json
 from argus.store.db import now_ms
 
 
+def interrupted(conn: sqlite3.Connection) -> list[str]:
+    """Only the new daemon holding the exclusive workspace lock can recover unfinished creations."""
+    return [row[0] for row in conn.execute("DELETE FROM pending_seeds RETURNING run_id")]
+
+
+def pending(conn: sqlite3.Connection, run_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM pending_seeds WHERE run_id=?", (run_id,)).fetchone() is not None
+
+
 def register(conn: sqlite3.Connection, fx: Fixture) -> int:
     cur = conn.execute(
         "INSERT INTO fixtures_ledger(run_id, kind, remote_id, tenant, teardown_op, teardown_args, created_ms)"

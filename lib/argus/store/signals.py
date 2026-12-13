@@ -27,13 +27,12 @@ def record_signal(
     ts_ms: int | None = None,
 ) -> int:
     """Insert a signal or refresh the one with this page, kind and key; returns its signal_id. The first sample
-    is kept, masked and capped. seen_runs grows by one when the previous hit predates the start of `run_id`."""
+    is kept, masked and capped. Count distinct Runs even when they overlap."""
     ts = ts_ms or now_ms()
     row = conn.execute(
         "INSERT INTO signals(page_id, kind, sig_key, sample, first_build, last_build, first_seen_ms, last_seen_ms)"
         " VALUES (:page, :kind, :key, :sample, :build, :build, :ts, :ts)"
         " ON CONFLICT(page_id, kind, sig_key) DO UPDATE SET"
-        "  seen_runs = seen_runs + coalesce(last_seen_ms < (SELECT created_ms FROM runs WHERE run_id = :run), 0),"
         "  sample = coalesce(sample, excluded.sample),"
         "  last_build = coalesce(excluded.last_build, last_build),"
         "  last_seen_ms = max(last_seen_ms, excluded.last_seen_ms)"
@@ -45,10 +44,16 @@ def record_signal(
             "sample": mask(sample)[:SAMPLE_CAP] if sample is not None else None,
             "build": build,
             "ts": ts,
-            "run": run_id,
         },
     ).fetchone()
-    return int(row[0])
+    sid = int(row[0])
+    if run_id and conn.execute("INSERT OR IGNORE INTO signal_runs VALUES(?,?)", (sid, run_id)).rowcount:
+        conn.execute(
+            "UPDATE signals SET seen_runs=seen_runs+1 WHERE signal_id=? AND (first_seen_ms<>? "
+            "OR EXISTS(SELECT 1 FROM signal_runs WHERE signal_id=? AND run_id<>?))",
+            (sid, ts, sid, run_id),
+        )
+    return sid
 
 
 class Signal(msgspec.Struct, frozen=True, kw_only=True):

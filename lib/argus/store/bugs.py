@@ -98,7 +98,15 @@ def add_sighting(
         " VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         (bug_id, run_id, strike, int(own_change), build, tenant, trace_id, evidence_cas, ts),
     )
-    if cur.rowcount:
+    if not cur.rowcount:
+        conn.execute(
+            "UPDATE bug_sightings SET own_change=CASE WHEN EXISTS("
+            "SELECT 1 FROM decisions d WHERE d.run_id=bug_sightings.run_id AND d.bug_id=bug_sightings.bug_id "
+            "AND d.answer IS NOT NULL) THEN own_change ELSE max(own_change,?) END, trace_id=coalesce(?,trace_id),"
+            " evidence_cas=coalesce(?,evidence_cas),ts_ms=max(ts_ms,?) WHERE bug_id=? AND run_id=? AND strike=?",
+            (int(own_change), trace_id, evidence_cas, ts, bug_id, run_id, strike),
+        )
+    if cur.rowcount or trace_id or evidence_cas:
         conn.execute(
             "UPDATE bugs SET last_seen_ms = max(last_seen_ms, ?), last_build = coalesce(?, last_build)"
             " WHERE bug_id = ?",

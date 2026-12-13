@@ -24,7 +24,7 @@ from playwright.async_api import Locator as Target
 from argus.core.enums import SignalKind
 from argus.core.models import FRAME_SEP, JsonValue, Locator
 from argus.store import events
-from argus.store.navigation import get_locator, record_heal, record_hit
+from argus.store.navigation import get_locator, record_heal, record_hit, record_usage
 from argus.store.signals import record_signal
 from argus.store.write_queue import awrite
 
@@ -116,6 +116,7 @@ async def resolve(
     if await _count(anchors[0][1]) == 1:
         async with awrite(conn):  # on the event loop: never wait for the lock blocking it
             record_hit(conn, page_id, intent)
+            record_usage(conn, run_id, page_id, healed=False)
         return Resolved(anchors[0][1], anchors[0][0], loc)
     await _attached([t for _, t in anchors], settle_ms)
     counts = [await _count(t) for _, t in anchors]
@@ -129,6 +130,7 @@ async def resolve(
     if pick == 0:  # the first anchor rendered while we waited
         async with awrite(conn):
             record_hit(conn, page_id, intent)
+            record_usage(conn, run_id, page_id, healed=False)
         return Resolved(target, name, loc)
     missed = [n for n, _ in anchors[:pick]]
     return await _heal(conn, page, loc, target, name, missed, build=build, run_id=run_id, actor=actor)
@@ -165,6 +167,7 @@ async def _heal(
         "new_test_id": test_id,
     }
     async with awrite(conn):
+        record_usage(conn, run_id, loc.page_id, healed=True)
         record_heal(conn, healed, build, a11y_regressed=regressed)
         if regressed:
             record_signal(

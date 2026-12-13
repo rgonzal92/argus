@@ -214,25 +214,42 @@ def publish(
     if not TICKET_KEY_RE.fullmatch(f"{draft.target_key}-1" if create else draft.target_key):
         raise JiraError(f"draft {draft_id} targets {draft.target_key!r}, not a {'project' if create else 'ticket'} key")
     with db.write(conn):  # one claim per draft: a second approval for it cannot run acli again
+        if (
+            create
+            and not conn.execute(
+                "SELECT 1 FROM bugs WHERE bug_id=? AND status IN ('CONFIRMED','REGRESSED') "
+                "AND NOT EXISTS(SELECT 1 FROM jira_drafts WHERE bug_id=? AND action='create_bug' AND status='STAGED' "
+                "AND published_ms IS NOT NULL AND draft_id<>?)",
+                (draft.bug_id, draft.bug_id, draft_id),
+            ).fetchone()
+        ):
+            raise approvals.ApprovalError("bug is no longer eligible or already being filed")
         claimed = drafts.claim(conn, draft_id)
     if not claimed:
         raise approvals.ApprovalError(f"draft {draft_id} is being published, or a publish of it was cut short")
-    # consume() checks the token against this draft, action and target and compares the hash before it unlinks.
+    # a key of the draft's project only: never UTF-8, RFC-9110 or SHA-256 from acli's output
+    key_re = re.compile(rf"\b{re.escape(draft.target_key.split('-')[0])}-[1-9][0-9]*\b")
+    payload_file = None
     try:
+        fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json" if create else ".txt")
+        payload_file = Path(name)
+        with os.fdopen(fd, "wb") as f:
+            f.write(msgspec.json.encode(draft.payload) if create else _body(draft.payload).encode())
         approvals.consume(
             approvals_dir, token_id, draft_id, draft.action, draft.target_key, drafts.payload_sha256(draft.payload)
         )
-    except BaseException:
+    except BaseException as exc:
         with db.write(conn):
-            drafts.release(conn, draft_id)
+            if isinstance(exc, JiraError):
+                drafts.mark_failed(conn, draft_id)
+            else:
+                drafts.release(conn, draft_id)
+        if payload_file:
+            payload_file.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise JiraError(str(exc)) from exc
         raise
-    # a key of the draft's project only: never UTF-8, RFC-9110 or SHA-256 from acli's output
-    key_re = re.compile(rf"\b{re.escape(draft.target_key.split('-')[0])}-[1-9][0-9]*\b")
-    fd, name = tempfile.mkstemp(prefix="argus-jira-", suffix=".json" if create else ".txt")  # 0600
-    payload_file = Path(name)
     try:
-        with os.fdopen(fd, "wb") as f:  # a comment's file is its body text: what the human previewed under "body"
-            f.write(msgspec.json.encode(draft.payload) if create else _body(draft.payload).encode())
         if create:
             out = _run(_create_argv(payload_file), timeout_s)
             found = key_re.search(out)
@@ -242,12 +259,26 @@ def publish(
         else:
             _run(_comment_argv(draft.target_key, payload_file), timeout_s)
             key = draft.target_key
-    except JiraError as e:
+    except (JiraError, OSError, UnicodeError) as exc:
+        e = exc if isinstance(exc, JiraError) else JiraError(str(exc))
+        uncertain = (
+            "timed out" in str(e)
+            or bool(key_re.search(e.output))
+            or "no ticket key" in str(e)
+            or not isinstance(exc, JiraError)
+        )
         with db.write(conn):
-            drafts.mark_failed(conn, draft_id)
+            drafts.mark_failed(conn, draft_id, uncertain=uncertain)
         named = sorted(set(key_re.findall(e.output)) - {draft.target_key})  # e.g. created before a later error
         seen = f"; acli printed {', '.join(named)}: check Jira for it by hand" if named else ""
-        raise JiraError(f"{e}{seen}; the approval is spent, so stage a new draft to try again") from e
+        retry = (
+            f"argus bug update {draft.bug_id} --stage"
+            if create
+            else f"argus run report {draft.run_id} --restage-comment"
+        )
+        if uncertain:
+            retry = f"check Jira first. Only if absent, use {retry} --confirmed-absent"
+        raise JiraError(f"{e}{seen}; the approval is spent, so stage a new draft to try again. {retry}") from exc
     finally:
         payload_file.unlink(missing_ok=True)
     try:

@@ -20,7 +20,7 @@ _COLS = (
 _REOPEN = "status = 'OPEN', resolved_by = NULL, bug_id = NULL, evidence_cas = NULL, waiver_reason = NULL"
 # An upsert with the same text keeps the row's state; a new text reopens it, without the old text's hint. SET reads
 # the row as it was.
-_SAME = "text = excluded.text"
+_SAME = "text = excluded.text AND archived=0"
 _RESET = ("resolved_by", "bug_id", "evidence_cas", "waiver_reason", "hint")
 _UPSERT = ", ".join(
     [f"status = CASE WHEN {_SAME} THEN status ELSE 'OPEN' END"]
@@ -48,7 +48,7 @@ def add(
     row = conn.execute(
         "INSERT INTO coverage_obligations(run_id, kind, ref, text, page_id, updated_ms) VALUES (?,?,?,?,?,?)"
         " ON CONFLICT(run_id, kind, ref) DO UPDATE SET page_id = coalesce(excluded.page_id, page_id),"
-        f" {_UPSERT}, text = excluded.text RETURNING obligation_id",
+        f" {_UPSERT}, text = excluded.text, archived=0 RETURNING obligation_id",
         (run_id, kind.value, ref, text, page_id, ts_ms or now_ms()),
     ).fetchone()
     return int(row[0])
@@ -60,12 +60,19 @@ def for_run(
     *,
     status: ObligationStatus | None = None,
     kind: ObligationKind | None = None,
+    active: bool = False,
 ) -> list[Obligation]:
     """The Run's obligations in creation order, optionally of one status and one kind."""
     rows = conn.execute(
         f"SELECT {_COLS} FROM coverage_obligations WHERE run_id = :run"
-        " AND (:status IS NULL OR status = :status) AND (:kind IS NULL OR kind = :kind) ORDER BY obligation_id",
-        {"run": run_id, "status": status.value if status else None, "kind": kind.value if kind else None},
+        " AND (NOT :active OR archived=0) AND (:status IS NULL OR status = :status) AND"
+        " (:kind IS NULL OR kind = :kind) ORDER BY obligation_id",
+        {
+            "run": run_id,
+            "active": active,
+            "status": status.value if status else None,
+            "kind": kind.value if kind else None,
+        },
     )
     return [_obligation(r) for r in rows]
 
@@ -110,6 +117,14 @@ def note(conn: sqlite3.Connection, obligation_id: int, hint: str) -> None:
     )
 
 
+def reopen_clean_sweep(conn: sqlite3.Connection, run_id: str) -> None:
+    conn.execute(
+        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms=? WHERE run_id=? "
+        "AND kind='backend_sweep' AND status='VERIFIED'",
+        (now_ms(), run_id),
+    )
+
+
 def reopen_for_build(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None = None) -> int:
     """The Build changed: every obligation the old Build's app decided back to OPEN. That is VERIFIED and FAILED,
     and UNVERIFIED as somebody left it: the pre-pass, an explorer, the sweep, or the close Gate for want of an
@@ -117,7 +132,7 @@ def reopen_for_build(conn: sqlite3.Connection, run_id: str, *, ts_ms: int | None
     undo) and one UNVERIFIED from the start (set from the ticket or the map, so it names no resolver), which no
     Build settles. Returns how many."""
     cur = conn.execute(
-        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND kind != 'drift'"
+        f"UPDATE coverage_obligations SET {_REOPEN}, updated_ms = ? WHERE run_id = ? AND archived=0 AND kind != 'drift'"
         " AND (status IN ('VERIFIED', 'FAILED') OR status = 'UNVERIFIED' AND resolved_by IS NOT NULL)",
         (ts_ms or now_ms(), run_id),
     )
@@ -140,6 +155,11 @@ def delete_dropped(conn: sqlite3.Connection, run_id: str, kind: ObligationKind, 
     """Delete the Run's obligations of this kind whose ref is not in `keep` (an acceptance criterion that left the
     ticket), whatever they ended as but VERIFIED, which stays as history: a criterion no longer on the ticket must
     not fail or block the Run. Returns the deleted refs, for the ledger."""
+    conn.execute(
+        "UPDATE coverage_obligations SET archived=1 WHERE run_id=? AND kind=? AND status='VERIFIED' "
+        "AND kind='acceptance_criterion' AND ref NOT IN (SELECT value FROM json_each(?))",
+        (run_id, kind.value, msgspec.json.encode(sorted(keep)).decode()),
+    )
     rows = conn.execute(
         "DELETE FROM coverage_obligations WHERE run_id = ? AND kind = ? AND status != 'VERIFIED'"
         " AND ref NOT IN (SELECT value FROM json_each(?)) RETURNING ref",

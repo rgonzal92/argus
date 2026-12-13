@@ -147,6 +147,10 @@ def page_blocked(conn: Conn, run_id: str, page_id: int, *, now: int | None = Non
     coverage.reopen_page_check(conn, run_id, page_id, ts_ms=now)
 
 
+def exploration_resumed(conn: Conn, run_id: str) -> None:
+    coverage.reopen_clean_sweep(conn, run_id)
+
+
 def swept(conn: Conn, run_id: str, outcome: O, *, why: str | None = None, bug_id: str | None = None) -> None:
     """The backend sweep ended VERIFIED, FAILED (with the bug it found) or UNVERIFIED (with why)."""
     for o in coverage.for_run(conn, run_id, status=O.OPEN, kind=K.BACKEND_SWEEP):

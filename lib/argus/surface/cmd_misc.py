@@ -88,7 +88,10 @@ def map_impact(ctx: Ctx, args: Args) -> str:
     facts = MapFacts(ctx.db())
     if top > 0 or not keys:
         return tables.top_pages(pages.listing(facts.conn), top or 10)
-    files = sorted(facts.touched_files(ticket_key(keys[0])))
+    touched = facts.touched_files(ticket_key(keys[0]))
+    if touched is None:
+        raise Refused("Git history unavailable", next_step="check source repositories")
+    files = sorted(touched)
     return tables.impact_hits(keys[0], files, facts.impact_of_files(files))
 
 
@@ -198,6 +201,9 @@ def bug_update(ctx: Ctx, args: Args) -> str:
     status = args.opt("--status")
     ignore = args.int_opt("--ignore", 0)
     stage = args.flag("--stage")
+    checked = args.flag("--confirmed-absent")
+    if checked and not stage:
+        raise Usage("--confirmed-absent needs --stage")
     rest = args.finish(0, 0 if ignore else 1)
     alone = status is None and not stage  # --ignore goes alone
     one = bool(rest) and (status is not None) != stage  # a bug id with exactly one of --status and --stage
@@ -212,7 +218,7 @@ def bug_update(ctx: Ctx, args: Args) -> str:
         if status and not bugs.set_status(conn, rest[0], _status(status)):
             raise Refused(f"no bug {rest[0]}")
         if stage:
-            draft_id = triage.stage(conn, rest[0], project_key=key)
+            draft_id = triage.stage(conn, rest[0], project_key=key, checked=checked)
             return f"staged {draft_id} for {rest[0]}\nnext: argus bug publish --preview {draft_id}"
     return f"signal {ignore} ignored" if ignore else f"{rest[0]} is now {status and status.upper()}"
 

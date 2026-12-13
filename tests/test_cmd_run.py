@@ -12,7 +12,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -952,7 +954,7 @@ def test_sweep_lines_fail_the_sweep_with_a_bug(ctx: Ctx) -> None:
     (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert sweep.status is ObligationStatus.FAILED and sweep.bug_id
     assert sweep.bug_id in {s.bug_id for s in bugs.run_sightings(conn, run_id)}
-    assert last(out) == f"next: argus bug reverify {sweep.bug_id}"
+    assert last(out) == f"next: argus bug reverify {sweep.bug_id} --run {run_id}"
 
 
 def test_a_sweep_past_the_call_cap_with_clean_replies_is_partial_and_the_run_closes_blocked(ctx: Ctx) -> None:
@@ -1506,3 +1508,36 @@ def test_explicit_null_leaves_the_sweep_open_for_waiver(ctx: Ctx) -> None:
     ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"null")
     (sweep,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert sweep.status is ObligationStatus.OPEN
+
+
+def test_deployment_invalidates_only_the_original_plan(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_id = explored(ctx)
+    ctx.db().execute("UPDATE runs SET build='a'")
+    monkeypatch.setattr(cmd_run, "checked_base", lambda ctx: "http://127.0.0.1:1")
+    builds = iter(("a", "b", "b", "b"))
+    monkeypatch.setattr(cmd_run, "env_report", lambda base, env: EnvReport(build=next(builds), healthy=True))
+    first = printed_id(ctx, run_id)
+
+    def submit(pid: str, exit_code: int) -> Reply:
+        return call(
+            ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", pid, "--results", "-", stdin=b"[[]]", exit=exit_code
+        )
+
+    assert "stale" in submit(first, 2).err
+    second = printed_id(ctx, run_id)
+    assert first != second
+    assert "sweep VERIFIED" in submit(second, 0).out
+    assert view.run_of(ctx.db(), run_id).qa_status == QAStatus.BLOCKED
+
+
+def test_simultaneous_starts_share_one_run(ctx: Ctx) -> None:
+    both = threading.Barrier(2, timeout=5)
+
+    def start() -> str:
+        both.wait()
+        return ok(ctx, cmd_run.run_start, KEY, "--persona", "admin").split()[1].rstrip(":")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(start) for _ in range(2)]
+        assert len({f.result() for f in futures}) == 1
+    assert len(runs.open_runs(ctx.db())) == 1

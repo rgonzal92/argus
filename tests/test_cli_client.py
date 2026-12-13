@@ -1,6 +1,7 @@
 """The thin client's main(): argv and exit codes, the in-process fallback when no daemon serves, what it forwards,
 and what it loads. Fake handlers are put in cli.OPS with monkeypatch."""
 
+import binascii
 import io
 import json
 import os
@@ -18,7 +19,18 @@ from test_daemon import running
 
 runtime = test_daemon.runtime  # a fixture: a short XDG_RUNTIME_DIR
 
-ALLOWED = {"socket", "struct", "json", "os", "pwd", "sys", "zlib", "time", "importlib"}  # pwd: the real home
+ALLOWED = {
+    "binascii",
+    "socket",
+    "struct",
+    "json",
+    "os",
+    "pwd",
+    "sys",
+    "zlib",
+    "time",
+    "importlib",
+}  # pwd: the real home
 
 
 def echo(ctx: Ctx, args: Args) -> str:
@@ -465,3 +477,20 @@ def test_an_at_sign_outside_a_body_is_not_read_as_a_file(ws: Path, capsys: pytes
     """A waiver reason or other word that starts with '@' is left as it is."""
     assert cli.main(["test", "body", "--no-daemon", "@team agreed"]) == 0
     assert capsys.readouterr().out == "None @team agreed no stdin\n"
+
+
+def test_large_binary_input_fits_one_daemon_request(ws: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    body = bytes(range(256)) * 32768
+    source = tmp_path / "body"
+    source.write_bytes(body)
+    requests: list[bytes] = []
+
+    def capture(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int]:
+        requests.append(request)
+        return "ok", "", 0
+
+    monkeypatch.setattr(cli, "ask", capture)
+    assert cli.main(["test", "body", "--results", f"@{source}"]) == 0
+    [request] = requests
+    assert len(request) < 16 << 20
+    assert binascii.a2b_base64(json.loads(request)["stdin"]) == body

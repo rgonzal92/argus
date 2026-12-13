@@ -9,6 +9,7 @@ from collections.abc import Collection, Sequence
 import pytest
 from msgspec.structs import replace
 
+from argus.core import observability
 from argus.core.enums import (
     BugStatus,
     DraftAction,
@@ -443,7 +444,7 @@ def _record(
 
 def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
     run = _run(conn)
-    assert triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=5_000) == ([], [])
+    assert observability.sweep("service_name", ["stats"], events.trace_spans(conn, run.run_id), 5000) == ([], [])
 
 
 def test_sweep_plan_queries_the_runs_trace_and_fixture_ids(conn: sqlite3.Connection) -> None:
@@ -457,7 +458,12 @@ def test_sweep_plan_queries_the_runs_trace_and_fixture_ids(conn: sqlite3.Connect
             conn, Fixture(run_id=run.run_id, kind="item", remote_id="item42", teardown_op="d", teardown_args={})
         )
         fixtures.mark(conn, live, FixtureStatus.TORN_DOWN)
-    [q], left = triage.sweep_plan(conn, run.run_id, ["stats", "gateway"], "service_name")
+    [q], left = observability.sweep(
+        "service_name",
+        ["stats", "gateway"],
+        events.trace_spans(conn, run.run_id) + fixtures.remote_spans(conn, run.run_id),
+        db.now_ms(),
+    )
     assert left == [] and q.limit == 40 and 0 < q.end_ms - q.start_ms <= 3_600_000
     assert all(token in q.logql for token in (TRACE_A, "item41", "item42")) and "service_name=~" in q.logql
 
@@ -467,7 +473,7 @@ def test_sweep_plan_covers_the_hours_its_traces_were_captured_in(conn: sqlite3.C
     run = _run(conn)
     _net_trace(conn, run.run_id, "/dashboard", TRACE_A, ts_ms=10 * 3_600_000)
     _net_trace(conn, run.run_id, "/dashboard", TRACE_B, ts_ms=15 * 3_600_000)
-    plans, _ = triage.sweep_plan(conn, run.run_id, ["stats"], "service_name", now=30 * 3_600_000)
+    plans, _ = observability.sweep("service_name", ["stats"], events.trace_spans(conn, run.run_id), 30 * 3600000)
     assert [TRACE_A in q.logql for q in plans] == [True, False] and all(q.end_ms < 16 * 3_600_000 for q in plans)
 
 

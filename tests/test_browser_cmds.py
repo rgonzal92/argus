@@ -1238,7 +1238,7 @@ async def test_cached_states_decrypts_each_persona_once_across_prepass_pages(
 
 
 @BROWSER
-async def test_a_page_check_passes_a_criterion_by_its_id_when_its_macro_replays(ctx: Ctx) -> None:
+async def test_a_page_check_requires_an_explicit_assertion(ctx: Ctx) -> None:
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, UNITS)
@@ -1248,6 +1248,11 @@ async def test_a_page_check_passes_a_criterion_by_its_id_when_its_macro_replays(
         step = MacroStep(op=MacroOp.GOTO, target=UNITS)
         navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
     task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin", ac_macros=(name,))
+    outcome = await browser.runtime_for(ctx).page_check(task)
+    assert not outcome.ac_passed
+    with db.write(conn):
+        wait = MacroStep(op=MacroOp.WAIT, value="Units")
+        navigation.save_macro(conn, NavMacro(name, page_id, (step, wait), assert_text="Units"))
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.ac_passed == (f"AC-{2}",), outcome
 
@@ -1363,7 +1368,7 @@ async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_a
         navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
     task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin", ac_macros=(name,))
     outcome = await browser.runtime_for(ctx).page_check(task)
-    assert outcome.ac_passed == (f"AC-{3}",), outcome
+    assert not outcome.ac_passed
     audited = (SignalKind.BAD_TEXT, SignalKind.OVERFLOW, SignalKind.WCAG, SignalKind.VISUAL_DRIFT)
     assert not [h for h in outcome.hits if h.kind in audited], "the scan and audits looked at the units page"
     raised = {(h.kind, urlsplit(h.url).path) for h in outcome.hits}

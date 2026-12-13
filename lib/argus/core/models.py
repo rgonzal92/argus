@@ -101,6 +101,7 @@ class NavMacro(Struct, frozen=True):
     target_page_id: int
     steps: tuple[MacroStep, ...]
     writes: bool = False
+    assert_text: str | None = None
 
 
 class Fixture(Struct, frozen=True):

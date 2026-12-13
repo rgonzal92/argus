@@ -180,7 +180,7 @@ def test_every_sweep_query_spans_at_most_one_hour() -> None:
     ids = [(f"{i:032x}", 0, 3 * HOUR) for i in range(1, 121)]
     plans, left = observability.sweep("service_name", ["a"], ids, 10 * HOUR)
     assert all(0 < p.end_ms - p.start_ms <= HOUR and p.limit <= 50 for p in plans)
-    assert len(plans) == observability.MAX_SWEEP_CALLS and left == []  # 12 queries capped; each id is in a kept one
+    assert len(plans) == observability.MAX_SWEEP_CALLS and left == sorted(i for i, _, _ in ids)
 
 
 def test_a_sweep_over_four_calls_keeps_four_and_names_what_it_left_out() -> None:

@@ -190,6 +190,16 @@ UPDATE coverage_obligations
 UPDATE coverage_obligations SET resolved_by = NULL
   WHERE status = 'UNVERIFIED' AND resolved_by = 'coordinator' AND kind <> 'backend_sweep';
 """,
+    """
+CREATE TABLE signal_runs(signal_id INTEGER NOT NULL REFERENCES signals ON DELETE CASCADE,run_id TEXT NOT NULL,
+ PRIMARY KEY(signal_id,run_id)) WITHOUT ROWID;
+ALTER TABLE nav_macros ADD COLUMN assert_text TEXT;
+ALTER TABLE coverage_obligations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jira_drafts ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE pending_seeds(run_id TEXT NOT NULL REFERENCES runs(run_id), token TEXT PRIMARY KEY);
+CREATE TABLE run_locator_counts(run_id TEXT NOT NULL, page_id INTEGER NOT NULL, hits INTEGER DEFAULT 0,
+ heals INTEGER DEFAULT 0, PRIMARY KEY(run_id,page_id)) WITHOUT ROWID;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
@@ -357,9 +367,13 @@ def write(conn: sqlite3.Connection, *, wait: bool = True, begun: bool = False) -
             conn.execute("BEGIN IMMEDIATE")
         finally:
             conn.execute(PRAGMAS[0])
-    ok = False
     try:
         yield conn
-        ok = True
-    finally:
-        conn.execute("COMMIT" if ok else "ROLLBACK")
+        conn.execute("COMMIT")
+    except BaseException as error:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error as rollback:
+                error.add_note(f"Rollback also failed: {rollback}")
+        raise

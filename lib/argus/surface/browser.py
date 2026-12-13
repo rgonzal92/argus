@@ -238,9 +238,10 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
     """`bug reverify <bug>`: replay its latest Sighting's reproduction plan in a fresh context. A plan with no
     steps (a backend sweep's bug, say) opens no browser and says why."""
+    run_id = args.opt("--run")
     (bug_id,) = args.finish(1, 1)
     conn = ctx.db()
-    if (plan := triage.repro_plan(conn, bug_id, route_params=ctx.config.app.route_params)) is None:
+    if (plan := triage.repro_plan(conn, bug_id, run_id=run_id, route_params=ctx.config.app.route_params)) is None:
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
     with _errors():
         again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
