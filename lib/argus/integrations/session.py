@@ -45,11 +45,11 @@ from argus.integrations.macros import (
 from argus.integrations.netlayer import Block, is_staging, origin_of
 from argus.integrations.reach import arrival, checked_missing, declared, learn, redirect
 from argus.integrations.snapshot import diff, render, snapshot
-from argus.store import research
+from argus.store import research, route_values
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page, save_locator
-from argus.store.pages import resolve_page
+from argus.store.pages import resolve_page, target_path
 from argus.store.write_queue import awrite
 
 
@@ -162,6 +162,7 @@ class LeaseBrowser:
     fields: tuple[str, ...] = ()
     records: tuple[str, ...] = ()
     live: tuple[str, ...] = ()
+    required: tuple[str, ...] = ()
     proof: tuple[Page, Frame, str, str, Target, object] | None = None
     requested: str = ""
     _settled_page: Page | None = None
@@ -218,6 +219,8 @@ class LeaseBrowser:
                 frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame()
                 self.frame_url = frame.url if frame else page.url
             self.requested = ""
+            if op in (MacroOp.SELECT, MacroOp.FILL) and isinstance(self.lease, Lease):
+                self.lease.network.lookup.traits.clear()
             safe, secret = await self._perform(target, op, element, value)
         if found is None:
             return ActResult(value=safe, secret=secret, offered=offered)
@@ -337,9 +340,12 @@ class LeaseBrowser:
                 if page is not self.lease.context.pages[0]
                 else "shell"
             )
+            if self.mode == "shell" and fields and await match.evaluate("el => !!el.closest('[data-module]')"):
+                self.mode = "module"
             self.fields = tuple(research.scope(v) for v in fields[0]) if fields else ()
             self.records = tuple(research.scope(v) for v in identity) if target else ()
-            self.live = tuple(self.lease.network.lookup.live(self.records, fresh=True))
+            self.required = route_values.live_keys(self.conn, frame.url) if self.records else ()
+            self.live = tuple(self.lease.network.lookup.live(self.records, fresh=True, required=self.required))
             self.lease.network.lookup.used.update(self.live)
 
     async def eval(self, expression: str, scope: str | None = None, *, refs: str = "") -> object:
@@ -420,7 +426,7 @@ class Session:
                 raise SessionError(f"goto {target}: {first_line(e)}") from None
             notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
-        self.last_steps = [MacroStep(op=MacroOp.GOTO, target=target)]
+        self.last_steps = [MacroStep(op=MacroOp.GOTO, target=self._relative(url) if "?" in target else target)]
         if await self.browser.settle() and self._quiet is not None:
             self._settled = True
         if why := await self.browser.missing():
@@ -564,8 +570,7 @@ class Session:
     def _relative(self, url: str) -> str:
         if origin_of(url) != origin_of(self.base_url):
             return url
-        parts = urlsplit(url)
-        return parts.path + (f"?{parts.query}" if parts.query else "")
+        return target_path(self.conn, url.partition("#")[0])
 
     async def _snap(self) -> str:
         """The full snapshot, or none in a batch: only its last output shows the page."""
@@ -620,7 +625,7 @@ class Session:
         ):
             page = await driver.lease.page()
             path = path_of(page)
-            frame = urlsplit(driver.frame_url).path if driver.frame_url else path
+            frame = target_path(self.conn, (driver.frame_url or page.url).partition("#")[0])
             pid = resolve_page(self.conn, frame) if frame != path else page_id_of(self.conn, page)
             self.locations.append((pid, path, frame, driver.records, list(driver.live), driver.mode, driver.fields))
             driver.frame_url, driver.records, driver.fields = "", (), ()

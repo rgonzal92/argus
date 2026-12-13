@@ -238,12 +238,22 @@ def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
         for op in ops or ("goto", "click", "wait"):
             step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
             if op == "wait":
+                item = "/devices/units/unit-fault-07/overview"
                 if ops == ("wait",):
                     step.update({"op": "select", "frame": "/devices/units", "value": "Fault"})
                     events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
-                step.update({"op": "wait", "value": "Mode: enabled", "frame": "/settings"})
+                    events.append(
+                        conn,
+                        run_id,
+                        f"explorer:{lease}",
+                        BROWSER_STEP,
+                        step | {"op": "wait", "records": [research.scope(item)]},
+                        page_id=page_id,
+                    )
+                step.update(
+                    {"op": "wait", "value": "Mode: enabled", "frame": "/settings", "fields": [research.scope("Mode")]}
+                )
                 events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
-                item = "/devices/units/unit-fault-07/overview"
                 frame = item if ops == ("wait",) else pages.route(conn, page_id)
                 if frame:
                     route_values.learn(conn, [frame], "visited", run_id=run_id)
@@ -252,6 +262,7 @@ def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
                         "frame": frame,
                         "value": "red" if ops == ("wait",) else "12 minutes",
                         "records": [research.scope(item)],
+                        "fields": [research.scope("result")],
                     }
                 )
             events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
@@ -278,7 +289,7 @@ def bare(conn: sqlite3.Connection, run_id: str, ids: list[int]) -> list[str]:
             "--no-preconditions",
             ",".join(acs),
             "--rule",
-            "Mode=enabled | show elapsed minutes",
+            "Mode=enabled",
             "--expected",
             "12 minutes",
             *(v for r in acs for v in ("--assert-text", r + "=12 minutes")),
@@ -681,7 +692,7 @@ def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx
         "--checked",
         "the chip is red",
         "--rule",
-        "Mode=enabled | Fault status is red",
+        "Mode=enabled",
         "--expected",
         "red",
         "--assert-text",
@@ -773,7 +784,14 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
                 run_id,
                 f"explorer:{lease}",
                 BROWSER_STEP,
-                {"lease_id": lease, "frame": frame, "op": "wait", "target": "field", "value": value},
+                {
+                    "lease_id": lease,
+                    "frame": frame,
+                    "op": "wait",
+                    "target": "field",
+                    "value": value,
+                    "fields": [research.scope("Mode" if frame == "/settings" else "result")],
+                },
                 page_id=page_id,
             )
     first, *rest = mine(conn, run_id, page_id)
@@ -789,7 +807,7 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
         "--assert-text",
         claimed.step + "=NaN",
         "--rule",
-        "Mode=enabled | Drift is numeric",
+        "Mode=enabled",
         "--expected",
         "12 minutes",
         "--symptom",
@@ -797,6 +815,11 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
         "--expect-text",
         "NaN",
     )
+    from argus.views.run import report_md
+
+    report = report_md(summary.report_data(conn, run_id))
+    for detail in ("checked: badge", "expected: 12 minutes", "assertions: NaN", "rule: Mode=enabled"):
+        assert detail in report
     (seen,) = bugs.run_sightings(conn, run_id)
     bug = bugs.get(conn, seen.bug_id)
     assert bug and (bug.status, bug.severity, bug.title) == (

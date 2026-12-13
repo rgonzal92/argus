@@ -190,10 +190,12 @@ def report_md(data: ReportSummary) -> str:
         note = f" (waived: {o.waiver_reason})" if waived else f" (bug {o.bug_id})" if o.bug_id else ""
         note += (
             f" ({saw[o.obligation_id]})"
-            if o.status == "VERIFIED" and o.resolved_by == "explorer" and o.obligation_id in saw
+            if o.status in ("VERIFIED", "FAILED") and o.resolved_by == "explorer" and o.obligation_id in saw
             else ""
         )
         note += f" (unverified: {why[o.obligation_id]})" if o.status == "UNVERIFIED" and o.obligation_id in why else ""
+        if o.evidence_cas:
+            note += f" (evidence {o.evidence_cas})"
         rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
     lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
     rows = []

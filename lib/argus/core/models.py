@@ -26,7 +26,7 @@ from argus.core.enums import (
     SignalKind,
     TokenKind,
 )
-from argus.core.fingerprint import content_hash
+from argus.core.fingerprint import content_hash, scope
 from argus.core.sanitize import MASK, mask
 
 # msgspec cannot decode recursive aliases, so nesting below the first level is Any.
@@ -376,17 +376,19 @@ def missing_settings(settings: set[str], rule: str, prior: list[Event], record: 
             and matches_assertion(value, p.get("op"), value)
             and (m := re.fullmatch(r"([^:=|]+?)\s*[:=]\s*(.+)", value))
         ):
-            records = p.get("records")
-            seen[m[1]] = (
-                m[2]
-                if (not records and m[1] not in per_record) or (isinstance(records, list) and record in records)
-                else ""
-            )
+            records, fields = p.get("records"), p.get("fields")
+            bound = (records == [record] and bool(record)) if m[1] in per_record else not records
+            control = isinstance(fields, list) and scope(m[1]) in fields
+            seen[m[1]] = m[2] if bound and control else ""
     claimed = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
-    if len(claimed) != sum("=" in part for part in rule.split("|")):
+    if rule and len(claimed) != len(rule.split("|")):
         return "conflicting setting claims"
     missing = sorted(k for k in settings | claimed.keys() if not claimed.get(k) or seen.get(k) != claimed[k])
-    return "missing scoped setting wait for " + (", ".join(missing) or "name=value") if missing or not claimed else ""
+    return (
+        "missing scoped setting wait for " + (", ".join(missing) or "name=value")
+        if missing or (not claimed and settings)
+        else ""
+    )
 
 
 def best_route(path: str, patterns: Iterable[str]) -> str | None:

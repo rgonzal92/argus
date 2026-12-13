@@ -675,7 +675,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     obs = BugObservation(title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
     finding = leases.Finding(obs, own_change=True, expect_text="NaN for cookie: sid=abc123")
     res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
-    _did(conn, run_id, lease, ids["/a"], "select", "/a", "badge")
+    _did(conn, run_id, lease, ids["/a"], "select", "/a", "a")
     _did(conn, run_id, lease, ids["/a"])
     rec = leases.record_page(
         conn,
@@ -684,7 +684,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
         resolutions=res,
         finding=finding,
         checked="the badge",
-        data={AC1: ("/a", "/a | badge")},
+        data={AC1: ("/a", "/a | a")},
         assertions={AC1: "Saved"},
         now=1_001,
     )

@@ -37,7 +37,8 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     git(tmp_path, "init", "-q")
     src = tmp_path / "Screen.tsx"
     src.write_text(
-        "export const Badge = ({settings,row}) => <span>{row.settings.color && row.fault ? 'red' : 'grey'}</span>;"
+        "export const Badge = ({settings,row}) => <span>{row.settings.color && row.fault ? 'red' : 'grey'}</span>;\n"
+        'export const App = () => <Routes><Route path="/units/:unitId" element={<Badge/>}/></Routes>;'
     )
     commit(tmp_path, "first")
     repos = [RepoConfig(id="web", role="frontend", root=".")]
@@ -47,8 +48,8 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     mapper.save(conn, json.dumps([fact]), {AC1: FAULT}, "DEMO-7")
     key = research.criterion("DEMO-7", AC1, FAULT)
     assert research.needs_live(conn, key)
-    assert research.settings(conn, key) == {"color"}
-    assert research.settings(conn, key, per_record=True) == {"color"}
+    assert research.settings(conn, key) == {"color", "fault"}
+    assert research.settings(conn, key, per_record=True) == {"color", "fault"}
     assert not research.notes(conn, research.criterion("DEMO-8", AC1, FAULT))
     rid, pid, ac, _ = _run(conn)
     lease = _claim(conn, rid)
@@ -436,6 +437,7 @@ def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> 
     rid, pid, ac, _ = _run(conn, ac_text="shows red " + text)
     lease = _claim(conn, rid)
     _step(conn, rid, lease, pid, "select", value="status " + text, frame="/units" + text)
+    _step(conn, rid, lease, pid, value="status " + text, frame="/units" + text)
     _step(conn, rid, lease, pid, value="red " + text)
     rec = leases.record_page(
         conn,
@@ -484,6 +486,11 @@ def test_multiword_search_and_each_repository_dependency(conn: sqlite3.Connectio
         git(root, "init", "-q")
         (root / "DisplayOptions.ts").write_text("export const enabled = true")
         (root / "helpers.ts").write_text("export function displayLabel(){return 'label'}")
+        if repo == "web":
+            (root / "App.tsx").write_text(
+                "export const Label=()=> <span>{displayLabel()}</span>;\n"
+                'export const App=()=> <Routes><Route path="/units" element={<Label/>}/></Routes>;'
+            )
         commit(root, "first")
         roots.append(RepoConfig(id=repo, root=repo, role="frontend"))
     config = WorkspaceConfig(app=AppConfig(staging_hosts=("app.example.com",)), source_repos=tuple(roots))
@@ -495,7 +502,7 @@ def test_multiword_search_and_each_repository_dependency(conn: sqlite3.Connectio
         "ac": AC1,
         "kind": "rule",
         "note": "Read display options",
-        "sources": [*source, ["rules", "DisplayOptions.ts", 1]],
+        "sources": [*source, ["rules", "DisplayOptions.ts", 1], ["web", "App.tsx", 1]],
     }
     data = {"ac": AC1, "kind": "data", "note": "Match the label", "sources": source}
     criteria = {AC1: FAULT}
@@ -856,7 +863,8 @@ def test_expected_must_match_final_wait(conn: sqlite3.Connection) -> None:
         ([], "Color=On | Level=3", False),
         (["Color: On"], "Color=On", False),
         (["Color: On", "Level: 3", "Color: Off"], "Color=On | Level=3", False),
-        (["Color: On", "Level: 3"], "Color=On | Level=3 | display red", True),
+        (["Color: On", "Level: 3"], "Color=On | Level=3", True),
+        (["Color: On", "Level: 3"], "Color=On | Level=3 | show grey", False),
     ],
 )
 def test_each_setting_needs_a_prior_scoped_observation(
@@ -871,6 +879,7 @@ def test_each_setting_needs_a_prior_scoped_observation(
             json.dumps(
                 {
                     "settings": ["Color", "Level"],
+                    "field": "badge",
                     "expr": [
                         "?",
                         [
@@ -887,9 +896,19 @@ def test_each_setting_needs_a_prior_scoped_observation(
     )
     lid = _claim(conn, rid)
     _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lid, pid, value="Fault", frame="/units")
     for value in observations:
-        _step(conn, rid, lid, pid, value=value, frame="/settings")
-    _step(conn, rid, lid, pid)
+        _step(
+            conn,
+            rid,
+            lid,
+            pid,
+            value=value,
+            frame="/settings",
+            records=[],
+            fields=[research.scope(value.split(":")[0])],
+        )
+    _step(conn, rid, lid, pid, fields=[research.scope("badge")])
     result = leases.record_page(
         conn,
         lid,
@@ -922,6 +941,7 @@ def test_live_proof_is_for_this_record_and_wait(conn: sqlite3.Connection) -> Non
         )
 
     _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lid, pid, value="Fault", frame="/units")
     for update in (True, [research.scope("u9")]):
         _step(conn, rid, lid, pid, live=update)
         with pytest.raises(ValueError, match="No live update"):
@@ -982,6 +1002,7 @@ def test_final_wait_rechecks_screen_parameters_after_ui_navigation(
     conn.execute("INSERT INTO screens VALUES(?,?,?,'',?)", (rid, AC1, AC1, json.dumps({"unitId": "settings"})))
     lid = _last_try(conn, rid)
     _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lid, pid, value="Fault", frame="/units")
     _step(conn, rid, lid, pid, frame="/units/" + tab, mode=mode)
     result = leases.record_page(
         conn,
@@ -1006,7 +1027,8 @@ def declared_screens(conn: sqlite3.Connection, tmp_path: Path) -> dict[str, Any]
         '<Route path="/orders" element={<Orders />} />\n'
         "</Routes>;\n"
         'export const tabs = ["overview","settings","Open","Color"];\n'
-        "export const badge = settings.Color && settings.Level;\n"
+        'export const Flag=()=> <span data-testid="flag">{settings.Color && settings.Level ? "a" : "b"}</span>;\n'
+        'export const More=()=> <Routes><Route path="/flag" element={<Flag/>}/></Routes>;'
     )
     commit(tmp_path, "screens")
     sync.sync(conn, [RepoConfig(id="web", root=".", role="frontend")], tmp_path)
@@ -1041,8 +1063,9 @@ def test_serving_restrictions_survive_other_tickets_and_separate_submissions(
     assert not route_values.direct(conn, "/module/module/orders/overview")
     assert not route_values.direct(conn, "/module/orders/other")
     rule = route | {"kind": "rule", "settings": ["Color"]}
-    mapper.save(conn, json.dumps([rule]), criteria, "DEMO-7")
-    assert research.settings(conn, key) == {"Color"}
+    with pytest.raises(ValueError, match="rendering screen"):
+        mapper.save(conn, json.dumps([rule]), criteria, "DEMO-7")
+    assert not research.settings(conn, key)
     with pytest.raises(ValueError, match="setting"):
         mapper.save(conn, json.dumps([rule | {"settings": ["uncited"]}]), criteria, "DEMO-7")
 
@@ -1637,8 +1660,9 @@ def test_rule_predicts_result_and_expires_without_sync(
 
     route_values.learn(conn, ["/units/u-fault-7"], "link", run_id=rid)
     _step(conn, rid, lease, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lease, pid, value="Fault", frame="/units")
     for value in ("enabled: true", "status: Fault"):
-        _step(conn, rid, lease, pid, value=value)
+        _step(conn, rid, lease, pid, value=value, fields=[research.scope(value.split(":")[0])])
     _step(conn, rid, lease, pid, fields=fields)
     rec = leases.record_page(
         conn,
@@ -1663,3 +1687,187 @@ def test_negation_and_incomplete_ticket_outcomes() -> None:
     assert not ticket_result("does not show Ready", "Ready")
     assert not ticket_result("shows Ready for pickup", "Ready")
     assert ticket_result("shows Ready for pickup", "Ready for pickup")
+
+
+def test_query_selector_is_cited_and_filtered(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    from argus.store import route_values
+
+    git(tmp_path, "init", "-q")
+    (tmp_path / "App.tsx").write_text(
+        'export const Board = () => <div>{searchParams.get("tab") === "active" ? "A" : "B"}</div>;\n'
+        'export const App = () => <Routes><Route path="/board" element={<Board/>}/></Routes>;\n'
+    )
+    commit(tmp_path, "query")
+    sync.sync(conn, [RepoConfig(id="web", root=".", role="frontend")], tmp_path)
+    fact = {
+        "ac": AC1,
+        "kind": "route",
+        "note": "/board",
+        "sources": [["web", "App.tsx", 1], ["web", "App.tsx", 2]],
+        "serving": {"tabs": {"?tab": ["active"]}},
+    }
+    mapper.save(conn, json.dumps([fact]), {AC1: FAULT})
+    with pytest.raises(ValueError):
+        mapper.save(conn, json.dumps([fact | {"serving": {"tabs": {"?tab": ["B"]}}}]), {AC1: FAULT})
+    path = "/board?tab=active"
+    assert pages.target_path(conn, path + "&other=omit") == path
+    assert route_values.resolve(conn, "/board", {}, None, {"?tab": "active"}) == (path, ())
+    assert route_values.on_screen(conn, "/board", "r", "ref", path, "shell")
+    assert not route_values.on_screen(conn, "/board", "r", "ref", path + "&tab=other", "shell")
+    assert not route_values.on_screen(conn, "/board", "r", "ref", "/board", "shell")
+
+
+def test_two_owners_block_a_broader_match(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    from argus.store import route_values
+
+    git(tmp_path, "init", "-q")
+    (tmp_path / "App.tsx").write_text(
+        "export const A=()=> <div>A</div>;\nexport const B=()=> <div>B</div>;\n"
+        'export const App=()=> <Routes><Route path="/orders/view" element={<A/>}/>'
+        '<Route path="/orders/view" element={<B/>}/><Route path="/orders/:id" element={<A/>}/></Routes>;'
+    )
+    commit(tmp_path, "ambiguous")
+    sync.sync(conn, [RepoConfig(id="web", root=".", role="frontend")], tmp_path)
+    assert pages.page_id(conn, "/orders/view")
+    assert not pages.resolve_page(conn, "/orders/view")
+    assert not route_values.direct(conn, "/orders/view")
+    assert not route_values.learn(conn, ["/orders/view"], "visited")
+
+
+@pytest.mark.asyncio
+async def test_replacement_keeps_lock_until_the_lease_is_dead(conn: sqlite3.Connection) -> None:
+    driver = Mock(spec=runtime.RuntimeDriver)
+    browser = runtime.BrowserRuntime(Mock(), Mock(), conn, Mock(), Mock(), driver=driver)
+    lock = browser.record_lock("old")
+    async with lock:
+        await browser.drop("old")
+        assert browser.record_lock("old") is lock
+        assert await browser.drop_dead(1) == ["old"]
+        assert browser.record_lock("old") is lock
+    await browser.drop_dead(2)
+    assert browser.record_lock("old") is not lock
+
+
+def test_simultaneous_conflicting_screen_facts(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Barrier
+
+    from argus.store import db
+
+    src = tmp_path / "src"
+    src.mkdir()
+    git(src, "init", "-q")
+    (src / "App.tsx").write_text(
+        "export const View=()=> <b>Open</b>;\n"
+        'export const App=()=> <Routes><Route path="/view" element={<View/>}/></Routes>;'
+    )
+    commit(src, "first")
+    store = tmp_path / "store.db"
+    with closing(db.connect(store)) as conn:
+        sync.sync(conn, [RepoConfig(id="web", root=".", role="frontend")], src)
+    ready = Barrier(2)
+
+    def submit(mode: str) -> bool:
+        fact = {
+            "ac": AC1,
+            "kind": "route",
+            "note": "/view",
+            "sources": [["web", "App.tsx", 1], ["web", "App.tsx", 2]],
+            "serving": {"mode": mode, "entry": "Open"},
+        }
+        with closing(db.connect(store)) as writer:
+            ready.wait(timeout=5)
+            try:
+                mapper.save(writer, json.dumps([fact]), {AC1: FAULT})
+            except ValueError as exc:
+                assert "Conflicting" in str(exc)
+                return False
+        return True
+
+    with ThreadPoolExecutor(2) as workers:
+        assert sorted(workers.map(submit, ["popup", "frame"])) == [False, True]
+
+
+@BROWSER
+async def test_exact_ticket_result_from_a_fresh_browser_can_pass(conn: sqlite3.Connection, pool: Pool) -> None:
+    from argus.integrations import session
+    from argus.store import coverage
+
+    with serving("127.0.0.1") as server:
+        ctx, net = await pool.context()
+        try:
+            net.cfg = netlayer.NetConfig(policy=GuardPolicy(version=1, staging_hosts=("127.0.0.1",)), api_origins=None)
+            net.research = True
+            page = await ctx.new_page()
+            await page.goto(server.url("/picker"))
+            await page.evaluate("history.replaceState({}, '', '/units/u7')")
+            await page.set_content("<main>Ready</main>")
+            rid, _, ac, _ = _run(conn, ac_text="Screen shows Ready")
+            lid = _claim(conn, rid)
+            driver = session.LeaseBrowser(
+                Lease(lid, ctx, net, Mock()), conn, server.origin, rid, None, "explorer", None
+            )
+            browser = runtime.BrowserRuntime(
+                Mock(), Mock(), conn, Mock(), Mock(), driver=Mock(spec=runtime.RuntimeDriver)
+            )
+            browser.sessions[lid] = session.Session(
+                driver, conn, Mock(), base_url=server.origin, run_id=rid, actor="explorer"
+            )
+            await browser.command(lid, "wait", "Ready")
+            await browser.recheck(lid)
+            rec = leases.record_page(
+                conn,
+                lid,
+                outcome="done",
+                resolutions={ac: (OB.VERIFIED, None, None)},
+                checked="Ready",
+                assertions={AC1: "Ready"},
+                no_preconditions=[AC1],
+                reached=browser.reached(lid, require_complete=True),
+            )
+            assert not rec.downgraded and rec.ac_macros
+            assert next(o.status for o in coverage.for_run(conn, rid) if o.ref == AC1) == OB.VERIFIED
+        finally:
+            await ctx.close()
+
+
+def test_live_observation_is_bound_to_route_entity_and_parent(conn: sqlite3.Connection) -> None:
+    from argus.integrations.lookup import Lookup, _record_ids
+    from argus.store import route_values
+
+    route = "/org/:orgId/units/:unitId"
+    pages.ensure_page(conn, route)
+    detail = research.Serving(entities={"orgId": "organization", "unitId": "unit"})
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+        (research.scope("route:" + route), msgspec.json.encode(detail).decode()),
+    )
+    lookup = Lookup()
+    required = route_values.live_keys(conn, "/org/42/units/u7")
+    for name, org, ok in [("Unit", "42", True), ("Other", "42", False), ("Unit", "14", False)]:
+        lookup.streams[Mock()] = {"key": _record_ids({"id": "u7", "__typename": name, "orgId": org})}
+        assert bool(lookup.live((research.scope("u7"),), required=required)) == ok
+        lookup.streams.clear()
+
+
+@pytest.mark.parametrize("kind", ["units", "orders"])
+def test_filter_response_matches_the_observed_record(conn: sqlite3.Connection, kind: str) -> None:
+    from argus.integrations.lookup import Lookup
+
+    lookup = Lookup()
+    lookup.observed(kind, "u-fault-7", {"status": "Fault"})
+    rid, pid, ac, _ = _run(conn)
+    lease = _last_try(conn, rid)
+    _step(conn, rid, lease, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lease, pid, traits=list(lookup.traits[research.scope("u-fault-7")][kind]))
+    rec = leases.record_page(
+        conn,
+        lease,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="chip",
+        data={AC1: ("u-fault-7", "/units | Fault")},
+        assertions={AC1: "red"},
+    )
+    assert (ac in rec.downgraded) == (kind != "units")

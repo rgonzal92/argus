@@ -137,19 +137,22 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     pre = stated or "none stated: read them from the goal"
     seen = "; ".join(observed.candidates(conn, stated or goal, run_id=page.run_id))[:CANDIDATES_CAP]
     return [
-        f"Goal: {goal}",
+        f"Target: {page.route}",
+        *(f"Required {k}={v}" for k, v in research.binding(conn, page.run_id, page.step).items()),
+        f'Finish with a scoped wait and --assert-text {page.step}="<exact visible result>".',
+        f"Goal: {goal[:350]}",
         "Try ticket examples first. Follow source filters, related records, pagination and virtual rows."
         " Wait within the matching record.",
-        *(f"Setting: {k}" for k in sorted(research.settings(conn, key))),
+        *(f"Setting: {k}" for k in sorted(research.settings(conn, key, route=page.route))),
         *(
             [
-                'Wait for each scoped setting first. Give --rule "name=value | rule" '
+                'Wait for each scoped setting first. Give --rule "name=value | name=value" '
                 "and --expected with the exact result, or --missing <piece>."
             ]
             if research.needs_live(conn, key)
             else []
         ),
-        f"Preconditions (as read from the text): {pre}",
+        f"Preconditions (as read from the text): {pre[:220]}",
         *(
             [f"Records the app's own replies listed that may fit (check one before you rely on it): {seen}"]
             * bool(seen)
@@ -161,9 +164,6 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
             ]
             * bool(why)
         ),
-        f"Target: {page.route}",
-        *(f"Required {k}={v}" for k, v in research.binding(conn, page.run_id, page.step).items()),
-        f'Finish with a scoped wait and --assert-text {page.step}="<exact visible result>".',
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"
         f' {page.step}=<item id or path> --found-by {page.step}="/list | value", or --no-preconditions'
@@ -278,7 +278,7 @@ def brief(
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
         f" (page {page.page_id}){label}, lease {page.lease_id},"
         f" pre-pass {page.prepass.value if page.prepass else 'none'}",
-        *(_criterion(conn, page) if page.step and not target else []),
+        *(f"Required #{o.obligation_id} {o.ref}" for o in owed_rows if page.step),
         *_last_try(conn, page),
         f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
         if unset
@@ -289,6 +289,7 @@ def brief(
         ' --verified <ids> takes --checked "<what you asserted, naming the content or interaction>"'
         + '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
         * (not page.step and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in owed_rows)),
+        *(_criterion(conn, page) if page.step and not target else []),
         f"Ticket {run.ticket_key or '-'}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
         *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),
@@ -566,7 +567,7 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached:
         return f"reached {where}, leased {page.route}"
     if (
         page.step.startswith("target:")
-        and (path or (steps and steps[-1].payload.get("frame"))) != page.step[7:].partition("#")[0]
+        and ((steps and steps[-1].payload.get("frame")) or path) != page.step[7:].partition("#")[0]
     ):
         return "wrong requested record or path"
     if not any(e.payload.get("op") in CHECK_OPS for e in steps):
@@ -574,21 +575,26 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached:
     return "" if checked.strip() else "no check recorded (--checked)"
 
 
-def _qualified(steps: list[Event], claim: str, goal: str, record: str) -> bool:
+def _qualified(steps: list[Event], claim: str, goal: str, item: str) -> bool:
     source, _, value = map(str.strip, claim.partition("|"))
     pre = " ".join(hydrator.preconditions(goal))
     if not value or not source or MASK in claim or mask(claim) != claim:
         return False
     if pre and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", pre, re.I):
         return False
-    for step in reversed(steps):
+    record = research.scope(item)
+    traits = steps[-1].payload.get("traits") if steps else None
+    matched = value == item.split("/")[-1] or (
+        isinstance(traits, list) and research.scope(source.rstrip("/").split("/")[-1] + "=" + value) in traits
+    )
+    for step in reversed(steps[:-1]):
         p = step.payload
-        if not p.get("target") or p.get("frame") != source:
+        if not p.get("target"):
             continue
-        if p.get("op") in ("select", "fill"):
-            return p.get("value") == value
-        if p.get("op") == "wait" and p.get("records") == [record]:
-            return str(p.get("value")).split(": ")[-1] == value
+        if p.get("op") == "wait" and p.get("records") == [record] and p.get("frame") == source:
+            matched |= str(p.get("value")).split(": ")[-1] == value
+        if p.get("op") in ("select", "fill") and p.get("frame") == source:
+            return p.get("value") == value and matched
     return False
 
 
@@ -645,7 +651,7 @@ def corrected(lease: str, ref: str, oid: str) -> str:
     return (
         f'\nargus run record-page --lease {lease} --done --verified {oid} --checked "<what you asserted>"'
         f' --data {ref}="<item id or path>" --found-by {ref}="<source | filter>"'
-        f' --rule "<name>=<value> | <rule>" --expected "<result>" --assert-text {ref}="<result>"'
+        f' --rule "<name>=<value>" --expected "<result>" --assert-text {ref}="<result>"'
         f'\nOr argus run record-page --lease {lease} --done --missing "<exact piece>"'
     )
 
@@ -787,21 +793,21 @@ def record_page(
             if research.facts(conn, key, stale=True):
                 why = why or "source changed, trace rule again"
             elif research.needs_live(conn, key):
-                if not rule.strip() or not expected.strip():
+                if not expected.strip() or (not rule.strip() and research.settings(conn, key, route=page.route)):
                     why = why or (
                         "missing expected result" if rule.strip() else "missing live setting and applicable rule"
                     )
                 elif not doubt and i in resolutions:
                     _need_data(lease_id, {i: o}, resolutions, data, no_preconditions)
+                    why = why or research.prediction(
+                        conn, key, page.route, rule, expected, final.payload.get("fields") if final else None
+                    )
                     why = why or missing_settings(
-                        research.settings(conn, key),
+                        research.settings(conn, key, route=page.route),
                         rule,
                         steps[:-1],
                         research.scope(data[o.ref][0]) if o.ref in data else "",
-                        research.settings(conn, key, per_record=True),
-                    )
-                    why = why or research.prediction(
-                        conn, key, page.route, rule, expected, final.payload.get("fields") if final else None
+                        research.settings(conn, key, per_record=True, route=page.route),
                     )
             elif (
                 resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED
@@ -874,7 +880,7 @@ def record_page(
                     doubt = "assertion is on the wrong screen or has unconfirmed parameters"
                 if ref in data:
                     item = data[ref][0]
-                    frame = str(final.payload.get("frame") or "")
+                    frame = urlsplit(str(final.payload.get("frame") or "")).path
                     records = final.payload.get("records")
                     path = urlsplit(item).path
                     if not (
@@ -884,25 +890,16 @@ def record_page(
                     elif len(set(map(str, records))) != 1:
                         doubt = "conflicting qualifying record identities"
                     elif not _qualified(
-                        steps[:-1],
+                        steps,
                         data[ref][1],
                         next(o.text for o in mine.values() if o.ref == ref),
-                        research.scope(path),
+                        path,
                     ):
                         doubt = "missing qualifying record filter (--found-by /list | value)"
-                    elif (
-                        (path.startswith("/") and (path == frame or ":" not in page.route))
-                        or item in frame.split("/")
-                        or (
-                            (serving := research.serving(conn, page.route))
-                            and serving.tabs
-                            and not serving.entities
-                            and all(not p.startswith(":") or p[1:] in serving.tabs for p in page.route.split("/"))
-                        )
-                    ):
-                        confirmed[ref] = path if path.startswith("/") else frame
-                    elif ":" in page.route:
+                    elif not route_values.matches_record(conn, page.route, frame, path):
                         doubt = "wrong qualifying record on detail page"
+                    else:
+                        confirmed[ref] = path if path.startswith("/") else frame
         if doubt:
             missing.update(
                 {
@@ -918,6 +915,7 @@ def record_page(
                 route_values.learn(
                     conn, [path], "discovered", detail=f"{ref}: {data[ref][1]}", now=now, run_id=page.run_id
                 )
+        evidence = _last_evidence(conn, page.run_id, lease_id)
         if finding is not None:
             if finding.expect_text:  # bug reverify replays the lease's steps; the last one waits for this text
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
@@ -931,7 +929,7 @@ def record_page(
                 via=via,
                 page_id=page.page_id,
                 trace_id=finding.trace_id,
-                evidence_cas=_last_evidence(conn, page.run_id, lease_id),
+                evidence_cas=evidence,
                 actor=actor,
             )
         tries_left = outcome == "done" and page.attempts < MAX_ATTEMPTS  # a doubted VERIFIED: the step queued again
@@ -969,7 +967,7 @@ def record_page(
             "resolved": list(said.resolved),
             "assertions": {r: mask(v[:EVIDENCE_CHARS]) for r, v in (assertions or {}).items()},
             "expected": mask(expected[:EVIDENCE_CHARS]),
-            "result_cas": result_cas,
+            "result_cas": result_cas or evidence,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
             "unverified": {str(i): why for i, why in said.unverified.items()},
             "retry": {str(i): why for i, why in said.retry.items()},

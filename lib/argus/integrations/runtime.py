@@ -559,6 +559,13 @@ class BrowserRuntime:
                         pid = s.page_id
                         if hasattr(s, "locations") and isinstance(s, Session) and idx < len(s.locations):
                             actual, path, frame, records, live, mode, fields = s.locations[idx]
+                            if (
+                                o == "wait"
+                                and len(records) == 1
+                                and isinstance(adapter, LeaseBrowser)
+                                and (traits := adapter.lease.network.lookup.traits.get(records[0]))
+                            ):
+                                body["traits"] = sorted(set().union(*traits.values()))
                             if live and o == "wait" and value != "idle":
                                 body["live"] = live
                             body.update(
@@ -660,7 +667,7 @@ class BrowserRuntime:
                     or page.url != top
                     or frame not in page.frames
                     or frame.url != url
-                    or (adapter.live and not net.lookup.live(adapter.live))
+                    or (adapter.live and not net.lookup.live(adapter.live, required=adapter.required))
                 ):
                     raise ValueError(
                         f"Page or live evidence changed. Repeat the scoped wait on lease {lease_id} or use --missing."

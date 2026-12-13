@@ -648,6 +648,9 @@ class Monitor:
         ):
             self.observe_error(url, kind, key, message, flush_target=flush_target)
         if rows := [(k, rid, encode_json(f).decode()) for (k, rid), f in self.watch.seen.items()]:
+            if isinstance(self, LeaseMonitor) and self.lease.network.research and status != 206:
+                for (entity, rid), fields in self.watch.seen.items():
+                    self.lease.network.lookup.observed(entity, rid, fields)
             self.watch.seen.clear()
             self.writes.put(lambda conn: observed.record(conn, rows, self.run_id))
         # a bare REST list is the records of the segment its URL ends on

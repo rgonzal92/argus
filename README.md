@@ -134,10 +134,13 @@ its own check. Use the full criterion reference from the brief.
 
 1. For each setting, wait in its own control before checking the result.
    For example, use `browser wait "Color: On" --scope <ref> --lease L`.
-   Give `--rule "Color=On | Fault rows show red"`. Separate settings with `|`.
+   Give `--rule "Color=On"`. Separate settings with `|`. Leave prose out of `--rule`.
+   The control’s test ID, accessible label or element ID must match the setting name.
 2. Wait for the exact prediction on the required screen. For a record, use
    `--scope` on the row or its link and give its stable ID or path in `--data`.
-   The same text must appear in `--expected`, the final wait and `--assert-text`.
+   For a pass, the final wait and `--assert-text` must equal `--expected`.
+   For a failure, wait for the actual value in the same field and keep the prediction in `--expected`.
+   Give the list path and the exact observed filter, such as `--found-by <AC>="/units | Fault"`.
 3. For an empty search, fill or select the filter and wait within the list for
    an explicit empty result such as `No results`. Use
    `--no-match <AC> --found-by <AC>="/units | Fault"` only after checking all pages.

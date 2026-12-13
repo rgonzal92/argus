@@ -109,7 +109,12 @@ def allowed(method: str, url: str, body: bytes | None, party: bool, mutations: f
 
 def _record_ids(data: Any) -> set[str]:
     if isinstance(data, dict) and type(data.get("id")) in (int, str):
-        return {scope(str(data["id"]))}
+        rid = scope(str(data["id"]))
+        return {rid} | {
+            scope(json.dumps([rid, k, str(v).casefold() if k == "__typename" else str(v)]))
+            for k, v in data.items()
+            if (k == "__typename" or k.endswith("Id")) and type(v) in (int, str)
+        }
     children = data if isinstance(data, list) else ()
     return {rid for row in children for rid in _record_ids(row)}
 
@@ -119,20 +124,30 @@ class Lookup:
         self.failures: Counter[str] = Counter()
         self.agency: Agency | None = None
         self.expected, self.blocked_sockets, self.proven = "", 0, False
+        self.traits: dict[str, dict[str, set[str]]] = {}
         self.pages: dict[str, str] = {}
         self.used: set[str] = set()
+        self.cursors: dict[str, set[str]] = {}
         self.streams: dict[WebSocketRoute, dict[str, set[str]]] = {}
+
+    def observed(self, kind: str, rid: str, values: dict[str, Any]) -> None:
+        if len(self.traits) < 200 or scope(rid) in self.traits:
+            self.traits.setdefault(scope(rid), {})[kind] = {scope(kind + "=" + str(v)) for v in values.values()}
 
     def invalidate_records(self) -> None:
         for subs in self.streams.values():
             subs.update({key: set() for key in subs})
 
-    def live(self, records: tuple[str, ...], *, fresh: bool = False) -> list[str]:
+    def live(self, records: tuple[str, ...], *, fresh: bool = False, required: tuple[str, ...] = ()) -> list[str]:
         return [
             rid
             for rid in records
             if (not fresh or rid not in self.used)
-            and any(rid in ids for subs in self.streams.values() for ids in subs.values())
+            and any(
+                rid in ids and all(key in ids for key in required)
+                for subs in self.streams.values()
+                for ids in subs.values()
+            )
         ]
 
     def fail(self, why: str) -> None:
@@ -140,21 +155,26 @@ class Lookup:
 
     def _page(self, doc: dict[str, Any], data: Any) -> None:
         if not isinstance(data, dict):
-            return
+            raise ValueError
         params = dict(doc.get("variables", {}))
         cursor = params.pop("after", None)
         key = scope(json.dumps(doc | {"variables": params}, sort_keys=True))
         info = [v.get("pageInfo") for v in data.values() if isinstance(v, dict) and "pageInfo" in v]
-        if not info and not cursor and key not in self.pages:
+        if not info and not cursor and key not in self.pages and "pageInfo" not in doc.get("query", ""):
             return
         if len(info) != 1 or not isinstance(info[0], dict) or self.pages.get(key) != cursor:
             raise ValueError
         page = info[0]
         if page.get("hasNextPage") is False:
             self.pages.pop(key, None)
+            self.cursors.pop(key, None)
         elif (
             page.get("hasNextPage") is True and isinstance(end := page.get("endCursor"), str) and end and end != cursor
         ):
+            seen = self.cursors.setdefault(key, set())
+            if end in seen:
+                raise ValueError
+            seen.add(end)
             self.pages[key] = end
         else:
             raise ValueError
@@ -189,8 +209,9 @@ class Lookup:
                     )
                     self.fail("GraphQL response error" if completed else "GraphQL errors or incomplete data")
                     return
-                if b"pageInfo" in response or self.pages:
-                    self._page(payload(method, url, body), reply["data"])
+                request = payload(method, url, body)
+                if b"pageInfo" in response or self.pages or "pageInfo" in request.get("query", ""):
+                    self._page(request, reply["data"])
             if a and path == a.path:
                 doc = payload(method, url, body) if a.operation else {}
                 if a.operation and (

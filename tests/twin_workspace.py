@@ -67,7 +67,8 @@ def screen_facts(conn: sqlite3.Connection, *, fault: bool = False) -> str:
 
 def display_rule(conn: sqlite3.Connection, ref: str, text: str, route: str, result: str) -> None:
     """The browser-free explorer double reads a Mode control and a conditional display."""
-    source = f"""export const Badge=()=> <span>{{settings.Mode === 'enabled' ? '{result}' : 'disabled'}}</span>;"""
+    source = 'export const Badge=()=> <span data-testid="result">'
+    source += f"""{{settings.Mode === 'enabled' ? '{result}' : 'disabled'}}</span>;"""
     (rule,) = outcomes.rendered(source.encode(), "Badge.tsx", {1}, 1, "Badge", "")
     key = research.scope(research.criterion(KEY, ref, text))
     conn.execute(

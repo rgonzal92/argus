@@ -26,6 +26,10 @@ def content_hash(data: bytes) -> str:
     return blake3.blake3(data).hexdigest()
 
 
+def scope(text: str) -> str:
+    return content_hash(("v2:" + text).encode())
+
+
 def normalize_route(url_or_path: str) -> str:
     """'/items/42?tab=1' and 'https://app.example.com/items/42/' both become '/items/:id'.
     A Section's '#' part is kept."""

@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 import msgspec
 
 from argus.core.fingerprint import content_hash
+from argus.core.fingerprint import scope as scope
 from argus.core.models import Obligation, Struct, mount_prefix
 from argus.store.fs import git, regular
 
@@ -115,10 +116,6 @@ def binding(conn: sqlite3.Connection, run_id: str, ref: str) -> dict[str, str]:
     return json.loads(row[0]) if row else {}
 
 
-def scope(text: str) -> str:
-    return content_hash(("v2:" + text).encode())
-
-
 STALE = """EXISTS(SELECT 1 FROM json_each(research.sources) s
     LEFT JOIN repos p ON p.repo_id=s.value->>0
     LEFT JOIN indexed_files f ON f.repo_id=p.repo_id AND f.rel_path=s.value->>1
@@ -136,13 +133,13 @@ def notes(conn: sqlite3.Connection, text: str) -> list[str]:
     ]
 
 
-def settings(conn: sqlite3.Connection, text: str, *, per_record: bool = False) -> set[str]:
+def settings(conn: sqlite3.Connection, text: str, *, per_record: bool = False, route: str = "") -> set[str]:
     return {
         r[0]
         for r in conn.execute(
             f"""SELECT j.value FROM research, json_each(details,?) j
-        WHERE scope=? AND kind='rule' AND NOT {STALE}""",
-            ("$.record_settings" if per_record else "$.settings", scope(text)),
+        WHERE scope=? AND kind='rule' AND NOT {STALE} AND (?='' OR coalesce(details->>'screen',?)=?)""",
+            ("$.record_settings" if per_record else "$.settings", scope(text), route, route, route),
         )
     }
 
@@ -214,7 +211,7 @@ def prediction(conn: sqlite3.Connection, text: str, route: str, rule: str, expec
     values = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
     if len(rows) != 1 or not (expr := rows[0].get("expr")):
         return "unsupported setting rule or missing renderer"
-    if (field := rows[0].get("field")) and (not isinstance(fields, list) or scope(field) not in fields):
+    if not (field := rows[0].get("field")) or not isinstance(fields, list) or scope(field) not in fields:
         return "missing intended field"
     try:
         if set(values) == set(rows[0]["settings"]) and _evaluate(expr, values) == expected:
