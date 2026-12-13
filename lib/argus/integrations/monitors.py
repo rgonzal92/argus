@@ -152,7 +152,7 @@ class Monitor:
         run_id: str | None = None,
         build: str | None = None,
         slow_ms: int = SLOW_MS,
-        contract: Callable[[str, str], Sequence[str]] = lambda method, path: (),
+        contract: Callable[[str, str, int], Sequence[str]] = lambda method, path, status: (),
     ) -> None:
         self.lease, self.conn, self.cas = lease, conn, cas
         self.run_id, self.build, self.slow_ms = run_id, build, slow_ms
@@ -440,6 +440,7 @@ class Monitor:
                 sent,
                 got,
                 request_path=urlsplit(response.request.url).path,
+                status=response.status,
             ):
                 self._hit(page_of(response.request), kind, key, message)
             if rows := [(k, rid, encode_json(f).decode()) for (k, rid), f in self.watch.seen.items()]:
@@ -482,7 +483,7 @@ def attach(
     run_id: str | None = None,
     build: str | None = None,
     slow_ms: int = SLOW_MS,
-    contract: Callable[[str, str], Sequence[str]] = lambda method, path: (),
+    contract: Callable[[str, str, int], Sequence[str]] = lambda method, path, status: (),
 ) -> Monitor:
     """Start monitoring every page of the lease's context. Attach before the first navigation. `contract` gives
     the fields a REST call's 2xx reply must carry (method, path pattern)."""

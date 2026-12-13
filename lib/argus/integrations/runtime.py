@@ -56,7 +56,7 @@ class PageIntel(Protocol):
     """Read-only Code map facts for Probes (satisfied directly by codemap.impact.MapFacts)."""
 
     def constraints(self, page_id: int) -> Sequence[probes.Bound]: ...
-    def contract(self, method: str, path: str) -> Sequence[str]: ...
+    def contract(self, method: str, path: str, status: int = 200) -> Sequence[str]: ...
 
 
 def look_key(task: PageTask) -> str:
@@ -116,8 +116,8 @@ class BrowserRuntime:
             )
         )
 
-    def _contract(self, method: str, path: str) -> Sequence[str]:
-        return self._intel.contract(method, path) if self._intel is not None else ()
+    def _contract(self, method: str, path: str, status: int = 200) -> Sequence[str]:
+        return self._intel.contract(method, path, status) if self._intel is not None else ()
 
     def _writes(
         self, policy: GuardPolicy, run_id: str | None, *, base_url: str | None = None, tenant: str | None = None

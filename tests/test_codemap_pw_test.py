@@ -210,6 +210,13 @@ def test_a_repo_whose_role_changes_is_read_again(tmp_path: Path) -> None:
     assert conn.execute(count).fetchone()[0] == len(_facts())
 
 
+def test_changed_root_reindexes_unchanged_files(tmp_path: Path) -> None:
+    conn = _sync(tmp_path)
+    (tmp_path / "e2e").rename(tmp_path / "other")
+    repos = [RepoConfig(id="web", root="web", role="frontend"), RepoConfig(id="e2e", root="other", role="tests")]
+    assert sync.sync(conn, repos, tmp_path, CodemapNames()).parsed == 2
+
+
 def test_e2e_tests_for_pages_operations_and_test_ids(tmp_path: Path) -> None:
     conn = _sync(tmp_path)
     item = conn.execute("SELECT page_id FROM pages WHERE route_pattern = '/catalog/items/:itemId'").fetchone()[0]

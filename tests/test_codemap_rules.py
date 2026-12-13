@@ -548,9 +548,9 @@ def test_an_operation_names_the_fields_every_2xx_reply_must_carry() -> None:
         n.name: n.attrs.get("response_required") for n in openapi.extract(json.dumps(doc)).nodes if n.kind == "handler"
     }
     assert got == {
-        "openapi:GetItem": ["id", "name"],
+        "openapi:GetItem": {"200": ["id", "name"]},
         "openapi:DELETE /api/items/:p": None,
-        "openapi:GET /api/items/count": ["count"],
+        "openapi:GET /api/items/count": {"200": ["count"]},
     }
 
 
