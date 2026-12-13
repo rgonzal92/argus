@@ -104,16 +104,17 @@ def test_a_no_match_for_a_criterion_the_step_does_not_owe_is_refused(conn: sqlit
 def test_a_criterion_with_preconditions_is_not_verified_without_its_data(conn: sqlite3.Connection) -> None:
     run_id, page, ac, _ = _run(conn)
     lease = _claim(conn, run_id)
+    _step(conn, run_id, lease, page, "select", value="Fault", frame="/units")
     _step(conn, run_id, lease, page)
     verified = {ac: (OB.VERIFIED, None, None)}
     with pytest.raises(ValueError, match=rf"{AC1} has preconditions \(a unit with status Fault\): give --data"):
         leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red")
-    data = {AC1: ("u-fault-7", "status filter Fault")}
+    data = {AC1: ("u-fault-7", "/units | Fault")}
     rec = leases.record_page(
         conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data, assertions={AC1: "red"}
     )
     assert rec.downgraded == {} and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.VERIFIED
-    assert route_values.learned(conn)[UNIT] == ("/units/u-fault-7", "discovered", f"{AC1}: status filter Fault")
+    assert route_values.learned(conn)[UNIT] == ("/units/u-fault-7", "discovered", f"{AC1}: /units | Fault")
 
 
 def test_a_criterion_the_regex_reads_no_preconditions_in_still_needs_data_or_the_explorers_word(
@@ -183,8 +184,9 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
     other = coverage.add(conn, run_id, K.ACCEPTANCE_CRITERION, AC9, "the list shows a count", page_id=page)
     conn.execute("UPDATE coverage_obligations SET page_id = NULL WHERE obligation_id = ?", (other,))
     lease = _claim(conn, run_id)
+    _step(conn, run_id, lease, page, "select", value="Fault", frame="/units")
     _step(conn, run_id, lease, page)
-    data = {AC1: ("u-fault-7", "status filter Fault")}
+    data = {AC1: ("u-fault-7", "/units | Fault")}
     verified = {ac: (OB.VERIFIED, None, None)}
     leases.record_page(
         conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data, assertions={AC1: "red"}
@@ -194,7 +196,8 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
     report = view.report_md(summary.report_data(conn, run.run_id))
     assert (
         f"- #{ac} VERIFIED acceptance_criterion {AC1}: {FAULT}"
-        " (checked: the chip is red; data: u-fault-7, found by status filter Fault; assertions: red)" in report
+        " (checked: the chip is red; data: u-fault-7, found by /units | Fault; assertions: red; filters: Fault)"
+        in report
     )
     assert f"- #{own} OPEN impacted_page {UNIT}: works\n" in report  # nothing verified: no evidence
     with db.write(conn):  # the explorer's word that a criterion needs no particular data
@@ -433,3 +436,20 @@ def test_an_engine_set_unverified_shows_its_reason_and_only_a_waiver_reads_waive
     text = view.report_md(summary.report_data(conn, run.run_id))
     assert "(unverified: not settled in the ticket)" in text and "(waived: not settled" not in text
     assert "(waived: out of scope)" in text
+
+
+def test_an_invented_filter_does_not_qualify_a_record(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn)
+    lease = _last_try(conn, rid)
+    _step(conn, rid, lease, pid, "select", frame="/units", value="Other")
+    _step(conn, rid, lease, pid)
+    result = leases.record_page(
+        conn,
+        lease,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="chip",
+        data={AC1: ("u-fault-7", "/units | Fault")},
+        assertions={AC1: "red"},
+    )
+    assert "filter" in result.downgraded[ac]

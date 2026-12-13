@@ -110,7 +110,7 @@ def allowed(method: str, url: str, body: bytes | None, party: bool, mutations: f
 def _record_ids(data: Any) -> set[str]:
     if isinstance(data, dict) and type(data.get("id")) in (int, str):
         return {scope(str(data["id"]))}
-    children = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+    children = data if isinstance(data, list) else ()
     return {rid for row in children for rid in _record_ids(row)}
 
 
@@ -215,12 +215,9 @@ class Lookup:
                 rows = selected if isinstance(selected, list) else [selected]
                 if (
                     type(value) not in (int, str)
+                    or not rows
                     or str(value) != self.expected
-                    or any(
-                        not isinstance(row, dict)
-                        or str(row.get(a.field, self.expected if a.operation else None)) != self.expected
-                        for row in rows
-                    )
+                    or any(not isinstance(row, dict) or str(row.get(a.field)) != self.expected for row in rows)
                 ):
                     self.proven = False
                     self.fail("conflicting agency")
@@ -307,7 +304,16 @@ class Lookup:
                 ):
                     self.fail("subscription error")
                 elif kind == "next" and msg.get("id") in subscriptions:
-                    subscriptions[msg["id"]] = _record_ids(msg["payload"]["data"])
+                    data = msg["payload"]["data"]
+                    root = re.search(r"\{\s*(\w+)", a.subscription)
+                    subscriptions[msg["id"]] = set()
+                    if not root or not isinstance(data, dict) or list(data) != [root[1]]:
+                        raise ValueError
+                    rows = data[root[1]]
+                    rows = rows if isinstance(rows, list) else [rows]
+                    if any(not isinstance(row, dict) or str(row.get(a.field)) != self.expected for row in rows):
+                        raise ValueError
+                    subscriptions[msg["id"]] = _record_ids(rows)
                     self.used.difference_update(subscriptions[msg["id"]])
             except (ValueError, TypeError, AttributeError, RecursionError):
                 self.fail("unknown live response")

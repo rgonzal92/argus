@@ -238,6 +238,9 @@ def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
         for op in ops or ("goto", "click", "wait"):
             step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
             if op == "wait":
+                if ops == ("wait",):
+                    step.update({"op": "select", "frame": "/devices/units", "value": "Fault"})
+                    events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
                 step.update({"op": "wait", "value": "Mode: enabled", "frame": "/settings"})
                 events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
                 item = "/devices/units/unit-fault-07/overview"
@@ -687,18 +690,18 @@ def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx
     r = call(ctx, cmd_run.run_record_page, *argv, exit=1)
     assert f"{ac3} has preconditions (a unit with status Fault)" in r.err and "--data" in r.err
     assert "--found-by" in call(ctx, cmd_run.run_record_page, *argv, "--data", f"{ac3}=unit-fault-07", exit=2).err
-    found = ["--data", f"{ac3}=/devices/units/unit-fault-07/overview", "--found-by", f"{ac3}=status filter Fault"]
+    found = ["--data", f"{ac3}=/devices/units/unit-fault-07/overview", "--found-by", f"{ac3}=/devices/units | Fault"]
     out = ok(ctx, cmd_run.run_record_page, *argv, *found)
     conn = ctx.db()
     assert next(o for o in coverage.for_run(conn, run_id) if o.obligation_id == ac).status is ObligationStatus.VERIFIED
     (ev,) = [e for e in events.of_type(conn, "page.recorded", run_id=run_id) if e.payload["lease_id"] == lease]
-    item = {"item": "/devices/units/unit-fault-07/overview", "found_by": "status filter Fault"}
+    item = {"item": "/devices/units/unit-fault-07/overview", "found_by": "/devices/units | Fault"}
     assert ev.payload["data"] == {ac3: item}
     learned = route_values.learned(conn)
     assert learned["/devices/units/:unitId/:tabId"] == (
         "/devices/units/unit-fault-07/overview",
         "discovered",
-        f"{ac3}: status filter Fault",
+        f"{ac3}: /devices/units | Fault",
     )
     assert "route values learned:" in out and "(discovered: " in out
 

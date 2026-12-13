@@ -675,6 +675,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     obs = BugObservation(title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
     finding = leases.Finding(obs, own_change=True, expect_text="NaN for cookie: sid=abc123")
     res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
+    _did(conn, run_id, lease, ids["/a"], "select", "/a", "badge")
     _did(conn, run_id, lease, ids["/a"])
     rec = leases.record_page(
         conn,
@@ -683,13 +684,13 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
         resolutions=res,
         finding=finding,
         checked="the badge",
-        data={AC1: ("/a", "the badge list")},
+        data={AC1: ("/a", "/a | badge")},
         assertions={AC1: "Saved"},
         now=1_001,
     )
     assert rec.bug_id is not None and rec.ac_macros == {ac_macro_name("DEMO-7", AC1, "Saves and displays Saved"): None}
     assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}
-    (_, step) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
+    (_, _, step) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (
         step.actor == f"explorer:{lease}"
         and step.payload["op"] == EXPECT_OP
