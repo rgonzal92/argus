@@ -49,6 +49,8 @@ class Browser(Protocol):
     def at_sign_in(self) -> bool:
         """Whether the page is a sign-in screen."""
 
+    def on_target(self) -> bool: ...
+
     async def audit(self, shot: bytes) -> audits.DiffResult:
         """The visual baseline diff, DOM scan, layout and WCAG audit of the page."""
 
@@ -90,6 +92,10 @@ async def check(
     if browser.at_sign_in():
         why = "sign-in expired: the page ended on a sign-in screen"
         return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
+    if not reached and not section and not browser.on_target():
+        return PageOutcome(
+            PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=f"{path} redirected to another page"
+        )
     look = await browser.audit(shot)
     passed = [
         ac_macro_id(name)
@@ -181,6 +187,9 @@ class LeasePage:
 
     async def screenshot(self) -> bytes:
         return await audits.screenshot(self.page)
+
+    def on_target(self) -> bool:
+        return macros.page_id_of(self.conn, self.page) == self.task.page_id
 
     def at_sign_in(self) -> bool:
         return is_auth_call(self.lease.network.cfg.policy, self.page.url)

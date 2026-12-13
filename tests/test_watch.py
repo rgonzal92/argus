@@ -68,7 +68,9 @@ def test_a_save_that_changed_nothing_or_that_was_saved_raises_nothing() -> None:
 def test_a_rest_body_without_an_id_is_the_record_its_url_ends_on_and_another_kind_is_not_it() -> None:
     w = Watch()
     w.saw("GET", "/api/units/:id", "GET /api/units/:id", False, None, {"id": "u1", "name": "A", "limit": 100})
-    w.saw("PUT", "/api/units/u1", "PUT /api/units/:id", True, {"limit": 120}, {"ok": True})
+    w.saw(
+        "PUT", "/api/units/:id", "PUT /api/units/:id", True, {"limit": 120}, {"ok": True}, request_path="/api/units/u1"
+    )
     w.saw("PUT", "/api/zones/u1", "PUT /api/zones/:id", True, {"name": "Z", "area": 3}, {})  # same id, another kind
     (hit,) = w.saw("GET", "/api/units/:id", "GET /api/units/:id", False, None, {"id": "u1", "name": "A", "limit": 100})
     assert hit[1] == "PUT /api/units/:id: limit"
@@ -187,7 +189,12 @@ def _response(body: bytes, sent: object = None, ctype: str = "application/json",
     async def read() -> bytes:
         return body
 
-    request = SimpleNamespace(resource_type="fetch", post_data="x" if sent is not None else None, post_data_json=sent)
+    request = SimpleNamespace(
+        url="https://app/graphql",
+        resource_type="fetch",
+        post_data="x" if sent is not None else None,
+        post_data_json=sent,
+    )
     return SimpleNamespace(request=request, body=read, headers={"content-type": ctype}, status=status)
 
 

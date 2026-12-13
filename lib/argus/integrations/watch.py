@@ -116,14 +116,18 @@ class Watch:
         self._sent: dict[str, tuple[str, Fields]] = {}  # record id -> (the write's call, changed field -> old value)
         self.seen: dict[tuple[str, str], Fields] = {}  # (key, record id) -> traits, new since the Monitor took them
 
-    def saw(self, method: str, path: str, call: str, write: bool, sent: JsonValue, got: JsonValue) -> list[Finding]:
+    def saw(
+        self, method: str, path: str, call: str, write: bool, sent: JsonValue, got: JsonValue, *, request_path: str = ""
+    ) -> list[Finding]:
         """One 2xx exchange: `sent` is the request's JSON (None without one), `got` the reply's."""
         missing = [f for f in self._contract(method, path) if not isinstance(got, dict) or got.get(f) is None]
         out: list[Finding] = [
             (SignalKind.SCHEMA_DRIFT, f"{call}: no {f}", f"{call} answered 2xx without the required field {f}")
             for f in missing
         ]
-        tail = path.rstrip("/").rsplit("/", 1)[-1]  # a bare REST list is the records of the segment its URL ends on
+        tail = (
+            (request_path if write and request_path else path).rstrip("/").rsplit("/", 1)[-1]
+        )  # a bare REST list is the records of the segment its URL ends on
         if write:
             for rid, fields, _ in list(records(sent)) or [(tail, sent if isinstance(sent, dict) else {}, "")]:
                 before = self._read.get(rid, {})

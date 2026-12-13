@@ -290,12 +290,12 @@ class BrowserRuntime:
             )
 
     async def _exec(self, lease_id: str, op: str, call: Callable[[Session], Awaitable[str]]) -> str:
-        if self.fails.get(lease_id, 0) >= self.breaker:
-            why = f"{self.breaker} browser commands in a row failed on lease {lease_id}"
-            raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
-        if not await self._heartbeat(lease_id):
-            raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
         async with self._locks.setdefault(lease_id, asyncio.Lock()):
+            if self.fails.get(lease_id, 0) >= self.breaker:
+                why = f"{self.breaker} browser commands in a row failed on lease {lease_id}"
+                raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
+            if not await self._heartbeat(lease_id):
+                raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
             s = await self.session(lease_id)
             limit = asyncio.timeout(self.command_s)
             failed: Exception | None = None

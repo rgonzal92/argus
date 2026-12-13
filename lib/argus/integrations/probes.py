@@ -145,7 +145,7 @@ async def network_fault(lease: Lease, *, base_url: str, route: str, match: str, 
 # ---------------------------------------------------------------- write probes
 
 
-def _outside(b: Bound) -> Sequence[tuple[JsonValue, str]]:
+def _outside(b: Bound, skipped: list[str] | None = None) -> Sequence[tuple[JsonValue, str]]:
     """Values just outside one constraint, each with how it is outside."""
     if b.rule in ("enum", "required", "type"):
         bad = BAD_FORMATS.get(b.value.lower())
@@ -167,13 +167,18 @@ def _outside(b: Bound) -> Sequence[tuple[JsonValue, str]]:
     if isinstance(n, bool) or not isinstance(n, int if b.rule.endswith("_length") else int | float):
         return []
     exclusive, step = b.value.startswith(("<", ">")), 1 if isinstance(n, int) else 0.01
-    bounds: dict[str, list[tuple[JsonValue, str]]] = {
-        "min": [(n if exclusive else round(n - step, 6), f"min {b.value}")],
-        "max": [(n if exclusive else round(n + step, 6), f"max {b.value}")],
-        "max_length": [("x" * (int(n) + 1), f"max_length {n}")],
-        "min_length": [("x" * (int(n) - 1), f"min_length {n}")] if n > 0 else [],
-    }
-    return bounds.get(b.rule, [])
+    if b.rule == "min":
+        return [(n if exclusive else round(n - step, 6), f"min {b.value}")]
+    if b.rule == "max":
+        return [(n if exclusive else round(n + step, 6), f"max {b.value}")]
+    if b.rule not in ("min_length", "max_length") or n < 0:
+        return []
+    size = int(n) + (1 if b.rule == "max_length" else -1)
+    if size > 65536:
+        if skipped is not None:
+            skipped.append(f"{b.field} {b.rule} skipped, test value exceeds 65536 characters")
+        return []
+    return [("x" * size, f"{b.rule} {n}")] if size >= 0 else []
 
 
 async def _fuzz(
@@ -200,21 +205,25 @@ async def boundary_inputs(
 ) -> ProbeResult:
     """Replay the captured `target` call once per value just outside each constraint on a mutable body field."""
     nullable = {b.field.lower() for b in constraints if b.rule == "nullable"}
+    skipped: list[str] = []
     cands = sorted(
         {
             (b.field, v, why)
             for b in constraints
-            for v, why in _outside(b)
+            for v, why in _outside(b, skipped)
             if v is not None or b.field.lower() not in nullable
         },
         key=str,
     )
+    if not cands and skipped:
+        return _not_run("boundary_inputs", "; ".join(skipped))
     try:
         async with writes.provision(lease, target, page_id=page_id, fields={f for f, _, _ in cands}) as aimed:
             tries = [t for t in cands if t[0].lower() in aimed.mutable_fields]
             findings, notes = await _fuzz(lease, aimed, tries)
     except WriteRefused as e:
         return _not_run("boundary_inputs", str(e), e.created_ids)
+    notes.extend(skipped)
     notes.extend(aimed.warnings)
     return ProbeResult(
         probe="boundary_inputs",

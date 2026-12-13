@@ -31,6 +31,7 @@ class Memory:
     """A Browser with no browser: each URL's 'not found' reason and links, as a test sets them."""
 
     def __init__(self, conn: sqlite3.Connection, **kw: object) -> None:
+        self.redirected = False
         self.conn, self.at = conn, ""
         self.gone: dict[str, str] = {}
         self.links: dict[str, list[str]] = {}
@@ -59,6 +60,9 @@ class Memory:
 
     async def screenshot(self) -> bytes:
         return SHOT
+
+    def on_target(self) -> bool:
+        return not self.redirected
 
     def at_sign_in(self) -> bool:
         return self.sign_in
@@ -335,3 +339,10 @@ async def test_failed_replay_does_not_restart_page_deadline(
     assert browser.opened == [f"{BASE}/orders"]
     (record,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
     assert record.payload["error"] == "the page check took longer than 0.2 s"
+
+
+def test_redirect_skips_audit(conn: sqlite3.Connection, cas: CAS) -> None:
+    browser = Memory(conn, redirected=True)
+    result = _check(conn, cas, browser, _task(conn, "/orders"))
+    assert result.result is PrepassResult.ERROR and result.evidence_cas == (cas.put(SHOT),)
+    assert not browser.probed
