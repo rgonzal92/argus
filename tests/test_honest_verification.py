@@ -203,7 +203,7 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
     with db.write(conn):
         for i in range(485):
             events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}")
-    assert triage.record_sweep(conn, run_id, [[], [], [], []], left_out=285) is OB.UNVERIFIED
+    assert triage._record_sweep(conn, run_id, [[], [], [], []], planned=4, left_out=285) is OB.UNVERIFIED
     partial = "backend sweep PARTIAL: 200 of 485 ids swept, 285 left out past the 4-call cap"
     assert view.partial(conn, run_id) == partial
     assert view.doubts(conn, run_id) == {ac: "no check recorded (--checked)", sweep: partial}
@@ -222,7 +222,7 @@ def test_a_partial_line_needs_an_unverified_sweep(conn: sqlite3.Connection) -> N
     run_id, _, _, _ = _run(conn)
     assert view.partial(conn, run_id) == ""
     coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
-    triage.record_sweep(conn, run_id, [])
+    triage._record_sweep(conn, run_id, [[]], planned=1)
     assert view.partial(conn, run_id) == "" and view.doubts(conn, run_id) == {}
 
 
@@ -275,7 +275,11 @@ def test_close_sweep_through_the_cli_says_partial_or_the_outcome(ctx: Ctx) -> No
     conn = ctx.db()
     run_id, _, _, _ = _run(conn)
     coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
-    r = invoke(cmd_run.run_close, ctx, [run_id, "--sweep", "--results", "-"], stdin=b"[]")
+    printed = invoke(
+        cmd_run.run_close, ctx, [run_id, "--sweep", "--grafana", "-"], stdin=b'[{"uid":"test","type":"loki"}]'
+    )
+    pid = printed.out.split("--plan-id ")[1].split()[0]
+    r = invoke(cmd_run.run_close, ctx, [run_id, "--sweep", "--plan-id", pid, "--results", "-"], stdin=b"[]")
     assert r.exit == 0 and r.out.splitlines()[0] == "sweep UNVERIFIED", r.out + r.err  # nothing to query: no log read
 
 

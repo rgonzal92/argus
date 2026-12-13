@@ -14,9 +14,11 @@ import json
 import re
 import sqlite3
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import NamedTuple
 
 from argus.core import observability, sanitize
+from argus.core.config import GrafanaConfig
 from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationStatus, Severity
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import (
@@ -32,12 +34,12 @@ from argus.core.models import (
     sample_path,
 )
 from argus.core.observability import LogQuery
-from argus.engine import fsm, obligations, unverified
+from argus.engine import fsm, obligations, sweeps, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
-from argus.store import bugs, db, decisions, drafts, events, fixtures, pages, route_values, run_pages, runs
+from argus.store import bugs, db, decisions, drafts, events, fixtures, grafana, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 
 EXPLORER_ACTOR = "explorer:"
@@ -246,14 +248,6 @@ def sweep_plan(
     return observability.sweep(service_label, services, spans, now or now_ms())
 
 
-def sweep_plan_for_run(
-    conn: sqlite3.Connection, run_id: str, service_label: str, *, facts: CodeFacts, now: int | None = None
-) -> tuple[list[LogQuery], list[str]]:
-    """The pre-close sweep's Loki queries over all backend services the Run's pages reach, and the ids left out."""
-    services = sorted({s for p in run_pages.for_run(conn, run_id) for s in facts.services(p.page_id)})
-    return sweep_plan(conn, run_id, services, service_label, now=now) if services else ([], [])
-
-
 class Finding(NamedTuple):
     """A bug the sweep found, with its own_change asked before the write that records it."""
 
@@ -349,20 +343,51 @@ def record_sweep(
     run_id: str,
     results: Sequence[Sequence[str]] | None,
     *,
+    facts: CodeFacts,
+    config: GrafanaConfig,
+    plan_id: str | None,
+    no_source: bool = False,
+) -> tuple[ObligationStatus, int]:
+    """Resolve a printed Sweep exactly once. A null reply explicitly reports no log source."""
+    if results is None:
+        if plan_id is not None:
+            raise ValueError("null takes no --plan-id")
+        with db.write(conn):
+            sweeps.open_run(conn, run_id)
+            if grafana.source(conn, "loki"):
+                raise ValueError("a Loki source is available; print the Sweep first")
+            return _record_sweep(conn, run_id, None, no_source=no_source), 0
+    if not plan_id:
+        raise ValueError("print the Sweep first and supply --plan-id")
+    findings = sweep_findings(conn, run_id, results, facts=facts)
+    with db.write(conn):
+        plan = sweeps.pending(conn, run_id, config, facts, submit=plan_id)
+        outcome = _record_sweep(
+            conn, run_id, results, findings=findings, planned=len(plan.calls), left_out=len(plan.left), plan_id=plan.id
+        )
+        return outcome, len(plan.left)
+
+
+def _record_sweep(
+    conn: sqlite3.Connection,
+    run_id: str,
+    results: Sequence[Sequence[str]] | None,
+    *,
     facts: CodeFacts | None = None,
     findings: Sequence[Finding] | None = None,
     left_out: int = 0,
     no_source: bool = False,
-    planned: int | None = None,
+    planned: int = 0,
+    plan_id: str | None = None,
 ) -> ObligationStatus:
     """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
     answer in its own write transaction, and advance the Run's FSM. Returns the outcome. `left_out`: how many ids the
     call cap kept out of the sweep: clean replies then make it UNVERIFIED (PARTIAL), never VERIFIED; error lines
     still FAIL it. The payload holds how many ids were swept and left out. `no_source` (with no results): there is
     no single Loki datasource to ask, so the sweep is UNVERIFIED at once with that reason and nobody is asked.
-    `planned`: how many calls the plan printed; fewer replies than that leave calls unread, so they are refused, and
+    `planned`: how many calls the plan printed; a different reply count is refused, and
     a plan of none (nothing to query) is UNVERIFIED, never VERIFIED: no log was read."""
-    if planned is not None and results is not None and len(results) < planned:
+    if results is not None and len(results) != planned:
         raise ValueError(f"{len(results)} replies, but {planned} calls were planned: give one reply per call, in order")
     lines = _lines(results)
     if findings is None:
@@ -371,7 +396,7 @@ def record_sweep(
         findings = sweep_findings(conn, run_id, results, facts=facts) if facts is not None else ()
     if lines and not findings:
         raise ValueError(f"{run_id}: error lines without their findings; ask sweep_findings before the write")
-    with db.write(conn):
+    with nullcontext() if conn.in_transaction else db.write(conn):
         found: list[str] = []
         if lines is None:
             outcome = ObligationStatus.UNVERIFIED if no_source else ObligationStatus.OPEN
@@ -406,6 +431,8 @@ def record_sweep(
             "left_out": left_out,
             "swept": swept - left_out,
         }
+        if plan_id:
+            payload["plan_id"] = plan_id
         events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
         fsm.advance(conn, run_id)
         return outcome

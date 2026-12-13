@@ -38,7 +38,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, Draft, JsonValue
 from argus.core.observability import LogQuery, bind_loki
-from argus.engine import dispatcher, fsm, prepass, triage, unverified
+from argus.engine import dispatcher, fsm, prepass, sweeps, triage, unverified
 from argus.engine.ports import (
     BROWSER_EVIDENCE,
     BROWSER_STEP,
@@ -836,6 +836,19 @@ def explored(ctx: Ctx) -> str:
     return run_id
 
 
+def printed_id(ctx: Ctx, run_id: str) -> str:
+    out = ok(
+        ctx,
+        cmd_run.run_close,
+        run_id,
+        "--sweep",
+        "--grafana",
+        "-",
+        stdin=json.dumps([{"uid": UID, "type": "loki"}]).encode(),
+    )
+    return last(out).split("--plan-id ")[1].split()[0]
+
+
 def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ctx) -> None:
     run_id, conn = explored(ctx), ctx.db()
     status = ok(ctx, cmd_run.run_status, run_id)
@@ -855,12 +868,23 @@ def test_the_sweep_prints_one_mcp_call_per_query_and_records_the_results(ctx: Ct
     assert calls, out
     first = json.loads(calls[0].split(" ", 1)[1])
     assert first["datasourceUid"] == UID and first["limit"] == 40 and "atlas" in first["logql"]
-    assert f"argus run close --sweep {run_id} --results @<file>" in out
+    pid = last(out).split("--plan-id ")[1].split()[0]
+    assert f"argus run close --sweep {run_id} --plan-id {pid} --results @<file>" in out
+    assert ok(ctx, cmd_run.run_close, run_id, "--sweep") == out
+    for extra, body in (
+        ([], b"[[]]"),
+        (["--plan-id", "wrong"], b"[[]]"),
+        (["--plan-id", pid], b"[]"),
+        (["--plan-id", pid], b"[[],[],[],[],[]]"),
+    ):
+        call(ctx, cmd_run.run_close, run_id, "--sweep", *extra, "--results", "-", stdin=body, exit=2)
+    assert ok(ctx, cmd_run.run_close, run_id, "--sweep") == out
 
     bad = call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b'{"lines": 1}', exit=2)
     assert "null or a JSON list" in bad.err
     results = json.dumps([[] for _ in calls]).encode()
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", pid, "--results", "-", stdin=results)
+    call(ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", pid, "--results", "-", stdin=results, exit=2)
     run = runs.get(conn, run_id)
     assert run and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.PASSED)
     assert "sweep VERIFIED" in out and last(out) == f"next: argus run report {run_id}"
@@ -887,7 +911,31 @@ def test_a_sweep_whose_replies_hold_no_lines_passes_and_files_no_bug(ctx: Ctx) -
     assert sweep.status is ObligationStatus.OPEN, "a refused input records nothing"
 
     replies = [empty if n % 2 else json.dumps(empty) for n in range(13)]
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=json.dumps(replies).encode())
+    assert triage.parse_loki_results(json.dumps(replies).encode()) == [[]] * 13
+    pid = printed_id(ctx, run_id)
+    call(
+        ctx,
+        cmd_run.run_close,
+        run_id,
+        "--sweep",
+        "--plan-id",
+        pid,
+        "--results",
+        "-",
+        stdin=json.dumps(replies).encode(),
+        exit=2,
+    )
+    out = ok(
+        ctx,
+        cmd_run.run_close,
+        run_id,
+        "--sweep",
+        "--plan-id",
+        pid,
+        "--results",
+        "-",
+        stdin=json.dumps([empty]).encode(),
+    )
     (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert "sweep VERIFIED" in out and sweep.status is ObligationStatus.VERIFIED and sweep.bug_id is None
     assert bugs.run_sightings(conn, run_id) == []
@@ -896,8 +944,10 @@ def test_a_sweep_whose_replies_hold_no_lines_passes_and_files_no_bug(ctx: Ctx) -
 def test_sweep_lines_fail_the_sweep_with_a_bug(ctx: Ctx) -> None:
     run_id, conn = explored(ctx), ctx.db()
     trace = events.trace_spans(conn, run_id)[0][0]
-    results = json.dumps([[{"line": f"ERROR boom trace_id={trace}"}], "fatal: disk full\n"]).encode()
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
+    results = json.dumps([[{"line": f"ERROR boom trace_id={trace}"}, "fatal: disk full\n"]]).encode()
+    out = ok(
+        ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", printed_id(ctx, run_id), "--results", "-", stdin=results
+    )
     assert "sweep FAILED" in out
     (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert sweep.status is ObligationStatus.FAILED and sweep.bug_id
@@ -918,7 +968,9 @@ def test_a_sweep_past_the_call_cap_with_clean_replies_is_partial_and_the_run_clo
     calls = [line for line in out.splitlines() if line.startswith("mcp__grafana__query_loki_logs ")]
     assert len(calls) == 4 and "285 id(s) left out" in out
     results = json.dumps([[] for _ in calls]).encode()
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=results)
+    out = ok(
+        ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", printed_id(ctx, run_id), "--results", "-", stdin=results
+    )
     partial = "backend sweep PARTIAL: 200 of 485 ids swept, 285 left out past the 4-call cap"
     assert partial in out and "sweep VERIFIED" not in out
     run = runs.get(conn, run_id)
@@ -937,7 +989,7 @@ def test_with_review_close_waives_requeues_and_refuses(ctx: Ctx) -> None:
     while (more := run_pages.for_run(conn, run_id, status=PageQueueStatus.QUEUED)) and more:
         lease, page_id = claim(ctx, run_id)
         verify(ctx, run_id, lease, page_id)
-    ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[[]]")
+    ok(ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", printed_id(ctx, run_id), "--results", "-", stdin=b"[[]]")
     out = ok(ctx, cmd_run.run_status, run_id)
     assert f"run {run_id} AWAITING_CLOSE_DECISION" in out and "is OPEN" in out
     assert last(out) == f"next: argus run close --requeue {run_id}"
@@ -1025,7 +1077,9 @@ def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx)
 def test_close_checks_drift(ctx: Ctx, acli: Path) -> None:
     run_id = explored(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else", NEW_CRITERIA)))
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[[]]")
+    out = ok(
+        ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", printed_id(ctx, run_id), "--results", "-", stdin=b"[[]]"
+    )
     assert "acceptance criteria changed" in out and f"run {run_id} AWAITING_CLOSE_DECISION" in out
 
 
@@ -1033,7 +1087,9 @@ def test_a_ticket_whose_criteria_did_not_change_is_a_note_and_holds_no_gate(ctx:
     """Drift is a warning: a new summary or description adds a note to status and the report, and the Run goes on."""
     run_id = explored(ctx)
     (acli / f"{KEY}.json").write_text(json.dumps(_ticket("Something else")))
-    out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"[[]]")
+    out = ok(
+        ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", printed_id(ctx, run_id), "--results", "-", stdin=b"[[]]"
+    )
     assert "not its acceptance criteria: a note only" in out
     (drift,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.DRIFT)
     assert drift.status is ObligationStatus.VERIFIED and "its criteria did not" in drift.text
@@ -1220,7 +1276,7 @@ def test_inbox_a_failing_batch_spares_the_others(ctx: Ctx, acli: Path, monkeypat
 def test_sweep_calls_bind_the_configured_tool_names() -> None:
     q = LogQuery('{service_name="svc"} |= "x"', 0, 1000, 40)
     binding = GrafanaConfig(server="logs", tools=GrafanaTools(query_loki="loki_query", logql="query"))
-    out = view.sweep_calls("run_1", [q], [], GrafanaSource(kind="loki", datasource_uid="u", service_label="s"), binding)
+    out = view.sweep_calls("run_1", sweeps.commands(binding, "u", [q]), [], binding, plan_id="7")
     line = next(x for x in out.splitlines() if x.startswith("mcp__logs__loki_query "))
     assert json.loads(line.split(" ", 1)[1]) == {
         "datasourceUid": "u",
@@ -1230,9 +1286,10 @@ def test_sweep_calls_bind_the_configured_tool_names() -> None:
         "limit": 40,
         "direction": "backward",
     }
-    loki = GrafanaSource(kind="loki", datasource_uid="u", service_label="s")
-    assert "argus run close --sweep run_1 --results '[]'" in view.sweep_calls("run_1", [], [], loki, binding)
-    assert "no Loki datasource" in view.sweep_calls("run_1", [q], [], None, binding)
+    assert "argus run close --sweep run_1 --plan-id 7 --results '[]'" in view.sweep_calls(
+        "run_1", [], [], binding, plan_id="7"
+    )
+    assert "no Loki datasource" in view.sweep_calls("run_1", None, [], binding, plan_id="7")
 
 
 def test_sweep_results_read_raw_mcp_replies() -> None:
@@ -1369,8 +1426,7 @@ def test_another_persona_or_tenant_starts_a_new_run(ctx: Ctx) -> None:
 def test_sweep_calls_say_how_many_ids_the_cap_left_out() -> None:
     binding = GrafanaConfig()
     q = LogQuery('{s="x"}', 0, 1_000, 40)
-    loki = GrafanaSource(kind="loki", datasource_uid="u", service_label="s")
-    out = view.sweep_calls("run_1", [q], ["t9", "t8"], loki, binding)
+    out = view.sweep_calls("run_1", sweeps.commands(binding, "u", [q]), ["t9", "t8"], binding, plan_id="7")
     assert "2 id(s) left out past the 4-call cap were not swept" in out
 
 
@@ -1428,3 +1484,25 @@ def test_incomplete_jira_comments_give_safe_notice(
     cmd_run._ticket(ctx, KEY)
     assert any("comments" in m for m in ctx.notices) == (comment.get("total") != 0)
     assert "private text" not in str(ctx.notices)
+
+
+def test_sweep_survives_reconnect_but_rejects_new_trace_inputs(ctx: Ctx) -> None:
+    run_id = explored(ctx)
+    pid = printed_id(ctx, run_id)
+    out = ok(ctx, cmd_run.run_close, run_id, "--sweep")
+    ctx.close()
+    assert printed_id(ctx, run_id) == pid
+    call(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"null", exit=2)
+    assert ok(ctx, cmd_run.run_close, run_id, "--sweep") == out
+    with db.write(ctx.db()):
+        events.append(ctx.db(), run_id, "test", "trace", {}, trace_id="new-trace")
+    stale = call(ctx, cmd_run.run_close, run_id, "--sweep", "--plan-id", pid, "--results", "-", stdin=b"[[]]", exit=2)
+    assert "stale" in stale.err
+    assert printed_id(ctx, run_id) != pid
+
+
+def test_explicit_null_leaves_the_sweep_open_for_waiver(ctx: Ctx) -> None:
+    run_id = explored(ctx)
+    ok(ctx, cmd_run.run_close, run_id, "--sweep", "--results", "-", stdin=b"null")
+    (sweep,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.BACKEND_SWEEP)
+    assert sweep.status is ObligationStatus.OPEN

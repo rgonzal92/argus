@@ -240,7 +240,7 @@ def test_starting_over_owes_the_sweep_again(conn: sqlite3.Connection) -> None:
     run_id = machine._run_at(conn, S.EXPLORING)
     pages = [machine._page(conn, run_id, "/dashboard", Q.DONE), machine._page(conn, run_id, "/other", Q.QUEUED)]
     machine._ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    assert triage.record_sweep(conn, run_id, []) is OB.VERIFIED
+    assert triage._record_sweep(conn, run_id, [[]], planned=1) is OB.VERIFIED
     conn.execute("UPDATE runs SET status = 'PREPASS_RUNNING', build = 'a' WHERE run_id = ?", (run_id,))  # re-planned
     assert _seen(conn, run_id, "b")
     with db.write(conn):  # checked and explored again, on b

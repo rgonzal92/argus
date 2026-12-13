@@ -275,7 +275,7 @@ def test_every_skill_and_agent_command_parses_with_its_handler(parse_ctx: Ctx) -
 def test_every_command_argus_prints_parses_with_its_handler(parse_ctx: Ctx) -> None:
     commands = [c for p in PRINTED for c in printed_commands(p)]
     assert {
-        "argus run close --sweep {} --results @<file>",
+        "argus run close --sweep {} --plan-id {} --results @<file>",
         "argus run record-page --lease {} --done | --blocked",
     } <= set(commands)
     assert not _refusals(parse_ctx, commands), "\n".join(_refusals(parse_ctx, commands))

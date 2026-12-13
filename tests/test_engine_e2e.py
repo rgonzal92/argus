@@ -23,7 +23,7 @@ from playwright.async_api import StorageState
 
 import twin_workspace as tw
 from argus.codemap.impact import MapFacts
-from argus.core.config import AppConfig, WorkspaceConfig
+from argus.core.config import AppConfig, GrafanaConfig, WorkspaceConfig
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -37,13 +37,13 @@ from argus.core.enums import (
     Severity,
     SignalKind,
 )
-from argus.core.models import BugObservation, MonitorHit, RunRecord
-from argus.engine import build_change, dispatcher, fsm, hydrator, leases, planner, prepass, triage
+from argus.core.models import BugObservation, GrafanaSource, MonitorHit, RunRecord
+from argus.engine import build_change, dispatcher, fsm, hydrator, leases, planner, prepass, sweeps, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
 from argus.integrations import auth, jira, runtime
 from argus.integrations.browser_pool import Pool
 from argus.integrations.vault import Vault
-from argus.store import bugs, coverage, db, decisions, events, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, grafana, run_pages, runs
 from argus.store.cas import CAS
 from synthetic_twin.app.server import LIVE_UNIT, Twin
 from synthetic_twin.grafana_stub import query_loki
@@ -135,9 +135,12 @@ async def _close(
         plan = triage.repro_plan(conn, bug_id, run_id=run_id)
         again = await look(plan.steps[0].target) if plan and plan.steps else None
         triage.record_reverify(conn, run_id, bug_id, again)
-    plans, _ = triage.sweep_plan_for_run(conn, run_id, SERVICE_LABEL, facts=facts)
-    results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in plans]
-    triage.record_sweep(conn, run_id, results, facts=facts)
+    config = GrafanaConfig(service_label=SERVICE_LABEL)
+    with db.write(conn):
+        grafana.put_sources(conn, [GrafanaSource(kind="loki", datasource_uid="logs", service_label=SERVICE_LABEL)])
+        sweep = sweeps.pending(conn, run_id, config, facts)
+    results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in sweep.calls]
+    triage.record_sweep(conn, run_id, results, facts=facts, config=config, plan_id=sweep.id)
 
 
 def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, briefs: list[str]) -> None:
