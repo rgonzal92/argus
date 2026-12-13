@@ -980,10 +980,11 @@ async def test_every_hop_of_a_page_write_redirect_is_checked(pool: Pool, origins
 
 
 @BROWSER
-async def test_an_event_stream_flows_without_read_rules(pool: Pool, origins: tuple[Server, Server]) -> None:
+@pytest.mark.parametrize("deny", [DenyPolicy(), DenyPolicy(routes=("/private",))])
+async def test_an_event_stream_flows(pool: Pool, origins: tuple[Server, Server], deny: DenyPolicy) -> None:
     """A redirect check waits for the whole response; a stream's never ends."""
     staging, _ = origins
-    async with _guarded(pool, staging, DenyPolicy()) as (page, _):
+    async with _guarded(pool, staging, deny) as (page, _):
         read = """async u => { const r = await fetch(u, {headers: {accept: 'text/event-stream'}});
                      const reader = r.body.getReader(); const {value} = await reader.read(); reader.cancel();
                      return new TextDecoder().decode(value); }"""
@@ -991,6 +992,72 @@ async def test_an_event_stream_flows_without_read_rules(pool: Pool, origins: tup
         listen = """u => new Promise(done => { const s = new EventSource(u);
                        s.onmessage = e => { s.close(); done(e.data); }; })"""
         assert await asyncio.wait_for(page.evaluate(listen, staging.url("/sse")), 15) == "hello"
+
+
+@BROWSER
+async def test_idle_waits_for_ordinary_bodies_but_not_open_event_streams(
+    pool: Pool, origins: tuple[Server, Server]
+) -> None:
+    staging, _ = origins
+    async with _guarded(pool, staging, DenyPolicy(), api=False) as (page, net):
+        await page.evaluate("""() => new Promise(done => {
+            window.events = new EventSource('/sse'); events.onmessage = () => done(true);
+        })""")
+        assert await net.idle(quiet_ms=10, timeout_ms=500)
+        await page.evaluate("async () => { window.pending = await fetch('/unfinished'); }")
+        assert not await net.idle(quiet_ms=10, timeout_ms=150)
+        await page.evaluate("pending.body.cancel()")
+        assert await net.idle(quiet_ms=10, timeout_ms=1000)
+
+
+@pytest.mark.asyncio
+async def test_stream_redirect_guard_is_scoped_to_a_live_session() -> None:
+    ctx = Mock(spec=BrowserContext)
+    session = ctx.new_cdp_session.return_value
+    session.on = Mock()
+    page = Mock(spec=Page)
+    net = Net(ctx, CFG)
+    req = Mock(spec=Request, url=APP, method="GET", resource_type="document", headers={}, post_data_buffer=None)
+    req.frame = page.main_frame
+    req.frame.page = page
+    route = Mock(spec=Route)
+    route.fetch.return_value.headers = {}
+    route.fetch.return_value.status = 200
+    await net._route(route, req)
+    await net._route(route, req)
+    ctx.new_cdp_session.assert_awaited_once_with(page)
+    listeners = dict(c.args for c in session.on.call_args_list)
+    headers = {"Accept": "text/event-stream"}
+    request = {"url": APP, "method": "GET", "headers": headers}
+    event = {"requestId": "1", "request": request, "resourceType": "XHR"}
+    paused = listeners["Fetch.requestPaused"]
+    await paused(event)
+    session.send.assert_awaited_with("Fetch.continueRequest", {"requestId": "1"})
+    event["redirectedRequestId"] = "0"
+    await paused(event)
+    assert not net.blocks
+    request["url"] = APP + "/admin/wipe"
+    await paused(event)
+    session.send.assert_awaited_with("Fetch.failRequest", {"requestId": "1", "errorReason": "BlockedByClient"})
+    assert net.drain_blocks()[0].resource == "eventsource"
+    event["resourceType"] = "Fetch"
+    await paused(event)
+    assert net.drain_blocks()[0].resource == "fetch"
+
+    req.resource_type, req.headers = "eventsource", {"accept": "text/event-stream"}
+    await net._route(route, req)
+    route.continue_.assert_awaited_once()
+    net._on_request(req)
+    net._on_response(Mock(request=req, status=200, headers={"content-type": "text/event-stream; charset=UTF-8"}))
+    assert req not in net._inflight
+    listeners["close"](session)
+    ctx.new_cdp_session.side_effect = PlaywrightError("detached")
+    await net._protect_streams(page)
+    route.fetch.return_value.status = 302
+    route.fetch.return_value.headers = {"location": "https://other.example.com/events"}
+    await net._route(route, req)
+    route.abort.assert_awaited_once_with("blockedbyclient")
+    assert net.drain_blocks()[0].rule == "redirect.unverified"
 
 
 def test_net_caches_request_shape_tracks_exact_blocks_and_counts_allowed_writes(
@@ -1107,8 +1174,13 @@ def test_learned_sign_in_hosts_join_the_policy_only_when_auth_hosts_is_unset() -
 
 
 @BROWSER
-async def test_static_and_slow_stream_redirects(pool: Pool, origins: tuple[Server, Server]) -> None:
+@pytest.mark.parametrize("protected", [True, False])
+async def test_static_and_slow_stream_redirects(
+    pool: Pool, origins: tuple[Server, Server], protected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     staging, _ = origins
+    if not protected:
+        monkeypatch.setattr(BrowserContext, "new_cdp_session", AsyncMock(side_effect=PlaywrightError("unavailable")))
     async with _guarded(pool, staging, DenyPolicy(routes=("/private",))) as (page, net):
         await page.evaluate(
             "u=>new Promise(done=>{const i=new Image();i.onerror=i.onload=()=>done(true);i.src=u})",
@@ -1117,8 +1189,13 @@ async def test_static_and_slow_stream_redirects(pool: Pool, origins: tuple[Serve
         await page.evaluate(
             "u=>fetch(u,{headers:{accept:'text/event-stream'}}).then(()=>1,()=>0)", staging.url("/r302slow?to=/private")
         )
+        await page.evaluate(
+            "u=>fetch(u,{headers:{accept:'text/event-stream'}}).then(()=>1,()=>0)",
+            staging.url("/r302?to=/r301?to=/private"),
+        )
         assert not any(h.path == "/private" for h in staging.hits)
-        assert [b.rule for b in net.drain_blocks()] == ["deny.routes", "redirect.timeout"]
+        expected = "deny.routes" if protected else "redirect.timeout"
+        assert [b.rule for b in net.drain_blocks()] == ["deny.routes", expected, "deny.routes"]
 
 
 @pytest.mark.asyncio
