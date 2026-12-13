@@ -478,12 +478,15 @@ class MapFacts:
         found = self._touched[ticket_key]
         return None if found is None else set(found)
 
-    def contract(self, method: str, path: str) -> Sequence[str]:
+    def contract(self, method: str, path: str, status: int = 200) -> Sequence[str]:
         """The top-level fields a 2xx reply of this REST call must carry, from its OpenAPI operation; none when no
         document describes the call."""
         rows = self.conn.execute(_CONTRACTS, (f"{method} %",)).fetchall()
         mine = {str(key).split(" ", 1)[1]: msgspec.json.decode(fields) for key, fields in rows}
-        return list(mine.get(best_route(path.lower(), mine) or "", ()))
+        by_status = mine.get(best_route(path.lower(), mine) or "")
+        if not isinstance(by_status, dict):
+            return []
+        return list(by_status.get(str(status), by_status.get("2XX")) or []) if 200 <= status < 300 else []
 
     def impact_of_files(self, files: Collection[str]) -> Sequence[ImpactHit]:
         return impact(self.conn, seeds_for_file_keys(self.conn, files))

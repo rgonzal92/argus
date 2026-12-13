@@ -110,17 +110,26 @@ def paths(routes: Iterable[str], doc: JsonValue) -> dict[str, str]:
 class Watch:
     """One lease's memory of the records it read and the writes it sent."""
 
-    def __init__(self, contract: Callable[[str, str], Sequence[str]] = lambda method, path: ()) -> None:
+    def __init__(self, contract: Callable[[str, str, int], Sequence[str]] = lambda method, path, status: ()) -> None:
         self._contract = contract
         self._read: dict[str, Fields] = {}
         self._sent: dict[str, tuple[str, Fields]] = {}  # record id -> (the write's call, changed field -> old value)
         self.seen: dict[tuple[str, str], Fields] = {}  # (key, record id) -> traits, new since the Monitor took them
 
     def saw(
-        self, method: str, path: str, call: str, write: bool, sent: JsonValue, got: JsonValue, *, request_path: str = ""
+        self,
+        method: str,
+        path: str,
+        call: str,
+        write: bool,
+        sent: JsonValue,
+        got: JsonValue,
+        *,
+        request_path: str = "",
+        status: int = 200,
     ) -> list[Finding]:
         """One 2xx exchange: `sent` is the request's JSON (None without one), `got` the reply's."""
-        missing = [f for f in self._contract(method, path) if not isinstance(got, dict) or got.get(f) is None]
+        missing = [f for f in self._contract(method, path, status) if not isinstance(got, dict) or got.get(f) is None]
         out: list[Finding] = [
             (SignalKind.SCHEMA_DRIFT, f"{call}: no {f}", f"{call} answered 2xx without the required field {f}")
             for f in missing

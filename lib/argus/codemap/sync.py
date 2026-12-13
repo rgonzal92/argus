@@ -72,7 +72,7 @@ LANGS = {
     ".json": "json",  # an OpenAPI document only (openapi.is_openapi)
 }
 POOL_THRESHOLD = 64
-RULES_VERSION = 6  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 7  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -216,7 +216,7 @@ def sync(
         indexed = dict(
             conn.execute("SELECT rel_path, blake3_hash FROM indexed_files WHERE repo_id = ?", (repo.id,)).fetchall()
         )
-        rules = new_meta[f"rules:{repo.id}"] = content_hash(_encode([RULES_VERSION, repo.role, names]))
+        rules = new_meta[f"rules:{repo.id}"] = content_hash(_encode([RULES_VERSION, str(root), repo.role, names]))
         reread = full or meta.get(f"rules:{repo.id}") != rules  # what the rules read, or the rules, changed
         if reread:
             indexed = dict.fromkeys(indexed, "")

@@ -6,7 +6,7 @@ or the 3.1 number form), min_length, max_length, regex (pattern), enum ('|'-join
 operation becomes a handler node named 'openapi:<operationId>' ('openapi:<REST key>' without one) whose `openapi_rest`
 attr is its REST key: sync.resolve_all serves a REST call with it only when no C# controller action has that key. Its
 parameters' constraints are on it, and its request body's schema is a `validates` ref to that schema's validator. Its
-`response_required` attr lists the top-level fields every 2xx reply must carry: required and not nullable. The
+`response_required` attr lists the top-level fields each success status requires: required and not nullable. The
 'openapi:' prefix keeps a REST DTO apart from a GraphQL input of the same name. Every node is a match; nothing misses.
 A file that is not JSON, or not an OpenAPI document, gives nothing; a malformed part of one gives less, never an
 error. YAML documents are not read.
@@ -63,6 +63,18 @@ def _constraints(field: str, s: dict[str, Any], required: bool) -> list[Constrai
     return out + ([(field, "type", s["format"])] if isinstance(s.get("format"), str) else [])
 
 
+def _required(media: Any, schemas: dict[str, Any]) -> set[str]:
+    schema = _obj(_obj(media).get("schema"))
+    shape = _obj(schemas.get(str(schema.get("$ref") or "").rsplit("/", 1)[-1], schema))
+    fields = set[str]()
+    for name in _list(shape.get("required")):
+        if isinstance(name, str):
+            prop = _obj(_obj(shape.get("properties")).get(name))
+            if prop.get("nullable") is not True and "null" not in _list(prop.get("type")):
+                fields.add(name)
+    return fields
+
+
 def extract(text: str) -> FileFacts:
     facts = FileFacts(nodes=[], unresolved=[])
     try:
@@ -89,17 +101,13 @@ def extract(text: str) -> FileFacts:
             bodies = [p for p in params if p.get("in") == "body"] + [_obj(c) for c in content]  # Swagger 2, OpenAPI 3
             refs = [str(_obj(b.get("schema")).get("$ref") or "") for b in bodies]
             h.refs += [("validates", f"?validator:openapi:{r.rsplit('/', 1)[-1]}", "") for r in refs if r]
-            replies = [_obj(r) for code, r in _obj(op.get("responses")).items() if str(code).startswith("2")]
-            shapes = [_obj(_obj(c).get("schema")) for r in replies for c in (r, *_obj(r.get("content")).values())]
-            shapes = [_obj(schemas.get(str(s.get("$ref") or "").rsplit("/", 1)[-1], s)) for s in shapes]
-            needed = {
-                f
-                for s in shapes
-                for f in _list(s.get("required"))
-                if isinstance(f, str) and _obj(_obj(s.get("properties")).get(f)).get("nullable") is not True
-            }
-            if needed:
-                h.attrs["response_required"] = sorted(needed)
+            required = {}
+            for code, response in _obj(op.get("responses")).items():
+                if code.startswith("2"):
+                    media = list(_obj(_obj(response).get("content")).values()) or [response]
+                    required[code.upper()] = sorted(set.intersection(*(_required(m, schemas) for m in media)))
+            if any(required.values()):
+                h.attrs["response_required"] = required
             h.constraints += [
                 c
                 for p in params

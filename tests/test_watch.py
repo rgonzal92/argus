@@ -89,7 +89,7 @@ def test_tenants_reads_objects_and_a_jwt_payload_and_never_a_list_or_an_opaque_t
 
 
 def test_a_2xx_reply_without_a_required_field_is_schema_drift() -> None:
-    w = Watch(lambda method, path: ["id", "name"] if (method, path) == ("GET", "/api/items/:id") else [])
+    w = Watch(lambda method, path, status: ["id", "name"] if (method, path) == ("GET", "/api/items/:id") else [])
     hits = w.saw("GET", "/api/items/:id", "GET /api/items/:id", False, None, {"id": 1, "name": None})
     assert hits == [
         (
