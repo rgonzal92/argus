@@ -137,7 +137,7 @@ def prepass_checked(
     recorder."""
     for o in coverage.for_run(conn, run_id, status=O.OPEN):
         page = clean and o.kind is K.IMPACTED_PAGE and o.page_id == page_id
-        if page or (o.kind is K.ACCEPTANCE_CRITERION and o.ref in passed):
+        if page or (o.kind is K.ACCEPTANCE_CRITERION and o.page_id == page_id and o.ref in passed):
             _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
 
 

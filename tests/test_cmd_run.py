@@ -592,7 +592,7 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
         if o.page_id == page_id
     ]
     assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
-    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": acs}
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": dict.fromkeys(acs)}
 
 
 FAULT_AC = "AC3: a unit with status Fault shows a red status chip on /devices/units"
@@ -795,7 +795,7 @@ def test_release_puts_the_page_back(ctx: Ctx) -> None:
     lease, page_id = claim(ctx, run_id)
     r = call(ctx, cmd_run.run_record_page, "--lease", lease, "--release")
     assert r.out.startswith(f"lease {lease}: released, page QUEUED")
-    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": []}
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": {}}
     assert next(p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id).status is PageQueueStatus.QUEUED
     assert "is not held" in call(ctx, cmd_run.run_record_page, lease, "--release", exit=1).err
 

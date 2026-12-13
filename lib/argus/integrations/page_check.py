@@ -19,6 +19,7 @@ from argus.core.models import (
     PageTask,
     RouteParams,
     ac_macro_id,
+    matches_assertion,
     sample_path,
 )
 from argus.integrations import audits, macros, monitors, probes, reach
@@ -94,13 +95,10 @@ async def check(
         ac_macro_id(name)
         for name in task.ac_macros
         if (found := navigation.macro_by_name(conn, name))
-        and (await browser.replay(found, settle=False))[0]
         and found.target_page_id == task.page_id
-        and found.assert_text
-        and found.assert_text != "idle"
         and found.steps
-        and found.steps[-1].op == "wait"
-        and found.steps[-1].value == found.assert_text
+        and matches_assertion(found.assert_text, found.steps[-1].op, found.steps[-1].value)
+        and (await browser.replay(found, settle=False))[0]
     ]
     bad = await browser.findings(None if unset or section else path)
     hits, calls = tuple(await browser.hits()), browser.calls()
@@ -168,11 +166,17 @@ class LeasePage:
 
     async def replay(self, macro: NavMacro, *, settle: bool) -> tuple[bool, str]:
         t = self.task
-        done = await macros.replay(self.conn, self.lease, macro, base_url=self.base_url, build=t.build, run_id=t.run_id)
-        if settle:
-            await self.lease.network.idle(**IDLE)
-        if done.ok and not settle and macro.assert_text and macros.page_id_of(self.conn, self.page) != t.page_id:
-            return False, "assertion ended on another page"
+
+        async def landed() -> bool:
+            if settle:
+                await self.lease.network.idle(**IDLE)
+                if pages.is_section(self.conn, t.page_id):
+                    return True
+            return macros.page_id_of(self.conn, self.page) == t.page_id
+
+        done = await macros.replay(
+            self.conn, self.lease, macro, base_url=self.base_url, build=t.build, run_id=t.run_id, landed=landed
+        )
         return done.ok, done.error
 
     async def screenshot(self) -> bytes:

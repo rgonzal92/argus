@@ -281,6 +281,15 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     assert write["argv"][:4] == ["jira", "workitem", "comment", "create"]  # type: ignore[index]
     assert "QA Status: FAILED" in str(write["body"])
 
+    second = ws.out("run", "start", KEY).split()[1]
+    assert second != run_id
+    ws.out("plan", "hydrate", second)
+    ws.out("run", "plan", second)
+    ws.out("run", "prepass", second)
+    with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:
+        (reused,) = [o for o in coverage.for_run(conn, second) if o.ref == ac2.ref]
+        assert reused.status == "VERIFIED" and reused.resolved_by == "prepass"
+
     for command, text in ws.outputs:
         if command.startswith(RUN_OPS) or command.startswith("bug reverify"):
             next_step(text)  # asserts the last line is `next: ...`

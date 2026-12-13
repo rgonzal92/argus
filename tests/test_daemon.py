@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -115,7 +115,7 @@ def listening(path: str) -> bool:
 
 def recorded(ctx: Ctx, args: Args) -> Reply:
     args.finish(0, 0)
-    return Reply(out="recorded\n", meta={"lease": "L1", "run": "R1", "ac_macros": [f"ac:DEMO-7:AC-{1}"]})
+    return Reply(out="recorded\n", meta={"lease": "L1", "run": "R1", "ac_macros": {f"ac:DEMO-7:AC-{1}": None}})
 
 
 class FakeRuntime:
@@ -131,9 +131,7 @@ class FakeRuntime:
     def reached(self, lease_id: str) -> tuple[int | None, str] | None:
         return None
 
-    async def finish(
-        self, lease_id: str, ac_macros: Sequence[str], *, source_run: str, assertions: dict[str, str] | None = None
-    ) -> None:
+    async def finish(self, lease_id: str, ac_macros: dict[str, str | None], *, source_run: str) -> None:
         self.calls.append(("finish", lease_id, list(ac_macros), source_run))
         if self.broken:
             raise RuntimeError("the browser is gone")

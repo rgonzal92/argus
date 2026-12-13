@@ -309,7 +309,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         held = run_pages.live_leases(conn, 0 if outcome == ["release"] else now_ms())
         if (page := next((p for p in held if p.lease_id == lease), None)) is None:
             raise Refused(f"lease {lease} is {'not held' if outcome == ['release'] else 'not live'}")
-        meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": []}
+        meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": {}}
         if outcome == ["release"]:
             head = f"lease {lease}: released, page {leases.release(conn, lease, reason='released')}"
             return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
@@ -343,9 +343,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             no_preconditions=bare,
             assertions=assertions,
         )
-        if assertions:
-            meta["assertions"] = dict(assertions)
-        meta["ac_macros"] = list(rec.ac_macros)
+        meta["ac_macros"] = rec.ac_macros
         head = view.recorded(
             lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded, rec.retried
         )

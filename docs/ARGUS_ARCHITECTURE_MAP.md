@@ -41,7 +41,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.minhash`: MinHash over character shingles, 64 values packed into 128 bytes: the tier-3 rerank of bug search.
   - public: `NUM_BINS`, `SHINGLE`, `shingles`, `signature`, `similarity`
 - `argus.core.models`: Structs that cross layer boundaries.
-  - public: `JsonValue`, `encode_json`, `decode_json_object`, `Struct`, `Event`, `TokenTotals`, `BugObservation`, `BugHit`, `FRAME_SEP`, `Locator`, `MacroStep`, `NavMacro`, `Fixture`, `ApprovalToken`, `Viewport`, `ApiCall`, `MonitorHit`, `ProbeResult`, `Draft`, `RunRecord`, `RunPage`, `Obligation`, `Decision`, `Bug`, `Sighting`, `GrafanaSource`, `DoctorCheck`, `TicketSummary`, `RawTicket`, `BROWSER_STEP`, `BROWSER_EVIDENCE`, `EXPECT_OP`, `NET_TRACE`, `ENV_WARNING`, `ac_macro_prefix`, `ac_macro_name`, `ac_macro_id`, `RouteParams`, `sample_path`, `ReproPlan`, `PageTask`, `PageOutcome`, `EnvReport`
+  - public: `JsonValue`, `encode_json`, `decode_json_object`, `Struct`, `Event`, `TokenTotals`, `BugObservation`, `BugHit`, `FRAME_SEP`, `Locator`, `MacroStep`, `NavMacro`, `Fixture`, `ApprovalToken`, `Viewport`, `ApiCall`, `MonitorHit`, `ProbeResult`, `Draft`, `RunRecord`, `RunPage`, `Obligation`, `Decision`, `Bug`, `Sighting`, `GrafanaSource`, `DoctorCheck`, `TicketSummary`, `RawTicket`, `BROWSER_STEP`, `BROWSER_EVIDENCE`, `EXPECT_OP`, `NET_TRACE`, `ENV_WARNING`, `matches_assertion`, `ac_macro_prefix`, `ac_macro_name`, `ac_macro_id`, `RouteParams`, `sample_path`, `ReproPlan`, `PageTask`, `PageOutcome`, `EnvReport`
 - `argus.core.observability`: Loki LogQL query plans and MCP tool argument binding; stays inside the guard's Grafana fence (limit <= 50, <= 1h).
   - public: `MAX_LIMIT`, `MAX_RANGE_MS`, `MAX_IDS_PER_QUERY`, `MAX_SWEEP_CALLS`, `SWEEP_PAD_MS`, `ERROR_PATTERN`, `LogQuery`, `rfc3339`, `extract_trace_id`, `group_log_records`, `stream_selector`, `logs_for_trace`, `sweep`, `bind_loki`
 - `argus.core.policy`: Canonical guard_policy.json generation and policy drift checks (spec section 11.3).
@@ -255,7 +255,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.core.auth` | `argus.core.models` |
 | `argus.core.config` | `argus.core.channels`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models` |
 | `argus.core.jsondoc` | `argus.core.models` |
-| `argus.core.models` | `argus.core.enums`, `argus.core.fingerprint` |
+| `argus.core.models` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.sanitize` |
 | `argus.core.observability` | `argus.core.config`, `argus.core.models` |
 | `argus.core.policy` | `argus.core.config`, `argus.core.observability` |
 | `argus.engine.build_change` | `argus.core.enums`, `argus.core.models`, `argus.engine.fsm`, `argus.engine.obligations`, `argus.store.decisions`, `argus.store.events`, `argus.store.run_pages`, `argus.store.runs` |

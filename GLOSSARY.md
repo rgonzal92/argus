@@ -241,6 +241,9 @@ _Avoid_: test data, seed (noun)
 The steps that create one kind of fixture and the steps that remove it again. A probe that changes app data runs only where a seed recipe or a restore recipe exists.
 _Avoid_: factory, setup script
 
+**Reusable check**:
+A **Macro** with the expected visible text for one acceptance criterion. It verifies that criterion only when the text still matches the criterion recorded and the expected result appears on the target **Page**.
+
 **Discovery**:
 What `admin setup --discover` reads off the local source at no token cost and keeps in `.argus/discovered.json`: repos, code-map names, deny-list candidates and seed recipes. `config.toml` wins over it, and a discovered seed recipe runs only after the deny list was reviewed with it.
 _Avoid_: auto-config, bootstrap

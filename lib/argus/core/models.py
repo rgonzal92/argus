@@ -27,6 +27,7 @@ from argus.core.enums import (
     TokenKind,
 )
 from argus.core.fingerprint import content_hash
+from argus.core.sanitize import MASK, mask
 
 # msgspec cannot decode recursive aliases, so nesting below the first level is Any.
 JsonValue = str | int | float | bool | None | list[Any] | dict[str, Any]
@@ -332,6 +333,19 @@ BROWSER_EVIDENCE = "browser.evidence"  # {lease_id, cas}: what an explorer captu
 EXPECT_OP = "expect"  # a browser.step whose value is text that showed a bug: bug reverify waits for it
 NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sweep queries by it
 ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
+
+
+def matches_assertion(text: str | None, op: object, value: object) -> bool:
+    """A reusable check ends with the same visible, safe text at recording and replay."""
+    return bool(
+        text
+        and text.strip()
+        and text != "idle"
+        and MASK not in text
+        and mask(text) == text
+        and op == "wait"
+        and value == text
+    )
 
 
 def ac_macro_prefix(ticket_key: str) -> str:

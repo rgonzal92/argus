@@ -662,11 +662,11 @@ async def test_finish_stores_the_lease_steps_as_criteria_macros_and_closes_the_s
     lease = claims[UNITS].lease_id
     await _ok(browser.browser_goto, ctx, lease, UNITS)
     rt = browser.runtime_for(ctx)
-    await rt.finish(lease, [f"ac:DEMO-7:AC-{2}"], source_run="run_x")
+    await rt.finish(lease, {f"ac:DEMO-7:AC-{2}": None}, source_run="run_x")
     macro = navigation.macro_by_name(ctx.db(), f"ac:DEMO-7:AC-{2}")
     assert macro is not None and [s.target for s in macro.steps] == [UNITS]
     assert lease not in rt.sessions and lease not in (await rt.pool()).leases()
-    await rt.finish("lease_never_used", [f"ac:DEMO-7:AC-{1}"], source_run="run_x")  # no session: nothing to store
+    await rt.finish("lease_never_used", {f"ac:DEMO-7:AC-{1}": None}, source_run="run_x")  # no session: nothing to store
     assert navigation.macro_by_name(ctx.db(), f"ac:DEMO-7:AC-{1}") is None
 
 
@@ -1273,7 +1273,15 @@ async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_a
     name = ac_macro_name(e2e.KEY, f"AC-{3}", "the zone reports open")  # NaN, hydration, 390 px overflow
     with db.write(conn):
         step = MacroStep(op=MacroOp.GOTO, target=ZONE_REPORTS)
-        navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
+        navigation.save_macro(
+            conn,
+            NavMacro(
+                name=name,
+                target_page_id=page_id,
+                steps=(step, MacroStep(op=MacroOp.WAIT, value="Zone reports")),
+                assert_text="Zone reports",
+            ),
+        )
     task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", ac_macros=(name,))
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert not outcome.ac_passed
@@ -1283,7 +1291,13 @@ async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_a
     assert (SignalKind.HYDRATION, ZONE_REPORTS) in raised, "what the macro's page raised is still reported"
     look = conn.execute("SELECT build FROM visual_baselines WHERE page_id = ?", (page_id,)).fetchall()
     verified = conn.execute("SELECT verified_build FROM nav_macros WHERE name = ?", (name,)).fetchone()
-    assert [r[0] for r in look] == ["a"] and verified[0] == "a"
+    assert [r[0] for r in look] == ["a"] and verified[0] is None
+    # Navigation must also reject a wrong landing and open the correct route.
+    with db.write(conn):
+        navigation.save_macro(conn, NavMacro(name, page_id, (step,)))
+        navigation.record_replay(conn, name, True, "a")
+    await browser.runtime_for(ctx).page_check(msgspec.structs.replace(task, macro=name, ac_macros=()))
+    assert navigation.macro_for_page(conn, page_id, verified_only=True) is None
 
 
 @BROWSER

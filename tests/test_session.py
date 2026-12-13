@@ -647,6 +647,9 @@ async def test_session_adapter_records_only_safe_input_and_recovers_snapshot(
     await session.goto("/form")
     await session.press("Tab")
     await session.wait("ready")
+    await session.wait("password=private-example")
+    assert session.last_steps[-1].value == "password=[masked]"
+    assert session.steps[-1].secret
     await session.screenshot()
     assert session.cas.get(session.evidence[-1]) == b"image"
     assert not (await session.browser.replay(NavMacro("form", pid, ()))).ok
