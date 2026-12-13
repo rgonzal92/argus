@@ -112,6 +112,7 @@ def request_research(ctx: Ctx, rid: str, ticket: hydrator.Ticket | None) -> bool
             }
         )
         or not kinds.intersection({"rule", "independent"})
+        or cached.facts(conn, cached.criterion(ticket.key if ticket else None, a.id, a.text), stale=True)
     ]
     if ctx.config.app.qa_tenant_id and not cached.agency(conn):
         missing.append("agency")

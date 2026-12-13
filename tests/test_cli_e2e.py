@@ -263,7 +263,7 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
                     "--lease",
                     lease,
                 )
-                ws.out("browser", "wait", "Units", "--lease", lease)
+                ws.out("browser", "wait", "Units", "--scope", tw.ref(snap, r'heading "Units"'), "--lease", lease)
                 said += [
                     "--assert-text",
                     f"AC-{2}=Units",
@@ -276,11 +276,11 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         step = next_step(out)
 
     assert bug_id and step == f"argus bug reverify {bug_id} --run {run_id}"
-    with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:  # the daemon kept the verified lease's steps
+    with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:
         (ac2,) = [o for o in coverage.for_run(conn, run_id) if o.ref == f"AC-{2}"]
         macro = navigation.macro_by_name(conn, ac_macro_name(KEY, ac2.ref, ac2.text))
-        assert macro is not None and [s.target for s in macro.steps][:1] == ["/devices/units"]
-        assert macro.assert_text == "Units"
+        # A heading in an undeclared frame cannot establish that a grid lists units.
+        assert ac2.status == "UNVERIFIED" and macro is None
     out = ws.out("bug", "reverify", bug_id, "--run", run_id)
     assert f"bug {bug_id}: CONFIRMED, reproduced\n" in out, out
     assert next_step(out) == f"argus run close --sweep {run_id}"

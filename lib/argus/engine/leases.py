@@ -768,6 +768,9 @@ def record_page(
                         research.scope(data[o.ref][0]) if o.ref in data else "",
                         research.settings(conn, key, per_record=True),
                     )
+                    why = why or research.prediction(
+                        conn, key, page.route, rule, expected, final.payload.get("fields") if final else None
+                    )
             elif (
                 resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED
                 and assertion
@@ -846,8 +849,16 @@ def record_page(
                         final.payload.get("target") and isinstance(records, list) and research.scope(path) in records
                     ):
                         doubt = "scoped assertion does not identify the qualifying record"
-                    elif path.startswith("/") or item in frame.split("/"):
+                    elif len(set(map(str, records))) != 1:
+                        doubt = "conflicting qualifying record identities"
+                    elif (
+                        path.startswith("/")
+                        or item in frame.split("/")
+                        or ((serving := research.serving(conn, page.route)) and serving.tabs)
+                    ):
                         confirmed[ref] = path if path.startswith("/") else frame
+                    elif ":" in page.route:
+                        doubt = "wrong qualifying record on detail page"
         if doubt:
             missing.update(
                 {

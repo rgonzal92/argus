@@ -81,7 +81,9 @@ RENDERED = r"""el => {
         && !node.closest('[hidden],[inert],[aria-hidden="true"]')
         && !/rgba\(.*?, 0\)$/.test(getComputedStyle(node).color);
     const rendered = visible(el) && [...el.querySelectorAll('*')].every(n=>!n.textContent.trim() || visible(n));
-    return [label, [...ids], rendered ? el.innerText.trim().replace(/\s+/g, " ") : ""];
+    const field = el.closest('[data-testid],[aria-label],[id]');
+    const names = field ? [field.dataset.testid,field.getAttribute("aria-label"),field.id].filter(Boolean) : [];
+    return [label, [...ids], rendered ? el.innerText.trim().replace(/\s+/g, " ") : "", names];
 }"""
 
 _ELIGIBLE = (
@@ -91,7 +93,7 @@ _ELIGIBLE = (
     + """)(el);
     if (value!==text) return [];
     if (!section) return [i];
-    if (el.closest('details[open],dialog[open]')) return [i];
+    if (el.closest('details[open],dialog[open],[role="dialog"][aria-modal="true"]')) return [i];
     for(const control of document.querySelectorAll('[aria-controls]')){
         const target=document.getElementById(control.getAttribute('aria-controls'));
         if(target?.contains(el) && target.checkVisibility({opacityProperty:true,visibilityProperty:true})
@@ -109,6 +111,7 @@ async def wait_for_text(
     *,
     exact: bool = False,
     section: bool = False,
+    bug: bool = False,
     accepts: Callable[[str], bool] | None = None,
     scope: Target | None = None,
 ) -> tuple[Frame, Target]:
@@ -116,23 +119,30 @@ async def wait_for_text(
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
         found: list[tuple[Frame, Target]] = []
-        for frame in page.frames[:1] if scope or (exact and accepts) else page.frames:
-            if accepts and not accepts(frame.url):
+        for frame in page.frames[:1] if scope or (exact and accepts and not section and not bug) else page.frames:
+            if accepts and not scope and not accepts(frame.url):
                 continue
             with contextlib.suppress(Error):
                 matches = (scope or frame).get_by_text(text, exact=exact)
                 if scope:
                     matches = matches.or_(scope.filter(has_text=re.compile("^" + re.escape(text) + "$")))
                 matches = matches.filter(visible=True)
-                if not await matches.count():
+                if not (count := await matches.count()):
                     continue
                 if not exact:
                     return frame, matches.first
-                found.extend(
-                    (frame, matches.nth(i) if i else matches.first)
-                    for i in await matches.evaluate_all(_ELIGIBLE, [text, section])
-                )
+                for i in range(count):
+                    candidate = matches.nth(i) if i else matches.first
+                    if await candidate.evaluate(
+                        "(el,args)=>(" + _ELIGIBLE + ")([el],args).length", [text, section], timeout=timeout_ms or 1
+                    ):
+                        found.append((frame, candidate))
         if len(found) == 1:
+            if scope:
+                owner = await (await found[0][1].element_handle(timeout=timeout_ms)).owner_frame()
+                if not owner or (accepts and not accepts(owner.url)):
+                    raise TimeoutError("Wait for the exact rendered text on the target screen")
+                return owner, found[0][1]
             return found[0]
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Wait for the exact rendered text {text!r} in one visible location")
@@ -187,13 +197,18 @@ async def run_step(
         if step.value == "idle":
             await settled(lease, timeout_ms=int(timeout_ms))
         else:
+            scoped = None
             if step.target:
-                raise LocatorMiss("Scoped waits require a fresh check")
+                hit = await resolve(conn, page, fallback_page_id, step.target, build=build, run_id=run_id, actor=actor)
+                if hit.healed or not hit.stored.test_id:
+                    raise LocatorMiss("Scoped waits require a fresh check")
+                scoped = hit.target
             await wait_for_text(
                 page,
                 step.value,
                 timeout_ms,
-                exact=bool(accepts) or (isinstance(lease, Lease) and lease.network.research),
+                scope=scoped,
+                exact=bool(scoped or accepts) or (isinstance(lease, Lease) and lease.network.research),
                 accepts=accepts,
                 section=bool(accepts and "#" in (route(conn, fallback_page_id) or "")),
             )

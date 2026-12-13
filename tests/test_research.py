@@ -430,7 +430,7 @@ def test_failed_lookup_survives_recording_and_requires_missing(conn: sqlite3.Con
 
 def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> None:
     text = "x" * 500
-    rid, pid, ac, _ = _run(conn, ac_text=FAULT + " red " + text)
+    rid, pid, ac, _ = _run(conn, ac_text="a unit with status Fault shows red " + text)
     lease = _claim(conn, rid)
     _step(conn, rid, lease, pid, value="red " + text)
     rec = leases.record_page(
@@ -596,12 +596,12 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     frame = Mock(url=BASE + "/units/u7")
     shell.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=0)
     frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
-    frame.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
+    frame.get_by_text.return_value.filter.return_value.first.evaluate = AsyncMock(return_value=True)
     frame.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(side_effect=["heading", "red"])
     page = Mock(url=shell.url, frames=[shell, frame])
     row = Mock(inner_text=AsyncMock(return_value="u7 red"), get_attribute=AsyncMock(side_effect=["u7", "/units/u7"]))
     row.get_by_text.return_value.or_.return_value.filter.return_value.count = AsyncMock(return_value=1)
-    row.get_by_text.return_value.or_.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
+    row.get_by_text.return_value.or_.return_value.filter.return_value.first.evaluate = AsyncMock(return_value=True)
     match = row.get_by_text.return_value.or_.return_value.filter.return_value.first
     match.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
     match.inner_text = AsyncMock(return_value="red")
@@ -860,7 +860,24 @@ def test_each_setting_needs_a_prior_scoped_observation(
     scope = research.scope(research.criterion("DEMO-7", AC1, FAULT))
     conn.execute(
         "INSERT INTO research VALUES(?,'rule','threshold','[]',?)",
-        (scope, json.dumps({"settings": ["Color", "Level"]})),
+        (
+            scope,
+            json.dumps(
+                {
+                    "settings": ["Color", "Level"],
+                    "expr": [
+                        "?",
+                        [
+                            "&&",
+                            ["===", ["read", "Color"], ["literal", "On"]],
+                            ["===", ["read", "Level"], ["literal", "3"]],
+                        ],
+                        ["literal", "red"],
+                        ["literal", "grey"],
+                    ],
+                }
+            ),
+        ),
     )
     lid = _claim(conn, rid)
     for value in observations:
@@ -919,7 +936,7 @@ async def test_replay_requires_current_screen_agency_and_complete_reads(conn: sq
     page = Mock(url=url, goto=AsyncMock())
     page.frames = [page]
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
-    page.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
+    page.get_by_text.return_value.filter.return_value.first.evaluate = AsyncMock(return_value=True)
     page.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="red")
     net = Net(Mock(), CFG)
     net.research = True
@@ -1275,7 +1292,7 @@ async def test_saved_checks_require_a_visible_result_in_the_right_frame_after_a_
     page = Mock(url=BASE + "/units/u7", goto=AsyncMock())
     page.frames = [page]
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
-    page.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
+    page.get_by_text.return_value.filter.return_value.first.evaluate = AsyncMock(return_value=True)
     page.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="red")
     net = Net(Mock(), CFG)
     net.research = True
@@ -1556,3 +1573,83 @@ async def test_rendered_panel_and_enclosing_record(pool: Pool) -> None:
             await macros.wait_for_text(page, "Ready", 50, exact=True)
     finally:
         await ctx.close()
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "device.settings.enabled && device.status === 'Fault' ? 'red' : 'grey'",
+        "device.settings.enabled ? {Fault:'red',Ok:'green'}[device.status] : 'grey'",
+    ],
+)
+def test_rule_predicts_result_and_expires_without_sync(
+    conn: sqlite3.Connection, tmp_path: Path, expression: str
+) -> None:
+    from argus.engine import obligations
+    from argus.store import coverage
+
+    git(tmp_path, "init", "-q")
+    src = tmp_path / "App.tsx"
+    src.write_text(
+        'export const Badge = ({device}) => <span data-testid="badge">{' + expression + "}</span>;\n"
+        'export const App = () => <Routes><Route path="/units/:unitId" element={<Badge/>}/></Routes>;\n'
+        "// device.settings.enabled\n"
+    )
+    commit(tmp_path, "renderer")
+    sync.sync(conn, [RepoConfig(id="web", root=".", role="frontend")], tmp_path)
+    key = research.criterion("DEMO-7", AC1, FAULT)
+    route = "/units/:unitId"
+    rule = {
+        "kind": "rule",
+        "ac": AC1,
+        "note": "Badge outcome",
+        "screen": route,
+        "field": "badge",
+        "sources": [["web", "App.tsx", 1]],
+    }
+    for line in (2, 3):
+        with pytest.raises(ValueError):
+            mapper.save(conn, json.dumps([rule | {"sources": [["web", "App.tsx", line]]}]), {AC1: FAULT}, "DEMO-7")
+    mapper.save(
+        conn,
+        json.dumps([rule, {"kind": "route", "ac": AC1, "note": route, "sources": [["web", "App.tsx", 2]]}]),
+        {AC1: FAULT},
+        "DEMO-7",
+    )
+    fields = [research.scope("badge")]
+    claims = "enabled=true | status=Fault"
+    assert research.settings(conn, key, per_record=True) == {"enabled", "status"}
+    assert research.prediction(conn, key, route, claims, "grey", fields)
+    assert research.prediction(conn, key, route, claims, "red", [])
+    assert not research.prediction(conn, key, route, claims, "red", fields)
+    rid, pid, ac, _ = _run(conn)
+    lease = _claim(conn, rid)
+    from argus.store import route_values
+
+    route_values.learn(conn, ["/units/u-fault-7"], "link", run_id=rid)
+    for value in ("enabled: true", "status: Fault"):
+        _step(conn, rid, lease, pid, value=value)
+    _step(conn, rid, lease, pid, fields=fields)
+    rec = leases.record_page(
+        conn,
+        lease,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="badge",
+        data={AC1: ("u-fault-7", "units | Fault")},
+        rule=claims,
+        expected="red",
+        assertions={AC1: "red"},
+    )
+    assert not rec.downgraded and not rec.retried
+    src.write_text(src.read_text().replace("red", "green"))
+    obligations.invalidate_changed(conn, rid)
+    assert next(o.status for o in coverage.for_run(conn, rid) if o.ref == AC1) == OB.UNVERIFIED
+
+
+def test_negation_and_incomplete_ticket_outcomes() -> None:
+    from argus.core.models import ticket_result
+
+    assert not ticket_result("does not show Ready", "Ready")
+    assert not ticket_result("shows Ready for pickup", "Ready")
+    assert ticket_result("shows Ready for pickup", "Ready for pickup")

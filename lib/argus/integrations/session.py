@@ -159,6 +159,7 @@ class LeaseBrowser:
     _response: Response | None = None
     frame_url: str = ""
     mode: str = ""
+    fields: tuple[str, ...] = ()
     records: tuple[str, ...] = ()
     live: tuple[str, ...] = ()
     proof: tuple[Page, Frame, str, str, Target, object] | None = None
@@ -321,14 +322,9 @@ class LeaseBrowser:
                 self.lease.network.lookup.fail("incomplete read")
                 raise SessionError("Reads are still pending")
             frame, match = await wait_for_text(page, what, self.timeout_ms, exact=True, scope=target)
-            if target:
-                owner = await (await match.element_handle(timeout=self.timeout_ms)).owner_frame()
-                if not owner:
-                    raise SessionError("Wait for the exact rendered text")
-                frame = owner
             if not is_staging(self.lease.network.cfg, frame.url):
                 raise SessionError("Unconfirmed assertion origin")
-            overlay, identity, rendered = snapshot = await match.evaluate(RENDERED)
+            overlay, identity, rendered, *fields = snapshot = await match.evaluate(RENDERED)
             if rendered != what:
                 raise SessionError("Wait for the exact rendered text")
             self.proof, self.frame_url = (page, frame, page.url, frame.url, match, snapshot), frame.url
@@ -341,6 +337,7 @@ class LeaseBrowser:
                 if page is not self.lease.context.pages[0]
                 else "shell"
             )
+            self.fields = tuple(research.scope(v) for v in fields[0]) if fields else ()
             self.records = tuple(research.scope(v) for v in identity) if target else ()
             self.live = tuple(self.lease.network.lookup.live(self.records, fresh=True))
             self.lease.network.lookup.used.update(self.live)
@@ -388,7 +385,7 @@ class Session:
         self.run_id, self.build, self.actor = run_id, build, actor
         self.run_probe, self.timeout_ms = run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
-        self.locations: list[tuple[int | None, str, str, tuple[str, ...], list[str], str]] = []
+        self.locations: list[tuple[int | None, str, str, tuple[str, ...], list[str], str, tuple[str, ...]]] = []
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
         self.session_id, self._settled = secrets.token_hex(12), False
@@ -625,8 +622,8 @@ class Session:
             path = path_of(page)
             frame = urlsplit(driver.frame_url).path if driver.frame_url else path
             pid = resolve_page(self.conn, frame) if frame != path else page_id_of(self.conn, page)
-            self.locations.append((pid, path, frame, driver.records, list(driver.live), driver.mode))
-            driver.frame_url, driver.records = "", ()
+            self.locations.append((pid, path, frame, driver.records, list(driver.live), driver.mode, driver.fields))
+            driver.frame_url, driver.records, driver.fields = "", (), ()
             if self.last_steps[-1].op != MacroOp.WAIT or self.last_steps[-1].value == "idle":
                 driver.proof, driver.live = None, ()
             if driver.lease.tenant_matches and not await driver.lease.tenant_matches():

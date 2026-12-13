@@ -26,7 +26,7 @@ from argus.core.models import (
 )
 from argus.integrations import audits, macros, monitors, probes, reach
 from argus.integrations.browser_pool import Lease
-from argus.integrations.locators import LocatorMiss
+from argus.integrations.locators import LocatorMiss, frame_root
 from argus.integrations.netlayer import CallRecord, is_auth_call, is_staging, origin_of
 from argus.store import navigation, pages, route_values
 from argus.store.cas import CAS
@@ -367,7 +367,14 @@ class LeaseRepro:
             for text in texts:
                 if not matches_assertion(text, "wait", text):
                     raise ReproStepError("Unsafe or incomplete expected text")
-                await macros.wait_for_text(page, text, 3000, exact=True, accepts=self.matches)
+                action = next((s for s in reversed(self.plan.steps) if s.target and s.op != MacroOp.GOTO), None)
+                loc = (
+                    navigation.get_locator(self.conn, self.plan.page_id, action.target, self.plan.run_id)
+                    if action
+                    else None
+                )
+                scope = frame_root(page, loc.frame_chain).locator("body") if loc and loc.frame_chain else None
+                await macros.wait_for_text(page, text, 3000, exact=True, accepts=self.matches, scope=scope, bug=True)
         except TimeoutError:
             return False
         return True

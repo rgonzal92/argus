@@ -1486,13 +1486,13 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err
     used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])
-    assert r.exit == 0 and "recorded UNVERIFIED" not in r.out, r.out + r.err
-    assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.VERIFIED
+    # The organization assignment at line 56 cannot predict a matching row's label.
+    assert r.exit == 0 and "unsupported setting rule" in r.out, r.out + r.err
+    assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.UNVERIFIED
     (ev,) = [e for e in events.of_type(conn, leases.RECORDED, run_id=run_id) if e.payload["lease_id"] == lease]
     assert ev.payload["rule"] == record[-1]
     assert ev.payload["data"] == {ac3: {"item": found[1], "found_by": "units list, status filter Fault"}}
-    path, source, _ = route_values.learned(conn)[UNIT_PAGE]
-    assert (path, source) == (found[1], "discovered")
+    assert route_values.learned(conn)[UNIT_PAGE][1] != "discovered"
 
 
 @BROWSER

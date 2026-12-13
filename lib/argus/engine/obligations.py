@@ -15,7 +15,7 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import ResolvedBy
 from argus.core.models import Obligation, RunPage, Struct
 from argus.engine import unverified
-from argus.store import coverage, run_pages
+from argus.store import coverage, research, run_pages
 
 Conn = sqlite3.Connection
 _TICKET = "ticket"  # the ref of the drift obligation a changed ticket leaves; a Build seen late leaves `build <new>`
@@ -79,11 +79,18 @@ def _record(
     bug stays the explorer's finding and fails nothing. Returns (it was OPEN, its Unverified reason or None)."""
     if o.hint:
         why = unverified.recorded(o.hint, why if status is O.UNVERIFIED and why else status.value)
+    digest = None
+    if not why and status in (O.VERIFIED, O.FAILED) and o.kind is K.ACCEPTANCE_CRITERION:
+        digest = research.basis(conn, o, {})
+        if not digest:
+            why = "source changed, trace rule again"
     if why:
         status, bug_id = O.UNVERIFIED, None
     moved = coverage.resolve(
         conn, o.obligation_id, status, by, bug_id=bug_id, evidence_cas=evidence_cas, waiver_reason=why, ts_ms=now
     )
+    if moved and digest:
+        conn.execute("INSERT OR REPLACE INTO verification_basis VALUES(?,?)", (o.obligation_id, digest))
     return moved, why
 
 
@@ -271,3 +278,25 @@ def amend(conn: Conn, oid: int, reason: str, now: int) -> None:
     conn.execute(
         "UPDATE coverage_obligations SET waiver_reason=?,updated_ms=? WHERE obligation_id=?", (reason, now, oid)
     )
+
+
+def invalidate_changed(conn: Conn, rid: str) -> None:
+    cache: dict[tuple[str, str], str] = {}
+    saved = dict(
+        conn.execute(
+            """SELECT obligation_id,digest FROM verification_basis
+        JOIN coverage_obligations USING(obligation_id) WHERE run_id=?""",
+            (rid,),
+        )
+    )
+    for o in coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION, active=True):
+        if (
+            o.status in (O.VERIFIED, O.FAILED)
+            and o.obligation_id in saved
+            and research.basis(conn, o, cache) != saved[o.obligation_id]
+        ):
+            conn.execute(
+                """UPDATE coverage_obligations SET status='UNVERIFIED',waiver_reason='source or Build changed',
+            bug_id=NULL WHERE obligation_id=?""",
+                (o.obligation_id,),
+            )

@@ -337,8 +337,14 @@ ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning
 
 
 def ticket_result(goal: str, text: str | None) -> bool:
+    if re.search(r"\b(?:not|never|without|except|no longer)\b", goal, re.I):
+        return False
+    goal = goal.removesuffix(" in real time")
     goal = re.split(r"\b(?:shows?|displays?|renders?|then)\s+", goal, flags=re.I)[-1]
-    return bool(text and re.search(r"(?<!\w)" + re.escape(text) + r"(?!\w)", goal))
+    goal = re.sub(r"^(?:a|an|the)\s+", "", goal.strip(), flags=re.I).rstrip(".").strip("\"'“”")
+    if not text:
+        return False
+    return goal == text or goal == text + " chip" or goal == text + " badge"
 
 
 def matches_assertion(text: str | None, op: object, value: object, expected: str = "") -> bool:
@@ -358,9 +364,11 @@ def matches_assertion(text: str | None, op: object, value: object, expected: str
 
 def missing_settings(settings: set[str], rule: str, prior: list[Event], record: str, per_record: set[str]) -> str:
     """Bind each named input to a scoped, exact wait before the result. The latest observation wins."""
-    seen = {}
+    seen: dict[str, str] = {}
     for step in prior:
         p = step.payload
+        if p.get("op") in ("fill", "select", "press"):
+            seen.clear()
         value = str(p.get("value") or "")
         if (
             p.get("target")
@@ -375,6 +383,8 @@ def missing_settings(settings: set[str], rule: str, prior: list[Event], record: 
                 else ""
             )
     claimed = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
+    if len(claimed) != sum("=" in part for part in rule.split("|")):
+        return "conflicting setting claims"
     missing = sorted(k for k in settings | claimed.keys() if not claimed.get(k) or seen.get(k) != claimed[k])
     return "missing scoped setting wait for " + (", ".join(missing) or "name=value") if missing or not claimed else ""
 

@@ -24,10 +24,10 @@ from pathlib import Path
 import msgspec
 import pytest
 
-from argus.codemap import sync
+from argus.codemap import outcomes, sync
 from argus.core.config import RepoConfig, WorkspaceConfig, parse_config
 from argus.integrations.vault import Vault
-from argus.store import db
+from argus.store import db, research
 from conftest import ROOT
 
 TWIN_DIR = ROOT / "tests" / "synthetic_twin"
@@ -52,9 +52,28 @@ def screen_facts(conn: sqlite3.Connection, *, fault: bool = False) -> str:
             JOIN code_nodes USING(node_id) WHERE kind='route' AND route_pattern=? LIMIT 1""",
             (route,),
         ).fetchone()
-        for kind, note in [("route", route), ("rule", "Check current display settings")]:
-            facts.append({"kind": kind, "ac": f"AC-{i}", "note": note, "sources": [list(row)]})
+        facts.append({"kind": "route", "ac": f"AC-{i}", "note": route, "sources": [list(row)]})
+        renderer = conn.execute(
+            """SELECT c.repo_id,c.rel_path,c.line FROM pages JOIN page_nodes USING(page_id)
+            JOIN code_edges e ON e.src=page_nodes.node_id JOIN code_nodes c ON c.node_id=e.dst
+            WHERE route_pattern=? AND c.kind='component' LIMIT 1""",
+            (route,),
+        ).fetchone()
+        facts.append(
+            {"kind": "rule", "ac": f"AC-{i}", "note": "Check current display settings", "sources": [list(renderer)]}
+        )
     return json.dumps(facts)
+
+
+def display_rule(conn: sqlite3.Connection, ref: str, text: str, route: str, result: str) -> None:
+    """The browser-free explorer double reads a Mode control and a conditional display."""
+    source = f"""export const Badge=()=> <span>{{settings.Mode === 'enabled' ? '{result}' : 'disabled'}}</span>;"""
+    (rule,) = outcomes.rendered(source.encode(), "Badge.tsx", {1}, 1, "Badge", "")
+    key = research.scope(research.criterion(KEY, ref, text))
+    conn.execute(
+        "INSERT OR REPLACE INTO research VALUES(?,'rule','Check current display settings','[]',?)",
+        (key, json.dumps(rule | {"screen": route})),
+    )
 
 
 def git(root: Path, *args: str) -> None:

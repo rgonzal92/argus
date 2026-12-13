@@ -155,6 +155,7 @@ export const routes = [
   { path: '/catalog', element: <Catalog /> },
   { path: '/catalog/items/:itemId', element: <Item /> },
 ];
+createBrowserRouter(routes);
 function Catalog() { return <p />; }
 function Item() { return <p />; }
 const Q = gql`query ReserveItem { a }`;
@@ -247,7 +248,8 @@ def test_code_search_leaves_e2e_tests_out(tmp_path: Path) -> None:
 
 POM_FILES = {
     "web/src/App.tsx": "export const routes = [\n  { path: '/catalog', element: <Catalog /> },\n"
-    "  { path: '/dashboard', element: <Catalog /> },\n];\nfunction Catalog() { return <p />; }\n"
+    "  { path: '/dashboard', element: <Catalog /> },\n];\ncreateBrowserRouter(routes);\n"
+    "function Catalog() { return <p />; }\n"
     "const D = gql`query DashboardStats { a }`;\n",
     "e2e/tests/shop.spec.ts": "import { test } from '@playwright/test';\nimport { CatalogPage } from '../pom';\n\n"
     "test('opens the catalog', async ({ page }) => {\n  await new CatalogPage(page).open();\n});\n"

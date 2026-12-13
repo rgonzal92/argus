@@ -558,7 +558,7 @@ class BrowserRuntime:
                         body: dict[str, JsonValue] = {"lease_id": lease_id, "op": o, "target": target, "value": value}
                         pid = s.page_id
                         if hasattr(s, "locations") and isinstance(s, Session) and idx < len(s.locations):
-                            actual, path, frame, records, live, mode = s.locations[idx]
+                            actual, path, frame, records, live, mode, fields = s.locations[idx]
                             if live and o == "wait" and value != "idle":
                                 body["live"] = live
                             body.update(
@@ -568,6 +568,7 @@ class BrowserRuntime:
                                     "path": mask(path),
                                     "frame": mask(frame),
                                     "records": list(records),
+                                    "fields": list(fields),
                                     "actual": actual,
                                     "redirect": bool(
                                         idx == len(taken) - 1
