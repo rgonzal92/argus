@@ -88,3 +88,10 @@ def test_unset_lists_only_name_routes_that_no_source_has_a_value_for(conn: sqlit
     assert route_values.unset(conn) == ["/members/:memberId", "/orgs/:org/items/:itemId"]
     assert _learn(conn, ["/members/7"], "api") == 1
     assert route_values.unset(conn) == ["/orgs/:org/items/:itemId"]
+
+
+def test_many_links_keep_last_valid_value_with_one_write(conn: sqlite3.Connection) -> None:
+    before = conn.total_changes
+    assert _learn(conn, [f"/members/{i}" for i in range(500)] + ["/members/:memberId"]) == 500
+    assert conn.total_changes == before + 1
+    assert route_values.learned(conn)["/members/:memberId"][0] == "/members/499"

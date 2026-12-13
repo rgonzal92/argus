@@ -35,3 +35,10 @@ def test_candidates_are_the_seen_records_a_preconditions_words_point_at(conn: sq
     ]
     assert observed.candidates(conn, "two alert rules") == ['adminAlertRules r1 {"enabled":true}']
     assert observed.candidates(conn, "the page loads fast") == [] and observed.candidates(conn, "a b c") == []
+
+
+def test_candidate_limit_keeps_newest_then_id_order(conn: sqlite3.Connection) -> None:
+    with db.write(conn):
+        observed.record(conn, [("units", rid, "{}") for rid in ("c", "b", "a", "d")])
+        conn.execute("UPDATE observed_entities SET seen_ms=seen_ms+1 WHERE remote_id='c'")
+    assert observed.candidates(conn, "units", 2) == ["units c {}", "units a {}"]
