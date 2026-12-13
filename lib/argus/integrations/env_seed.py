@@ -92,6 +92,34 @@ def call_matches(key: str, method: str, url: str, operation: str) -> bool:
     return bool(operation) and key == operation
 
 
+def _check_fields(body: JsonValue, restore: JsonValue, fixed: set[str], *, restoring: bool) -> None:
+    seen: set[str] = set()
+
+    def visit(doc: JsonValue, template: JsonValue, path: tuple[str, ...]) -> None:
+        if not isinstance(doc, dict):
+            raise WriteRefused("cannot verify field paths in this request")
+        for name, value in doc.items():
+            key = name.lower()
+            if key in seen:
+                raise WriteRefused(f"ambiguous field {name}")
+            seen.add(key)
+            expected = template.get(name) if isinstance(template, dict) else None
+            if isinstance(value, dict) and value:
+                visit(value, expected, (*path, name))
+            elif isinstance(value, list) and any(isinstance(v, (list, dict)) for v in value):
+                raise WriteRefused(f"ambiguous list field {name}")
+            elif (
+                restoring
+                and key not in fixed
+                and (path or name not in {"operationName", "query"})
+                and (not isinstance(expected, str) or not restored_keys({name: expected}))
+            ):
+                raise WriteRefused(f"restore does not undo field {'.'.join((*path, name))}")
+
+    if body is not None:
+        visit(body, restore, ())
+
+
 def _set_key(doc: JsonValue, key: str, value: JsonValue) -> JsonValue:
     if isinstance(doc, dict):
         return {k: value if k.lower() == key.lower() else _set_key(v, key, value) for k, v in doc.items()}
@@ -204,10 +232,14 @@ async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, ba
             raise WriteRefused(f"no active Run {run_id}")
         conn.execute("INSERT INTO pending_seeds VALUES(?,?)", (run_id, token))
     try:
-        return await _create(conn, lease, recipe, base_url, run_id)
-    finally:
+        result = await _create(conn, lease, recipe, base_url, run_id)
+    except (SeedError, Error, asyncio.CancelledError):
         async with awrite(conn):
             conn.execute("DELETE FROM pending_seeds WHERE token=?", (token,))
+        raise
+    async with awrite(conn):
+        conn.execute("DELETE FROM pending_seeds WHERE token=?", (token,))
+    return result
 
 
 async def _create(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, base_url: str, run_id: str) -> Fixture:
@@ -216,6 +248,9 @@ async def _create(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, ba
     url = urljoin(base_url, call.url)
     try:
         status, raw = await send(lease.network, call.method, url, call.body)
+    except asyncio.CancelledError:
+        await _orphaned(conn, run_id, f"{recipe.kind}: creation interrupted after sending request")
+        raise
     except Blocked as e:
         raise SeedError(f"seed {recipe.kind}: {e}") from None
     except Error as e:
@@ -228,7 +263,10 @@ async def _create(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, ba
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")
     try:
         return await aenter(conn, recipe, remote_id, base_url, run_id)
-    except sqlite3.Error as e:
+    except (asyncio.CancelledError, sqlite3.Error, SeedError) as e:
+        await _orphaned(conn, run_id, f"{recipe.kind} {remote_id}: created, not ledgered")
+        if isinstance(e, asyncio.CancelledError):
+            raise
         raise SeedError(f"failed to register {recipe.kind} {remote_id} for cleanup: {e}") from e
 
 
@@ -250,13 +288,8 @@ async def _target_lock(kind: str, target_id: str) -> AsyncIterator[None]:
         yield
 
 
-async def _capture_baseline(
-    conn: sqlite3.Connection, lease: Lease, recipe: RestoreRecipe, *, base_url: str, run_id: str
-) -> Fixture:
+async def _restore_args(lease: Lease, recipe: RestoreRecipe, base_url: str) -> dict[str, JsonValue]:
     tid, read, call, where = recipe.target_id, recipe.read, recipe.restore, f"restore {recipe.kind} {recipe.target_id}"
-    held = SeedError(f"{where}: a Run holds it LIVE or ORPHANED, its value may be a probe's; restore it first")
-    if fixtures.live_target(conn, recipe.kind, tid):
-        raise held
     await _warm(lease, base_url, recipe.warm_route)
     try:
         status, raw = await send(
@@ -277,6 +310,18 @@ async def _capture_baseline(
         "body": resolve_baseline(call.body, got, tid),
         "restore": True,
     }
+    return args
+
+
+async def _capture_baseline(
+    conn: sqlite3.Connection, lease: Lease, recipe: RestoreRecipe, *, base_url: str, run_id: str
+) -> Fixture:
+    tid, call, where = recipe.target_id, recipe.restore, f"restore {recipe.kind} {recipe.target_id}"
+    held = SeedError(f"{where}: a Run holds it LIVE or ORPHANED, its value may be a probe's; restore it first")
+    if fixtures.live_target(conn, recipe.kind, tid):
+        raise held
+    args = await _restore_args(lease, recipe, base_url)
+    url = args["url"]
     fx = Fixture(run_id, recipe.kind, tid, f"{call.method} {url}", args, tenant=recipe.tenant or None)
     async with awrite(conn):
         if fixtures.live_target(conn, recipe.kind, tid):
@@ -291,6 +336,7 @@ class CreateWatch:
         self, conn: sqlite3.Connection, net: Net, recipes: Sequence[SeedRecipe], *, base_url: str, run_id: str
     ) -> None:
         self.conn, self.network, self.recipes, self.base_url, self.run_id = conn, net, recipes, base_url, run_id
+        self._seen: set[tuple[str, str]] = set()
         self.created, self.missed, self._tasks = list[Fixture](), list[str](), set[asyncio.Task[None]]()
 
     def _on_response(self, response: Response) -> None:
@@ -315,7 +361,8 @@ class CreateWatch:
                 self.missed.append(
                     f"{recipe.kind}: {response.request.method} {urlsplit(response.url).path} returned no id"
                 )
-        else:
+        elif (recipe.kind, remote_id) not in self._seen:
+            self._seen.add((recipe.kind, remote_id))
             try:
                 self.created.append(await aenter(self.conn, recipe, remote_id, self.base_url, self.run_id))
             except (sqlite3.Error, SeedError) as e:
@@ -426,6 +473,29 @@ class WriteEnv:
             why = f"tenant {wrong} is not in seed.allowed_tenants" if wrong else _UNKNOWN_TENANT
             raise WriteRefused(f"session: {why}; no write probe runs")
 
+    async def verify_restore(self, lease: Lease, fixture_id: int) -> None:
+        run = self._gate()
+        fx = next(
+            (f for f in fixtures.live(self.conn, run, status=FixtureStatus.ORPHANED) if f.fixture_id == fixture_id),
+            None,
+        )
+        if not fx or fx.teardown_args.get("restore") is not True:
+            raise WriteRefused("no such orphaned restore")
+        matches = [
+            r for r in self.restores if (r.kind, r.target_id, r.tenant or None) == (fx.kind, fx.remote_id, fx.tenant)
+        ]
+        if len(matches) != 1 or (fx.tenant and fx.tenant != self._tenant()):
+            raise WriteRefused("need the matching restore recipe and tenant")
+        async with _target_lock(fx.kind, fx.remote_id):
+            await self.live(lease)
+            current = await _restore_args(lease, matches[0], self.base_url)
+            if encode_json(current) != encode_json(fx.teardown_args):
+                raise WriteRefused("record does not match its original baseline")
+            async with awrite(self.conn):
+                if not fixtures.confirm_restore(self.conn, run, fixture_id):
+                    raise WriteRefused("restore already resolved")
+                events.append(self.conn, run, "human", "fixture.restore_verified", {"fixture_id": fixture_id})
+
     async def seed(self, lease: Lease, recipe: SeedRecipe) -> Fixture:
         """`argus seed`: the same gate as a write probe, then one record of the recipe's kind."""
         run = self._gate()
@@ -448,13 +518,13 @@ class WriteEnv:
 
     @contextlib.asynccontextmanager
     async def provision(
-        self, lease: Lease, target: str, *, fields: Collection[str] | None = None
+        self, lease: Lease, target: str, *, fields: Collection[str] | None = None, page_id: int | None = None
     ) -> AsyncIterator[ProvisionedTarget]:
         """Gate, cover, aim, and provision one captured write target (Seed recipe preferred over Restore recipe)."""
         run = self._gate()
-        if not (caps := _captured(self.conn, self.cas, None, target)):
+        if not (caps := _captured(self.conn, self.cas, page_id, target)):
             raise WriteRefused(f"no captured call for {target!r}")
-        cap = caps[-1]
+        cap = max(caps, key=lambda item: (item[0].last_seen_ms, item[0].call_id))
         cover: tuple[SeedRecipe | RestoreRecipe, str] | None = _covering(self.recipes, cap, creates=False) or _covering(
             self.restores, cap
         )
@@ -478,6 +548,12 @@ class WriteEnv:
             if extra or sum(map(ids.__contains__, leaves)) > 1:
                 why = f"also writes {sorted(extra)}" if extra else "names another record's id too"
                 raise WriteRefused(f"{cap[3]} {why}, which {recipe.kind}'s restore does not undo")
+        _check_fields(
+            cap[2],
+            recipe.restore.body if isinstance(recipe, RestoreRecipe) else None,
+            fixed,
+            restoring=isinstance(recipe, RestoreRecipe),
+        )
         async with contextlib.AsyncExitStack() as stack:
             await self.live(lease, cap[2])
             if isinstance(recipe, RestoreRecipe):

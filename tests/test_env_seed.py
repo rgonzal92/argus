@@ -566,8 +566,15 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
                 _lease(_FakeNet(200, UNIT)), "UpdateUnitSettings"
             ):
                 pass
-        with db.write(conn):
-            conn.execute("UPDATE fixtures_ledger SET status = 'TORN_DOWN'")
+        [orphan] = fixtures.live(conn, run_fail, status=FixtureStatus.ORPHANED)
+        assert orphan.fixture_id
+        with pytest.raises(WriteRefused, match="baseline"):
+            await restore_env(run_fail).verify_restore(
+                _lease(_FakeNet(200, UNIT.replace(b"120", b"121"))), orphan.fixture_id
+            )
+        repaired = _FakeNet(200, UNIT)
+        await restore_env(run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
+        assert repaired.sent == 1 and not fixtures.live_target(conn, "unit_settings", LIVE_UNIT)
 
         # 3. Racing writer between pre-check and ledger insert is caught inside awrite
         run_race, rival = _new_run(conn, "run_race"), _new_run(conn, "run_race_rival")
@@ -840,7 +847,7 @@ def test_a_watched_create_is_ledgered_or_missed_never_dropped(conn: sqlite3.Conn
 
     asyncio.run(responses(REFUSED))  # the server refused it: nothing was created, nothing is missed
     assert (watch.created, watch.missed) == ([], [])
-    asyncio.run(responses(PARTIAL))  # created beside an errors[]: ledgered
+    asyncio.run(responses(PARTIAL, PARTIAL))  # created beside an errors[]: ledgered
     assert [(f.kind, f.remote_id) for f in watch.created] == [("item", "9")] and watch.missed == []
     watch.created.clear()
 
@@ -870,3 +877,40 @@ async def test_the_live_tenant_check_asks_the_twin_who_the_session_is(
     with pytest.raises(WriteRefused, match=r"session: tenant \['org-central'\] is not in seed.allowed_tenants"):
         await env("org-utc").live(admin)
     assert not [c for c in admin.network.calls if c.is_write]
+
+
+def test_seed_cancelled_during_request_warns(conn: sqlite3.Connection) -> None:
+    def cancel(*_: object) -> _Reply:
+        raise asyncio.CancelledError
+
+    run = _new_run(conn, "run_cancel")
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(seed(conn, _lease(_FakeNet(on_request=cancel)), _create_recipe(), base_url=BASE, run_id=run))
+    assert any(e.event_type == "fixture.orphaned" for e in events.for_run(conn, run))
+    assert not conn.execute("SELECT 1 FROM pending_seeds").fetchall()
+
+
+@pytest.mark.parametrize("extra", [{}, {"airflowLimit": 150}])
+def test_restore_requires_unique_matching_paths(
+    conn: sqlite3.Connection, tmp_path: Path, extra: dict[str, int]
+) -> None:
+    cas = CAS(tmp_path / "cas")
+    _record_captured(
+        conn,
+        cas,
+        method="POST",
+        url=BASE + "/graphql",
+        path_pattern="/graphql",
+        operation="UpdateUnitSettings",
+        body={"variables": {"input": {"unitId": "unit-02", **extra}, "other": {"airflowLimit": 150}}},
+    )
+    env = WriteEnv(conn, cas, REVIEWED, [], BASE, _new_run(conn, "run_path"), restores=[RESTORE_UNIT_SETTINGS])
+    net = _FakeNet(200, UNIT)
+
+    async def run() -> None:
+        async with env.provision(_lease(net), "UpdateUnitSettings"):
+            pass
+
+    with pytest.raises(WriteRefused, match="airflowLimit"):
+        asyncio.run(run())
+    assert net.sent == 0

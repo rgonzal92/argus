@@ -120,13 +120,16 @@ def save_macro(conn: sqlite3.Connection, macro: NavMacro, *, source_run: str | N
     return int(cur.fetchone()[0])
 
 
-def macro_for_page(conn: sqlite3.Connection, page_id: int, *, verified_only: bool = False) -> NavMacro | None:
+def macro_for_page(
+    conn: sqlite3.Connection, page_id: int, *, verified_only: bool = False, submission: bool = False
+) -> NavMacro | None:
     """The page's most reliable macro: verified first, then fewest failures, then most successes."""
     row = conn.execute(
         "SELECT name, steps, writes FROM nav_macros WHERE target_page_id = ?"
         " AND (? = 0 OR verified_build IS NOT NULL)"
+        " AND (? = 0 OR (writes=1 AND EXISTS (SELECT 1 FROM json_each(steps) WHERE value->>'$.op'='click')))"
         " ORDER BY verified_build IS NULL, fail_count, ok_count DESC LIMIT 1",
-        (page_id, int(verified_only)),
+        (page_id, int(verified_only), int(submission)),
     ).fetchone()
     if not row:
         return None

@@ -25,12 +25,12 @@ def register(conn: sqlite3.Connection, fx: Fixture) -> int:
     return int(cur.lastrowid or 0)
 
 
-def live(conn: sqlite3.Connection, run_id: str) -> list[Fixture]:
+def live(conn: sqlite3.Connection, run_id: str, *, status: FixtureStatus = FixtureStatus.LIVE) -> list[Fixture]:
     """LIVE fixtures of a Run in teardown order: last created, first removed."""
     rows = conn.execute(
         "SELECT fixture_id, run_id, kind, remote_id, tenant, teardown_op, teardown_args FROM fixtures_ledger"
-        " WHERE run_id = ? AND status = 'LIVE' ORDER BY fixture_id DESC",
-        (run_id,),
+        " WHERE run_id = ? AND status = ? ORDER BY fixture_id DESC",
+        (run_id, status.value),
     )
     return [
         Fixture(
@@ -63,6 +63,17 @@ def live_target(conn: sqlite3.Connection, kind: str, remote_id: str) -> bool:
     still hold a probe's value until a person restores it)?"""
     sql = "SELECT 1 FROM fixtures_ledger WHERE kind = ? AND remote_id = ? AND status IN ('LIVE', 'ORPHANED') LIMIT 1"
     return conn.execute(sql, (kind, remote_id)).fetchone() is not None
+
+
+def confirm_restore(conn: sqlite3.Connection, run_id: str, fixture_id: int) -> bool:
+    return (
+        conn.execute(
+            "UPDATE fixtures_ledger SET status='TORN_DOWN', torn_down_ms=? WHERE run_id=? AND fixture_id=?"
+            " AND status='ORPHANED' AND json_extract(teardown_args,'$.restore')=1",
+            (now_ms(), run_id, fixture_id),
+        ).rowcount
+        == 1
+    )
 
 
 def mark(conn: sqlite3.Connection, fixture_id: int, status: FixtureStatus) -> None:
