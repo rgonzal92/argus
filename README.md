@@ -127,13 +127,22 @@ Criterion leases start read-only. Use `browser goto --lookup` on other leases.
 Install with the reviewed setup or update workflow. The locked dependencies now
 include the Python wheel for `graphql-core` to validate GraphQL operations.
 Browser writes, probes and arbitrary script evaluation are unavailable in that mode.
-Give the current values and rule with `--rule` and the predicted result with `--expected`.
-Finish each screen with a matching `browser wait` and `--assert-text`. Use
-`--scope` for a specific row. Name the list and filter in `--found-by`.
-Store the Mapper array in a private file for `run plan <run> --research @<file>`.
-Standard input with `--research -` also works.
-Use `--missing` for an unresolved dependency or `--no-match` with `--found-by` for an
-unsuccessful search. Either leaves the criterion unverified.
+Submit the Mapper array before planning with `run plan <run> --research @<file>`
+or `--research -`. Keep the file private. After planning only tenant recovery
+and research requested by a replan can change facts. Each required tab gets
+its own check. Use the full criterion reference from the brief.
+
+1. For each setting, wait in its own control before checking the result.
+   For example, use `browser wait "Color: On" --scope <ref> --lease L`.
+   Give `--rule "Color=On | Fault rows show red"`. Separate settings with `|`.
+2. Wait for the exact prediction on the required screen. For a record, use
+   `--scope` on the row or its link and give its stable ID or path in `--data`.
+   The same text must appear in `--expected`, the final wait and `--assert-text`.
+3. For an empty search, fill or select the filter and wait within the list for
+   an explicit empty result such as `No results`. Use
+   `--no-match <AC> --found-by <AC>="/units | Fault"` only after checking all pages.
+   Use `--missing` for a missing input, blocked read or incomplete search.
+   Both outcomes leave the criterion unverified.
 
 ### Verify, review and report
 
@@ -175,7 +184,7 @@ Observe an old bug in a new run before rechecking it.
 | Browser missing or login times out | Run `argus admin doctor`. Check the Linux browser and display. Retry login and close the window after leaving the sign-in screen. Closing on a blank or error page fails. |
 | Signed out on one origin | Review `auth.origins` and the suggested `auth.check_path`. Pick a path that succeeds only when signed in. Review learned sign-in hosts. Setting `app.auth_hosts` explicitly disables learning. |
 | `ERR_BLOCKED_BY_CLIENT` | In the browser Network panel, distinguish refused analytics writes from a required app request. Check the destination, method and deny rules before changing host lists. |
-| Live updates missing | Check for an event stream with status 200 and a first update. An open stream is normal. With read rules, Argus checks redirects before sending them. If it cannot protect a stream, `redirect.timeout` can interrupt updates. WebSockets are outside these checks. |
+| Live updates missing | Check for an event stream with status 200 and a first update. An open stream is normal. With read rules, Argus checks redirects before sending them. If it cannot protect a stream, `redirect.timeout` can interrupt updates. A live criterion needs a current update for the same record from a source-confirmed WebSocket subscription. |
 | Sandbox blocks the daemon | Review the local permission changes. If approved, type `! argus admin setup --write-settings` in Claude Code and retry the command. |
 
 To check recovery after an update, run `argus auth status` after login. With no active run,

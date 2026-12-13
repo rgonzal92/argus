@@ -555,12 +555,26 @@ class BrowserRuntime:
                     for idx, (o, target, value) in enumerate(taken):
                         body: dict[str, JsonValue] = {"lease_id": lease_id, "op": o, "target": target, "value": value}
                         pid = s.page_id
-                        if isinstance(adapter, LeaseBrowser) and adapter.lease.network.lookup.received:
-                            body["live"] = True
                         if hasattr(s, "locations") and isinstance(s, Session) and idx < len(s.locations):
-                            actual, path, frame, records = s.locations[idx]
+                            actual, path, frame, records, live, mode = s.locations[idx]
+                            if live and o == "wait" and value != "idle":
+                                body["live"] = live
                             body.update(
-                                {"path": mask(path), "frame": mask(frame), "records": list(records), "actual": actual}
+                                {
+                                    "path": mask(path),
+                                    "frame": mask(frame),
+                                    "records": list(records),
+                                    "actual": actual,
+                                    "redirect": bool(
+                                        idx == len(taken) - 1
+                                        and pid
+                                        and actual != pid
+                                        and frame == path
+                                        and isinstance(adapter, LeaseBrowser)
+                                        and adapter.requested
+                                    ),
+                                    "mode": mode,
+                                }
                             )
                             if idx < len(taken) - 1:
                                 pid = actual
@@ -617,7 +631,20 @@ class BrowserRuntime:
             and adapter.lease.network.research
         ):
             net = adapter.lease.network
-            if any(net.lookup.failures.values()) or (net.lookup.agency and not net.lookup.proven) or net.pending_reads:
+            if adapter.proof:
+                page, frame, top, url = adapter.proof
+                if (
+                    not adapter.lease.context.pages
+                    or page is not adapter.lease.context.pages[-1]
+                    or page.url != top
+                    or frame not in page.frames
+                    or frame.url != url
+                    or (adapter.live and not net.lookup.live(adapter.live))
+                ):
+                    raise ValueError(
+                        f"Page or live evidence changed. Repeat the scoped wait on lease {lease_id} or use --missing."
+                    )
+            if net.incomplete:
                 raise ValueError(
                     f'Incomplete lookup. argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
                 )

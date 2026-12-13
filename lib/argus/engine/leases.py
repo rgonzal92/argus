@@ -35,9 +35,10 @@ from argus.core.models import (
     Struct,
     encode_json,
     matches_assertion,
+    missing_settings,
 )
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
-from argus.core.sanitize import est_tokens, fence, for_model, mask
+from argus.core.sanitize import MASK, est_tokens, fence, for_model, mask
 from argus.engine import decisions, fsm, hydrator, obligations, triage
 from argus.engine.ports import (
     BROWSER_EVIDENCE,
@@ -139,8 +140,12 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
         "Try ticket examples first. Follow source filters, related records, pagination and virtual rows."
         " Wait within the matching record.",
         *research.notes(conn, key),
+        *(f"Setting: {k}" for k in sorted(research.settings(conn, key))),
         *(
-            ["Read current settings. Give --rule with values and --expected with the result, or --missing <piece>."]
+            [
+                'Wait for each scoped setting first. Give --rule "name=value | rule" '
+                "and --expected with the exact result, or --missing <piece>."
+            ]
             if research.needs_live(conn, key)
             else []
         ),
@@ -157,6 +162,7 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
             * bool(why)
         ),
         f"Target: {page.route}",
+        *(f"Required {k}={v}" for k, v in research.binding(conn, page.run_id, page.step).items()),
         f'Finish with a scoped wait and --assert-text {page.step}="<exact visible result>".',
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"
@@ -250,7 +256,9 @@ def brief(
     ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in owed_rows)
     if ac_only:
         owed_rows = [o for o in owed_rows if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
-    path, unset = route_values.resolve(conn, page.route, route_params or {}, run.run_id)
+    path, unset = route_values.resolve(
+        conn, page.route, route_params or {}, run.run_id, research.binding(conn, page.run_id, page.step)
+    )
     if not unset and not route_values.direct(conn, path, run.run_id, route_params):
         unset = ("current route declaration or confirmed parameters",)
     names, up = ", ".join(f":{n}" for n in unset), route_values.above(conn, page.route) or "/"
@@ -538,11 +546,10 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
         return msgspec.structs.replace(page, status=to)
 
 
-def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: Reached | None, checked: str) -> str:
+def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached: Reached | None, checked: str) -> str:
     """Why a VERIFIED from this lease does not stand ('' when it does): the browser did not end on the leased page
     (`reached`; with no session, the page of the lease's last step), it took no step that checks anything, or the
     explorer did not say what it checked."""
-    steps = [e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id]
     pid, path = reached or (steps[-1].page_id if steps else None, "")
     if pid != page.page_id:
         where = (pages.route(conn, pid) if pid else None) or (f"{path} (not a mapped page)" if path else "no page")
@@ -550,6 +557,39 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, lease_id: str, reached: Reac
     if not any(e.payload.get("op") in CHECK_OPS for e in steps):
         return "no interaction or assertion recorded"
     return "" if checked.strip() else "no check recorded (--checked)"
+
+
+def _empty_search(steps: list[Event], search: str) -> bool:
+    """Require a filter on the named list and an explicit empty result after it."""
+    source, _, value = map(str.strip, search.partition("|"))
+    final = steps[-1].payload
+    if not (
+        source
+        and value
+        and final.get("target")
+        and final.get("op") == "wait"
+        and final.get("frame") == source
+        and steps[-1].page_id
+        and re.fullmatch(
+            r"(?i)(?:no (?:matching )?(?:results|items|records|matches)(?: found)?|"
+            r"0 (?:results|items|records|of 0))\.?",
+            str(final.get("value")),
+        )
+    ):
+        return False
+    for step in reversed(steps[:-1]):
+        p = step.payload
+        if p.get("frame") != source or p.get("op") == "goto":
+            return False
+        if p.get("op") != "wait":
+            return (
+                p.get("op") in ("fill", "select")
+                and bool(p.get("target"))
+                and p.get("value") == value
+                and MASK not in value
+                and mask(value) == value
+            )
+    return False
 
 
 def _acs(owed: Iterable[Obligation], refs: Iterable[str]) -> None:
@@ -563,7 +603,7 @@ def corrected(lease: str, ref: str, oid: str) -> str:
     return (
         f'\nargus run record-page --lease {lease} --done --verified {oid} --checked "<what you asserted>"'
         f' --data {ref}="<item id or path>" --found-by {ref}="<source | filter>"'
-        f' --rule "<rule and current values>" --expected "<result>" --assert-text {ref}="<visible result>"'
+        f' --rule "<name>=<value> | <rule>" --expected "<result>" --assert-text {ref}="<result>"'
         f'\nOr argus run record-page --lease {lease} --done --missing "<exact piece>"'
     )
 
@@ -654,7 +694,10 @@ def record_page(
         if bad := sorted(set(resolutions) - set(mine)):
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)
-        doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
+        steps = [
+            e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id
+        ]
+        doubt, data = _doubt(conn, page, steps, reached, checked), data or {}
         missing = {}
         lookup = conn.execute("SELECT failure,scope FROM lookup_leases WHERE lease_id=?", (lease_id,)).fetchone()
         if (no_match or any(v[0] is ObligationStatus.VERIFIED for v in resolutions.values())) and (
@@ -665,25 +708,29 @@ def record_page(
                 f"Incomplete lookup ({(lookup and lookup[0]) or 'agency or Build changed'}). "
                 f'argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
             )
-        steps = [
-            e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id
-        ]
         final = steps[-1] if steps else None
-        if no_match and searches and not final:
-            raise ValueError(
-                f'No search recorded. argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
-            )
+        _acs(mine.values(), [*no_match, *data, *no_preconditions])
         for i, o in mine.items():
             if o.kind is not ObligationKind.ACCEPTANCE_CRITERION:
                 continue
             key = research.key(conn, page.run_id, o.ref, o.text)
             if (
                 (o.ref in no_match or resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED)
-                and not (final and final.payload.get("live"))
+                and not (
+                    final
+                    and isinstance(active := final.payload.get("live"), list)
+                    and o.ref in data
+                    and research.scope(data[o.ref][0]) in active
+                )
                 and research.requires_updates(conn, key)
             ):
                 raise ValueError(
                     f'No live update observed. argus run record-page --lease {lease_id} --done --missing "live updates"'
+                )
+            if o.ref in no_match and not (steps and _empty_search(steps, (searches or {}).get(o.ref, ""))):
+                raise ValueError(
+                    f"No search recorded with a matching filter and scoped empty result. "
+                    f'argus run record-page --lease {lease_id} --done --missing "complete search"'
                 )
             if o.ref in no_match or (i not in resolutions and not gap):
                 continue
@@ -692,17 +739,20 @@ def record_page(
                 why = why or "missing qualifying record and filter"
             if research.facts(conn, key, stale=True):
                 why = why or "source changed, trace rule again"
-            elif research.needs_live(conn, key) and not rule.strip():
-                why = why or "missing live setting and applicable rule"
-            elif research.needs_live(conn, key) and not expected.strip():
-                why = why or "missing expected result"
+            elif research.needs_live(conn, key):
+                if not rule.strip() or not expected.strip():
+                    why = why or (
+                        "missing expected result" if rule.strip() else "missing live setting and applicable rule"
+                    )
+                elif not doubt and resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED:
+                    _need_data(lease_id, {i: o}, resolutions, data, no_preconditions)
+                    why = why or missing_settings(research.settings(conn, key), rule, steps[:-1])
             if why:
                 missing[i] = mask(why[:EVIDENCE_CHARS])
         if missing:
             resolutions = {i: v for i, v in resolutions.items() if i not in missing}
             assertions = {r: t for r, t in (assertions or {}).items() if r not in {mine[i].ref for i in missing}}
             finding = None
-        _acs(mine.values(), [*no_match, *data, *no_preconditions])
         _need_data(lease_id, mine, resolutions, data, no_preconditions)
         for i, o in mine.items():
             if (
@@ -727,25 +777,32 @@ def record_page(
                     ref not in eligible
                     or not final
                     or final.page_id != page.page_id
-                    or re.fullmatch(r"(?i)(loading[.… ]*|please wait[.… ]*|[-.… ]+)", text)
-                    or not matches_assertion(text, final.payload.get("op"), final.payload.get("value"))
+                    or not matches_assertion(text, final.payload.get("op"), final.payload.get("value"), expected)
                 ):
                     raise ValueError(
-                        f"--assert-text {ref} needs a matching final browser wait on the leased page. "
+                        f"--assert-text {ref} needs a matching final browser wait and --expected on the leased page. "
                         f'argus browser wait "<expected text>" --scope <ref> --lease {lease_id}'
                     )
+                if not route_values.on_screen(
+                    conn,
+                    page.route,
+                    page.run_id,
+                    ref,
+                    page.route if final.payload.get("redirect") else str(final.payload.get("frame") or ""),
+                    str(final.payload.get("mode") or "shell"),
+                ):
+                    doubt = "assertion is on the wrong screen or has unconfirmed parameters"
                 if ref in data:
                     item = data[ref][0]
                     frame = str(final.payload.get("frame") or "")
                     records = final.payload.get("records")
+                    path = urlsplit(item).path
                     if not (
-                        urlsplit(item).path == frame
-                        or item in frame.split("/")
-                        or (isinstance(records, list) and research.scope(item) in records)
+                        final.payload.get("target") and isinstance(records, list) and research.scope(path) in records
                     ):
-                        doubt = "assertion does not identify the qualifying record"
-                    elif item.startswith(("/", "http://", "https://")) or item in frame.split("/"):
-                        confirmed[ref] = item if item.startswith(("/", "http://", "https://")) else frame
+                        doubt = "scoped assertion does not identify the qualifying record"
+                    elif path.startswith("/") or item in frame.split("/"):
+                        confirmed[ref] = path if path.startswith("/") else frame
         if not doubt and not missing:
             for ref, path in confirmed.items():
                 route_values.learn(
@@ -780,7 +837,7 @@ def record_page(
             now=now,
         )
         if said.verified and page.step:
-            obligations.satisfy_alternatives(conn, page)
+            obligations.satisfy_alternatives(conn, page.run_id)
         done = (
             run_pages.release(conn, lease_id)
             if said.retry

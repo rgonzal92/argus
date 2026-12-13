@@ -253,8 +253,24 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
             said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
             said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
             if route == "/devices/units" and f"AC-{2}" in acs:
+                ws.out(
+                    "browser",
+                    "wait",
+                    "Status: All",
+                    "--scope",
+                    tw.ref(snap, r'paragraph(?= \[ref=\w+\]: "Status: All")'),
+                    "--lease",
+                    lease,
+                )
                 ws.out("browser", "wait", "Units", "--lease", lease)
-                said += ["--assert-text", f"AC-{2}=Units", "--rule", "Units list has heading", "--expected", "Units"]
+                said += [
+                    "--assert-text",
+                    f"AC-{2}=Units",
+                    "--rule",
+                    "Status=All | Units list has heading",
+                    "--expected",
+                    "Units",
+                ]
             out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
 

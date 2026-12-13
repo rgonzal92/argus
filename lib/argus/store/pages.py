@@ -62,21 +62,31 @@ def ensure_page(conn: sqlite3.Connection, route_pattern: str) -> int:
     return int(row[0])
 
 
+def hosts(conn: sqlite3.Connection, *, declared: bool = False) -> dict[str, tuple[str, int, research.Serving | None]]:
+    rules = research.servings(conn)
+    rows = conn.execute(
+        """SELECT route_pattern,page_id FROM pages WHERE host_route IS NULL AND
+        (NOT ? OR EXISTS (SELECT 1 FROM page_nodes pn JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
+        WHERE pn.page_id=pages.page_id AND role='frontend' AND head_sha IS NOT NULL AND kind='route'))""",
+        (declared,),
+    )
+    return {
+        (serving.prefix(pattern) if serving else "") + pattern: (pattern, pid, serving)
+        for pattern, pid in rows
+        for key in [research.scope("route:" + pattern)]
+        for serving in [rules.get(key)]
+        if key not in rules or serving is not None
+    }
+
+
 def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
     """The page a URL or path is on. Stored host route patterns are matched segment by segment (':param' takes any
     segment, most literal segments winning, earliest literal on a tie); if none fits, the normalized route is looked
     up exactly."""
     clean = urlsplit(path).path
-    hosts = {
-        str(pat): int(pid)
-        for pid, pat in conn.execute("SELECT page_id, route_pattern FROM pages WHERE host_route IS NULL")
-    }
-    if conn.execute("SELECT 1 FROM research WHERE kind='serving' LIMIT 1").fetchone():
-        for pattern, pid in list(hosts.items()):
-            if (serving := research.serving(conn, pattern)) and serving.mount:
-                hosts[serving.mount + pattern] = pid
-    if (matched := best_route(clean, hosts)) is not None:
-        return hosts[matched]
+    patterns = hosts(conn)
+    if matched := best_route(clean, patterns):
+        return patterns[matched][1]
     row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (normalize_route(path),)).fetchone()
     return int(row[0]) if row else None
 

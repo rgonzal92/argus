@@ -41,7 +41,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.minhash`: MinHash over character shingles, 64 values packed into 128 bytes: the tier-3 rerank of bug search.
   - public: `NUM_BINS`, `SHINGLE`, `shingles`, `signature`, `similarity`
 - `argus.core.models`: Structs that cross layer boundaries.
-  - public: `JsonValue`, `encode_json`, `decode_json_object`, `Struct`, `Event`, `TokenTotals`, `BugObservation`, `BugHit`, `FRAME_SEP`, `Locator`, `MacroStep`, `NavMacro`, `Fixture`, `ApprovalToken`, `Viewport`, `ApiCall`, `MonitorHit`, `ProbeResult`, `Draft`, `RunRecord`, `RunPage`, `Obligation`, `Decision`, `Bug`, `Sighting`, `GrafanaSource`, `DoctorCheck`, `TicketSummary`, `RawTicket`, `BROWSER_STEP`, `BROWSER_EVIDENCE`, `EXPECT_OP`, `NET_TRACE`, `ENV_WARNING`, `matches_assertion`, `ac_macro_prefix`, `ac_macro_name`, `ac_macro_id`, `RouteParams`, `sample_path`, `ReproPlan`, `PageTask`, `PageOutcome`, `EnvReport`
+  - public: `JsonValue`, `encode_json`, `decode_json_object`, `Struct`, `Event`, `TokenTotals`, `BugObservation`, `BugHit`, `FRAME_SEP`, `Locator`, `MacroStep`, `NavMacro`, `Fixture`, `ApprovalToken`, `Viewport`, `ApiCall`, `MonitorHit`, `ProbeResult`, `Draft`, `RunRecord`, `RunPage`, `Obligation`, `Decision`, `Bug`, `Sighting`, `GrafanaSource`, `DoctorCheck`, `TicketSummary`, `RawTicket`, `BROWSER_STEP`, `BROWSER_EVIDENCE`, `EXPECT_OP`, `NET_TRACE`, `ENV_WARNING`, `matches_assertion`, `missing_settings`, `mount_prefix`, `ac_macro_prefix`, `ac_macro_name`, `ac_macro_id`, `RouteParams`, `sample_path`, `ReproPlan`, `PageTask`, `PageOutcome`, `EnvReport`
 - `argus.core.observability`: Loki LogQL query plans and MCP tool argument binding; stays inside the guard's Grafana fence (limit <= 50, <= 1h).
   - public: `MAX_LIMIT`, `MAX_RANGE_MS`, `MAX_IDS_PER_QUERY`, `MAX_SWEEP_CALLS`, `SWEEP_PAD_MS`, `ERROR_PATTERN`, `LogQuery`, `rfc3339`, `extract_trace_id`, `group_log_records`, `stream_selector`, `logs_for_trace`, `sweep`, `bind_loki`, `grafana_sources`
 - `argus.core.policy`: Canonical guard_policy.json generation and policy drift checks (spec section 11.3).
@@ -86,13 +86,13 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.observed`: What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each, never a name or free text).
   - public: `KEEP_MS`, `record`, `candidates`
 - `argus.store.pages`: Pages and Sections.
-  - public: `scale_risk`, `finish_risk`, `best_route`, `section_route`, `ensure_page`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
+  - public: `scale_risk`, `finish_risk`, `best_route`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
 - `argus.store.preflight`: Checks safe to run before installing dependencies or changing an older store.
   - public: `Unfinished`, `check_idle`
 - `argus.store.research`: Source-backed facts.
-  - public: `Agency`, `Serving`, `criterion`, `key`, `live`, `issue`, `agency`, `serving`, `scope`, `STALE`, `facts`, `notes`, `requires_updates`, `needs_live`
+  - public: `Agency`, `Serving`, `criterion`, `key`, `live`, `issue`, `agency`, `servings`, `serving`, `screens`, `binding`, `scope`, `STALE`, `facts`, `notes`, `settings`, `requires_updates`, `needs_live`
 - `argus.store.route_values`: Values for a route's ':name' parts learned from the app (spec 6.6), never invented: the item an explorer found for a criterion's preconditions (`discovered`), a path the browser ended on (`visited`), the href of a link on a page argus loaded (`link`), a URL or path the ticket names (`ticket`), a path a Playwright spec of the tests repo opens (`spec`), or an id an API reply of the app carried (`api`).
-  - public: `SOURCES`, `values`, `learn`, `learn_text`, `unset`, `forget`, `learned`, `known`, `resolve`, `direct`, `above`
+  - public: `SOURCES`, `values`, `learn`, `learn_text`, `unset`, `forget`, `learned`, `known`, `resolve`, `direct`, `valid`, `on_screen`, `above`
 - `argus.store.run_pages`: The run-page claim-lease queue (spec section 6.6).
   - public: `LEASE_TTL_MS`, `add`, `for_run`, `set_prepass`, `reset_prepass`, `set_status_many`, `expire`, `live_leases`, `live_lease`, `claim_next`, `heartbeat`, `finish`, `release`, `drop_steps`, `blocked_since`, `requeue`, `limiting_lease`
 - `argus.store.runs`: Runs.
@@ -123,7 +123,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
   - public: `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `LOCATES`, `ACTS`, `NAV_ROLES`, `NARROWS`, `Key`, `Ref`, `is_spec`, `parse_locator`, `harvest`, `seed`, `pom_refs`, `extract`, `inherit_page_objects`, `e2e_tests_for`
 - `argus.codemap.research`: Validate the Mapper's source references against the local index.
-  - public: `refresh`, `Fact`, `validate`, `validate_agency`, `save`, `find`
+  - public: `refresh`, `Fact`, `RENDERERS`, `static_screen`, `validate`, `validate_agency`, `save`, `find`
 - `argus.codemap.sources`: Source repository detection shared by discovery and the read-only setup preview.
   - public: `SPEC_SUFFIXES`, `SKIP_DIRS`, `git`, `regular`, `listed`, `files_in`, `ROLES`, `repos`, `nested_roots`, `ownership_notes`
 - `argus.codemap.sync`: Code map sync, status and Mapper resolution (spec section 9.4).
@@ -185,7 +185,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.lookup`: Read-only traffic.
   - public: `unique`, `operation`, `payload`, `allowed`, `Lookup`
 - `argus.integrations.macros`: Navigation macros (spec section 8.5): replay a stored list of `{op, target, value}` steps, and harvest the steps a session took since its last goto into a new, unverified macro.
-  - public: `REPLAY_QUIET_MS`, `STEP_TIMEOUT_MS`, `Taken`, `Replay`, `first_line`, `act`, `wait_for_text`, `page_id_of`, `path_of`, `run_step`, `replay`, `harvest`
+  - public: `REPLAY_QUIET_MS`, `STEP_TIMEOUT_MS`, `Taken`, `Replay`, `first_line`, `act`, `wait_for_text`, `page_id_of`, `path_of`, `settled`, `run_step`, `replay`, `harvest`
 - `argus.integrations.monitors`: Passive monitors (spec section 8.6), always on for a lease: uncaught errors and promise rejections, console errors (a hydration warning becomes `hydration` instead), first-party HTTP responses of 400 or more, GraphQL `errors[]`, a 2xx GraphQL answer that breaks the contract (`schema_drift`: not JSON, invalid JSON, or neither data nor errors), calls slower than 3 s and failed requests, plus `scan` after an action for visible `NaN`, `undefined`, `[object Object]`, raw translation keys and broken images in every frame.
   - public: `SLOW_MS`, `JSON_CAP`, `MESSAGE_CAP`, `KEY_CAP`, `HTTP_RESOURCE_TYPES`, `OWN_ABORTS`, `INVARIANTS_JS`, `normalize_message`, `console_kind`, `Fields`, `Finding`, `DEPTH`, `SEEN_CAP`, `records`, `traits`, `paths`, `Watch`, `Findings`, `Monitor`, `LeaseMonitor`, `attach`
 - `argus.integrations.netlayer`: The network layer (spec section 8.4), applied to every browser context by route interception.
@@ -195,7 +195,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.probes`: The five probes (spec section 8.6), each returning a ProbeResult.
   - public: `QUIET_MS`, `SETTLE_MS`, `DOUBLE_CLICK_MS`, `NOT_IN_ENUM`, `NOT_MATCHING`, `BAD_FORMATS`, `Bound`, `nav_resilience`, `network_fault`, `boundary_inputs`, `double_submit`, `render`, `ProbeEnv`, `PROBE_NAMES`, `dispatcher`
 - `argus.integrations.reach`: Reaching a page through the app (spec 6.6): the links a page offers, the route values they and the visited URL teach (store/route_values), a page that says it was not found, and opening a route by a link on the page above.
-  - public: `MAX_LINKS`, `NOT_FOUND`, `arrival`, `declared`, `links`, `learn`, `not_found`, `checked_missing`, `by_link`
+  - public: `MAX_LINKS`, `NOT_FOUND`, `redirect`, `arrival`, `declared`, `links`, `learn`, `not_found`, `checked_missing`, `by_link`
 - `argus.integrations.recorder`: The flight recorder (spec section 8.4): a 15-second ring of requests, responses and console lines per browser context, flushed to the CAS with a screenshot when a monitor fires.
   - public: `WINDOW_MS`, `BODY_CAP`, `MAX_ENTRIES`, `TEXT_CAP`, `SECRET_HEADERS`, `Entry`, `Recorder`
 - `argus.integrations.runtime`: Browser runtime supervision (spec section 8.3): per-Lease Sessions with locks, timeout and breaker, Pre-pass page checks, Bug reverification replay, session-backed `env check`, and Fixture seeding/teardown.
@@ -259,7 +259,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.codemap.openapi` | `argus.codemap.facts` |
 | `argus.codemap.pwtest` | `argus.codemap.facts`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.enums`, `argus.core.models`, `argus.store.navigation`, `argus.store.pages`, `argus.store.route_values` |
 | `argus.codemap.research` | `argus.codemap.facts`, `argus.codemap.impact`, `argus.codemap.sources`, `argus.codemap.sync`, `argus.core.config`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.store.db`, `argus.store.research` |
-| `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.modules`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
+| `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.modules`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.core.models`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
 | `argus.core.auth` | `argus.core.models` |
 | `argus.core.config` | `argus.core.channels`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.subagents` |
@@ -291,7 +291,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.integrations.jira` | `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.approvals`, `argus.store.db`, `argus.store.drafts`, `argus.store.fs` |
 | `argus.integrations.locators` | `argus.core.enums`, `argus.core.models`, `argus.store.events`, `argus.store.navigation`, `argus.store.signals`, `argus.store.write_queue` |
 | `argus.integrations.lookup` | `argus.store.research` |
-| `argus.integrations.macros` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.reach`, `argus.store.events`, `argus.store.navigation`, `argus.store.pages`, `argus.store.write_queue` |
+| `argus.integrations.macros` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.netlayer`, `argus.integrations.reach`, `argus.store.events`, `argus.store.navigation`, `argus.store.pages`, `argus.store.write_queue` |
 | `argus.integrations.monitors` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.audits`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.netlayer`, `argus.store.cas`, `argus.store.db`, `argus.store.observed`, `argus.store.pages`, `argus.store.route_values`, `argus.store.signals` |
 | `argus.integrations.netlayer` | `argus.core.config`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.core.traceparent`, `argus.integrations.lookup`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.pages`, `argus.store.signals`, `argus.store.write_queue` |
 | `argus.integrations.page_check` | `argus.core.enums`, `argus.core.models`, `argus.integrations.audits`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.monitors`, `argus.integrations.netlayer`, `argus.integrations.probes`, `argus.integrations.reach`, `argus.store.cas`, `argus.store.navigation`, `argus.store.pages`, `argus.store.route_values`, `argus.store.write_queue` |

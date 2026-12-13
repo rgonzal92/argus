@@ -199,7 +199,22 @@ def test_a_page_not_found_forgets_its_values_and_is_reached_through_a_link_when_
 
 def test_a_section_is_reached_by_its_macro_only_and_skips_nav_resilience(conn: sqlite3.Connection, cas: CAS) -> None:
     task = _task(conn, "/orders#filters", macro="to-filters")
+    assert _check(conn, cas, Memory(conn), task).result is PrepassResult.ERROR
     _macro(conn, "to-filters", task.page_id)
+    assert _check(conn, cas, Memory(conn), task).result is PrepassResult.ERROR
+    navigation.save_macro(
+        conn,
+        NavMacro(
+            "to-filters",
+            task.page_id,
+            (
+                MacroStep(op=MacroOp.GOTO, target="/orders"),
+                MacroStep(op=MacroOp.CLICK, target="show filters"),
+                MacroStep(op=MacroOp.WAIT, value="Filters"),
+            ),
+            assert_text="Filters",
+        ),
+    )
     out = _check(conn, cas, Memory(conn, replays={"to-filters": False}), task)
     assert out.result is PrepassResult.ERROR and out.error == "macro to-filters failed: no locator for intent"
     browser = Memory(conn, replays={"to-filters": True})
@@ -368,7 +383,14 @@ async def test_lease_repro_runs_and_collects_then_releases(conn: sqlite3.Connect
     assert "offline" in (await rt.reproduce(plan))[1]
     pool.release.assert_awaited_once()
     page.goto.side_effect = None
-    frame = Mock()
+    page.url = BASE + "/items"
+    assert ensure_page(conn, "/items") == plan.page_id
+    lease.network.cfg.redirects = ()
+    lease.network.cfg.api_origins = None
+    lease.network.cfg.policy.staging_hosts = ("app.staging.example.com",)
+    lease.network.incomplete = False
+    lease.network.cfg.policy.auth_hosts = ()
+    frame = Mock(url=page.url)
     page.frames = [frame]
     frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
     adapter = LeaseRepro(conn, lease, Mock(collect=AsyncMock(return_value=[_hit("proof")])), BASE, plan)

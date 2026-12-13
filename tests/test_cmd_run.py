@@ -227,10 +227,17 @@ def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
         for op in ops or ("goto", "click", "wait"):
             step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
             if op == "wait":
+                step.update({"op": "wait", "value": "Mode: enabled", "frame": "/settings"})
+                events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
+                item = "/devices/units/unit-fault-07/overview"
+                frame = item if ops == ("wait",) else pages.route(conn, page_id)
+                if frame:
+                    route_values.learn(conn, [frame], "visited", run_id=run_id)
                 step.update(
                     {
+                        "frame": frame,
                         "value": "red" if ops == ("wait",) else "12 minutes",
-                        "records": [research.scope("/devices/units/unit-fault-07/overview")],
+                        "records": [research.scope(item)],
                     }
                 )
             events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
@@ -257,7 +264,7 @@ def bare(conn: sqlite3.Connection, run_id: str, ids: list[int]) -> list[str]:
             "--no-preconditions",
             ",".join(acs),
             "--rule",
-            "show elapsed minutes, enabled",
+            "Mode=enabled | show elapsed minutes",
             "--expected",
             "12 minutes",
             *(v for r in acs for v in ("--assert-text", r + "=12 minutes")),
@@ -655,7 +662,7 @@ def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx
         "--checked",
         "the chip is red",
         "--rule",
-        "Fault status is red",
+        "Mode=enabled | Fault status is red",
         "--expected",
         "red",
         "--assert-text",
@@ -681,7 +688,17 @@ def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx
 
 
 def test_no_match_records_the_criterion_unverified(ctx: Ctx, acli: Path) -> None:
-    run_id, lease, _, ac = _fault_step(ctx, acli)
+    run_id, lease, pid, ac = _fault_step(ctx, acli)
+    with db.write(ctx.db()):
+        for op, value in [("select", "Fault"), ("wait", "No results")]:
+            events.append(
+                ctx.db(),
+                run_id,
+                f"explorer:{lease}",
+                BROWSER_STEP,
+                {"lease_id": lease, "frame": "/units", "op": op, "value": value, "target": "filter"},
+                page_id=pid,
+            )
     out = ok(
         ctx,
         cmd_run.run_record_page,
@@ -690,7 +707,7 @@ def test_no_match_records_the_criterion_unverified(ctx: Ctx, acli: Path) -> None
         "--no-match",
         f"AC-{3}",
         "--found-by",
-        f"AC-{3}=units, Fault filter",
+        f"AC-{3}=/units | Fault",
     )
     assert f"#{ac} recorded UNVERIFIED, not VERIFIED: no matching item" in out
     ob = next(o for o in coverage.for_run(ctx.db(), run_id) if o.obligation_id == ac)
@@ -1687,3 +1704,5 @@ def test_research_before_planning(ctx: Ctx) -> None:
     raw = json.dumps([route])
     assert "HYDRATED" in ok(ctx, cmd_run.run_plan, rid, "--research", raw)
     assert "PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, rid)
+    for late in (raw, "[]"):
+        assert "after planning" in call(ctx, cmd_run.run_plan, rid, "--research", late, exit=2).err

@@ -305,3 +305,26 @@ def test_v8_to_v9_migration_gives_the_hint_its_own_column_and_old_rows_go_on_as_
         "waived": ("WAIVED", None),
     }
     conn.close()
+
+
+def test_v13_screen_and_source_facts_survive_without_trusting_old_exemptions(tmp_path: Path) -> None:
+    store = tmp_path / "argus.db"
+    raw = sqlite3.connect(store, autocommit=True)
+    for migration in db.MIGRATIONS[:13]:
+        for stmt in db._statements(migration):
+            raw.execute(stmt)
+    raw.execute("PRAGMA user_version=13")
+    raw.execute("INSERT INTO screens VALUES('run_1','ref','criterion','choice')")
+    raw.execute("INSERT INTO research VALUES('key','route','/orders/:tab','[]','{}')")
+    raw.execute("INSERT INTO research VALUES('key','independent','old','[]','{}')")
+    raw.close()
+    conn = db.connect(store)
+    try:
+        assert tuple(conn.execute("SELECT * FROM screens").fetchone()) == ("run_1", "ref", "criterion", "choice", "{}")
+        assert {r[0] for r in conn.execute("SELECT kind FROM research")} == {"route", "unresolved"}
+        conn.execute(
+            "INSERT INTO research VALUES('key','route','/orders/:tab','[]',?)", ('{"tabs":{"tab":["history"]}}',)
+        )
+        assert conn.execute("SELECT count(*) FROM research").fetchone()[0] == 3
+    finally:
+        conn.close()

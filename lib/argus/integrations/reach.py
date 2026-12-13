@@ -3,7 +3,7 @@ teach (store/route_values), a page that says it was not found, and opening a rou
 
 import re
 import sqlite3
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, Page, Response
 
@@ -19,6 +19,22 @@ _HREFS = f"els => els.slice(0, {MAX_LINKS}).map(e => e.href)"
 _HEADINGS = "els => els.slice(0, 5).map(e => e.innerText.slice(0, 200))"
 
 
+def redirect(cfg: NetConfig, base: str, requested: str, final: str) -> str:
+    """Keep credit only for the actual goto landing on a listed pair."""
+    return (
+        requested
+        if (
+            origin_of(requested) == origin_of(base) == origin_of(final)
+            and any(
+                urlsplit(urljoin(base, r.source)) == urlsplit(requested)
+                and urlsplit(urljoin(base, r.destination)) == urlsplit(final)
+                for r in cfg.redirects
+            )
+        )
+        else ""
+    )
+
+
 def arrival(
     conn: sqlite3.Connection,
     cfg: NetConfig,
@@ -30,16 +46,8 @@ def arrival(
 ) -> int | None:
     if origin_of(final) != origin_of(base):
         return None
-    src, dest = urlsplit(requested).path, urlsplit(final).path
-    if (
-        requested
-        and origin_of(requested) == origin_of(base)
-        and (leased is None or leased == page_id(conn, src))
-        and not any(
-            (urlsplit(final).query, urlsplit(final).fragment, urlsplit(requested).query, urlsplit(requested).fragment)
-        )
-        and any(r.source == src and r.destination == dest for r in cfg.redirects)
-    ):
+    src = urlsplit(requested).path
+    if requested and (leased is None or leased == page_id(conn, src)) and redirect(cfg, base, requested, final):
         return page_id(conn, src)
     return actual
 

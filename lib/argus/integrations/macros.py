@@ -22,10 +22,11 @@ from argus.core.models import JsonValue, MacroStep, NavMacro
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import LocatorMiss, resolve
-from argus.integrations.reach import declared
+from argus.integrations.netlayer import is_staging
+from argus.integrations.reach import declared, redirect
 from argus.store import events
 from argus.store.navigation import record_replay, save_macro
-from argus.store.pages import page_for_path
+from argus.store.pages import page_for_path, route
 from argus.store.write_queue import awrite
 
 REPLAY_QUIET_MS = 50  # a replay step counts as settled after this long without a request in flight
@@ -47,6 +48,7 @@ class Replay:
     ok: bool
     steps_done: int
     error: str = ""
+    requested: str = ""
 
 
 def first_line(e: BaseException) -> str:
@@ -65,13 +67,22 @@ async def act(target: Target, op: MacroOp, value: str, timeout_ms: float = STEP_
         raise ValueError(f"{op} does not act on an element")
 
 
-async def wait_for_text(page: Page, text: str, timeout_ms: float = STEP_TIMEOUT_MS, *, exact: bool = False) -> None:
+async def wait_for_text(
+    page: Page,
+    text: str,
+    timeout_ms: float = STEP_TIMEOUT_MS,
+    *,
+    exact: bool = False,
+    accepts: Callable[[str], bool] | None = None,
+) -> None:
     """Wait until visible text appears in any frame of the page. Raises TimeoutError."""
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
         for frame in page.frames:
             with contextlib.suppress(Error):  # a frame detached meanwhile
-                if await frame.get_by_text(text, exact=exact).filter(visible=True).count():
+                if (not accepts or accepts(frame.url)) and await frame.get_by_text(text, exact=exact).filter(
+                    visible=True
+                ).count():
                     return
         if time.monotonic() >= deadline:
             raise TimeoutError(f"text {text!r} did not appear within {timeout_ms:.0f} ms")
@@ -88,6 +99,15 @@ def path_of(page: Page) -> str:
     return (urlsplit(page.url).path if page.url.startswith(("http://", "https://")) else page.url)[:200]
 
 
+async def settled(lease: Lease, *, check_error: bool = False, **timing: int) -> None:
+    idle = await lease.network.idle(**timing)
+    if isinstance(lease, Lease):
+        if lease.tenant_matches and not await lease.tenant_matches():
+            raise LocatorMiss("QA agency unconfirmed")
+        if lease.network.research and (not idle or (lease.network.incomplete and not check_error)):
+            raise LocatorMiss("Incomplete lookup")
+
+
 async def run_step(
     conn: sqlite3.Connection,
     lease: Lease,
@@ -99,25 +119,38 @@ async def run_step(
     run_id: str | None = None,
     actor: str = "daemon",
     timeout_ms: float = STEP_TIMEOUT_MS,
-) -> None:
+    accepts: Callable[[str], bool] | None = None,
+) -> str:
+    """Return the requested URL for the caller to check once this step settles."""
     page = await lease.page()
     if step.op is MacroOp.GOTO:
         if not declared(
             conn, step.target, run_id, lease.network.cfg.route_params if isinstance(lease, Lease) else None
         ):
             raise LocatorMiss("No current route declaration")
-        await page.goto(urljoin(base_url, step.target), timeout=timeout_ms)
-    elif step.op is MacroOp.PRESS:
+        url = urljoin(base_url, step.target)
+        await page.goto(url, timeout=timeout_ms)
+        return url if isinstance(lease, Lease) else ""
+    if step.op is MacroOp.PRESS:
         await page.keyboard.press(step.value)
     elif step.op is MacroOp.WAIT:
         if step.value == "idle":
-            await lease.network.idle(timeout_ms=int(timeout_ms))
+            await settled(lease, timeout_ms=int(timeout_ms))
         else:
-            await wait_for_text(page, step.value, timeout_ms, exact=isinstance(lease, Lease) and lease.network.research)
+            if step.target:
+                raise LocatorMiss("Scoped waits require a fresh check")
+            await wait_for_text(
+                page,
+                step.value,
+                timeout_ms,
+                exact=bool(accepts) or (isinstance(lease, Lease) and lease.network.research),
+                accepts=accepts,
+            )
     else:
         page_id = page_id_of(conn, page) or fallback_page_id
         found = await resolve(conn, page, page_id, step.target, build=build, run_id=run_id, actor=actor)
         await act(found.target, step.op, step.value, timeout_ms)
+    return ""
 
 
 async def replay(
@@ -132,16 +165,26 @@ async def replay(
     quiet_ms: int = REPLAY_QUIET_MS,
     timeout_ms: float = STEP_TIMEOUT_MS,
     allow_writes: bool = False,
-    landed: Callable[[], Awaitable[bool]] | None = None,
+    landed: Callable[[str], Awaitable[bool]] | None = None,
 ) -> Replay:
     """Run the macro's steps in the lease's page, stopping at the first that fails, and book the outcome. A macro
     that writes is refused, unbooked, unless `allow_writes`: only a write probe, inside `watch_creates`, sets it."""
     if macro.writes and not allow_writes:
         return Replay(False, 0, f"macro {macro.name!r} writes; only a write probe replays it")
-    done, error = 0, ""
+
+    def matches(url: str) -> bool:
+        host = (route(conn, macro.target_page_id) or "").partition("#")[0]
+        return is_staging(lease.network.cfg, url) and (
+            route(conn, page_for_path(conn, url) or -1) == host
+            or bool(
+                requested and urlsplit(requested).path == host and redirect(lease.network.cfg, base_url, requested, url)
+            )
+        )
+
+    done, error, requested = 0, "", ""
     try:
         for step in macro.steps:
-            await run_step(
+            source = await run_step(
                 conn,
                 lease,
                 step,
@@ -151,12 +194,13 @@ async def replay(
                 run_id=run_id,
                 actor=actor,
                 timeout_ms=timeout_ms,
+                accepts=matches if landed and step == macro.steps[-1] and macro.assert_text else None,
             )
-            await lease.network.idle(quiet_ms=quiet_ms, timeout_ms=int(timeout_ms))
-            if isinstance(lease, Lease) and lease.tenant_matches and not await lease.tenant_matches():
-                raise LocatorMiss("QA agency unconfirmed")
+            await settled(lease, quiet_ms=quiet_ms, timeout_ms=int(timeout_ms))
+            if step.op is not MacroOp.WAIT:
+                requested = redirect(lease.network.cfg, base_url, source, (await lease.page()).url) if source else ""
             done += 1
-        if landed and not await landed():
+        if landed and not await landed(requested):
             error = "macro ended on another page"
     except (LocatorMiss, Error, TimeoutError) as e:
         error = mask(first_line(e))
@@ -166,7 +210,7 @@ async def replay(
         if run_id is not None:
             payload: dict[str, JsonValue] = {"name": macro.name, "ok": ok, "steps_done": done, "error": error}
             events.append(conn, run_id, actor, "macro.replayed", payload, page_id=macro.target_page_id)
-    return Replay(ok, done, error)
+    return Replay(ok, done, error, requested)
 
 
 async def harvest(

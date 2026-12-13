@@ -655,7 +655,7 @@ def test_required_screens_and_explicit_alternatives(conn: sqlite3.Connection, ca
         ob = next(o for o in checks if o.page_id == routes[route])
         coverage.resolve(conn, ob.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.EXPLORER)
         step = next(p for p in run_pages.for_run(conn, rid) if p.step == ob.ref)
-        obligations.satisfy_alternatives(conn, step)
+        obligations.satisfy_alternatives(conn, step.run_id)
         screens = summary.status(conn, rid).verdict.screens
         assert len(screens) == 4
         assert screens[-1] == AC[1] + (" overall VERIFIED" if route == "/orders" else " overall UNVERIFIED")
@@ -666,3 +666,69 @@ def test_required_screens_and_explicit_alternatives(conn: sqlite3.Connection, ca
     results = summary.status(conn, rid).verdict.screens
     assert any("/list FAILED" in line for line in results)
     assert results[-1] == AC[1] + " overall VERIFIED"
+
+
+def test_tabs_on_one_route_keep_distinct_steps_and_results(conn: sqlite3.Connection, cas: CAS) -> None:
+    from argus.engine import leases, summary
+    from argus.store import research
+
+    pattern = "/orders/:tab"
+    pid = _pages(conn, pattern)[pattern]
+    facts = FakeFacts()
+    rid = _hydrated(conn, cas, facts, "Orders\nAC1: Check both views").run_id
+    key = research.scope(research.criterion(KEY, AC[1], "Check both views"))
+    for tab in ("overview", "settings"):
+        detail = research.Serving(tabs={"tab": (tab,)})
+        conn.execute("INSERT INTO research VALUES(?,'route',?,'[]',?)", (key, pattern, encode_json(detail).decode()))
+    planner.plan(conn, cas, rid, facts, sweep=False)
+    checks = coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)
+    assert {o.ref for o in checks} == {p.step for p in run_pages.for_run(conn, rid) if p.step}
+    assert len(checks) == 2 and {o.page_id for o in checks} == {pid}
+    assert {research.binding(conn, rid, o.ref)["tab"] for o in checks} == {"overview", "settings"}
+    coverage.resolve(conn, checks[0].obligation_id, ObligationStatus.VERIFIED, ResolvedBy.EXPLORER)
+    results = summary.status(conn, rid).verdict.screens
+    assert all(any("tab=" + v in s for s in results) for v in ("overview", "settings"))
+    assert results[-1] == AC[1] + " overall UNVERIFIED"
+    step = next(p for p in run_pages.for_run(conn, rid) if p.step)
+    assert "Required tab=" in "\n".join(leases._criterion(conn, step))
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+def test_an_alternative_does_not_create_an_extra_obligation(conn: sqlite3.Connection, cas: CAS, ranked: bool) -> None:
+    from argus.engine import obligations
+    from argus.store import research
+
+    routes = _pages(conn, "/list", "/report")
+    facts = FakeFacts([_hit(routes["/list"], "/list", 1)] if ranked else [])
+    run = _hydrated(conn, cas, facts, "Orders\nAC1: show all orders")
+    key = research.scope(research.criterion(KEY, AC[1], "show all orders"))
+    for route in routes:
+        conn.execute(
+            "INSERT INTO research VALUES(?,'route',?,'[]',?)",
+            (key, route, encode_json(research.Serving(alternative="summary")).decode()),
+        )
+    planner.plan(conn, cas, run.run_id, facts, sweep=False)
+    checks = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
+    winner = next(o.ref for o in checks if o.page_id == routes["/report"])
+    obligations.prepass_checked(conn, run.run_id, routes["/report"], clean=True, passed=[winner])
+    assert fsm.qa_status(conn, run) is (QAStatus.BLOCKED if ranked else QAStatus.PASSED)
+    if ranked:
+        obligations.prepass_checked(conn, run.run_id, routes["/list"], clean=True)
+        assert fsm.qa_status(conn, run) is QAStatus.PASSED
+
+
+def test_source_routed_unsettled_criterion_keeps_its_hint_and_cap(conn: sqlite3.Connection, cas: CAS) -> None:
+    from argus.engine import obligations
+    from argus.store import research
+
+    pid = _pages(conn, "/orders")["/orders"]
+    facts = FakeFacts()
+    facts.hint = lambda *_: "max 200"
+    rid = _hydrated(conn, cas, facts, "Orders\nAC1: the limit is TBD").run_id
+    key = research.scope(research.criterion(KEY, AC[1], "the limit is TBD"))
+    conn.execute("INSERT INTO research VALUES(?,'route','/orders','[]','{}')", (key,))
+    planner.plan(conn, cas, rid, facts)
+    ob = coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)[0]
+    assert ob.hint and "max 200" in ob.hint and ob.status is ObligationStatus.OPEN
+    obligations.prepass_checked(conn, rid, pid, clean=True, passed=[ob.ref])
+    assert coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)[0].status is ObligationStatus.UNVERIFIED

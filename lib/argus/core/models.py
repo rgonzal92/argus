@@ -336,17 +336,42 @@ NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sw
 ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
 
 
-def matches_assertion(text: str | None, op: object, value: object) -> bool:
+def matches_assertion(text: str | None, op: object, value: object, expected: str = "") -> bool:
     """A reusable check ends with the same visible, safe text at recording and replay."""
     return bool(
         text
         and text.strip()
         and text != "idle"
+        and (not expected or expected == text)
+        and not re.fullmatch(r"(?i)(loading[.… ]*|please wait[.… ]*|[-.… ]+)", text.strip())
         and MASK not in text
         and mask(text) == text
         and op == "wait"
         and value == text
     )
+
+
+def missing_settings(settings: set[str], rule: str, prior: list[Event]) -> str:
+    """Bind each named input to a scoped, exact wait before the result. The latest observation wins."""
+    seen = {}
+    for step in prior:
+        p = step.payload
+        value = str(p.get("value") or "")
+        if (
+            p.get("target")
+            and p.get("frame")
+            and matches_assertion(value, p.get("op"), value)
+            and (m := re.fullmatch(r"([^:=|]+?)\s*[:=]\s*(.+)", value))
+        ):
+            seen[m[1]] = m[2]
+    claimed = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
+    missing = sorted(k for k in settings | claimed.keys() if not claimed.get(k) or seen.get(k) != claimed[k])
+    return "missing scoped setting wait for " + (", ".join(missing) or "name=value") if missing or not claimed else ""
+
+
+def mount_prefix(mount: str, route: str) -> str:
+    prefix = mount.rstrip("/")
+    return "" if route == prefix or route.startswith(prefix + "/") else prefix
 
 
 def ac_macro_prefix(ticket_key: str) -> str:
@@ -388,6 +413,19 @@ class ReproPlan(Struct, frozen=True):
     expect_texts: tuple[str, ...] = ()
     match_keys: tuple[str, ...] = ()
     skip_reason: str = ""  # why a browser cannot check it; set where `steps` is empty
+    path: str = ""  # actual target of a recorded sighting, including record and tab
+
+    def reproduced_error(self, failures: Mapping[str, int], hits: list[MonitorHit]) -> bool:
+        """A single completed GraphQL error can itself be the bug. It can never prove a text assertion."""
+        return (
+            not self.expect_texts
+            and failures == {"GraphQL response error": 1}
+            and any(
+                h.kind is SignalKind.GRAPHQL_ERROR and self.match_keys == (h.sig_key.partition(":")[0].split()[-1],)
+                for h in hits
+                if h.sig_key.startswith("200 ")
+            )
+        )
 
 
 class PageTask(Struct, frozen=True):

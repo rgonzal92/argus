@@ -5,6 +5,7 @@ opens (`spec`), or an id an API reply of the app carried (`api`). One path is ke
 so the values of a route with several parts come from one real URL. [app.route_params] always wins; then discovered,
 visited, link, ticket, spec, api: a value nobody saw working never outranks one that was."""
 
+import json
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping
@@ -13,7 +14,7 @@ from urllib.parse import urlsplit
 from argus.core.models import RouteParams, sample_path
 from argus.store import research
 from argus.store.db import now_ms
-from argus.store.pages import best_route
+from argus.store.pages import best_route, hosts
 
 SOURCES = ("discovered", "visited", "link", "ticket", "spec", "api")  # the order a value is chosen in
 _PATH = re.compile(r"(?<![\w/.:-])/[\w\-.~%!$&'()*+,;=:@/]+")
@@ -23,32 +24,18 @@ _URL = re.compile(r"https?://[^\s<>\"'\]]+")
 _Patterns = dict[tuple[int, str], list[str]]
 
 
-def _patterns(conn: sqlite3.Connection) -> _Patterns:
-    groups: _Patterns = {}
-    for (pattern,) in conn.execute("SELECT route_pattern FROM pages WHERE host_route IS NULL"):
-        parts = [p for p in pattern.split("/") if p]
-        if not parts:
-            continue
-        first = "" if parts[0].startswith(":") else parts[0]
-        groups.setdefault((len(parts), first), []).append(pattern)
-    return groups
-
-
-def _route_of(path: str, patterns: _Patterns) -> tuple[str, str] | None:
-    """Prefer the full path, then the suffix with fewest parameters, longest on ties."""
-    segs = [s for s in path.split("/") if s]
+def _route_of(path: str, patterns: _Patterns, strict: bool) -> tuple[str, str] | None:
+    """Suffix matches are only a fallback for workspaces without frontend source."""
+    segs = path.strip("/").split("/")
     best = None
-    for i, first in enumerate(segs):
-        size = len(segs) - i
-        candidates = patterns.get((size, first), []) + patterns.get((size, ""), [])
-        if not candidates:
-            continue
-        tail = "/" + "/".join(segs[i:])
-        if route := best_route(tail, candidates):
-            if i == 0:
-                return route, tail
-            if best is None or route.count(":") < best[0].count(":"):
-                best = (route, tail)
+    for index in range(1 if strict else len(segs)):
+        size = len(segs) - index
+        candidates = patterns.get((size, segs[index]), []) + patterns.get((size, ""), [])
+        if candidates and (hit := best_route(tail := "/" + "/".join(segs[index:]), candidates)):
+            if not index:
+                return hit, tail
+            if not best or hit.count(":") < best[0].count(":"):
+                best = hit, tail
     return best
 
 
@@ -69,13 +56,19 @@ def learn(
 ) -> int:
     """Keep each URL or path that lands on a route with ':name' parts, newest per route and source; the caller holds
     the write. A path whose value is itself a ':name' (an unfilled pattern) is no value. Returns how many."""
-    patterns, n = _patterns(conn), 0
+    mapped, n = hosts(conn), 0
+    patterns: _Patterns = {}
+    for pattern in mapped:
+        parts = pattern.strip("/").split("/")
+        patterns.setdefault((len(parts), "" if parts[0].startswith(":") else parts[0]), []).append(pattern)
+    strict = bool(conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone())
     latest: dict[str, str] = {}
-    scope = research.live(conn, run_id)
+    scope = research.scope(run_id) if run_id and source == "ticket" else research.live(conn, run_id)
     for url in urls:
-        if (hit := _route_of(urlsplit(url).path, patterns)) is None or ":" not in hit[0]:
+        if (hit := _route_of(urlsplit(url).path, patterns, strict)) is None or ":" not in hit[0]:
             continue
-        route, path = hit
+        route, _, serving = mapped[hit[0]]
+        path = hit[1].removeprefix(serving.prefix(route)) if serving else hit[1]
         if any(v.startswith(":") for v in values(route, path).values()):
             continue
         if run_id and source in ("link", "visited", "api", "discovered"):
@@ -122,42 +115,59 @@ def learned(
 ) -> dict[str, tuple[str, str, str]]:
     """Per route, the path chosen (source order, then newest) with its source and detail."""
     order = " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(SOURCES))
+    keep = None if routes is None else json.dumps(list(routes))
     rows = conn.execute(
         f"SELECT route_pattern, path, source, detail FROM route_values "
-        f"WHERE scope=? OR ? IS NULL OR source='spec' ORDER BY CASE source {order} END, seen_ms DESC",
-        (research.live(conn, run_id), run_id),
+        f"WHERE (scope=? OR ? IS NULL OR source='spec' OR (source='ticket' AND scope=?)) "
+        f"AND (? IS NULL OR route_pattern IN (SELECT value FROM json_each(?))) "
+        f"ORDER BY CASE source {order} END, seen_ms DESC",
+        (research.live(conn, run_id), run_id, research.scope(run_id or ""), keep, keep),
     )
-    keep = None if routes is None else set(routes)
     out: dict[str, tuple[str, str, str]] = {}
-    frontend = conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone()
+    frontend = (
+        {route: serving for route, _, serving in hosts(conn, declared=True).values()}
+        if run_id and conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone()
+        else None
+    )
     for route, path, source, detail in rows:
-        if (keep is not None and route not in keep) or route in out:
+        if route in out:
             continue
-        if run_id and frontend and source in ("spec", "ticket") and not direct(conn, path, run_id):
-            continue
+        if frontend is not None and source in ("spec", "ticket"):
+            serving = frontend.get(route)
+            mounted = serving.prefix(route) + path if serving else path
+            if route not in frontend or not valid(conn, route, mounted, run_id, serving):
+                continue
         out[route] = (path, source, detail)
     return out
 
 
-def known(conn: sqlite3.Connection, configured: RouteParams, run_id: str | None = None) -> RouteParams:
+def known(
+    conn: sqlite3.Connection, configured: RouteParams, run_id: str | None = None, routes: Iterable[str] | None = None
+) -> RouteParams:
     """[app.route_params] with each learned route's values added as its own table, under every configured value (a
     configured value, by name or by route, still wins)."""
     named = {k: v for k, v in configured.items() if isinstance(v, str)}
     out: dict[str, str | Mapping[str, str]] = dict(configured)
-    for route, (path, _, _) in learned(conn, run_id=run_id).items():
+    for route, (path, _, _) in learned(conn, routes, run_id=run_id).items():
         own = configured.get(route)
         out[route] = values(route, path) | named | (dict(own) if isinstance(own, Mapping) else {})
     return out
 
 
 def resolve(
-    conn: sqlite3.Connection, route: str, configured: RouteParams, run_id: str | None
+    conn: sqlite3.Connection,
+    route: str,
+    configured: RouteParams,
+    run_id: str | None,
+    binding: dict[str, str] | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    path, missing = sample_path(route, known(conn, configured, run_id))
+    path, missing = sample_path(route, known(conn, configured, run_id, [route]))
     serving = research.serving(conn, route)
+    if binding and (not serving or any(v not in serving.tabs.get(k, ()) for k, v in binding.items())):
+        return path, ("unconfirmed screen parameters",)
     if not serving:
         return path, missing
-    fields = values(route, path)
+    fields = values(route, path) | (binding or {})
     for key, allowed in serving.tabs.items():
         if fields.get(key) not in allowed and allowed:
             fields[key] = allowed[0]
@@ -174,7 +184,7 @@ def resolve(
     path, missing = sample_path(route, {k: v for k, v in fields.items() if not v.startswith(":")})
     if serving.mode in ("frame", "overlay", "popup"):
         return path, (serving.mode + " via " + serving.entry,)
-    return serving.mount + path, missing
+    return serving.prefix(route) + path, missing
 
 
 def direct(
@@ -183,35 +193,37 @@ def direct(
     if not conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
         return True
     path = urlsplit(url).path
-    if any(p.startswith(":") or p in (".", "..") for p in path.split("/")) or "%" in path or "\\" in path:
-        return False
-    rows = conn.execute("""SELECT DISTINCT route_pattern FROM pages JOIN page_nodes USING(page_id)
-        JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
-        WHERE role='frontend' AND head_sha IS NOT NULL AND kind='route'""")
-    routes: dict[str, tuple[str, research.Serving | None]] = {}
-    has_serving = conn.execute("SELECT 1 FROM research WHERE kind='serving' LIMIT 1").fetchone()
-    for (route,) in rows:
-        if not has_serving:
-            routes[route] = (route, None)
-            continue
-        serving = research.serving(conn, route)
-        if not serving and research.facts(conn, "route:" + route, stale=True):
-            continue
-        routes[(serving.mount if serving else "") + route] = (route, serving)
+    routes = hosts(conn, declared=True)
     if not (hit := best_route(path, routes)):
         return False
-    route, serving = routes[hit]
+    route, _, serving = routes[hit]
     if serving and serving.mode not in ("module", "shell"):
+        return False
+    return valid(conn, route, path, run_id, serving, configured)
+
+
+def valid(
+    conn: sqlite3.Connection,
+    route: str,
+    path: str,
+    run_id: str | None,
+    serving: research.Serving | None,
+    configured: RouteParams | None = None,
+) -> bool:
+    if any(p.startswith(":") or p in (".", "..") for p in path.split("/")) or "%" in path or "\\" in path:
+        return False
+    hit = (serving.prefix(route) if serving else "") + route
+    if not best_route(path, [hit]):
         return False
     fields = values(hit, path)
     if not fields:
         return True
     confirmed = conn.execute(
         "SELECT 1 FROM confirmed_paths WHERE scope=? AND route=? AND path=?",
-        (research.live(conn, run_id), route, path.removeprefix(serving.mount) if serving else path),
+        (research.live(conn, run_id), route, path.removeprefix(serving.prefix(route)) if serving else path),
     ).fetchone()
     configured_path, missing = sample_path(route, configured or {})
-    trusted = not missing and path == (serving.mount if serving else "") + configured_path
+    trusted = not missing and path == (serving.prefix(route) if serving else "") + configured_path
     return all(
         v in serving.tabs[k]
         if serving and k in serving.tabs
@@ -224,6 +236,18 @@ def direct(
         if serving and k in serving.entities
         else bool(confirmed or trusted)
         for k, v in fields.items()
+    )
+
+
+def on_screen(conn: sqlite3.Connection, route: str, run_id: str, ref: str, path: str, mode: str) -> bool:
+    serving = research.serving(conn, route)
+    params = research.binding(conn, run_id, ref)
+    if not serving:
+        return not params and not research.facts(conn, "route:" + route, stale=True) and direct(conn, path, run_id)
+    return (
+        (mode == serving.mode or (mode == "shell" and serving.mode == "module"))
+        and valid(conn, route, path, run_id, serving)
+        and params.items() <= values(serving.prefix(route) + route, path).items()
     )
 
 

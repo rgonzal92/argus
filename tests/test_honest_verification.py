@@ -35,7 +35,7 @@ from argus.integrations import page_check
 from argus.integrations.macros import path_of
 from argus.integrations.runtime import AuthPort, BrowserRuntime, RuntimeDriver
 from argus.store import cas as cas_store
-from argus.store import coverage, db, events, route_values, run_pages, runs
+from argus.store import coverage, db, events, research, route_values, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.surface import cmd_run
 from argus.surface.context import Ctx, invoke
@@ -62,13 +62,17 @@ def _run(conn: sqlite3.Connection, *, ac_text: str = FAULT) -> tuple[str, int, i
     return run.run_id, page, ac, own
 
 
-def _step(conn: sqlite3.Connection, run_id: str, lease: str, page_id: int, op: str = "wait") -> None:
+def _step(
+    conn: sqlite3.Connection, run_id: str, lease: str, page_id: int, op: str = "wait", **fields: JsonValue
+) -> None:
     step: dict[str, JsonValue] = {
         "lease_id": lease,
         "op": op,
         "target": "Row",
         "value": "red",
         "frame": "/units/u-fault-7",
+        "records": [research.scope("u-fault-7")],
+        **fields,
     }
     with db.write(conn):
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)

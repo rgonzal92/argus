@@ -155,6 +155,8 @@ def prepass_checked(
         page = clean and o.kind is K.IMPACTED_PAGE and o.page_id == page_id
         if page or (o.kind is K.ACCEPTANCE_CRITERION and o.page_id == page_id and o.ref in passed):
             _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
+    if passed:
+        satisfy_alternatives(conn, run_id)
 
 
 def by_step(conn: Conn, run_id: str, *, status: O | None = None) -> dict[tuple[int, str], list[Obligation]]:
@@ -245,17 +247,17 @@ def waive(conn: Conn, run_id: str, obligation_id: int, reason: str) -> bool:
     return mine and coverage.resolve(conn, obligation_id, O.WAIVED, ResolvedBy.HUMAN, waiver_reason=reason)
 
 
-def satisfy_alternatives(conn: Conn, page: RunPage) -> None:
-    for ref in alternatives(conn, page.run_id):
+def satisfy_alternatives(conn: Conn, run_id: str) -> None:
+    for ref in alternatives(conn, run_id):
         conn.execute(
             """UPDATE run_pages SET status='CLEARED' WHERE run_id=? AND step=? AND status='QUEUED'""",
-            (page.run_id, ref),
+            (run_id, ref),
         )
         conn.execute(
             """UPDATE coverage_obligations SET status='UNVERIFIED',waiver_reason='alternative verified'
             WHERE run_id=? AND ref=? AND kind='acceptance_criterion' AND status='OPEN'
             AND NOT EXISTS(SELECT 1 FROM run_pages WHERE run_id=? AND step=? AND status='CLAIMED')""",
-            (page.run_id, ref, page.run_id, ref),
+            (run_id, ref, run_id, ref),
         )
 
 

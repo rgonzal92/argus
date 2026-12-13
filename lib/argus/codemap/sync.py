@@ -60,6 +60,7 @@ from argus.codemap.sources import SKIP_DIRS, files_in, git, listed, nested_roots
 from argus.core.allowlists import RULE_NAMES
 from argus.core.config import CodemapNames, RepoConfig
 from argus.core.fingerprint import content_hash
+from argus.core.models import mount_prefix
 from argus.store import pages
 from argus.store.db import now_ms, write
 from argus.store.pages import best_route, ensure_page
@@ -577,7 +578,7 @@ def sync_pages(conn: Any) -> None:
     for node_id, name in conn.execute("SELECT node_id, name FROM code_nodes WHERE kind = 'route'").fetchall():
         if "*" not in name:
             mount = mounted.get(node_id, "/")
-            url = name if name == mount or name.startswith(mount.rstrip("/") + "/") else route_join(mount, name)
+            url = route_join(mount_prefix(mount, name), name)
             conn.execute(
                 "INSERT OR IGNORE INTO page_nodes(page_id, node_id) VALUES (?,?)", (ensure_page(conn, url), node_id)
             )

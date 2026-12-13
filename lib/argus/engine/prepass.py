@@ -116,7 +116,8 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
             [
                 ac_macro_name(key, o.ref, o.text)
                 for o in mine
-                if not research.needs_live(conn, research.key(conn, run_id, o.ref, o.text))
+                if not research.binding(conn, run_id, o.ref)
+                and not research.needs_live(conn, research.key(conn, run_id, o.ref, o.text))
                 and not research.requires_updates(conn, research.key(conn, run_id, o.ref, o.text))
                 and not hydrator.preconditions(o.text)
                 and not any(k == "data" for k, _, _ in research.facts(conn, research.key(conn, run_id, o.ref, o.text)))

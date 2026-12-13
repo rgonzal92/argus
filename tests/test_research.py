@@ -47,6 +47,7 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     mapper.save(conn, json.dumps([fact]), {AC1: FAULT}, "DEMO-7")
     key = research.criterion("DEMO-7", AC1, FAULT)
     assert research.needs_live(conn, key)
+    assert research.settings(conn, key) == {"color"}
     assert not research.notes(conn, research.criterion("DEMO-8", AC1, FAULT))
     rid, pid, ac, _ = _run(conn)
     lease = _claim(conn, rid)
@@ -90,14 +91,15 @@ def test_read_only_requests() -> None:
 def test_search_evidence_survives_no_match(conn: sqlite3.Connection) -> None:
     rid, pid, ac, _ = _run(conn)
     lease = _claim(conn, rid)
-    _step(conn, rid, lease, pid)
+    _step(conn, rid, lease, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lease, pid, value="No results", frame="/units")
     result = leases.record_page(
-        conn, lease, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "status filter Fault"}
+        conn, lease, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "/units | Fault"}
     )
     assert result.downgraded == {ac: "no matching item"}
     assert json.loads(
         conn.execute("SELECT payload FROM run_events WHERE event_type=?", (leases.RECORDED,)).fetchone()[0]
-    )["searches"] == {AC1: "status filter Fault"}
+    )["searches"] == {AC1: "/units | Fault"}
 
 
 def test_research_config() -> None:
@@ -264,6 +266,7 @@ def test_document_selection_and_responses() -> None:
 async def test_subscription_protocol() -> None:
     query = "subscription Watch($agencyId:ID!){rows(agencyId:$agencyId){id}}"
     ws = Mock(url="wss://app.example.com/graphql", close=AsyncMock())
+    ws.connect_to_server.return_value.close = AsyncMock()
     net = Net(Mock(), CFG)
     net.research = True
     await net.socket(ws)
@@ -279,13 +282,20 @@ async def test_subscription_protocol() -> None:
         await send(
             json.dumps({"type": "subscribe", "id": "1", "payload": {"query": query, "variables": {"agencyId": agency}}})
         )
-    assert not net.lookup.received
+    assert not net.lookup.live((research.scope("u7"),))
     receive = ws.connect_to_server.return_value.on_message.call_args.args[0]
     receive('{"type":"next","id":"1","payload":{"data":{"rows":[]}}}')
-    assert net.lookup.received
+    assert not net.lookup.live((research.scope("u7"),))
+    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7"}]}}}')
+    assert net.lookup.live((research.scope("u7"),))
+    assert not net.lookup.live((research.scope("u9"),))
+    receive('{"type":"complete","id":"1"}')
+    assert not net.lookup.live((research.scope("u7"),))
     await send("unknown")
     assert ws.connect_to_server.return_value.send.call_count == 2
     assert net.lookup.failures["unsafe live updates blocked"] == 2
+    await ws.on_close.call_args.args[0](1000, None)
+    assert not net.lookup.streams
 
 
 def test_route_serving_and_live_scope(conn: sqlite3.Connection) -> None:
@@ -413,14 +423,14 @@ def test_failed_lookup_survives_recording_and_requires_missing(conn: sqlite3.Con
 def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> None:
     rid, pid, ac, _ = _run(conn)
     lease = _claim(conn, rid)
-    _step(conn, rid, lease, pid)
     text = "x" * 500
+    _step(conn, rid, lease, pid, value="red " + text)
     rec = leases.record_page(
         conn,
         lease,
         outcome="done",
         resolutions={ac: (OB.VERIFIED, None, None)},
-        assertions={AC1: "red"},
+        assertions={AC1: "red " + text},
         rule="rule " + text,
         expected="red " + text,
         checked="checked " + text,
@@ -439,7 +449,7 @@ def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> 
     ):
         val = body[field] if isinstance(body[field], str) else next(iter(body[field].values()))
         assert val.startswith(value) and len(val) == leases.EVIDENCE_CHARS
-    assert body["assertions"] == {AC1: "red"}
+    assert body["assertions"] == {AC1: ("red " + text)[: leases.EVIDENCE_CHARS]}
 
 
 def test_first_sync_with_disconnected_frontend_keeps_requirements(conn: sqlite3.Connection, tmp_path: Path) -> None:
@@ -530,6 +540,7 @@ def test_research_payloads_and_graphql_proof() -> None:
 async def test_subscription_loss_and_malformed_replies() -> None:
     net = Net(Mock(), CFG)
     ws = Mock(url="wss://app.example.com/graphql", close=AsyncMock())
+    ws.connect_to_server.return_value.close = AsyncMock()
     await net.socket(ws)
     ws.connect_to_server.assert_called_once()
     net.research = True
@@ -554,7 +565,7 @@ async def test_subscription_loss_and_malformed_replies() -> None:
     receive('{"type":"error","id":"3"}')
     receive("malformed")
     await server.on_close.call_args.args[0](1000, "closed")
-    assert not net.lookup.received
+    assert not net.lookup.live((research.scope("u7"),))
     assert net.lookup.failures == {"live updates unavailable": 2, "subscription error": 1, "unknown live response": 2}
 
 
@@ -572,8 +583,10 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
     page = Mock(url=shell.url, frames=[shell, frame])
     row = Mock(inner_text=AsyncMock(return_value="u7 red"), get_attribute=AsyncMock(side_effect=["u7", "/units/u7"]))
-    row.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
-    row.get_by_text.return_value.or_.return_value.filter.return_value.first.wait_for = AsyncMock()
+    match = row.get_by_text.return_value.or_.return_value.filter.return_value.first
+    match.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
+    match.wait_for = AsyncMock()
+    match.evaluate = AsyncMock(return_value=[False, ["u7"]])
     monkeypatch.setattr(session.LeaseBrowser, "resolve", AsyncMock(return_value=(row, None, None)))
     monkeypatch.setattr(session, "snapshot", AsyncMock(return_value="units"))
     monkeypatch.setattr(session, "learn", AsyncMock())
@@ -589,21 +602,28 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
         await rt.command(lid, "eval", "true")
     net.lookup.blocked_sockets = 1
     batch = session.batch_steps(b'[{"op":"wait","value":"heading"},{"op":"wait","target":"row","value":"red"}]')
+    net.lookup.streams[Mock()] = {"one": {research.scope("u7")}}
     assert "Static results only" in await rt.batch(lid, batch)
     assert rt.reached(lid, require_complete=True) == (pid, "/dashboard")
     first, last = events.of_type(conn, BROWSER_STEP, run_id=rid)
     assert first.page_id == last.page_id == pid and first.payload["frame"] == last.payload["frame"] == "/units/u7"
+    assert "live" not in first.payload and last.payload["live"] == [research.scope("u7")]
+    net.lookup.streams.clear()
+    with pytest.raises(ValueError, match="live evidence"):
+        rt.reached(lid, require_complete=True)
     records = last.payload["records"]
     assert isinstance(records, list) and research.scope("u7") in records
     frame.url = "https://other.example.com/units/u7"
+    with pytest.raises(ValueError, match="Page or"):
+        rt.reached(lid, require_complete=True)
     with pytest.raises(session.SessionError, match="origin"):
         await b.assertion("red", None, "")
     monkeypatch.setattr(net, "idle", AsyncMock(return_value=False))
     with pytest.raises(session.SessionError, match="pending"):
         await b.assertion("red", None, "")
-    net.lookup.received = True
+    net.lookup.streams[Mock()] = {"sub": {research.scope("u7")}}
     assert "Incomplete lookup" in await rt.command(lid, "wait", "idle")
-    assert events.of_type(conn, BROWSER_STEP, run_id=rid)[-1].payload["live"] is True
+    assert "live" not in events.of_type(conn, BROWSER_STEP, run_id=rid)[-1].payload
     with pytest.raises(ValueError, match="--missing"):
         rt.reached(lid, require_complete=True)
     lease.tenant_matches = AsyncMock(return_value=False)
@@ -754,3 +774,519 @@ def test_unresolved_requirements_cannot_be_bypassed(conn: sqlite3.Connection, ki
         no_preconditions=[AC1] if kind == "data" else [],
     )
     assert reason in result.downgraded[ac]
+
+
+@pytest.mark.parametrize(("target", "records"), [("", ["u-fault-7"]), ("row", []), ("row", ["u9"])])
+def test_url_and_unrelated_text_cannot_identify_the_record(
+    conn: sqlite3.Connection, target: str, records: list[str]
+) -> None:
+    rid, pid, ac, _ = _run(conn)
+    lid = _last_try(conn, rid)
+    _step(conn, rid, lid, pid, target=target, records=[research.scope(x) for x in records])
+    result = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="badge",
+        data={AC1: ("u-fault-7", "units | Fault")},
+        assertions={AC1: "red"},
+    )
+    assert "qualifying record" in result.downgraded[ac]
+
+
+def test_expected_must_match_final_wait(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn)
+    lid = _claim(conn, rid)
+    _step(conn, rid, lid, pid)
+    with pytest.raises(ValueError, match="--expected"):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            expected="green",
+            data={AC1: ("u-fault-7", "units | Fault")},
+            assertions={AC1: "red"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("observations", "rule", "passes"),
+    [
+        ([], "Color=On | Level=3", False),
+        (["Color: On"], "Color=On", False),
+        (["Color: On", "Level: 3", "Color: Off"], "Color=On | Level=3", False),
+        (["Color: On", "Level: 3"], "Color=On | Level=3 | display red", True),
+    ],
+)
+def test_each_setting_needs_a_prior_scoped_observation(
+    conn: sqlite3.Connection, observations: list[str], rule: str, passes: bool
+) -> None:
+    rid, pid, ac, _ = _run(conn)
+    scope = research.scope(research.criterion("DEMO-7", AC1, FAULT))
+    conn.execute(
+        "INSERT INTO research VALUES(?,'rule','threshold','[]',?)",
+        (scope, json.dumps({"settings": ["Color", "Level"]})),
+    )
+    lid = _claim(conn, rid)
+    for value in observations:
+        _step(conn, rid, lid, pid, value=value, frame="/settings")
+    _step(conn, rid, lid, pid)
+    result = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="badge",
+        rule=rule,
+        expected="red",
+        data={AC1: ("u-fault-7", "units | Fault")},
+        assertions={AC1: "red"},
+    )
+    assert (not result.downgraded and not result.retried) == passes
+    if not passes:
+        assert "setting" in result.downgraded[ac]
+
+
+def test_live_proof_is_for_this_record_and_wait(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn, ac_text=FAULT + " in real time")
+    lid = _claim(conn, rid)
+
+    def record() -> leases.Recorded:
+        return leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            data={AC1: ("u-fault-7", "units | Fault")},
+            assertions={AC1: "red"},
+        )
+
+    for update in (True, [research.scope("u9")]):
+        _step(conn, rid, lid, pid, live=update)
+        with pytest.raises(ValueError, match="No live update"):
+            record()
+    _step(conn, rid, lid, pid, live=[research.scope("u-fault-7")])
+    assert not record().downgraded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["redirect", "pending", "denied", "agency", "idle", "record", "success"])
+async def test_replay_requires_current_screen_agency_and_complete_reads(conn: sqlite3.Connection, problem: str) -> None:
+    from argus.core.enums import MacroOp
+    from argus.core.models import MacroStep, NavMacro, ReproPlan
+    from argus.integrations import macros, page_check
+    from argus.store import navigation
+
+    rid, pid, _, _ = _run(conn)
+    path = "/units/u7"
+    url = BASE + {"redirect": "/dashboard", "record": "/units/u9"}.get(problem, path)
+    page = Mock(url=url, goto=AsyncMock())
+    page.frames = [page]
+    page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    net = Net(Mock(), CFG)
+    net.research = True
+    net.idle = AsyncMock(return_value=problem != "idle")  # type: ignore[method-assign]
+    if problem == "pending":
+        net._inflight.add(Mock())
+    if problem == "denied":
+        net.lookup.fail("permission denied")
+    lease = Lease("test", Mock(pages=[page]), net, Mock(), tenant_matches=AsyncMock(return_value=problem != "agency"))
+    step = MacroStep(op=MacroOp.GOTO, target=path)
+    plan = ReproPlan(rid, "bug", None, pid, (step,), ("red",))
+    adapter = page_check.LeaseRepro(conn, lease, Mock(collect=AsyncMock(return_value=[])), BASE, plan)
+    result, _, _ = await page_check.reproduce(adapter, plan)
+    assert result is (True if problem == "success" else None)
+    if problem in ("pending", "idle", "denied", "agency", "success"):
+        macro = NavMacro("test", pid, (step,))
+        navigation.save_macro(conn, macro, source_run=rid)
+        assert (await macros.replay(conn, lease, macro, base_url=BASE)).ok == (problem == "success")
+
+
+@pytest.mark.parametrize(
+    ("tab", "mode", "ok"),
+    [("overview", "shell", False), ("bad", "shell", False), ("settings", "popup", False), ("settings", "shell", True)],
+)
+def test_final_wait_rechecks_screen_parameters_after_ui_navigation(
+    conn: sqlite3.Connection, tab: str, mode: str, ok: bool
+) -> None:
+    rid, pid, ac, _ = _run(conn)
+    route = "/units/:unitId"
+    detail = research.Serving(tabs={"unitId": ("settings", "overview")})
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+        (research.scope("route:" + route), msgspec.json.encode(detail).decode()),
+    )
+    conn.execute("INSERT INTO screens VALUES(?,?,?,'',?)", (rid, AC1, AC1, json.dumps({"unitId": "settings"})))
+    lid = _last_try(conn, rid)
+    _step(conn, rid, lid, pid, frame="/units/" + tab, mode=mode)
+    result = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="badge",
+        data={AC1: ("u-fault-7", "units | Fault")},
+        assertions={AC1: "red"},
+    )
+    assert (not result.downgraded) == ok
+
+
+@pytest.fixture
+def declared_screens(conn: sqlite3.Connection, tmp_path: Path) -> dict[str, Any]:
+    git(tmp_path, "init", "-q")
+    (tmp_path / "App.tsx").write_text(
+        "export const Badge = () => <p>Ready</p>;\n"
+        "export const Orders = () => <Dialog open={show}>Details</Dialog>;\n"
+        "export const App = () => <Routes>\n"
+        '<Route path="/module/orders/:tabId" element={<Badge />} />\n'
+        '<Route path="/orders" element={<Orders />} />\n'
+        "</Routes>;\n"
+        'export const tabs = ["overview","settings","Open","Color"];\n'
+        "export const badge = settings.Color && settings.Level;\n"
+    )
+    commit(tmp_path, "screens")
+    sync.sync(conn, [RepoConfig(id="web", root=".", role="frontend")], tmp_path)
+    return {
+        "ac": AC1,
+        "kind": "route",
+        "note": "/module/orders/:tabId",
+        "sources": [["web", "App.tsx", 4], ["web", "App.tsx", 7]],
+    }
+
+
+def test_serving_restrictions_survive_other_tickets_and_separate_submissions(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    from argus.store import route_values
+
+    route = declared_screens
+    criteria = {AC1: "show Ready"}
+    for tab in ("overview", "settings"):
+        detail = {"mode": "module", "mount": "/module", "tabs": {"tabId": [tab]}}
+        mapper.save(conn, json.dumps([route | {"serving": detail}]), criteria, "DEMO-7")
+    key = research.criterion("DEMO-7", AC1, criteria[AC1])
+    assert len(research.screens(conn, key)) == 2
+    mapper.save(conn, json.dumps([route]), criteria, "DEMO-8")
+    for bad in ({"tabs": {"tab": ["overview"]}}, {"mode": "shell"}, {"mode": "popup", "entry": "Open"}):
+        with pytest.raises(ValueError, match=r"Cite serving|Conflicting"):
+            mapper.save(conn, json.dumps([route | {"serving": bad}]), criteria, "DEMO-9")
+    pattern = route["note"]
+    assert route_values.resolve(conn, pattern, {}, None, {"tabId": "settings"}) == ("/module/orders/settings", ())
+    assert pages.page_for_path(conn, "/module/orders/settings") == pages.page_id(conn, pattern)
+    assert route_values.direct(conn, "/module/orders/overview") and route_values.direct(conn, "/module/orders/settings")
+    assert not route_values.direct(conn, "/module/module/orders/overview")
+    assert not route_values.direct(conn, "/module/orders/other")
+    rule = route | {"kind": "rule", "settings": ["Color"]}
+    mapper.save(conn, json.dumps([rule]), criteria, "DEMO-7")
+    assert research.settings(conn, key) == {"Color"}
+    with pytest.raises(ValueError, match="setting"):
+        mapper.save(conn, json.dumps([rule | {"settings": ["uncited"]}]), criteria, "DEMO-7")
+
+
+def test_a_partial_setting_list_cannot_hide_a_cited_dependency(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    rule = declared_screens | {"kind": "rule", "settings": ["Color"], "sources": [["web", "App.tsx", 8]]}
+    mapper.save(conn, json.dumps([rule]), {AC1: FAULT}, "DEMO-7")
+    assert research.settings(conn, research.criterion("DEMO-7", AC1, FAULT)) == {"Color", "Level"}
+
+
+def test_a_required_tab_remains_required_when_also_listed_as_an_alternative(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    detail = {"tabs": {"tabId": ["overview"]}}
+    facts = [declared_screens | {"serving": detail | {"alternative": group}} for group in ("", "choice")]
+    mapper.save(conn, json.dumps(facts), {AC1: FAULT}, "DEMO-7")
+    assert research.screens(conn, research.criterion("DEMO-7", AC1, FAULT)) == [
+        (declared_screens["note"], "", '{"tabId": "overview"}')
+    ]
+
+
+def test_ui_navigation_without_serving_metadata_still_requires_a_confirmed_parameter(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    from argus.store import route_values
+
+    route, path = declared_screens["note"], "/module/orders/overview"
+    assert not route_values.on_screen(conn, route, "run", AC1, path, "shell")
+    route_values.learn(conn, [path], "link", run_id="run")
+    assert route_values.on_screen(conn, route, "run", AC1, path, "shell")
+
+
+def test_no_declaration_only_or_partial_independence(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    route = declared_screens
+    criteria = {AC1: "show Ready"}
+    key = research.criterion("DEMO-7", AC1, criteria[AC1])
+    claim = route | {"kind": "independent", "note": "Fixed text"}
+    with pytest.raises(ValueError, match="static renderer"):
+        mapper.save(conn, json.dumps([claim]), criteria, "DEMO-7")
+    claim["sources"] = [*route["sources"], ["web", "App.tsx", 1]]
+    assert mapper.save(conn, json.dumps([route, claim, {"invalid": 1}]), criteria, "DEMO-7")
+    assert research.needs_live(conn, key)
+    mapper.save(conn, json.dumps([claim]), criteria, "DEMO-7")
+    assert not research.needs_live(conn, key)
+    other = route | {"note": "/orders", "sources": [["web", "App.tsx", 5]]}
+    mapper.save(conn, json.dumps([other]), criteria, "DEMO-7")
+    assert research.needs_live(conn, key)
+
+
+def test_overlay_needs_its_source_and_a_scoped_dialog(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    from argus.store import route_values
+
+    overlay = declared_screens | {
+        "note": "/orders",
+        "serving": {"mode": "overlay", "entry": "Open"},
+        "sources": [["web", "App.tsx", 5], ["web", "App.tsx", 7]],
+    }
+    with pytest.raises(ValueError, match="overlay"):
+        mapper.save(conn, json.dumps([overlay]), {AC1: FAULT})
+    overlay["sources"].append(["web", "App.tsx", 2])
+    mapper.save(conn, json.dumps([overlay]), {AC1: FAULT})
+    assert not route_values.direct(conn, "/orders")
+    assert not route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "shell")
+    assert route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "overlay")
+
+
+@pytest.mark.asyncio
+async def test_redirect_is_only_credited_for_the_goto_that_landed_there(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argus.integrations import session
+
+    root = pages.ensure_page(conn, "/")
+    dest = pages.ensure_page(conn, "/dashboard")
+    page = Mock(url=BASE + "/", goto=AsyncMock())
+    net = Net(Mock(), CFG)
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
+    lease = Lease("L", Mock(pages=[page]), net, Mock())
+    browser = session.LeaseBrowser(lease, conn, BASE, None, None, "explorer", None)
+    monkeypatch.setattr(session, "learn", AsyncMock())
+    await browser.open(BASE + "/")
+    page.url = BASE + "/dashboard"
+    assert (await browser.collect())[1] == dest
+    await browser.open(BASE + "/")
+    assert (await browser.collect())[1] == root
+    page.keyboard.press = AsyncMock()
+    await browser.press("Enter")
+    assert (await browser.collect())[1] == dest
+
+
+def test_ticket_hint_survives_build_discovery_but_needs_current_confirmation(
+    conn: sqlite3.Connection, declared_screens: dict[str, Any]
+) -> None:
+    from argus.store import route_values
+
+    rid = _run(conn)[0]
+    route = declared_screens["note"]
+    path = "/module/orders/overview"
+    route_values.learn_text(conn, path, BASE, detail="from ticket", run_id=rid)
+    conn.execute("UPDATE runs SET build='one' WHERE run_id=?", (rid,))
+    conn.execute("INSERT INTO investigation(run_id,agency) VALUES(?,'north')", (rid,))
+    assert route not in route_values.learned(conn, run_id=rid)
+    assert not route_values.learn(conn, ["/unrelated" + path], "visited", run_id=rid)
+    assert not route_values.direct(conn, path, rid)
+    route_values.learn(conn, [path], "api", run_id=rid)
+    assert route_values.learned(conn, run_id=rid)[route][1] == "ticket"
+    other = _run(conn)[0]
+    conn.execute("UPDATE runs SET build='one' WHERE run_id=?", (other,))
+    conn.execute("INSERT INTO investigation(run_id,agency) VALUES(?,'north')", (other,))
+    assert route_values.learned(conn, run_id=other)[route][1] == "api"
+    conn.execute("UPDATE investigation SET agency='south' WHERE run_id=?", (rid,))
+    assert not route_values.direct(conn, path, rid)
+
+
+def test_incomplete_or_unrelated_search_cannot_claim_no_match(conn: sqlite3.Connection) -> None:
+    rid, pid, _, _ = _run(conn)
+    lid = _claim(conn, rid)
+    for op, value, source in [
+        ("goto", "", "all pages"),
+        ("wait", "No results", "/units | Fault"),
+        ("select", "Fault", "/units | Fault"),
+        ("wait", "1 of 5", "/units | Fault"),
+        ("wait", "No results", "/units | Online"),
+    ]:
+        _step(conn, rid, lid, pid, op, frame="/units", value=value)
+        with pytest.raises(ValueError, match="--missing"):
+            leases.record_page(conn, lid, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: source})
+
+
+def test_recording_reads_browser_steps_once(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn)
+    lid = _claim(conn, rid)
+    _step(conn, rid, lid, pid)
+    sql: list[str] = []
+    conn.set_trace_callback(sql.append)
+    try:
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            data={AC1: ("u-fault-7", "units | Fault")},
+            assertions={AC1: "red"},
+        )
+    finally:
+        conn.set_trace_callback(None)
+    assert len([q for q in sql if "SELECT" in q.upper() and "browser.step" in q]) == 1
+
+
+def test_route_resolution_has_a_bounded_query_count(conn: sqlite3.Connection, declared_screens: dict[str, Any]) -> None:
+    from argus.store import route_values
+
+    rid = _run(conn)[0]
+    detail = {"tabs": {"tabId": ["overview"]}}
+    mapper.save(conn, json.dumps([declared_screens | {"serving": detail}]), {AC1: FAULT})
+    for i in range(200):
+        route = f"/r{i}/:id"
+        pid = pages.ensure_page(conn, route)
+        conn.execute(
+            "INSERT INTO code_nodes(node_id,repo_id,rel_path,kind,name,terms) "
+            "VALUES(?,'web','App.tsx','route',?,'units')",
+            (1000 + i, route),
+        )
+        conn.execute("INSERT INTO page_nodes VALUES(?,?)", (pid, 1000 + i))
+        conn.execute("INSERT INTO route_values VALUES(?,'spec',?,'',1,'')", (route, f"/r{i}/7"))
+    sql: list[str] = []
+    conn.set_trace_callback(sql.append)
+    try:
+        assert route_values.resolve(conn, "/r99/:id", {}, rid)[1] == ("id",)
+        assert pages.page_for_path(conn, "/r99/7")
+    finally:
+        conn.set_trace_callback(None)
+    assert len(sql) < 20
+
+
+@BROWSER
+async def test_chromium_scopes_proof_to_the_visible_record_and_detects_a_later_spa_change(
+    conn: sqlite3.Connection, pool: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argus.integrations import session
+
+    with serving("127.0.0.1") as server:
+        ctx, net = await pool.context()
+        try:
+            net.cfg = netlayer.NetConfig(policy=GuardPolicy(version=1, staging_hosts=("127.0.0.1",)), api_origins=None)
+            net.research = True
+            page = await ctx.new_page()
+            await page.goto(server.url("/picker"))
+            await page.evaluate("history.replaceState({}, '', '/units/u7')")
+            await page.set_content(
+                '<main data-id="u7">u7 <b>green</b></main><aside data-itemid="u9">related u7 <b>red</b></aside>'
+            )
+            rid, pid, _, _ = _run(conn)
+            lid = _claim(conn, rid)
+            driver = session.LeaseBrowser(
+                Lease(lid, ctx, net, Mock()), conn, server.origin, rid, None, "explorer", None
+            )
+            monkeypatch.setattr(
+                session.LeaseBrowser, "resolve", AsyncMock(return_value=(page.locator("aside"), None, None))
+            )
+            await driver.assertion("red", "row", "")
+            assert driver.records == (research.scope("u9"),)
+            assert research.scope("u7") not in driver.records
+            browser = runtime.BrowserRuntime(
+                Mock(), Mock(), conn, Mock(), Mock(), driver=Mock(spec=runtime.RuntimeDriver)
+            )
+            s = session.Session(driver, conn, Mock(), base_url=server.origin, run_id=rid, actor="explorer")
+            browser.sessions[lid] = s
+            await browser.command(lid, "wait", "red")
+            assert browser.reached(lid, require_complete=True) == (pid, "/units/u7")
+            await page.evaluate("history.replaceState({}, '', '/dashboard')")
+            with pytest.raises(ValueError, match="evidence changed"):
+                browser.reached(lid, require_complete=True)
+        finally:
+            await ctx.close()
+
+
+@pytest.mark.asyncio
+async def test_saved_checks_require_a_visible_result_in_the_right_frame_after_a_complete_read(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argus.core.enums import MacroOp
+    from argus.core.models import MacroStep, NavMacro, PageTask
+    from argus.integrations import macros, page_check
+    from argus.store import navigation
+
+    rid, pid, _, _ = _run(conn)
+    page = Mock(url=BASE + "/units/u7", goto=AsyncMock())
+    page.frames = [page]
+    page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    net = Net(Mock(), CFG)
+    net.research = True
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
+    lease = Lease("L", Mock(pages=[page]), net, Mock())
+    task = PageTask(rid, pid, "/units/:unitId", None)
+    driver = page_check.LeasePage(conn, lease, page, Mock(), task, base_url=BASE, look_key="demo")
+    goto = MacroStep(op=MacroOp.GOTO, target="/units/u7")
+    wait = MacroStep(op=MacroOp.WAIT, value="red")
+    macro = NavMacro("ac:DEMO-7:ref:h", pid, (goto, wait), assert_text="red")
+    navigation.save_macro(conn, macro, source_run=rid)
+    assert (await driver.replay(macro, settle=False))[0]
+    assert (await driver.replay(macro, settle=True))[0]
+    page.get_by_text.assert_called_with("red", exact=True)
+    scoped = msgspec.structs.replace(macro, steps=(goto, msgspec.structs.replace(wait, target="old-ref")))
+    assert not (await driver.replay(scoped, settle=False))[0]
+    page.frames = [Mock(url=BASE + "/dashboard")]
+    assert not (
+        await macros.replay(conn, lease, macro, base_url=BASE, landed=AsyncMock(return_value=True), timeout_ms=1)
+    ).ok
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=False))
+    assert not (await driver.replay(macro, settle=False))[0]
+    monkeypatch.setattr(reach, "checked_missing", AsyncMock(return_value=""))
+    await driver.open(page.url)
+    assert net.incomplete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "message", "path", "expected"),
+    [
+        ("UnitDetail", "invalid field", "/units/u7", True),
+        ("Other", "invalid field", "/units/u7", None),
+        ("UnitDetail", "permission denied", "/units/u7", None),
+        ("UnitDetail", "invalid field", "/units/u9", None),
+    ],
+)
+async def test_only_the_recorded_response_error_can_reproduce_the_bug(
+    conn: sqlite3.Connection,
+    operation: str,
+    message: str,
+    path: str,
+    expected: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from argus.core.enums import MacroOp, SignalKind
+    from argus.core.models import MacroStep, MonitorHit, ReproPlan
+    from argus.integrations import page_check
+
+    rid, pid, _, _ = _run(conn)
+    page = Mock(url=BASE + "/units/u7", goto=AsyncMock())
+    net = Net(Mock(), CFG)
+    net.research = True
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
+    raw = json.dumps({"data": None, "errors": [{"message": message}]}).encode()
+    net.lookup.observe("POST", BASE + "/graphql", None, 200, raw, {})
+    plan = ReproPlan(
+        rid,
+        "bug",
+        None,
+        pid,
+        (MacroStep(op=MacroOp.GOTO, target="/units/u7"),),
+        match_keys=("UnitDetail",),
+        path="/units/u7",
+    )
+    hit = MonitorHit(SignalKind.GRAPHQL_ERROR, "200 POST /graphql " + operation + ": error", message, BASE + path, 1)
+    adapter = page_check.LeaseRepro(
+        conn, Lease("L", Mock(pages=[page]), net, Mock()), Mock(collect=AsyncMock(return_value=[hit])), BASE, plan
+    )
+    assert (await page_check.reproduce(adapter, plan))[0] is expected
+    assert net.incomplete
