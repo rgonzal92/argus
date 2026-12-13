@@ -149,16 +149,20 @@ def _pytest(lines: list[str]) -> list[CiFailure]:
             results.setdefault(node, set()).add(r["kind"])
             messages[node] = message or messages.get(node, "")
     failed = {i for i, kinds in results.items() if kinds & {"FAILED", "ERROR"}}
+    by_title: dict[str, list[str]] = {}
+    for node in sorted(failed):
+        by_title.setdefault(node.split("::", 1)[1].replace("::", "."), []).append(node)
     out = []
     for title, body in blocks:
         where = [m for line in body if (m := _PY_WHERE.match(line))]
-        matches = [i for i in sorted(failed) if i.split("::", 1)[1].replace("::", ".") == title]
+        matches = by_title.get(title, [])
         test = next(
             (i for m in reversed(where) for i in matches if i.split("::")[0] == m["file"]),
             matches[0] if len(matches) == 1 else None,
         )
         if test:
             failed.remove(test)
+            matches.remove(test)
         file = test.split("::")[0] if test else (where[-1]["file"] if where else "")
         at = next((int(m["line"]) for m in reversed(where) if m["file"] == file), None)
         e_lines = [line[1:].strip() for line in body if line.startswith("E ")]
