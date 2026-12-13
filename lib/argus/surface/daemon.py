@@ -193,7 +193,25 @@ class Daemon:
                 r = context.invoke(handler, self.ctx, req.argv, stdin=stdin, cwd=cwd)
                 return context.book_cli_tokens(self.ctx, req.op, r)
 
-            reply = await asyncio.to_thread(booked)
+            if req.op == "run record-page" and (rt := self.ctx.browser) is not None:
+                try:
+                    args = Args(req.argv)
+                    lid = args.opt("--lease") or next(
+                        (
+                            v
+                            for v in req.argv
+                            if self.ctx.db().execute("SELECT 1 FROM run_pages WHERE lease_id=?", (v,)).fetchone()
+                        ),
+                        "",
+                    )
+                    async with rt.record_lock(lid):
+                        if any(args.values(flag) for flag in ("--verified", "--failed", "--no-match")):
+                            await rt.recheck(lid)
+                        reply = await asyncio.to_thread(booked)
+                except (ValueError, context.Failure) as e:
+                    return _refused(str(e))
+            else:
+                reply = await asyncio.to_thread(booked)
         if reply.meta.get("stop"):
             self.stop()
         if isinstance(lease := reply.meta.get("lease"), str) and (rt := self.ctx.browser) is not None:

@@ -128,6 +128,12 @@ class FakeRuntime:
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
         self.closed = False
 
+    def record_lock(self, lease_id: str) -> asyncio.Lock:
+        return asyncio.Lock()
+
+    async def recheck(self, lease_id: str) -> None:
+        pass
+
     def reached(self, lease_id: str, *, require_complete: bool = False) -> tuple[int | None, str] | None:
         return None
 

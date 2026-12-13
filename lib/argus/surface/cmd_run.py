@@ -344,8 +344,8 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     assertions: dict[str, str] = {}
     for pair in args.values("--assert-text"):
         ref, _, value = pair.partition("=")
-        if not value.strip() or value == "idle" or ref in assertions or not verified:
-            raise Usage("--assert-text needs one <AC>=<visible text> per verified criterion")
+        if not value.strip() or value == "idle" or ref in assertions or not (verified or failed):
+            raise Usage("--assert-text needs one <AC>=<visible text> per verified or failed criterion")
         assertions[ref] = value
     pairs = [dict(v.partition("=")[::2] for v in args.values(f)) for f in ("--data", "--found-by")]
     no_match, bare = args.many("--no-match"), args.many("--no-preconditions")
@@ -375,7 +375,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         )
     if gap is not None and (not gap.strip() or outcome != ["done"] or verified or failed or no_match):
         raise Usage(f'argus run record-page --lease {lease} --done --missing "<exact piece>"')
-    if bool(verified) != bool(checked and checked.strip()):
+    if (verified and not (checked and checked.strip())) or (checked and not (verified or failed)):
         raise Usage(
             f"--verified needs --checked. argus run record-page --lease {lease} --done --verified <ids> "
             '--checked "<what you asserted, naming the content or interaction>"'
@@ -422,7 +422,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             rule=rule or "",
             expected=expected or "",
             gap=gap or "",
-            reached=ctx.browser.reached(lease, require_complete=bool(verified or no_match))
+            reached=ctx.browser.reached(lease, require_complete=bool(verified or failed or no_match))
             if ctx.browser is not None
             else None,
             data={ref: (item, pairs[1][ref]) for ref, item in pairs[0].items()},

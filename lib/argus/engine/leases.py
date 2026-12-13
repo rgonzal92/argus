@@ -580,7 +580,12 @@ def _empty_search(steps: list[Event], search: str) -> bool:
         return False
     for step in reversed(steps[:-1]):
         p = step.payload
-        if p.get("frame") != source or p.get("op") == "goto":
+        if (
+            p.get("frame") != source
+            or step.page_id != steps[-1].page_id
+            or p.get("op") == "goto"
+            or re.search(r"(?i)\b(?:\d+ of [1-9]\d*|next page|load more|page \d+)\b", str(p.get("value")))
+        ):
             return False
         if p.get("op") != "wait":
             return (
@@ -698,12 +703,16 @@ def record_page(
         steps = [
             e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id
         ]
+        if steps and (session := steps[-1].payload.get("session")):
+            steps = [e for e in steps if e.payload.get("session") == session]
         doubt, data = _doubt(conn, page, steps, reached, checked), data or {}
         missing = {}
         lookup = conn.execute("SELECT failure,scope FROM lookup_leases WHERE lease_id=?", (lease_id,)).fetchone()
-        if (no_match or any(v[0] is ObligationStatus.VERIFIED for v in resolutions.values())) and (
+        if (no_match or resolutions) and (
             research.issue(conn, page.run_id)
-            or (lookup and (lookup[0] or (lookup[1] and lookup[1] != research.live(conn, page.run_id))))
+            or (
+                lookup and (lookup[0] or (lookup[1] and (not reached or lookup[1] != research.live(conn, page.run_id))))
+            )
         ):
             raise ValueError(
                 f"Incomplete lookup ({(lookup and lookup[0]) or 'agency or Build changed'}). "
@@ -716,7 +725,7 @@ def record_page(
                 continue
             key = research.key(conn, page.run_id, o.ref, o.text)
             if (
-                (o.ref in no_match or resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED)
+                (o.ref in no_match or i in resolutions)
                 and not (
                     final
                     and isinstance(active := final.payload.get("live"), list)
@@ -746,22 +755,41 @@ def record_page(
                     why = why or (
                         "missing expected result" if rule.strip() else "missing live setting and applicable rule"
                     )
-                elif not doubt and resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED:
+                elif not doubt and i in resolutions:
                     _need_data(lease_id, {i: o}, resolutions, data, no_preconditions)
-                    why = why or missing_settings(research.settings(conn, key), rule, steps[:-1])
+                    why = why or missing_settings(
+                        research.settings(conn, key),
+                        rule,
+                        steps[:-1],
+                        research.scope(data[o.ref][0]) if o.ref in data else "",
+                    )
             elif (
-                assertion
+                resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED
+                and assertion
                 and final
                 and final.payload.get("value") == assertion
                 and (not ticket_result(o.text, assertion) or research.needs_live(conn, key, assertion))
             ):
                 why = why or "assertion lacks an exact ticket or source result"
+            if (
+                i in resolutions
+                and resolutions[i][0] is ObligationStatus.FAILED
+                and not o.hint
+                and not (
+                    assertion
+                    and expected
+                    and expected != assertion
+                    and not doubt
+                    and (o.ref in data or o.ref in no_preconditions)
+                    and (research.needs_live(conn, key) or ticket_result(o.text, expected))
+                )
+            ):
+                why = why or "missing evidence of a different observed result"
             if why:
                 missing[i] = mask(why[:EVIDENCE_CHARS])
         if missing:
             resolutions = {i: v for i, v in resolutions.items() if i not in missing}
             assertions = {r: t for r, t in (assertions or {}).items() if r not in {mine[i].ref for i in missing}}
-            finding = None
         _need_data(lease_id, mine, resolutions, data, no_preconditions)
         for i, o in mine.items():
             if (
@@ -775,18 +803,21 @@ def record_page(
         confirmed: dict[str, str] = {}
         if assertions and not doubt:
             eligible = {
-                o.ref
+                o.ref: resolutions[i][0]
                 for i, o in mine.items()
-                if o.kind is ObligationKind.ACCEPTANCE_CRITERION
-                and i in resolutions
-                and resolutions[i][0] is ObligationStatus.VERIFIED
+                if o.kind is ObligationKind.ACCEPTANCE_CRITERION and i in resolutions
             }
             for ref, text in assertions.items():
                 if (
                     ref not in eligible
                     or not final
                     or final.page_id != page.page_id
-                    or not matches_assertion(text, final.payload.get("op"), final.payload.get("value"), expected)
+                    or not matches_assertion(
+                        text,
+                        final.payload.get("op"),
+                        final.payload.get("value"),
+                        expected if eligible[ref] is ObligationStatus.VERIFIED else "",
+                    )
                 ):
                     raise ValueError(
                         f"--assert-text {ref} needs a matching final browser wait and --expected on the leased page. "
@@ -812,6 +843,16 @@ def record_page(
                         doubt = "scoped assertion does not identify the qualifying record"
                     elif path.startswith("/") or item in frame.split("/"):
                         confirmed[ref] = path if path.startswith("/") else frame
+        if doubt:
+            missing.update(
+                {
+                    i: doubt
+                    for i, v in resolutions.items()
+                    if v[0] is ObligationStatus.FAILED
+                    and mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION
+                    and not mine[i].hint
+                }
+            )
         if not doubt and not missing:
             for ref, path in confirmed.items():
                 route_values.learn(

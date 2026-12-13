@@ -13,6 +13,7 @@ Probes are run through the `run_probe` callback passed to `Session`; with none g
 
 import json
 import re
+import secrets
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -141,6 +142,14 @@ def _errors(operation: str = "") -> Iterator[None]:
         raise SessionError(operation + first_line(e)) from None
 
 
+RENDERED = r"""el => {
+    const row = el.closest('[data-id],[data-itemid],a[href]');
+    const overlay = !!el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
+    const ids = row ? [row.dataset.id || row.dataset.itemid, row.origin === location.origin && row.pathname] : [];
+    return [overlay, ids.filter(Boolean), el.innerText.trim().replace(/\s+/g, " ")];
+}"""
+
+
 @dataclass
 class LeaseBrowser:
     """Playwright operations for one Session on its current page."""
@@ -158,7 +167,7 @@ class LeaseBrowser:
     mode: str = ""
     records: tuple[str, ...] = ()
     live: tuple[str, ...] = ()
-    proof: tuple[Page, Frame, str, str] | None = None
+    proof: tuple[Page, Frame, str, str, Target, object] | None = None
     requested: str = ""
     _settled_page: Page | None = None
 
@@ -278,8 +287,7 @@ class LeaseBrowser:
             return hits, pid, path
 
     async def open(self, url: str) -> None:
-        self._response = None
-        self.requested = ""
+        self._response, self.requested = None, ""
         if not declared(self.conn, url, self.run_id, self.lease.network.cfg.route_params):
             raise SessionError("No current route declaration. Follow a link from the app.")
         with _errors():
@@ -294,8 +302,7 @@ class LeaseBrowser:
             return await checked_missing(self.lease, await self.lease.page(), self._response)
 
     async def replay(self, macro: NavMacro) -> Replay:
-        self._response = None
-        self.requested = ""
+        self._response, self.requested = None, ""
         with _errors():
             done = await replay(
                 self.conn, self.lease, macro, base_url=self.base_url, build=self.build, run_id=self.run_id
@@ -328,31 +335,27 @@ class LeaseBrowser:
                 )
                 await target.wait_for(timeout=self.timeout_ms)
                 frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame()
-                if not frame or " ".join((await target.inner_text()).split()) != what:
+                if not frame:
                     raise SessionError("Wait for the exact rendered text")
             else:
                 frame = await wait_for_text(page, what, self.timeout_ms, exact=True)
             if not is_staging(self.lease.network.cfg, frame.url):
                 raise SessionError("Unconfirmed assertion origin")
-            self.proof, self.frame_url = (page, frame, page.url, frame.url), frame.url
+            match = target or frame.get_by_text(what, exact=True).filter(visible=True).first
+            overlay, identity, rendered = snapshot = await match.evaluate(RENDERED)
+            if rendered != what:
+                raise SessionError("Wait for the exact rendered text")
+            self.proof, self.frame_url = (page, frame, page.url, frame.url, match, snapshot), frame.url
             self.mode = (
-                "frame"
+                "overlay"
+                if overlay
+                else "frame"
                 if frame is not page.main_frame
                 else "popup"
                 if page is not self.lease.context.pages[0]
                 else "shell"
             )
-            if target:
-                # Bind proof to the matched element's nearest record, never surrounding text.
-                overlay, identity = await target.evaluate("""el => {
-                    const row = el.closest('[data-id],[data-itemid],a[href]');
-                    const overlay=!!el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
-                    if (!row) return [overlay,[]];
-                    const id = row.dataset.id || row.dataset.itemid;
-                    return [overlay,[id, row.origin === location.origin && row.pathname].filter(Boolean)];
-                }""")
-                self.mode = "overlay" if overlay else self.mode
-                self.records = tuple(research.scope(v) for v in identity)
+            self.records = tuple(research.scope(v) for v in identity) if target else ()
             self.live = tuple(self.lease.network.lookup.live(self.records))
 
     async def eval(self, expression: str, scope: str | None = None, *, refs: str = "") -> object:
@@ -401,7 +404,7 @@ class Session:
         self.locations: list[tuple[int | None, str, str, tuple[str, ...], list[str], str]] = []
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
-        self._settled = False
+        self.session_id, self._settled = secrets.token_hex(12), False
         self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self.path = ""  # and its URL path: a page the store does not know is still somewhere

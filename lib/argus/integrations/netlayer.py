@@ -396,8 +396,7 @@ class Net:
     """The network layer of one context; made by `install`."""
 
     def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = None) -> None:
-        self.research = False
-        self.lookup = lookup.Lookup()
+        self.research, self.lookup = False, lookup.Lookup()
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
         # Hosts a write was refused to for not being a staging host (a page's telemetry, its feature flags), lower

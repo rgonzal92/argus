@@ -739,22 +739,38 @@ def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says
 def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
+    claimed = next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == lease)
     with db.write(conn):  # the explorer's browser goto, as the browser commands log it
         step: dict[str, JsonValue] = {
             "lease_id": lease,
             "op": MacroOp.GOTO.value,
-            "target": "/zone-reports",
+            "target": claimed.route,
             "value": "",
         }
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
+        for frame, value in [("/settings", "Mode: enabled"), (claimed.route, "NaN")]:
+            events.append(
+                conn,
+                run_id,
+                f"explorer:{lease}",
+                BROWSER_STEP,
+                {"lease_id": lease, "frame": frame, "op": "wait", "target": "field", "value": value},
+                page_id=page_id,
+            )
     first, *rest = mine(conn, run_id, page_id)
     argv = [lease, "--blocked", "--failed", str(first), "--bug", "Drift badge shows NaN", "--severity", "high"]
     out = ok(
         ctx,
         cmd_run.run_record_page,
         *argv,
+        "--checked",
+        "badge",
+        "--no-preconditions",
+        claimed.step,
+        "--assert-text",
+        claimed.step + "=NaN",
         "--rule",
-        "Drift is numeric",
+        "Mode=enabled | Drift is numeric",
         "--expected",
         "a number",
         "--symptom",
@@ -778,7 +794,8 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
     plan = triage.repro_plan(conn, bug.bug_id, run_id=run_id)  # bug reverify replays these: reach page, wait for NaN
     assert (
         plan is not None
-        and [(s.op, s.value) for s in plan.steps] == [(MacroOp.GOTO, "")]
+        and [(s.op, s.value) for s in plan.steps]
+        == [(MacroOp.GOTO, ""), (MacroOp.WAIT, "Mode: enabled"), (MacroOp.WAIT, "NaN")]
         and plan.expect_texts == ("NaN",)
     )
 

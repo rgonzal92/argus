@@ -124,7 +124,7 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
             "lease_id": claim.lease_id,
             "op": MacroOp.WAIT.value,
             "target": "",
-            "value": "Drift",
+            "value": "NaN" if broken else "Drift",
             "frame": claim.route,
         }
         events.append(conn, run_id, actor, BROWSER_STEP, dict(looked), page_id=claim.page_id)  # the check: a wait
@@ -149,7 +149,7 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
         no_preconditions=bare,
         rule="Mode=enabled | Drift is numeric",
         expected="number" if bug else "Drift",
-        assertions={} if bug else dict.fromkeys(bare, "Drift"),
+        assertions=dict.fromkeys(bare, "NaN" if bug else "Drift"),
     )
 
 
