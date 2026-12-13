@@ -44,17 +44,26 @@ _Avoid_: staleness
 One thing a Run owes a check before it may close: an acceptance criterion, an impacted page, a hidden state or a backend sweep.
 _Avoid_: case, test case, check
 
+**Page step**:
+A check of a **Page** itself. It cannot resolve an acceptance criterion that has its own **Criterion step**.
+
 **Criterion step**:
-One acceptance criterion as its own queue step, on the page where its result is checked. Its explorer may take several steps across pages to set up the criterion's preconditions, and must end on that page. No page step resolves it.
+A separate queue step for one acceptance criterion on the **Page** where its result is checked. The **Explorer** may visit other pages to meet the preconditions but must finish on that Page.
 _Avoid_: AC page, criterion page
+
+**Blocked step**:
+A **Page step** or **Criterion step** that could not be completed. Its reason belongs to that step's latest attempt and stops applying when the step is queued again.
 
 **Unverified**:
 An obligation status: looked at, but not truly checked (the explorer ended on another page, made no check, found no matching data, or the sweep was cut short). A check that did not stand is first tried again while its step has tries left; only the last try is recorded Unverified. It does not hold the close Gate, and the Run's QA Status is then BLOCKED, never PASSED.
 _Avoid_: partial pass, soft pass
 
 **Hint**:
-What a Jira comment or the code says about an acceptance criterion the ticket left unsettled: a comment that names the criterion, else the validation rules the code holds for the one field it names. The criterion is explored against its hint, but a hint decides nothing: whatever is recorded for the criterion ends Unverified, with the hint and what was found as its reason. The hint stays with the criterion until its text changes.
+Guidance for an unsettled criterion from a Jira comment that names it or, if none does, from the code's validation rules for the one field the criterion names. A **Run** keeps the original Hint and any **Criterion step** across re-plans and **Build changes** until the criterion's text changes.
 _Avoid_: assumption, answer
+
+**Hinted criterion**:
+An acceptance criterion explored against a **Hint**. Whatever the check finds, the criterion ends **Unverified** with the Hint and what was found as its **Unverified reason**.
 
 **Unverified reason**:
 Why an obligation ended Unverified: a hint nobody could settle, a check that did not stand, no matching data, an unplaced bug, no log source, a cut-short sweep, or an obligation still open at close. It is stored with the obligation when it is resolved, and the report, the Jira comment and `run status` all read it there.
@@ -77,7 +86,7 @@ How much LLM exploration a Run may dispatch: lean, standard or deep. It chooses 
 _Avoid_: limit, cap, quota
 
 **Pre-pass**:
-The deterministic checks a Run performs on its pages before any LLM is involved.
+The deterministic checks a **Run** performs on its **Pages** before any LLM is involved. A blocked **Page step** reopens its Page's clean Pre-pass check, while a blocked **Criterion step** leaves it intact.
 _Avoid_: precheck, dry run
 
 ### Actors
@@ -98,8 +107,11 @@ What an explorer is handed for one page: its obligations, what the pre-pass foun
 _Avoid_: prompt
 
 **Lease**:
-An explorer's time-limited claim on one page of a Run.
+An **Explorer**'s time-limited claim on one **Page step** or **Criterion step** in a **Run**.
 _Avoid_: lock
+
+**Lease availability**:
+Whether a **Run** has room for another **Lease** under the **Workspace**'s current limit across all Runs and a lean Run's limit of one. A lower limit restricts new claims and leaves live Leases intact.
 
 **Persona**:
 A signed-in identity argus tests as, defined by its role.
@@ -118,8 +130,11 @@ A route of a module app that a shell mounts under a splat route, opened at the U
 _Avoid_: micro-frontend route
 
 **Sweep**:
-The backend log search before the close Gate, over the hours the Run's trace ids were captured in, at most 4 calls.
+The backend log search before the close **Gate**, covering the times the **Run** captured trace or **Fixture** IDs, in at most four calls.
 _Avoid_: log scan
+
+**Sweep plan**:
+The exact ordered set of log calls given to the **Coordinator** for a **Sweep**, including their time ranges and IDs. Results require a saved plan and exactly one reply per call in that order, even when a call returns no log lines.
 
 **Warm profile**:
 A persona's persistent browser profile kept open and refreshed between Runs so its sign-in stays active.
