@@ -187,10 +187,10 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     except TimeoutError:
         return lead + view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
     except (prepass.PrepassError, fsm.FsmError) as e:
-        raise Refused(str(e), next_step=fsm.next_step(conn, run_id)) from None
+        raise Refused(str(e), next_step=fsm.next_step(conn, run_id, max_explorers=cfg.browser.max_explorers)) from None
     said = fence(env.detail) if env.detail else "healthy"
     head = f"{lead}run {run_id}: {run.status}, build {run.build or 'unknown'}, {said}"
-    return view.status(conn, run_id, head=head)
+    return view.status(conn, run_id, most=ctx.config.browser.max_explorers, head=head)
 
 
 def _torn(done: _Torn, *, orphans_only: bool = False) -> str:
@@ -230,7 +230,9 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
             run = await fsm.abort_with_teardown(conn, run_id, " ".join(why), fsm.HUMAN, teardown)
     except fsm.FsmError as e:
         raise Refused(str(e), next_step=f'argus run close --abort {run_id} "<why>"') from None
-    return _torn(done, orphans_only=True) + view.status(conn, run_id, head=f"run {run_id}: {run.status}")
+    return _torn(done, orphans_only=True) + view.status(
+        conn, run_id, most=ctx.config.browser.max_explorers, head=f"run {run_id}: {run.status}"
+    )
 
 
 async def bug_reverify(ctx: Ctx, args: Args) -> str:
@@ -243,7 +245,7 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     with _errors():
         again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
     status = triage.record_reverify(conn, plan.run_id, bug_id, again, evidence_cas=blob)  # no verdict: Gate moves on
-    return view.reverified(conn, plan.run_id, bug_id, status, again, why)
+    return view.reverified(conn, plan.run_id, bug_id, status, again, why, most=ctx.config.browser.max_explorers)
 
 
 async def auth_login(ctx: Ctx, args: Args) -> Reply:

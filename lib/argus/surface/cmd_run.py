@@ -37,7 +37,7 @@ def _engine(ctx: Ctx, run_id: str | None = None) -> Iterator[sqlite3.Connection]
     try:
         yield conn
     except (*REFUSED, ValueError) as e:
-        step = fsm.next_step(conn, run_id) if run_id and runs.get(conn, run_id) else ""
+        step = fsm.next_step(conn, run_id, max_explorers=_most(ctx)) if run_id and runs.get(conn, run_id) else ""
         raise Refused(str(e), next_step=step) from e
 
 
@@ -138,7 +138,7 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
                 _field_list(ctx, key)
         run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, personas=names)
         _learn(ctx, conn, ticket)
-        return view.status(conn, run_id, head=hydrator.render(hydrator.load(ctx.cas, run)))
+        return view.status(conn, run_id, most=_most(ctx), head=hydrator.render(hydrator.load(ctx.cas, run)))
 
 
 def run_start(ctx: Ctx, args: Args) -> str:
@@ -164,7 +164,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
         key = next(iter(keys), None)
         live = [r for r in runs.open_runs(conn) if (r.ticket_key, r.persona, r.tenant) == (key, p, tn)]
         if key and (old := next((r for r in reversed(live) if r.status in fsm.BEFORE_CLOSED), None)):
-            return view.status(conn, old.run_id, head=f"resumed {old.run_id}: an open Run for {key}")
+            return view.status(conn, old.run_id, most=_most(ctx), head=f"resumed {old.run_id}: an open Run for {key}")
         run = fsm.start(
             conn, mode=mode, persona=p, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review
         )
@@ -243,7 +243,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 sweep=ctx.config.grafana.sweep,
                 hint=facts.criterion_hint,
             )
-        return view.status(conn, run_id)
+        return view.status(conn, run_id, most=_most(ctx))
 
 
 def run_claim_page(ctx: Ctx, args: Args) -> str:
@@ -427,7 +427,9 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
         name, out = run_id or "macros", ctx.views_dir / "specs"
         files = {".spec.ts": b.playwright, ".curl.sh": b.curl, ".har": json.dumps(b.har, indent=1), ".py": b.pytest}
         paths = [write_file(out / f"{'test_' * (k == '.py')}{name}{k}", t) for k, t in files.items() if t is not None]
-        return view.written(paths, fsm.next_step(conn, run_id) if run_id else "argus run status")
+        return view.written(
+            paths, fsm.next_step(conn, run_id, max_explorers=_most(ctx)) if run_id else "argus run status"
+        )
 
 
 def _fixed(conn: sqlite3.Connection, keys: list[str]) -> tuple[list[Bug], str, list[str]]:
@@ -453,6 +455,6 @@ def inbox(ctx: Ctx, args: Args) -> str:
         unchecked, missing = "", list[str]()
         if isinstance(fixed, list) and (keyed := triage.filed(conn)):
             fixed, unchecked, missing = _fixed(conn, sorted(keyed))
-        text, summary = inbox_view.inbox(conn, assigned, fixed, unchecked, missing)
+        text, summary = inbox_view.inbox(conn, assigned, fixed, unchecked, missing, most=_most(ctx))
         path = write_file(ctx.views_dir / "INBOX.md", text)
         return f"{inbox_view.warning(assigned, fixed, unchecked, missing)}inbox: {path}\n{summary}\n"
