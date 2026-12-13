@@ -9,8 +9,7 @@ from pathlib import Path
 import msgspec
 
 from argus.codemap.impact import ImpactHit
-from argus.codemap.status import MapperRow, MapStatus
-from argus.codemap.sync import SyncReport
+from argus.codemap.sync import MapperRow, MapStatus, SyncReport
 from argus.core.models import Bug, BugHit, Draft, JsonValue, Sighting, TicketSummary, TokenTotals, encode_json
 from argus.core.sanitize import clean, fence, for_model, mask
 from argus.engine import triage
