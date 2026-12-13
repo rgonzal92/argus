@@ -15,6 +15,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 import test_admin
 import test_guard
+import test_leases
 from argus.core import policy as pol
 from argus.core.auth import (
     CHECK_FAILED,
@@ -30,10 +31,13 @@ from argus.core.auth import (
 )
 from argus.core.config import AuthConfig, GuardPolicy, parse_config
 from argus.core.models import encode_json
+from argus.engine import leases
 from argus.integrations import auth as auth_mod
 from argus.integrations.auth import summarize, verdict
 from argus.integrations.browser_pool import ProfileError, profile_dir
 from argus.integrations.netlayer import Net
+from argus.integrations.runtime import LeaseRefused
+from argus.store import db
 from argus.surface import admin, browser, cli
 from argus.surface.context import Args, Ctx
 from argus.views import setup
@@ -452,3 +456,36 @@ async def test_workspace_login_owns_one_profile_across_checks_and_expiry(
     assert pool.warm() and launch.await_count == 3
     await rt.keep_warm(rt.auth.warm_until() + 1)
     assert not pool.warm()
+
+
+@pytest.mark.asyncio
+async def test_browser_session_resets_failures_and_releases_expired_leases(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (ctx.argus_dir / "config.toml").write_text(f'[app]\nbase_url="{APP}"\n')
+    call(ctx)
+    ctx.vault.put("login", b'{"cookies":[],"origins":[]}')
+    conn = ctx.db()
+    run, _ = test_leases._run(conn, {"/items": 1.0})
+    claim = test_leases._claim(conn, run, db.now_ms())
+    lease = claim.lease_id
+    rt = browser.runtime_for(ctx, breaker=2)
+    page = MagicMock(spec=Page, url=APP, frames=[])
+    page.is_closed.return_value = False
+    profile = MagicMock(spec=BrowserContext, pages=[])
+    profile.new_page.return_value = page
+    monkeypatch.setattr(rt._pool, "_browser", MagicMock(new_context=AsyncMock(return_value=profile), close=AsyncMock()))
+    with pytest.raises(LeaseRefused, match="unknown probe"):
+        await rt.probe(lease, "unknown")
+    assert "name the call" in await rt.probe(lease, "network_fault")
+    for _ in range(2):
+        with pytest.raises(LeaseRefused, match="unknown probe"):
+            await rt.probe(lease, "unknown")
+    with pytest.raises(LeaseRefused, match="in a row"):
+        await rt.command(lease, "snapshot")
+    leases.release(conn, lease, reason="test")
+    assert await rt.drop_dead(db.now_ms()) == [lease]
+    assert not rt.sessions and not rt.fails and not rt._pool.leases()
+    with pytest.raises(LeaseRefused, match="not live"):
+        await rt.command(lease, "snapshot")
+    await rt.close()

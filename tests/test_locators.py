@@ -4,14 +4,18 @@ regression when the role and name anchor is the one that stopped matching; refs 
 internal aria snapshot, so the refs the model holds keep working."""
 
 import re
+import sqlite3
 import statistics
 import time
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
+from playwright.async_api import Page
 
 from argus.core.enums import SignalKind
 from argus.core.models import FRAME_SEP, Locator
+from argus.integrations import locators
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import (
     LocatorMiss,
@@ -306,3 +310,58 @@ async def test_a_ref_in_the_iframe_becomes_an_intent_with_its_frame_chain(
     root = frame_root(page, loc.frame_chain)
     assert await root.get_by_role("link", name="Fan Coil South 1", exact=True).count() == 1
     assert FRAME_SEP not in loc.frame_chain  # one level deep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("matches", [0, 1, 2])
+async def test_only_a_unique_fallback_can_replace_a_missing_role(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, matches: int
+) -> None:
+    with db.write(conn):
+        pid = ensure_page(conn, "/form")
+        original = Locator(page_id=pid, intent="save", aria_role="button", aria_name="Save", stable_selector="#save")
+        save_locator(conn, original, "a")
+    page = Mock(spec=Page)
+    page.get_by_role.return_value.count = AsyncMock(return_value=0)
+    target = page.locator.return_value
+    target.count = AsyncMock(return_value=matches)
+    target.evaluate = AsyncMock(return_value={"testId": "new", "selector": "#save"})
+    page.get_by_test_id.return_value.count = AsyncMock(return_value=1)
+    monkeypatch.setattr(locators, "_attached", AsyncMock())
+    if matches != 1:
+        with pytest.raises(LocatorMiss, match="matches one element"):
+            await resolve(conn, page, pid, "save")
+        assert get_locator(conn, pid, "save") == original
+        return
+    result = await resolve(conn, page, pid, "save")
+    assert result.healed and result.a11y_regressed and result.target is target
+    assert result.stored.test_id == "new" and result.stored.aria_role is None
+    cached = await resolve(conn, page, pid, "save")
+    assert cached.anchor == "test_id" and not cached.healed
+    assert conn.execute("SELECT count(*) FROM signals").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unique", [True, False])
+async def test_frame_ref_keeps_only_unique_anchors_and_disposes_handles(unique: bool) -> None:
+    page = Mock(spec=Page)
+    target = page.get_by_ref.return_value
+    target.count = AsyncMock(return_value=1)
+    target.evaluate = AsyncMock(return_value={"testId": "shared", "selector": "#shared"})
+    owner = Mock(evaluate=AsyncMock(return_value="#editor"), dispose=AsyncMock())
+    frame = Mock(parent_frame=Mock(parent_frame=None), frame_element=AsyncMock(return_value=owner))
+    handle = Mock(owner_frame=AsyncMock(return_value=frame), dispose=AsyncMock())
+    target.element_handle = AsyncMock(return_value=handle)
+    root = page.frame_locator.return_value
+    root.get_by_test_id.return_value.count = AsyncMock(return_value=2)
+    root.locator.return_value.count = AsyncMock(return_value=2)
+    root.get_by_role.return_value.count = AsyncMock(return_value=1 if unique else 2)
+    loc = await anchors_from_ref(page, 1, "e2", '- button "Save" [ref=e2]')
+    owner.dispose.assert_awaited_once()
+    handle.dispose.assert_awaited_once()
+    if unique:
+        assert loc == Locator(
+            page_id=1, intent="save button", frame_chain="#editor", aria_role="button", aria_name="Save"
+        )
+    else:
+        assert loc is None
