@@ -22,14 +22,15 @@ from conftest import ROOT
 # Raised 2026-12-12 past its ceiling (user decision): surface 1568, so close says when it read no Build
 # Raised 2026-12-12 (user decision): lib total 15,000, split in proportion to each layer's use; hooks stay 550.
 # From here a cap holds headroom: raising one past these needs the user's sign-off again.
+# Approved architecture rebalance transfers 100 surface and 50 views statements to engine.
 BUDGETS = {
     "core": 1442,
     "store": 1270,
     "codemap": 2850,
     "integrations": 4432,
-    "engine": 2338,
-    "views": 738,
-    "surface": 1930,
+    "engine": 2488,
+    "views": 688,
+    "surface": 1830,
 }
 LIB_TOTAL = 15_000
 HOOKS_BUDGET = 550

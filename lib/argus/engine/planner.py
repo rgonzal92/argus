@@ -9,29 +9,22 @@ before the write opens."""
 
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from argus.core.enums import BudgetMode, ObligationKind, PageReason, RunMode, RunStatus
 from argus.core.models import RunRecord, encode_json
 from argus.core.sanitize import clean, mask
-from argus.engine import fsm, hydrator, obligations, unverified
+from argus.engine import decisions, fsm, hydrator, obligations, unverified
 from argus.engine.hydrator import ACTOR, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
-from argus.store import coverage, db, decisions, events, pages, run_pages, runs
+from argus.store import coverage, db, events, pages, run_pages, runs
 from argus.store.cas import CAS
 
 K = ObligationKind
 OBLIGATION_DELETED = "obligation.deleted"
 BACKEND_REF = "backend"
 COMMENT_CAP = 200  # characters of a quoted comment
-Hint = Callable[[int, str], str]  # (page, criterion text) -> what the code says about it, or ''
-
-
-def _no_hint(page_id: int, text: str) -> str:
-    return ""
-
-
 GATES = (RunStatus.AWAITING_PLAN_APPROVAL, RunStatus.AWAITING_CLOSE_DECISION)
 _PATH = re.compile(r"(?<![\w/])/[\w:/#.-]*")
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
@@ -91,10 +84,9 @@ def build(
     facts: CodeFacts,
     extra: Sequence[str],
     sweep: bool = True,
-    hint: Hint = _no_hint,
 ) -> Plan:
     """The Run's pages and obligations, computed outside any write. Raises PlanError when there is no page.
-    `sweep` False ([grafana] sweep = false): no backend sweep obligation, so nothing waits for logs. `hint`
+    `sweep` False ([grafana] sweep = false): no backend sweep obligation. `facts.criterion_hint`
     gives what the code says about an unsettled criterion: it is added to the criterion's reason, nothing else."""
     table = _page_table(conn)
     named: dict[int, PageReason] = {}
@@ -117,7 +109,8 @@ def build(
     unsettled = {
         ac.id: unverified.NOT_SETTLED
         for ac in acs
-        if hydrator.criterion_question(run.ticket_key or "", ac) in asked  # this text's question: an edit settles it
+        if decisions.criterion_question(run.ticket_key or "", ac.id, ac.text)
+        in asked  # this text's question: an edit settles it
     }
     prior = {(o.ref, o.text): o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION, active=True)}
     existing = {(p.step, p.page_id) for p in run_pages.for_run(conn, run.run_id) if p.step}
@@ -138,7 +131,7 @@ def build(
         if ac.id in unsettled:  # a comment that names the criterion comes before what the code says
             its_id = re.compile(rf"(?i)\b{re.sub(r'\W', r'\\W?', ac.id)}\b")
             quoted = next((c for c in dossier.ticket.comments if its_id.search(c)), "") if dossier.ticket else ""
-            said = hint(page_id, ac.text) if page_id is not None and not quoted else ""
+            said = facts.criterion_hint(page_id, ac.text) if page_id is not None and not quoted else ""
             quote = f'{unverified.COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
             unsettled[ac.id] += quote if quoted else f"{unverified.HINTED}{said}" * bool(said)
             steps += [(ac.id, page_id)] if page_id is not None and (quoted or said) else []  # explored, then capped
@@ -183,12 +176,11 @@ def plan(
     *,
     extra_routes: Sequence[str] = (),
     sweep: bool = True,
-    hint: Hint = _no_hint,
 ) -> RunRecord:
     """T3 then the plan Gate in one write: queue the pages, add the obligations, take T4, and T5 when the Gate
     has nothing to decide (6.4)."""
     run = _run(conn, run_id)
-    p = build(conn, run, hydrator.load(cas, run), facts, extra_routes, sweep, hint)
+    p = build(conn, run, hydrator.load(cas, run), facts, extra_routes, sweep)
     with db.write(conn):
         _apply(conn, run_id, p)
         body = {"pages": len(p.pages), "obligations": len(p.obligations)}
@@ -203,8 +195,8 @@ def replan(
     facts: CodeFacts,
     ticket: Ticket,
     *,
+    base_url: str = "",
     sweep: bool = True,
-    hint: Hint = _no_hint,
 ) -> RunRecord:
     """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket and its
     ambiguities; an obligation whose text is unchanged keeps its
@@ -216,9 +208,10 @@ def replan(
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
     dossier = hydrator.discover(conn, run, facts, ticket)
     amb = dossier.ambiguities
-    p = build(conn, run, dossier, facts, (), sweep, hint)
+    p = build(conn, run, dossier, facts, (), sweep)
     h = cas.put(encode_json(dossier))
     with db.write(conn):
+        hydrator.learn_routes(conn, ticket, base_url)
         if (now := _run(conn, run_id).status) not in GATES:  # HYDRATED -> PLANNED is T3, not a re-plan
             raise PlanError(f"{run_id} is {now}; re-plan from a Gate")
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})

@@ -30,11 +30,11 @@ from argus.core.models import (
     RunRecord,
     sample_path,
 )
-from argus.engine import fsm, obligations
+from argus.engine import decisions, fsm, obligations
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
-from argus.store import bugs, db, decisions, drafts, events, pages, route_values, run_pages, runs
+from argus.store import bugs, db, drafts, events, pages, route_values, run_pages, runs
 
 EXPLORER_ACTOR = "explorer:"
 NEAR_MATCH = 0.8  # tier-3 score (half fused rank, half MinHash) a v1 bug needs to be taken as the same bug
@@ -147,10 +147,12 @@ def observe(
         tier, bug_id = 0, bugs.insert_bug(conn, obs, build=run.build, fingerprint=fp, page_id=page_id)
     else:
         bugs.mark_regressed(conn, bug_id, build=run.build)  # changes nothing unless the bug is FIXED
+    if (ruling := decisions.bug_ruling(conn, run_id, bug_id)) is not None:
+        own_change = ruling
     _sight(conn, run, bug_id, _bug(conn, bug_id).strikes, bool(own_change), trace_id, evidence_cas)
     if own_change is None and run.review:
         question = f"The code map cannot place bug {bug_id}: is it the ticket's own change?"
-        decisions.ask(conn, question, page_id=page_id, blocking=True, run_id=run_id, gate="close", bug_id=bug_id)
+        decisions.ask_unplaced_bug(conn, run_id, bug_id, question, page_id=page_id)
     elif own_change is None:  # nobody is asked: the bug is not counted as the ticket's, and the Run cannot pass
         obligations.bug_unplaced(conn, run_id, bug_id, page_id)
     lease_id = actor.removeprefix(EXPLORER_ACTOR) if actor.startswith(EXPLORER_ACTOR) else None
@@ -229,7 +231,9 @@ def record_reverify(
         events.append(conn, run_id, actor, BUG_REVERIFIED, payload, page_id=bug.page_id)
         if reproduced is True:
             bugs.set_status(conn, bug_id, BugStatus.CONFIRMED, frm=(BugStatus.SUSPECTED,))
-            own = any(s.own_change for s in bugs.run_sightings(conn, run_id) if s.bug_id == bug_id)
+            own = decisions.bug_ruling(conn, run_id, bug_id)
+            if own is None:
+                own = any(s.own_change for s in bugs.run_sightings(conn, run_id) if s.bug_id == bug_id)
             _sight(conn, run, bug_id, 2, own, None, evidence_cas)
         status = _bug(conn, bug_id).status
         fsm.advance(conn, run_id)
@@ -315,3 +319,14 @@ def stage(conn: sqlite3.Connection, bug_id: str, *, project_key: str, checked: b
         "description": sanitize.cap(sanitize.mask(sanitize.clean(body)), DESCRIPTION_TOKENS),
     }
     return drafts.stage(conn, DraftAction.CREATE_BUG, project_key, payload, bug_id=bug_id).draft_id
+
+
+def placed(conn: sqlite3.Connection, run_id: str) -> dict[str, str]:
+    """By bug id, what placed each bug the Run saw in the code, as a note for the report, the comment and `bug
+    show`: the sighting event's `via`, or that the code map could not place it (`own_change` None). A sighting with
+    neither (one from before `via`, or an EXPLORE Run's) has no note."""
+    return {
+        str(p["bug_id"]): f" (placed by {p['via']})" if p.get("via") else " (the code map could not place it)"
+        for p in (e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id))
+        if p.get("via") or p.get("own_change", 0) is None
+    }

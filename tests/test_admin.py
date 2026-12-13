@@ -13,8 +13,8 @@ from typing import Any, cast
 import pytest
 
 import test_daemon
+from argus.core import observability, sandbox
 from argus.core import policy as pol
-from argus.core import sandbox
 from argus.core.config import parse_policy
 from argus.integrations.runtime import BrowserRuntime
 from argus.store import grafana
@@ -783,9 +783,9 @@ def test_discovered_seed_recipes_work_only_while_the_review_was_made_with_them(c
 
 def test_only_the_asked_kinds_of_grafana_source_are_looked_at() -> None:
     listing = [{"uid": "t1", "type": "tempo"}, {"uid": "t2", "type": "tempo"}, {"uid": "l1", "type": "loki"}]
-    (found,) = admin.grafana_sources(listing, "service_name", kinds=("loki",))
+    (found,) = observability.grafana_sources(listing, "service_name", kinds=("loki",))
     assert (found[0].kind, found[0].datasource_uid) == ("loki", "l1")
     with pytest.raises(ValueError, match="2 tempo datasources"):
-        admin.grafana_sources(listing, "service_name")
+        observability.grafana_sources(listing, "service_name")
     with pytest.raises(ValueError, match="no Loki or Tempo"):
-        admin.grafana_sources(listing[:2], "service_name", kinds=("loki",))
+        observability.grafana_sources(listing[:2], "service_name", kinds=("loki",))

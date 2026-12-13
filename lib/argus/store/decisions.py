@@ -109,11 +109,7 @@ def open_blocking(
     run_match = "run_id = :run AND gate = :gate" if gate else "run_id = :run"
     scope = run_match
     if with_ticket:
-        scope = f"""(({run_match}) OR (run_id IS NULL AND ticket_key=:key AND (
-        question NOT GLOB :key || ' AC-* is not settled: *' OR EXISTS (
-        SELECT 1 FROM coverage_obligations o WHERE o.run_id=:run AND o.kind='acceptance_criterion'
-          AND o.archived=0 AND question=:key || ' ' || o.ref || ' is not settled: ' || o.text)
-        OR NOT EXISTS(SELECT 1 FROM coverage_obligations o WHERE o.run_id=:run))))"""
+        scope = f"(({run_match}) OR (run_id IS NULL AND ticket_key=:key))"
     rows = conn.execute(
         f"SELECT {_COLS} FROM decisions WHERE answer IS NULL AND blocking = 1 AND {scope} ORDER BY decision_id",
         {"key": ticket_key, "run": run_id, "gate": gate},
@@ -154,3 +150,12 @@ def about(
         {"pages": msgspec.json.encode(list(page_ids)).decode(), "key": ticket_key, "tenant": tenant, "limit": limit},
     )
     return [_decision(r) for r in rows]
+
+
+def for_bug(conn: sqlite3.Connection, run_id: str, bug_id: str) -> Decision | None:
+    row = conn.execute(
+        f"SELECT {_COLS} FROM decisions WHERE run_id=? AND bug_id=? AND answer IS NOT NULL"
+        " ORDER BY answered_ms DESC, decision_id DESC LIMIT 1",
+        (run_id, bug_id),
+    ).fetchone()
+    return _decision(row) if row else None

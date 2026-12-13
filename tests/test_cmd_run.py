@@ -40,7 +40,7 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, Draft, Fixture, JsonValue
 from argus.core.observability import LogQuery, bind_loki
-from argus.engine import dispatcher, fsm, prepass, sweeps, triage, unverified
+from argus.engine import fsm, obligations, prepass, summary, sweeps, triage, unverified
 from argus.engine.ports import (
     BROWSER_EVIDENCE,
     BROWSER_STEP,
@@ -248,7 +248,10 @@ def mine(conn: sqlite3.Connection, run_id: str, page_id: int) -> list[int]:
     """The open obligations of the step claimed on the page (its page step when none is claimed)."""
     steps = [p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id]
     step = next((p for p in steps if p.status is PageQueueStatus.CLAIMED), next(p for p in steps if not p.step))
-    return [o.obligation_id for o in dispatcher.owed(conn, step, status=ObligationStatus.OPEN)]
+    return [
+        o.obligation_id
+        for o in obligations.by_step(conn, step.run_id, status=ObligationStatus.OPEN).get((step.page_id, step.step), [])
+    ]
 
 
 # ---------------------------------------------------------------- import hygiene
@@ -812,10 +815,10 @@ def test_a_sweep_with_no_single_loki_source_is_unverified_at_once_and_asks_nobod
     out = ok(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=listed.encode())
     (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (sweep.status, sweep.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NO_LOG_SOURCE)
-    run = view.run_of(conn, run_id)
+    run = fsm.require(conn, run_id)
     assert (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)  # closed, never looping on --sweep
     assert out.startswith(unverified.NO_LOG_SOURCE) and last(out) == f"next: argus run report {run_id}"
-    text = view.report_md(conn, run, None)
+    text = view.report_md(summary.report_data(conn, run.run_id))
     assert f"(unverified: {unverified.NO_LOG_SOURCE})" in text, [ln for ln in text.splitlines() if "sweep" in ln]
 
 
@@ -825,7 +828,7 @@ def test_a_grafana_reply_that_is_not_json_is_refused_and_records_nothing(ctx: Ct
     err = call(ctx, cmd_run.run_close, run_id, "--sweep", "--grafana", "-", stdin=b"not json", exit=2).err
     assert "--grafana" in err
     (sweep,) = coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
-    assert sweep.status is ObligationStatus.OPEN and view.run_of(conn, run_id).status is not RunStatus.CLOSED
+    assert sweep.status is ObligationStatus.OPEN and fsm.require(conn, run_id).status is not RunStatus.CLOSED
 
 
 def explored(ctx: Ctx) -> str:
@@ -1065,7 +1068,7 @@ def test_a_whole_run_without_review_reaches_its_report_and_asks_nobody(ctx: Ctx)
         line for out in said for line in out.splitlines() if line.startswith("next:") and any(h in line for h in human)
     ]
 
-    run = view.run_of(conn, run_id)
+    run = fsm.require(conn, run_id)
     assert (run.status, run.qa_status) == (RunStatus.REPORTED, QAStatus.BLOCKED)
     assert not conn.execute("SELECT 1 FROM decisions WHERE run_id = ?", (run_id,)).fetchall()  # no question asked
     text = (ctx.views_dir / f"REPORT-{run_id}.md").read_text()
@@ -1094,7 +1097,7 @@ def test_a_ticket_whose_criteria_did_not_change_is_a_note_and_holds_no_gate(ctx:
     assert "not its acceptance criteria: a note only" in out
     (drift,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.DRIFT)
     assert drift.status is ObligationStatus.VERIFIED and "its criteria did not" in drift.text
-    assert not [r for r in fsm.close_gate(ctx.db(), view.run_of(ctx.db(), run_id)) if "drift" in r]
+    assert not [r for r in fsm.close_gate(ctx.db(), fsm.require(ctx.db(), run_id)) if "drift" in r]
 
 
 # ---------------------------------------------------------------- status, compile-spec, inbox
@@ -1399,9 +1402,15 @@ def test_untrusted_text_in_the_run_views_is_fenced(ctx: Ctx) -> None:
         signals.record_signal(conn, page.page_id, SignalKind.CONSOLE_ERROR, f"keyed {EVIL}", run_id=run_id)
     bug = bugs.get(conn, bug_id)
     assert bug is not None
-    _fenced(view.report_md(conn, view.run_of(conn, run_id), None), "the AC", "warned", "titled", "keyed")
-    _fenced(view.status(conn, run_id, with_events=True), "warned")
-    _fenced(view.status(conn, run_id), "warned")
+    _fenced(
+        view.report_md(summary.report_data(conn, fsm.require(conn, run_id).run_id)),
+        "the AC",
+        "warned",
+        "titled",
+        "keyed",
+    )
+    _fenced(view.status(summary.status(conn, run_id, with_events=True)), "warned")
+    _fenced(view.status(summary.status(conn, run_id)), "warned")
     _fenced(
         view.env(EnvReport(build="a", healthy=False, detail=f"detailed {EVIL}", warning=f"warned {EVIL}")),
         "detailed",
@@ -1490,7 +1499,7 @@ def test_incomplete_jira_comments_give_safe_notice(
         raw={"key": KEY, "fields": {"summary": "Badge", "description": "text", "comment": comment}}, fields={}
     )
     monkeypatch.setattr(jira, "view_for", lambda *_: reply)
-    cmd_run._ticket(ctx, KEY)
+    ctx.ticket(KEY)
     assert any("comments" in m for m in ctx.notices) == (comment.get("total") != 0)
     assert "private text" not in str(ctx.notices)
 
@@ -1554,7 +1563,7 @@ def test_deployment_invalidates_only_the_original_plan(ctx: Ctx, monkeypatch: py
     second = printed_id(ctx, run_id)
     assert first != second
     assert "sweep VERIFIED" in submit(second, 0).out
-    assert view.run_of(ctx.db(), run_id).qa_status == QAStatus.BLOCKED
+    assert fsm.require(ctx.db(), run_id).qa_status == QAStatus.BLOCKED
 
 
 def test_simultaneous_starts_share_one_run(ctx: Ctx) -> None:

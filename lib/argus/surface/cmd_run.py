@@ -9,25 +9,43 @@ from contextlib import contextmanager, suppress
 
 from argus.codemap.impact import MapFacts
 from argus.core.config import SESSION
-from argus.core.enums import BudgetMode, ObligationStatus, RunMode, RunStatus, Severity
+from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
 from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
-from argus.core.models import Bug, BugObservation, JsonValue, RunRecord, TicketSummary
+from argus.core.models import Bug, BugObservation, JsonValue, TicketSummary
 from argus.core.policy import FIELD_EXPORT
-from argus.engine import build_change, fsm, hydrator, leases, planner, spec_compiler, sweeps, triage, unverified
+from argus.engine import (
+    build_change,
+    decisions,
+    fsm,
+    hydrator,
+    leases,
+    planner,
+    spec_compiler,
+    summary,
+    sweeps,
+    triage,
+    unverified,
+)
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, events, pages, route_values, run_pages, runs
-from argus.store.db import now_ms
-from argus.surface.admin import grafana_sources
+from argus.store import bugs, db, pages, runs
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
 from argus.surface.envcheck import checked_base, env_report
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 
 _RUN_ID = re.compile(r"run_[0-9a-z]+")
-REFUSED = (fsm.FsmError, hydrator.HydrateError, planner.PlanError, leases.StaleLease, jira.JiraError, LookupError)
-DRIFT_CHECKED = "drift.checked"  # recorded on a Run's first claim-page so daemon and --no-daemon match
+
+REFUSED = (
+    decisions.DecisionError,
+    fsm.FsmError,
+    hydrator.HydrateError,
+    planner.PlanError,
+    leases.StaleLease,
+    jira.JiraError,
+    LookupError,
+)
 
 
 @contextmanager
@@ -54,25 +72,6 @@ def env_check(ctx: Ctx, args: Args) -> Reply:
     return Reply(out=view.env(report), exit=0 if report.healthy else EXIT_FAILED)
 
 
-def _ticket(ctx: Ctx, key: str) -> hydrator.Ticket:
-    """The ticket read from Jira with the [jira.fields] the workspace maps."""
-    reply = jira.view_for(key, ctx.config.jira)
-    ticket = hydrator.ticket_from_json(reply)
-    fields = reply.raw.get("fields") if isinstance(reply.raw, dict) else None
-    if isinstance(fields, dict):
-        if any(k not in fields for k in ("summary", "description", *reply.fields.values())):
-            ctx.notices.append("Jira omitted requested ticket fields. Check the field mapping.")
-        comment = fields.get("comment")
-        rows = comment.get("comments") if isinstance(comment, dict) else None
-        if (
-            not isinstance(rows, list)
-            or len(rows) != len(ticket.comments)
-            or (isinstance(comment, dict) and isinstance(total := comment.get("total"), int) and total > len(rows))
-        ):
-            ctx.notices.append("Jira comments may be incomplete. Check the ticket before relying on hints.")
-    return ticket
-
-
 _CRITERIA = re.compile(r"(?im)accept|^\s*(?:given|when|then)\b")
 
 
@@ -96,48 +95,26 @@ def _field_list(ctx: Ctx, key: str) -> None:
         ctx.notices.append("Jira field discovery failed. Check the field mapping.")
 
 
-def _learn(ctx: Ctx, conn: sqlite3.Connection, ticket: hydrator.Ticket | None) -> None:
-    """Route values from the URLs on base_url's origin and the paths the ticket names (store/route_values)."""
-    if ticket is not None:
-        text = "\n".join(
-            [ticket.summary, ticket.description, *(a.text for a in ticket.acs), *(t for _, t in ticket.details)]
-        )
-        with db.write(conn):
-            route_values.learn_text(conn, text, ctx.config.app.base_url, detail=f"named in {ticket.key}")
-
-
-def drift_note(ctx: Ctx, run: RunRecord) -> str:
-    """The drift line for a Run's ticket read afresh; when Jira cannot read it, why drift was not checked."""
-    if (
-        run.ticket_key is None
-        or run.ticket_hash is None
-        or run.status in (RunStatus.CLOSED, RunStatus.REPORTED, RunStatus.ABORTED)
-    ):
-        return ""
-    try:
-        ticket = _ticket(ctx, run.ticket_key)
-    except (jira.JiraError, hydrator.HydrateError) as e:
-        return f"drift not checked: {e}"
-    return view.drift(run, hydrator.check_drift(ctx.db(), ctx.cas, run.run_id, ticket))
-
-
 def plan_hydrate(ctx: Ctx, args: Args) -> str:
     paste = args.opt("--paste")
     (run_id,) = args.finish(1, 1)
     if paste not in (None, "-"):
         raise Usage("--paste takes the ticket text: inline, or '@<path>' to a file")
     with _engine(ctx, run_id) as conn:
-        run = view.run_of(conn, run_id)
+        run = fsm.require(conn, run_id)
         ticket = None
         if run.mode is RunMode.VERIFY:
             key = run.ticket_key or ""
             raw = args.stdin().decode(errors="replace") if paste else ""
-            ticket = hydrator.ticket_from_paste(raw, key) if paste else _ticket(ctx, key)
+            ticket = hydrator.ticket_from_paste(raw, key) if paste else ctx.ticket(key)
             if not paste:
                 _field_list(ctx, key)
-        run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket)
-        _learn(ctx, conn, ticket)
-        return view.status(conn, run_id, most=_most(ctx), head=hydrator.render(hydrator.load(ctx.cas, run)))
+        run = hydrator.hydrate(
+            conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, base_url=ctx.config.app.base_url
+        )
+        return view.status(
+            summary.status(conn, run_id, max_explorers=_most(ctx)), head=hydrator.render(hydrator.load(ctx.cas, run))
+        )
 
 
 def run_start(ctx: Ctx, args: Args) -> str:
@@ -154,15 +131,19 @@ def run_start(ctx: Ctx, args: Args) -> str:
             raise Refused("not signed in", next_step="argus auth login")
     except VaultError as e:
         raise Refused(str(e)) from None
-    with _engine(ctx) as conn, db.write(conn):
+    with _engine(ctx) as conn:
         mode = RunMode.EXPLORE if explore else RunMode.VERIFY
         b = BudgetMode(budget)
         key = next(iter(keys), None)
-        live = [r for r in runs.open_runs(conn) if (r.ticket_key, r.tenant) == (key, tn)]
-        if key and (old := next((r for r in reversed(live) if r.status in fsm.BEFORE_CLOSED), None)):
-            return view.status(conn, old.run_id, most=_most(ctx), head=f"resumed {old.run_id}: an open Run for {key}")
-        run = fsm.start(conn, mode=mode, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review)
-        return view.status(conn, run.run_id, head=f"started {run.run_id}")
+        run, resumed = fsm.start_or_resume(
+            conn, mode=mode, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review
+        )
+        if resumed:
+            return view.status(
+                summary.status(conn, run.run_id, max_explorers=_most(ctx)),
+                head=f"resumed {run.run_id}: an open Run for {key}",
+            )
+        return view.status(summary.status(conn, run.run_id), head=f"started {run.run_id}")
 
 
 def _park(ctx: Ctx, args: Args, question: str) -> str:
@@ -174,7 +155,7 @@ def _park(ctx: Ctx, args: Args, question: str) -> str:
         page_id = None if page is None else pages.page_id(conn, page)
         if page is not None and page_id is None:
             raise Refused(f"no page with route pattern {page!r} in the code map", next_step="argus map sync")
-        asked = fsm.park(conn, question, page_id=page_id, ticket_key=key, tenant=tenant, assumption=assumed)
+        asked = decisions.park(conn, question, page_id=page_id, ticket_key=key, tenant=tenant, assumption=assumed)
     return view.ended(f"decision {asked} parked", f'argus run plan --answer {asked} "<answer>"')
 
 
@@ -183,8 +164,8 @@ def _answer(ctx: Ctx, decision: str, text: str) -> str:
         raise Usage("--answer takes a decision id and the answer's text")
     with _engine(ctx) as conn:
         try:
-            fsm.answer_standalone(conn, int(decision), text)
-        except fsm.RunScopedDecision as e:
+            decisions.answer_standalone(conn, int(decision), text)
+        except decisions.RunScopedDecision as e:
             step = f'argus run plan {e.run_id} --answer {e.decision_id} "<answer>"'
             raise Refused(str(e), next_step=step) from None
     return f"decision {decision} answered\n"
@@ -208,13 +189,13 @@ def run_plan(ctx: Ctx, args: Args) -> str:
     if bool(text) != (answer is not None) or approve + replan + (answer is not None) > 1:
         raise Usage("give one of --approve, --replan or --answer <id> <answer>; only --answer takes text")
     with _engine(ctx, run_id) as conn:
-        facts, run = MapFacts(conn), view.run_of(conn, run_id)
+        facts, run = MapFacts(conn), fsm.require(conn, run_id)
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif approve:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
-            ticket = _ticket(ctx, run.ticket_key or "")
+            ticket = ctx.ticket(run.ticket_key or "")
             planner.replan(
                 conn,
                 ctx.cas,
@@ -222,9 +203,8 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 facts,
                 ticket,
                 sweep=ctx.config.grafana.sweep,
-                hint=facts.criterion_hint,
+                base_url=ctx.config.app.base_url,
             )
-            _learn(ctx, conn, ticket)
         else:
             planner.plan(
                 conn,
@@ -233,24 +213,21 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 facts,
                 extra_routes=extra,
                 sweep=ctx.config.grafana.sweep,
-                hint=facts.criterion_hint,
             )
-        return view.status(conn, run_id, most=_most(ctx))
+        return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
 
 
 def run_claim_page(ctx: Ctx, args: Args) -> str:
     (run_id,) = args.finish(1, 1)
     with _engine(ctx, run_id) as conn:
-        note = ""
-        if not events.of_type(conn, DRIFT_CHECKED, run_id=run_id):
-            note = drift_note(ctx, view.run_of(conn, run_id))
-            with db.write(conn):
-                events.append(conn, run_id, "coordinator", DRIFT_CHECKED, {})
+        run = fsm.require(conn, run_id)
+        kind, error = hydrator.check_drift_for(conn, ctx.cas, run, ctx.ticket, once=True)
+        note = error or view.drift(run, kind)
         most, g, known = _most(ctx), ctx.config.grafana, ctx.config.app.route_params
         got = leases.claim(
             conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g, route_params=known
         )
-        return view.claimed(conn, run_id, got, note, most)
+        return view.claimed(got, note, summary.status(conn, run_id, max_explorers=most))
 
 
 def run_brief(ctx: Ctx, args: Args) -> str:
@@ -306,18 +283,19 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     with _engine(ctx) as conn:
         ids = {int(i.lstrip("#")): ObligationStatus.VERIFIED for i in verified}
         ids |= {int(i.lstrip("#")): ObligationStatus.FAILED for i in failed}
-        held = run_pages.live_leases(conn, 0 if outcome == ["release"] else now_ms())
-        if (page := next((p for p in held if p.lease_id == lease), None)) is None:
-            raise Refused(f"lease {lease} is {'not held' if outcome == ['release'] else 'not live'}")
-        meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": {}}
         if outcome == ["release"]:
-            head = f"lease {lease}: released, page {leases.release(conn, lease, reason='released')}"
-            return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
+            page = leases.release(conn, lease, reason="released")
+            if page is None:
+                raise Refused(f"lease {lease} is not held")
+            head = f"lease {lease}: released, page {page.status}"
+            return Reply(
+                out=view.status(summary.status(conn, page.run_id, max_explorers=_most(ctx)), head=head),
+                meta={"lease": lease, "run": page.run_id, "ac_macros": {}},
+            )
         finding = None
         if title and symptom:
             sev = Severity((severity or "MEDIUM").upper())
             obs = BugObservation(
-                route_pattern=page.route,
                 title=title,
                 symptom=symptom,
                 severity=sev,
@@ -343,11 +321,12 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             no_preconditions=bare,
             assertions=assertions,
         )
-        meta["ac_macros"] = rec.ac_macros
+        page = rec.page
+        meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": rec.ac_macros}
         head = view.recorded(
             lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded, rec.retried
         )
-        return Reply(out=view.status(conn, page.run_id, head=head, most=_most(ctx)), meta=meta)
+        return Reply(out=view.status(summary.status(conn, page.run_id, max_explorers=_most(ctx)), head=head), meta=meta)
 
 
 def run_close(ctx: Ctx, args: Args) -> str:
@@ -369,45 +348,45 @@ def run_close(ctx: Ctx, args: Args) -> str:
         raise Usage(f"--grafana: {e}" if listed else str(e)) from None
     with _engine(ctx, run_id) as conn:
         g, facts = ctx.config.grafana, MapFacts(conn)
-        note = drift_note(ctx, run := view.run_of(conn, run_id))
-        with suppress(Refused):  # a Build deployed while explorers worked; no staging base: no check
-            if run.build and run.status is not RunStatus.PREPASS_RUNNING:
-                report = env_report(checked_base(ctx), ctx.config.env)
-                if served := report.build:
-                    with db.write(conn):
-                        build_change.seen(conn, run_id, served, now_ms())
-                else:  # shortcut: no session here, so a version page behind a sign-in is never read at close
-                    note += f"\nBuild not re-checked at close: {report.warning or report.detail}"
+        run = fsm.require(conn, run_id)
+        kind, error = hydrator.check_drift_for(conn, ctx.cas, run, ctx.ticket)
+        note = error or view.drift(run, kind)
+        with suppress(Refused):
+            # No session here, so a version page behind sign-in cannot be checked at close.
+            note += build_change.check_at_close(conn, run, lambda: env_report(checked_base(ctx), ctx.config.env))
         if sweep and results is None:
-            source = None
-            if listed:
-                with suppress(ValueError):
-                    source = grafana_sources(reply, g.service_label, kinds=("loki",))[0][0]
-            plan = sweeps.prepare(conn, run_id, g, facts, source=source)
+            plan, missing = sweeps.prepare_from_grafana(
+                conn, run_id, g, facts, grafana_reply=[] if listed and reply is None else reply
+            )
             if plan is None:
-                if not listed:
+                if not missing:
                     return view.sweep_calls(run_id, None, [], g, plan_id="")
-                sweeps.record(conn, run_id, None, facts=facts, config=g, plan_id=None, no_source=True)
-                return view.status(conn, run_id, most=_most(ctx), head=unverified.NO_LOG_SOURCE)
+                return view.status(
+                    summary.status(conn, run_id, max_explorers=_most(ctx)), head=unverified.NO_LOG_SOURCE
+                )
             return view.sweep_calls(run_id, plan.commands, plan.left, g, plan_id=plan.id)
         if sweep:
             try:
                 outcome, left_out = sweeps.record(conn, run_id, lines, facts=facts, config=g, plan_id=plan_id)
             except ValueError as e:  # replies that do not match the printed calls: send them again
                 raise Usage(f"--results: {e}") from None
-            note += "\n" + (view.partial(conn, run_id) or f"sweep {outcome}" + view.left_out(left_out))
+            note += "\n" + (sweeps.outcome_note(conn, run_id)[0] or f"sweep {outcome}" + view.left_out(left_out))
         elif waive:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:
             fsm.requeue(conn, run_id) if requeue else fsm.close(conn, run_id, fsm.HUMAN)
-        return view.status(conn, run_id, head=note.strip(), most=_most(ctx))
+        return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)), head=note.strip())
 
 
 def run_status(ctx: Ctx, args: Args) -> str:
     with_events, ids = args.flag("--events"), args.finish(0, 1)
     with _engine(ctx) as conn:
         newest = [r.run_id for r in runs.open_runs(conn)][-1:]
-        return view.status(conn, (ids or newest or ["(no open run)"])[0], with_events=with_events, most=_most(ctx))
+        return view.status(
+            summary.status(
+                conn, (ids or newest or ["(no open run)"])[0], with_events=with_events, max_explorers=_most(ctx)
+            )
+        )
 
 
 def run_report(ctx: Ctx, args: Args) -> str:
@@ -416,9 +395,10 @@ def run_report(ctx: Ctx, args: Args) -> str:
         raise Usage("--confirmed-absent needs --restage-comment")
     (run_id,) = args.finish(1, 1)
     with _engine(ctx, run_id) as conn:
-        run, draft = fsm.report(conn, run_id, fsm.HUMAN, restage=restage, checked=checked)
-        path = write_file(ctx.views_dir / f"REPORT-{run_id}.md", view.report_md(conn, run, draft))
-        return view.reported(path, draft, conn, run_id)
+        _, draft = summary.report(conn, run_id, fsm.HUMAN, restage=restage, checked=checked)
+        data = summary.report_data(conn, run_id, draft)
+        path = write_file(ctx.views_dir / f"REPORT-{run_id}.md", view.report_md(data))
+        return view.reported(path, draft, data.next_step)
 
 
 def run_compile_spec(ctx: Ctx, args: Args) -> str:
@@ -427,7 +407,7 @@ def run_compile_spec(ctx: Ctx, args: Args) -> str:
         raise Usage("name a run, or macros with --macro <name>")
     with _engine(ctx, run_id) as conn:
         if run_id:
-            view.run_of(conn, run_id)  # an unknown id names no file: refused before one is written
+            fsm.require(conn, run_id)  # an unknown id names no file: refused before one is written
         b = spec_compiler.compile(conn, ctx.cas, base_url=ctx.config.app.base_url, run_id=run_id, macros=macros)
         name, out = run_id or "macros", ctx.views_dir / "specs"
         files = {".spec.ts": b.playwright, ".curl.sh": b.curl, ".har": json.dumps(b.har, indent=1), ".py": b.pytest}

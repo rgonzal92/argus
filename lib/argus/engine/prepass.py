@@ -21,7 +21,7 @@ import msgspec
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
 from argus.core.models import JsonValue, RunRecord
-from argus.engine import build_change, dispatcher, fsm, obligations, triage
+from argus.engine import build_change, decisions, fsm, leases, obligations, triage
 from argus.engine.ports import (
     ENV_WARNING,
     NET_TRACE,
@@ -33,7 +33,7 @@ from argus.engine.ports import (
     ac_macro_name,
 )
 from argus.engine.ports import PREPASS_PAGE as PREPASS_PAGE  # its home; the name tests and callers know it by
-from argus.store import coverage, db, decisions, events, navigation, run_pages, runs
+from argus.store import coverage, db, events, navigation, run_pages, runs
 from argus.store.db import now_ms
 
 ACTOR = fsm.PREPASS
@@ -58,15 +58,6 @@ def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: i
     why += " failure for this build), or fix it and answer anything else to check again."
     asks = f"env check failed on build {env.build or 'unknown'}: {why}"
     fsm.pause(conn, run.run_id, "env", asks, env.build, now, env.detail or "unhealthy")
-
-
-def _waved_on(conn: sqlite3.Connection, run: RunRecord, env: EnvReport) -> bool:
-    """The human answered yes to the Run's last env hold, on this failure for this Build."""
-    found = fsm.pauses(conn, run)
-    last = found[-1] if found else {}
-    asked = decisions.get(conn, held) if isinstance(held := last.get("decision"), int) else None
-    same = last.get("env") == (env.detail or "unhealthy") and last.get("build") == env.build
-    return same and asked is not None and asked.answer is not None and fsm.affirmative(asked.answer)
 
 
 def _warn(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
@@ -97,7 +88,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
     with db.write(conn):
         run = _run(conn, run_id)
         running = run.status is S.PREPASS_RUNNING
-        if running and not (env.healthy or _waved_on(conn, run, env)):
+        if running and not (env.healthy or decisions.env_waved_on(conn, run, env)):
             _env_failed(conn, run, env, now)
             return False
         if not (build_change.seen(conn, run_id, env.build, now) and running):
@@ -195,7 +186,7 @@ def finish(conn: sqlite3.Connection, run_id: str) -> RunRecord:
         if (run := _run(conn, run_id)).status is not S.PREPASS_RUNNING:
             return run
         fsm.transition(conn, run_id, S.DISPATCHED, actor=ACTOR)
-        dispatcher.apply(conn, run_id)
+        leases.apply(conn, run_id)
         return fsm.advance(conn, run_id)
 
 

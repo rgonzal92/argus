@@ -10,11 +10,11 @@ import pytest
 
 from argus.codemap.impact import ImpactHit
 from argus.core.enums import BugStatus, ObligationKind, ObligationStatus, RunMode, RunStatus, Severity
-from argus.core.models import BugObservation, JsonValue, RunRecord
+from argus.core.models import BugObservation, JsonValue, RawTicket, RunRecord
 from argus.core.sanitize import est_tokens
 from argus.engine import fsm, hydrator
 from argus.engine.hydrator import AcceptanceCriterion, Dossier, HydrateError
-from argus.store import bugs, coverage, db, decisions, events, runs
+from argus.store import bugs, coverage, db, decisions, events, route_values, runs
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 
@@ -51,6 +51,9 @@ class FakeFacts:
 
     def services(self, page_id: int) -> list[str]:
         return []
+
+    def criterion_hint(self, page_id: int, text: str) -> str:
+        return ""
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         return None
@@ -714,3 +717,17 @@ def test_comment_bodies_become_the_tickets_comment_texts() -> None:
     others: list[JsonValue] = [None, [], {"total": 0}, "text"]
     for other in others:
         assert hydrator.ticket_from_json({"key": KEY, "fields": {"summary": "s", "comment": other}}).comments == ()
+
+
+def test_ticket_notices_and_first_claim_only(conn: sqlite3.Connection, cas: CAS) -> None:
+    ticket, notes = hydrator.ticket_with_notices(
+        RawTicket(raw={"key": KEY, "fields": {"summary": "Check /items/42", "comment": {"comments": [], "total": 2}}})
+    )
+    assert len(notes) == 2
+    ensure_page(conn, "/items/:id")
+    run = hydrator.hydrate(
+        conn, cas, _verify_run(conn).run_id, facts=FakeFacts(), ticket=ticket, base_url="https://example.test"
+    )
+    assert "/items/:id" in route_values.learned(conn)
+    assert hydrator.check_drift_for(conn, cas, run, lambda _: ticket, once=True) == ("", "")
+    assert hydrator.check_drift_for(conn, cas, run, lambda _: pytest.fail("already checked"), once=True) == ("", "")

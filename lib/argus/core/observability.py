@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import msgspec
 
 from argus.core.config import _LABEL, GrafanaTools
-from argus.core.models import JsonValue
+from argus.core.models import GrafanaSource, JsonValue
 
 MAX_LIMIT = 50
 MAX_RANGE_MS = 3_600_000
@@ -140,3 +140,30 @@ def bind_loki(q: LogQuery, t: GrafanaTools, datasource_uid: str | None = None) -
         t.limit: q.limit,
         t.direction: q.direction,
     }
+
+
+def _named(name: str, uid: str) -> str:
+    return f"{name!r} (uid {uid})" if name else f"uid {uid}"
+
+
+def grafana_sources(
+    doc: object, service_label: str, picks: Sequence[str] = (), kinds: Sequence[str] = ("loki", "tempo")
+) -> list[tuple[GrafanaSource, str]]:
+    """Select one source of each kind in `kinds` from a list_datasources reply; other kinds are not looked at, so
+    two Tempo sources cannot hide a single Loki one."""
+    items = doc.get("datasources") if isinstance(doc, dict) else doc
+    usable = [d for d in items if isinstance(d, dict) and d.get("uid")] if isinstance(items, list) else []
+    found = {(str(d["uid"]), str(d.get("name") or "")): d["type"] for d in usable if d.get("type") in kinds}
+    if not found:
+        raise ValueError("no Loki or Tempo datasource in the list")
+    if unknown := [p for p in picks if not any(p in s for s in found)]:
+        raise ValueError(f"{', '.join(unknown)} names no Loki or Tempo datasource in the list")
+    out = []
+    for kind in sorted(set(found.values())):
+        every = [s for s, k in found.items() if k == kind]
+        chosen = [s for s in every if set(s) & set(picks)] if len(every) > 1 else every
+        if len(chosen) != 1:
+            listed = "; ".join(_named(name, uid) for uid, name in every)
+            raise ValueError(f"{len(every)} {kind} datasources, pick one with --uid <uid> or --name <name>: {listed}")
+        out.append((GrafanaSource(kind=kind, datasource_uid=chosen[0][0], service_label=service_label), chosen[0][1]))
+    return out

@@ -191,7 +191,13 @@ def test_bug_search(conn: sqlite3.Connection, report: Report) -> None:
     with db.write(conn):
         for i in range(300):
             o = test_store.OBS[i % 3]
-            obs = BugObservation(f"/p{i}", f"{o.title} {i}", o.symptom, o.severity, top_frame=f"at f{i} (/x.js:1:1)")
+            obs = BugObservation(
+                route_pattern=f"/p{i}",
+                title=f"{o.title} {i}",
+                symptom=o.symptom,
+                severity=o.severity,
+                top_frame=f"at f{i} (/x.js:1:1)",
+            )
             bugs.insert_bug(conn, obs)
     bugs.search(conn, "badge shows NaN")  # warm
     runs = []

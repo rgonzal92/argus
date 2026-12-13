@@ -24,6 +24,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, RunRecord
+from argus.engine import decisions as policy
 from argus.engine import fsm, prepass, unverified
 from argus.engine.ports import ENV_WARNING, NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
 from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
@@ -65,6 +66,9 @@ class Facts:
 
     def services(self, page_id: int) -> list[str]:
         return ["stats"]
+
+    def criterion_hint(self, page_id: int, text: str) -> str:
+        return ""
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         return {"web:src/shared/Badge.tsx"}, "its endpoint"
@@ -207,7 +211,7 @@ def test_a_yes_to_a_held_env_failure_does_not_hold_again_on_it(conn: sqlite3.Con
     (said,) = events.of_type(conn, ENV_WARNING, run_id=run_id)
     assert down.detail in str(said.payload["warning"])
     assert not prepass.apply_env(conn, run_id, msgspec.structs.replace(down, build="b"))  # another build: holds
-    assert [p["pause"] for p in fsm.pauses(conn, _get(conn, run_id))] == ["env", "env"]  # the yes was for build a
+    assert [p["pause"] for p in policy.pauses(conn, _get(conn, run_id))] == ["env", "env"]  # the yes was for build a
 
 
 def test_a_yes_does_not_cover_another_failure(conn: sqlite3.Connection) -> None:
@@ -231,7 +235,7 @@ def test_outside_the_prepass_the_env_check_only_hands_the_build_on(conn: sqlite3
 def test_an_unhealthy_app_on_another_build_pauses_for_the_failure_first(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/dashboard": 1.0}, build="a")
     assert not prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=False, detail="stats is down"))
-    (paused,) = fsm.pauses(conn, _get(conn, run_id))
+    (paused,) = policy.pauses(conn, _get(conn, run_id))
     assert (paused["pause"], paused["build"], paused["env"]) == ("env", "b", "stats is down")
     assert _get(conn, run_id).build == "a" and not coverage.for_run(conn, run_id, kind=K.DRIFT)
 

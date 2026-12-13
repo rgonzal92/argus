@@ -285,9 +285,7 @@ class BrowserRuntime:
     async def _heartbeat(self, lease_id: str) -> bool:
         async with awrite(self.conn):
             now = now_ms()
-            return run_pages.live_lease(self.conn, lease_id, now) is not None and run_pages.heartbeat(
-                self.conn, lease_id, now=now, ttl_ms=run_pages.LEASE_TTL_MS
-            )
+            return run_pages.heartbeat(self.conn, lease_id, now=now, ttl_ms=run_pages.LEASE_TTL_MS)
 
     async def _exec(self, lease_id: str, op: str, call: Callable[[Session], Awaitable[str]]) -> str:
         async with self._locks.setdefault(lease_id, asyncio.Lock()):

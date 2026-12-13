@@ -191,6 +191,9 @@ def test_live_leases_and_heartbeat(conn: sqlite3.Connection, run_id: str) -> Non
     assert la and lb and la.lease_id and lb.lease_id
     assert {r.lease_id for r in run_pages.live_leases(conn, 50)} == {la.lease_id, lb.lease_id}
     assert [r.lease_id for r in run_pages.live_leases(conn, 100)] == [lb.lease_id]  # expiry is exclusive
+    assert run_pages.limiting_lease(conn, run_id, 50, 3) is None
+    assert run_pages.limiting_lease(conn, run_id, 50, 3, one_per_run=True) in (la, lb)
+    assert run_pages.limiting_lease(conn, "other", 50, 2) in (la, lb)
     assert run_pages.heartbeat(conn, la.lease_id, now=90, ttl_ms=100)
     assert {r.lease_id for r in run_pages.live_leases(conn, 150)} == {la.lease_id, lb.lease_id}
     assert not run_pages.heartbeat(conn, "lease_unknown", now=90, ttl_ms=100)
@@ -618,3 +621,15 @@ def test_blocked_pages_since(conn: sqlite3.Connection) -> None:
         run_pages.set_status_many(conn, run.run_id, {p: PageQueueStatus.BLOCKED})
     assert run_pages.blocked_since(conn, 0) == 2
     assert run_pages.blocked_since(conn, 200) == 1
+
+
+@pytest.mark.parametrize("status", ["ABORTED", "REPORTED", None])
+def test_heartbeat_rejects_terminal_or_expired(conn: sqlite3.Connection, run_id: str, status: str | None) -> None:
+    (page,) = _pages(conn, "/a")
+    run_pages.add(conn, run_id, page, PageReason.IMPACT, 1.0)
+    held = run_pages.claim_next(conn, run_id, now=0, ttl_ms=100)
+    assert held and held.lease_id
+    if status:
+        conn.execute("UPDATE runs SET status=? WHERE run_id=?", (status, run_id))
+    assert not run_pages.heartbeat(conn, held.lease_id, now=1 if status else 100, ttl_ms=200)
+    assert run_pages.for_run(conn, run_id)[0].lease_expires_ms == 100

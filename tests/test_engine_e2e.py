@@ -38,7 +38,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import BugObservation, GrafanaSource, MonitorHit, RunRecord
-from argus.engine import build_change, dispatcher, fsm, hydrator, leases, planner, prepass, sweeps, triage
+from argus.engine import build_change, fsm, hydrator, leases, obligations, planner, prepass, summary, sweeps, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
 from argus.integrations import auth, jira, runtime
 from argus.integrations.browser_pool import Pool
@@ -120,7 +120,9 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
             else None
         )
     held = next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id)
-    mine = dispatcher.owed(conn, held, status=ObligationStatus.OPEN)  # the step's: a criterion's, or its page's
+    mine = obligations.by_step(conn, held.run_id, status=ObligationStatus.OPEN).get(
+        (held.page_id, held.step), []
+    )  # the step's: a criterion's, or its page's
     verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
     res = {o.obligation_id: verdict for o in mine}
     bare = [o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
@@ -167,7 +169,7 @@ def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, br
     zones = next(b for b in briefs if "page /zone-reports" in b)
     assert "\nPre-pass found (" in zones and "Drift badge" not in zones  # the bug was not known yet at the claim
 
-    reported, draft = fsm.report(conn, run_id, "human")
+    reported, draft = summary.report(conn, run_id, "human")
     assert reported.status is RunStatus.REPORTED and draft is not None
     body = str(draft.payload["body"])
     assert body.startswith("QA Status: FAILED (build a") and "Drift badge shows NaN [this change]" in body

@@ -21,6 +21,8 @@ from argus.core.models import (
     ac_macro_prefix,
 )
 
+TRANSITION_EVENT = "run.transition"
+BUILD_CHANGED = "env.build_changed"
 BUG_OBSERVED = "bug.observed"  # a sighting; its payload's `via` says what placed the bug (None: nothing could)
 BUG_REVERIFIED = "bug.reverified"
 SWEEP_RECORDED = "sweep.recorded"
@@ -32,11 +34,13 @@ __all__ = [
     "BROWSER_EVIDENCE",
     "BROWSER_STEP",
     "BUG_REVERIFIED",
+    "BUILD_CHANGED",
     "ENV_WARNING",
     "EXPECT_OP",
     "NET_TRACE",
     "PREPASS_PAGE",
     "SWEEP_RECORDED",
+    "TRANSITION_EVENT",
     "CodeFacts",
     "EnvReport",
     "Hit",
@@ -86,6 +90,8 @@ class CodeFacts(Protocol):
     def services(self, page_id: int) -> list[str]:
         """Backend service names the page reaches: the log-query selectors."""
         ...
+
+    def criterion_hint(self, page_id: int, text: str) -> str: ...
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         """The files the bug's endpoint or top stack frame connect it to (else its page's components), and what

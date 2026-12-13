@@ -1,7 +1,7 @@
 """engine/planner.py: the run pages and coverage obligations of T3, and the re-plan of T15."""
 
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 
 import msgspec
@@ -35,6 +35,7 @@ K = ObligationKind
 
 class FakeFacts:
     def __init__(self, hits: Sequence[ImpactHit] = (), dark: dict[int, dict[str, list[str]]] | None = None) -> None:
+        self.hint: Callable[[int, str], str] = lambda *_: ""
         self.hits = list(hits)
         self.dark = dark or {}
 
@@ -55,6 +56,9 @@ class FakeFacts:
 
     def services(self, page_id: int) -> list[str]:
         return []
+
+    def criterion_hint(self, page_id: int, text: str) -> str:
+        return self.hint(page_id, text)
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         return None
@@ -272,7 +276,8 @@ def test_a_code_hint_is_kept_as_the_criterions_hint_and_changes_nothing_else(
         seen.append((page_id, text))
         return "Limit max 200 (LimitValidator)"
 
-    planner.plan(conn, cas, run.run_id, facts, hint=hint)
+    facts.hint = hint
+    planner.plan(conn, cas, run.run_id, facts)
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     # a hint to check: the criterion is explored, and the hint stays with it to cap whatever is recorded
     assert (found[AC[1]].status, found[AC[1]].waiver_reason) == (ObligationStatus.OPEN, None)
@@ -296,7 +301,8 @@ def test_a_jira_comment_that_names_the_criterion_is_quoted_ahead_of_the_code(
         h = cas.put(encode_json(msgspec.structs.replace(dossier, ticket=ticket)))
         runs.set_fields(conn, run.run_id, {"dossier_cas": h})
     assert hydrator.ticket_hash(ticket) == hydrator.ticket_hash(dossier.ticket)  # a new comment is not drift
-    planner.plan(conn, cas, run.run_id, facts, hint=lambda page_id, text: "Limit: max 200 (V)")
+    facts.hint = lambda page_id, text: "Limit: max 200 (V)"
+    planner.plan(conn, cas, run.run_id, facts)
     found = {o.ref: o.hint or "" for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     quote = found[AC[1]].removeprefix(unverified.NOT_SETTLED + unverified.COMMENTED)
     assert quote.startswith('"For ac 1 the limit is 200, password=') and "hunter2" not in quote
@@ -590,7 +596,8 @@ def test_replan_preserves_a_hinted_step_and_its_attempts(conn: sqlite3.Connectio
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
     body = "Badge\nAC1: the limit is TBD"
     run = _hydrated(conn, cas, facts, body)
-    planner.plan(conn, cas, run.run_id, facts, hint=lambda *_: "old hint")
+    facts.hint = lambda *_: "old hint"
+    planner.plan(conn, cas, run.run_id, facts)
     original = next(o.hint for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
     assert original and "old hint" in original
     with db.write(conn):

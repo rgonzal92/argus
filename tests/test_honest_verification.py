@@ -29,7 +29,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import JsonValue, MacroStep, MonitorHit, ReproPlan
-from argus.engine import leases
+from argus.engine import leases, summary, sweeps
 from argus.engine.ports import BROWSER_EVIDENCE, BROWSER_STEP
 from argus.integrations import macros, monitors
 from argus.integrations.macros import path_of
@@ -153,7 +153,7 @@ def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: 
             assert coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.OPEN
     assert (rec.downgraded, rec.retried) == ({ac: why}, {})
     assert head == f"lease {lease}: page {UNIT} DONE\n#{ac} recorded UNVERIFIED, not VERIFIED: {why}"
-    lines = view.status(conn, run_id).splitlines()
+    lines = view.status(summary.status(conn, run_id)).splitlines()
     assert "pages (1, and 1 criterion steps [AC id]):" in lines
     assert f"- {UNIT} [{AC1}] DONE prepass - tries 2" in lines
     assert f"- #{ac} UNVERIFIED acceptance_criterion {AC1}: reached no page, leased {UNIT}" in lines
@@ -172,7 +172,7 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
     leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data)
     run = runs.get(conn, run_id)
     assert run is not None
-    report = view.report_md(conn, run, None)
+    report = view.report_md(summary.report_data(conn, run.run_id))
     assert (
         f"- #{ac} VERIFIED acceptance_criterion {AC1}: {FAULT}"
         " (checked: the chip is red; data: u-fault-7, found by status filter Fault)" in report
@@ -187,7 +187,7 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
             {"checked": {str(other): "the count reads 16"}, "no_preconditions": [AC9]},
         )
         coverage.resolve(conn, other, OB.VERIFIED, ResolvedBy.EXPLORER)
-    report = view.report_md(conn, run, None)
+    report = view.report_md(summary.report_data(conn, run.run_id))
     said = "(checked: the count reads 16; no preconditions, the explorer's word)"
     assert f"{AC9}: the list shows a count {said}" in report
 
@@ -206,28 +206,31 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
             events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}")
     assert logs.submit(conn, run_id, [[], [], [], []]) is OB.UNVERIFIED
     partial = "backend sweep PARTIAL: 200 of 485 ids swept, 285 left out past the 4-call cap"
-    assert view.partial(conn, run_id) == partial
-    assert view.doubts(conn, run_id) == {ac: "no check recorded (--checked)", sweep: partial}
+    assert sweeps.outcome_note(conn, run_id)[0] == partial
+    assert summary.status(conn, run_id).verdict.doubts == {ac: "no check recorded (--checked)", sweep: partial}
     run = runs.get(conn, run_id)
     assert run is not None and (run.status, run.qa_status) == (RunStatus.CLOSED, QAStatus.BLOCKED)
-    text = view.report_md(conn, run, None)
+    text = view.report_md(summary.report_data(conn, run.run_id))
     assert (
         f"- {partial}" in text
         and f"UNVERIFIED backend_sweep backend: No backend errors (unverified: {partial})" in text
     )
     assert f"UNVERIFIED acceptance_criterion {AC1}: the chip is red (unverified: no check recorded (--checked))" in text
-    assert f"- #{sweep} UNVERIFIED backend_sweep backend: {partial}" in view.status(conn, run_id).splitlines()
+    assert (
+        f"- #{sweep} UNVERIFIED backend_sweep backend: {partial}"
+        in view.status(summary.status(conn, run_id)).splitlines()
+    )
 
 
 def test_a_partial_line_needs_an_unverified_sweep(conn: sqlite3.Connection) -> None:
     run_id, _, _, _ = _run(conn)
-    assert view.partial(conn, run_id) == ""
+    assert sweeps.outcome_note(conn, run_id)[0] == ""
     coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
     conn.execute("UPDATE runs SET status='EXPLORING', review=1 WHERE run_id=?", (run_id,))
     conn.execute("UPDATE run_pages SET status='DONE' WHERE run_id=?", (run_id,))
     logs.trace(conn, run_id)
     logs.submit(conn, run_id, [[]])
-    assert view.partial(conn, run_id) == "" and view.doubts(conn, run_id) == {}
+    assert sweeps.outcome_note(conn, run_id)[0] == "" and summary.status(conn, run_id).verdict.doubts == {}
 
 
 # ---------------------------------------------------------------- the CLI, on a workspace with no twin
@@ -423,9 +426,9 @@ def test_an_engine_set_unverified_shows_its_reason_and_only_a_waiver_reads_waive
             conn, ac, ObligationStatus.UNVERIFIED, ResolvedBy.COORDINATOR, waiver_reason="not settled in the ticket"
         )
         coverage.resolve(conn, page_ob, ObligationStatus.WAIVED, ResolvedBy.HUMAN, waiver_reason="out of scope")
-    assert view.doubts(conn, run_id)[ac] == "not settled in the ticket"
+    assert summary.status(conn, run_id).verdict.doubts[ac] == "not settled in the ticket"
     run = runs.get(conn, run_id)
     assert run is not None
-    text = view.report_md(conn, run, None)
+    text = view.report_md(summary.report_data(conn, run.run_id))
     assert "(unverified: not settled in the ticket)" in text and "(waived: not settled" not in text
     assert "(waived: out of scope)" in text

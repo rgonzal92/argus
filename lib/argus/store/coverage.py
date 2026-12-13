@@ -14,7 +14,7 @@ from argus.store.db import now_ms
 
 _COLS = (
     "obligation_id, run_id, kind, ref, text, page_id, status, resolved_by, bug_id, evidence_cas, waiver_reason,"
-    " updated_ms, hint"
+    " updated_ms, hint, archived"
 )
 # What a reopened obligation loses. Its hint stays: the ticket is as unsettled as it was.
 _REOPEN = "status = 'OPEN', resolved_by = NULL, bug_id = NULL, evidence_cas = NULL, waiver_reason = NULL"

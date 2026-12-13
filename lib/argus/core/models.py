@@ -59,10 +59,10 @@ class TokenTotals(Struct, frozen=True):
 class BugObservation(Struct, frozen=True):
     """What a monitor or explorer saw, before it is matched to a known bug."""
 
-    route_pattern: str
     title: str
     symptom: str
     severity: Severity
+    route_pattern: str = ""
     http_status: int | None = None
     error_class: str | None = None
     top_frame: str | None = None
@@ -234,6 +234,7 @@ class Obligation(Struct, frozen=True):
     bug_id: str | None = None
     evidence_cas: str | None = None
     waiver_reason: str | None = None  # why it is UNVERIFIED or WAIVED
+    archived: bool = False
     hint: str | None = None  # on a criterion the ticket left unsettled: what it is explored against (GLOSSARY: Hint)
 
 

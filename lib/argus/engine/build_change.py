@@ -12,13 +12,15 @@ UNVERIFIED keeps the Run from ending PASSED on results from two Builds, until a 
 Build takes it back."""
 
 import sqlite3
+from collections.abc import Callable
 
 from argus.core.enums import RunStatus
-from argus.core.models import Decision, RunRecord
-from argus.engine import fsm, obligations
-from argus.store import decisions, events, run_pages, runs
+from argus.core.models import Decision, EnvReport, RunRecord
+from argus.engine import decisions, fsm, obligations
+from argus.engine.ports import BUILD_CHANGED as CHANGED
+from argus.store import db, events, run_pages, runs
 
-CHANGED = "env.build_changed"  # {from, to, continued}: the pre-pass went on with the new Build or not
+__all__ = ["CHANGED", "question", "seen"]
 
 
 def question(run_id: str, old: str, new: str) -> str:
@@ -30,12 +32,10 @@ def question(run_id: str, old: str, new: str) -> str:
 
 def _decision(conn: sqlite3.Connection, run: RunRecord, new: str, after: int) -> Decision | None:
     """The latest Decision on a change to `new` since the Run last switched Builds (the event `after`), if any."""
-    asked = [
-        p.get("decision")
-        for p in fsm.pauses(conn, run, after_seq=after)
-        if p["pause"] == "build" and p.get("build") == new
-    ]
-    return decisions.get(conn, asked[-1]) if asked and isinstance(asked[-1], int) else None
+    for p in reversed(decisions.pauses(conn, run, after_seq=after)):
+        if p["pause"] == "build" and p.get("build") == new:
+            return decisions.pause_decision(conn, p)
+    return None
 
 
 def seen(conn: sqlite3.Connection, run_id: str, build: str | None, now: int) -> bool:
@@ -62,7 +62,7 @@ def seen(conn: sqlite3.Connection, run_id: str, build: str | None, now: int) -> 
         if (run.review or went_on) and not (asked and asked.answer):
             fsm.pause(conn, run_id, "build", question(run_id, str(run.build), new), new, now)
             return False
-        if asked and not fsm.affirmative(asked.answer or ""):
+        if asked and not decisions.affirmative(asked.answer or ""):
             raise fsm.FsmError(f"{run_id}: continuing on build {new} was refused; abort the Run instead")
         run_pages.reset_prepass(conn, run_id)
         obligations.build_changed(conn, run_id, now=now)
@@ -70,3 +70,18 @@ def seen(conn: sqlite3.Connection, run_id: str, build: str | None, now: int) -> 
     if build:
         runs.set_fields(conn, run_id, {"build": build}, ts_ms=now)
     return True
+
+
+def check_at_close(
+    conn: sqlite3.Connection, run: RunRecord, fetch_env: Callable[[], EnvReport | None], *, now: int | None = None
+) -> str:
+    if not run.build or run.status is RunStatus.PREPASS_RUNNING:
+        return ""
+    report = fetch_env()
+    if report is None:
+        return ""
+    if not report.build:
+        return f"\nBuild not re-checked at close: {report.warning or report.detail}"
+    with db.write(conn):
+        seen(conn, run.run_id, report.build, now if now is not None else db.now_ms())
+    return ""
