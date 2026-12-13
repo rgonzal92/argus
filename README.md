@@ -36,7 +36,7 @@ over discovery. Run `argus admin setup --discover` to refresh the proposals afte
 | Decision | What to review |
 |---|---|
 | Source code | Setup looks here first, then in nearby Git repositories. Check the frontend, backend and tests roles. Without source code the impact map is limited. |
-| Permissions | Setup can merge local rules into `.claude/settings.local.json`. This lets Argus run outside the Bash sandbox to reach its background process. You can skip the merge. |
+| Permissions | Setup and updates can merge rules into `.claude/settings.local.json`. Argus can then reach its background process outside the Bash sandbox. `Edit(//tmp/**)` lets Claude Code create and edit files in shared `/tmp` without routine prompts. Sandboxed commands can also write there, including to other apps’ writable files. Command permissions and explicit denials still apply. Use `--no-settings` to leave existing settings unchanged. |
 | Hosts | Check `app.staging_hosts` before allowing writes to a separate staging API. Keep analytics hosts out. Use `auth.origins` for each app that needs a session. |
 | Deny rules | Review routes, HTTP methods and paths, and GraphQL operations that tests must never call. These rules also apply during login. |
 | Test data | Check what each recipe creates and how it cleans up. Only after review, approve with `argus admin setup --deny-reviewed`. |

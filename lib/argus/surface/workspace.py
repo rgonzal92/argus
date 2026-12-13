@@ -310,7 +310,10 @@ def plan(
         "previous": previous.get("runtime", "")[:12],
         "schema": inspect_store(store) if changes else None,
         "discover": refresh,
-        "settings": "merge permissions and sandbox exclusions" if write else "leave unchanged",
+        "settings": "merge permissions and sandbox exclusions. Edit(//tmp/**) allows writes to shared /tmp, "
+        "including other apps' writable files. Command restrictions still apply."
+        if write
+        else "leave unchanged",
         "backup_and_convert": legacy,
         "login_required": legacy or not old,
         "warnings": ownership_notes(nested_roots({r["id"]: (root / r["root"]).resolve() for r in sources}))

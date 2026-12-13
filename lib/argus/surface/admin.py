@@ -82,13 +82,24 @@ def _ignored(ws: Path, pattern: str = ".argus/") -> bool | None:
 def settings_rules(cfg: WorkspaceConfig, argus_dir: Path, data_dir: Path) -> dict[str, list[str]]:
     """Claude Code allow/ask/deny permission rules for `admin setup`."""
     g = cfg.grafana
-    allow = ["Bash(argus:*)", g.mcp_name(g.tools.list_datasources), g.mcp_name(g.tools.query_loki)]
-    secret = [argus_dir / "vault", argus_dir / "approvals", data_dir]
-    deny = [f"Read(/{d.resolve()}/**)" for d in secret] + [f"Read(/{(argus_dir / 'guard_policy.json').resolve()})"]
+    secret = [
+        f"/{(argus_dir / 'vault').resolve()}/**",
+        f"/{(argus_dir / 'approvals').resolve()}/**",
+        f"/{data_dir.resolve()}/**",
+        f"/{(argus_dir / 'guard_policy.json').resolve()}",
+    ]
+    # A later session can fall back to /tmp even when setup has XDG_RUNTIME_DIR.
+    runtime = {f"//tmp/argus-{os.getuid()}/**", f"/{Path(cli.socket_path(str(argus_dir.parent))).parent.resolve()}/**"}
     return {
-        "allow": allow,
+        "allow": [
+            "Bash(argus:*)",
+            "Edit(//tmp/**)",
+            g.mcp_name(g.tools.list_datasources),
+            g.mcp_name(g.tools.query_loki),
+        ],
         "ask": ["Bash(argus bug publish --mint:*)", "Bash(argus admin setup:*)", "Bash(argus bug reconcile:*)"],
-        "deny": deny,
+        "deny": [f"Read({p})" for p in secret]
+        + [f"Edit({p})" for p in [*secret, *sorted(runtime)] if p.startswith("//tmp/")],
     }
 
 
@@ -349,7 +360,7 @@ def _guard(ctx: Ctx) -> list[DoctorCheck]:
         (Path(tmp) / ".argus" / "guard_policy.json").write_bytes(raw)
         ev = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": _PROBE}, "cwd": tmp}
         ev |= {"agent_id": "argus-doctor", "agent_type": "argus-explorer"}
-        env = {"CLAUDE_PROJECT_DIR": tmp, "XDG_RUNTIME_DIR": tmp, "PATH": os.environ.get("PATH", "")}
+        env = {"CLAUDE_PROJECT_DIR": tmp, "XDG_RUNTIME_DIR": f"{tmp}/run", "PATH": os.environ.get("PATH", "")}
         argv = ["sh", str(script.with_name("gate.sh").resolve())]
         try:
             r = subprocess.run(argv, input=json.dumps(ev), capture_output=True, text=True, env=env, cwd=tmp, timeout=10)
