@@ -1,51 +1,103 @@
-# argus
+# Argus
 
-Token-lean QA for a web app on staging, driven from Claude Code. It reads a Jira ticket, maps the change to the
-pages it touches, runs a zero-token browser pre-pass, sends explorer subagents only where something is still open,
-and closes the Run with a QA Status. argus never writes to Jira on its own: bugs and verification comments are
-staged as drafts, and `argus bug publish` posts one only with a single-use token a human approved.
+Argus tests a staging web app from Claude Code. Give it a Jira ticket or a route.
+It maps the affected pages, runs browser checks and sends explorers to investigate open questions.
+The report says what passed, what failed and what still needs evidence. **You approve each Jira post.**
 
-- Spec: [`docs/ARGUS_V2_SPEC.md`](docs/ARGUS_V2_SPEC.md)
-- Module map: [`docs/ARGUS_ARCHITECTURE_MAP.md`](docs/ARGUS_ARCHITECTURE_MAP.md)
+## Install the plugin
 
-## Requirements
+Use Linux or Ubuntu on WSL2 with Claude Code, Python 3.12+, `uv` and system Google Chrome or Microsoft Edge.
+Install the browser in Linux and make sure it can open a window for sign-in. Argus never downloads a browser.
+For Jira, put Atlassian's authenticated `acli` on your `PATH`. For backend logs, connect a Grafana MCP server
+in Claude Code so Argus can query Loki. You can explore a route without Jira.
 
-- WSL2 (Ubuntu) or Linux, Python 3.12+, `uv` (Astral)
-- Google Chrome or Microsoft Edge installed on the system (argus never downloads a browser)
-- Claude Code; for Jira, the Atlassian `acli` on `PATH`; for logs, a Grafana MCP server in Claude Code
+1. Open Claude Code in the app folder. This folder becomes your Workspace. On WSL2, use the Linux filesystem.
+2. Install and reload the plugin.
 
-## First setup
-
-1. Install the plugin in Claude Code.
-
-   ```
+   ```text
    /plugin marketplace add rgonzal92/argus
    /plugin install argus@argus
    /reload-plugins
    ```
 
-2. Open Claude Code in the folder for the app. On WSL2, use the Linux filesystem.
-3. Run `/argus:setup`. Enter the staging URL. Review the browser, source folders, Grafana choices, CLI path and
-   permission changes. Edit the choices, cancel, or approve. No separate checkout is needed.
-4. Sign in to the browser window with your test account. Close it once the app loads. Argus checks the session.
-5. Review the proposed deny rules and test data recipes separately. Until approved, write probes stay blocked.
+3. Run `/argus:setup` and enter the staging URL. Review the browser, source folders, Grafana sources,
+   permissions and command-line tool (CLI) path. Edit, approve or cancel the preview.
+4. Sign in with your test account. Close the window once the app loads.
+5. Review the proposed deny rules and test data recipes separately. Write probes stay blocked until approval.
 
-Setup keeps the CLI in `~/.local/lib/argus/` and links `~/.local/bin/argus`. Put `~/.local/bin` first on PATH.
-It writes local configuration, a database and a guard policy under `.argus/`. In Git work trees it adds a local
-exclusion for that directory. By default it merges rules into `.claude/settings.local.json`, including a Bash
-sandbox exception so Argus can reach its daemon. You can skip the merge. A sandboxed shell may then need
-a manual exception. The [example config](config.example.toml) explains optional settings such as API hosts,
-health checks and allowed tenants.
+Setup installs the CLI under `~/.local/lib/argus/` and links `~/.local/bin/argus`.
+Put `~/.local/bin` first on `PATH`. Run `argus admin doctor` from the Workspace to check the installation.
 
-Source discovery checks folders here first, then nearby Git repositories if it finds none. With no source,
-code mapping is limited. Without Loki, a required backend log check can leave a Run blocked.
-Use `argus admin doctor` for diagnostics, `argus auth login` to sign in again and `argus auth status` to check.
-Each Workspace uses **one test account**. A Run can select a tenant. It cannot prove what a different role can do.
+## Configure a Workspace
 
-## After a plugin update
+Start with [config.example.toml](config.example.toml). Explicit values in `.argus/config.toml` take precedence
+over discovery. Run `argus admin setup --discover` to refresh the proposals after a source change.
 
-1. Finish open Runs and remove live test records with the previous CLI.
-2. Update the plugin in your shell if you have not already done so.
+| Decision | What to review |
+|---|---|
+| Source code | Setup looks here first, then in nearby Git repositories. Check the frontend, backend and tests roles. Without source code the impact map is limited. |
+| Permissions | Setup can merge local rules into `.claude/settings.local.json`. This lets Argus run outside the Bash sandbox to reach its background process. You can skip the merge. |
+| Hosts | Check `app.staging_hosts` before allowing writes to a separate staging API. Keep analytics hosts out. Use `auth.origins` for each app that needs a session. |
+| Deny rules | Review routes, HTTP methods and paths, and GraphQL operations that tests must never call. These rules also apply during login. |
+| Test data | Check what each recipe creates and how it cleans up. Only after review, approve with `argus admin setup --deny-reviewed`. |
+
+## Sign in and recover a session
+
+Each Workspace uses **one test account**. Choosing a tenant cannot prove another role's permissions.
+
+1. Run `argus auth login`. Claude Code can run this in the background while you sign in.
+2. Complete sign-in in the one tab Argus opens. The app may open its own authentication popups.
+   Wait for usable app content, then close the login window within ten minutes.
+3. Run `argus auth status` to check each configured origin. If the session expired, repeat login.
+
+Argus saves cookies while the tab is open. Its background process (the daemon) reopens the profile
+without a visible window and visits each origin. It saves the session in an encrypted vault and restores
+browser storage for new tabs. The background browser keeps a blank tab open to preserve session cookies.
+The profile also holds session data outside the vault. Other processes running as you can read it.
+Keep the profile, vault, cookies and request headers private.
+
+The daemon checks the session every ten minutes while warm. The default warm period is ten hours after
+last use. The server can expire the session sooner. A cookie expiry date alone cannot confirm access.
+
+## Choose a workflow
+
+Use these skills in Claude Code from the Workspace.
+
+| Skill | Use it to |
+|---|---|
+| `/argus:setup` | Configure a new Workspace. |
+| `/argus:update` | Apply an installed plugin update to this Workspace. |
+| `/argus:inbox` | Find assigned tickets, open runs, questions and drafts. |
+| `/argus:map PROJ-123` | Refresh the code map and find affected pages. |
+| `/argus:explain /checkout` | Trace a page, symbol or ticket through the code. Add `--jira` for history. |
+| `/argus:verify PROJ-123` | Check a ticket against staging and report the QA status. |
+| `/argus:explore /checkout` | Investigate a page without a ticket. |
+| `/argus:triage ci.log` | Classify failures in a Playwright or pytest log. |
+| `/argus:reverify <bug>` | Replay a suspected bug in a fresh browser context. |
+| `/argus:bug <bug>` | Review duplicates, manage a finding or stage a bug draft. |
+| `/argus:publish <draft>` | Preview and approve one Jira ticket or verification comment. |
+| `/argus:feedback --days 7` | Review delays, retries and costs using counts. |
+
+### Verify, review and report
+
+1. Start with `/argus:verify PROJ-123`. Add `--review` to pause for plan approval and decisions at close.
+2. Check `argus run status <run>` in a shell. Follow the last `next:` command. Resume in Claude Code with
+   `/argus:verify <run>` or `/argus:explore <run>`.
+3. If prompted, sign in, restore a missing tool or supply a missing route value in `[app.route_params]`.
+   At a review pause, answer questions, approve the plan or decide whether to retry or waive a check.
+4. Read the path printed by `argus run report <run>`. Default verification can finish **BLOCKED** with
+   **UNVERIFIED** items such as unclear criteria, inaccessible pages or missing backend logs.
+   Resolve the reason and start a new run for fresh evidence.
+5. Verification stages a comment. To post it, use `/argus:publish <draft>`, review the exact text and
+   approve the permission prompt after confirming publication. Approval covers one payload once.
+
+For CLI help, run `argus help`, `argus map sync --help` or `argus --version`.
+In Claude Code, run each Argus command on its own without pipes or chaining.
+
+## Update the plugin and Workspace
+
+1. Finish open runs and clean up live test records with the previous CLI.
+2. Update the plugin in a shell.
 
    ```sh
    claude plugin marketplace update argus
@@ -53,44 +105,51 @@ Each Workspace uses **one test account**. A Run can select a tenant. It cannot p
    ```
 
 3. Run `/reload-plugins` in Claude Code.
-4. Run `/argus:update` in each Workspace. Review the proposed changes. A current Workspace needs no action.
+4. Run `/argus:update` in each Workspace. Review the preview and sign in again if prompted.
 
-Update uses the installed plugin. It compares a content hash with `.argus/setup.json`, so it works without
-Git history. It preserves your configuration and previous reports. Older account settings are backed up next to
-`config.toml` before conversion. Sign in again after conversion. Old profiles and encrypted files stay untouched.
-To recheck an old Bug, observe it in a new Run first.
+Update compares the installed content with `.argus/setup.json`. It keeps configuration and earlier reports,
+backs up old account settings before conversion and leaves old profiles and encrypted files untouched.
+Observe an old bug in a new run before rechecking it.
 
-For local development, add a checkout with `/plugin marketplace add ~/argus`. The manual CLI install
-`./scripts/wsl2_setup.sh` and `argus admin setup --discover` remain available.
+## Troubleshooting
 
-## Everyday use
+| Symptom | What to check |
+|---|---|
+| Browser missing or login times out | Run `argus admin doctor`. Check the Linux browser and display. Retry login and close the window after leaving the sign-in screen. Closing on a blank or error page fails. |
+| Signed out on one origin | Review `auth.origins` and the suggested `auth.check_path`. Pick a path that succeeds only when signed in. Review learned sign-in hosts. Setting `app.auth_hosts` explicitly disables learning. |
+| `ERR_BLOCKED_BY_CLIENT` | In the browser Network panel, distinguish refused analytics writes from a required app request. Check the destination, method and deny rules before changing host lists. |
+| Live updates missing | Check for an event stream with status 200 and a first update. An open stream is normal. With read rules, Argus checks redirects before sending them. If it cannot protect a stream, `redirect.timeout` can interrupt updates. WebSockets are outside these checks. |
+| Sandbox blocks the daemon | Review the local permission changes. If approved, type `! argus admin setup --write-settings` in Claude Code and retry the command. |
 
-In Claude Code, from the workspace folder:
+To check recovery after an update, run `argus auth status` after login. With no active run,
+run `argus admin daemon-stop` and then `argus auth status` again. The second check starts a fresh daemon.
+Keep private URLs and credentials out of shared diagnostics.
 
-```
-/argus:inbox                 # your tickets, open Runs and staged drafts
-/argus:verify PROJ-123       # verify a ticket end to end
-/argus:explore /checkout     # explore pages without a ticket
-/argus:explain PROJ-123      # onboard onto a ticket, a route or a code symbol (add --jira for history)
-/argus:publish               # review a staged draft and, on your go, publish it
-```
+## How it fits together
 
-Each `argus run …` command ends with a `next:` line naming the one command that moves the Run forward.
+- `.claude-plugin/` describes the plugin. `skills/` defines the workflows. `agents/` contains the mapper
+  and browser explorer. `hooks/` checks tool use and handles explorer exits.
+- Under `lib/argus/`, `surface` handles the CLI and daemon, `engine` coordinates runs and `views` renders output.
+  `core` holds shared rules, `codemap` indexes source, `integrations` talks to browsers and services,
+  and `store` manages local data.
+- The daemon owns the browser. The Workspace keeps its SQLite database in `.argus/argus.db`, evidence in
+  `.argus/cas/`, discovered settings in `.argus/discovered.json` and policy in `.argus/guard_policy.json`.
+  Setup adds a local Git exclusion for `.argus/` in Git work trees.
 
-A verify Run asks you nothing between its start and its report. What it could not settle (an open `TBD` criterion, a bug the code map cannot place, a page nobody resolved, a missing log source) is recorded UNVERIFIED with its reason, and the Run ends BLOCKED: read the report, then answer or re-run. Add `--review` to get the plan and close pauses back. Jira is written only by `/argus:publish`.
-
-From a shell: `argus help` lists every command, `argus <command> --help` (for example `argus map sync --help`)
-prints its usage. `argus --version` shows the installed runtime ID or the checkout commit.
+See the [specification](docs/ARGUS_V2_SPEC.md) and [architecture map](docs/ARGUS_ARCHITECTURE_MAP.md).
 
 ## Development
 
+For a local checkout use `/plugin marketplace add ~/argus`. The manual CLI installer is `./scripts/wsl2_setup.sh`.
+The full suite uses Node and npm to build its local test app.
+
 ```sh
 uv sync
-uv run pre-commit install                 # ruff, mypy, actionlint and shfmt on every commit
-scripts/test.sh     # full suite, including real-browser tests (needs Node: the twin builds itself)
-ARGUS_NO_BROWSER=1 ARGUS_NO_TWIN=1 uv run pytest   # no browser, no served twin (what CI runs)
+uv run pre-commit install
+scripts/test.sh
+ARGUS_NO_BROWSER=1 ARGUS_NO_TWIN=1 uv run pytest
 uv run ruff format --check . && uv run ruff check . && uv run mypy
 shellcheck hooks/gate.sh scripts/wsl2_setup.sh
 ```
 
-Each layer under `lib/argus/` has a statement budget, counted as Python AST statements (`tests/test_line_budgets.py`, spec section 13).
+Layer statement budgets are checked in `tests/test_line_budgets.py` and described in section 13 of the specification.
