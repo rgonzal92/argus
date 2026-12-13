@@ -19,7 +19,7 @@ from argus.integrations.auth import Auth
 from argus.integrations.monitors import Monitor
 from argus.integrations.netlayer import Shape
 from argus.integrations.runtime import BrowserRuntime
-from argus.integrations.watch import Watch, claims, identity, paths, records, traits
+from argus.integrations.watch import Watch, claims, paths, records, tenants, traits
 from argus.store import db, route_values
 from argus.store.pages import ensure_page
 
@@ -74,16 +74,16 @@ def test_a_rest_body_without_an_id_is_the_record_its_url_ends_on_and_another_kin
     assert hit[1] == "PUT /api/units/:id: limit"
 
 
-def test_identity_reads_objects_and_a_jwt_payload_and_never_a_list_or_an_opaque_token() -> None:
+def test_tenants_reads_objects_and_a_jwt_payload_and_never_a_list_or_an_opaque_token() -> None:
     me = {
         "user": {"organizationId": "north", "roles": ["admin", 3]},
         "organizations": [{"tenantId": "south"}],
         "tid": 7,
     }
-    assert identity(me) == ({"north", "7"}, {"admin"})
-    assert identity({"role": "viewer", "orgName": "x", "tenant": None}) == (set(), {"viewer"})
+    assert tenants(me) == {"north", "7"}
+    assert tenants({"role": "viewer", "orgName": "x", "tenant": None}) == set()
     assert claims("Bearer e30.eyJ0aWQiOiAibm9ydGgifQ.sig") == {"tid": "north"}
-    assert claims("Bearer opaque") == {} and claims("a.b.c") == {} and identity([{"tid": "x"}]) == (set(), set())
+    assert claims("Bearer opaque") == {} and claims("a.b.c") == {} and tenants([{"tid": "x"}]) == set()
 
 
 def test_a_2xx_reply_without_a_required_field_is_schema_drift() -> None:
@@ -101,24 +101,29 @@ def test_a_2xx_reply_without_a_required_field_is_schema_drift() -> None:
 
 def test_a_page_on_a_sign_in_screen_is_checked_once_more_only_after_a_refresh_that_worked() -> None:
     expired = PageOutcome(PrepassResult.ERROR, error="sign-in expired", auth_expired=True)
-    task = PageTask(run_id="r1", page_id=1, route="/units", build="a", persona="admin")
+    task = PageTask(
+        run_id="r1",
+        page_id=1,
+        route="/units",
+        build="a",
+    )
 
-    def run(alive: bool, *outcomes: PageOutcome) -> tuple[PageOutcome, list[str], dict[str, StorageState | None]]:
+    def run(alive: bool, *outcomes: PageOutcome) -> tuple[PageOutcome, list[str], list[StorageState] | None]:
         rt, left, asked = object.__new__(BrowserRuntime), list(outcomes), list[str]()
 
         async def check(_task: PageTask) -> PageOutcome:
             return left.pop(0)
 
-        async def refresh(persona: str) -> bool:
-            asked.append(persona)
+        async def refresh() -> bool:
+            asked.append("admin")
             return alive
 
         rt._page_check = check  # type: ignore[method-assign, assignment]
-        rt.auth = cast(Auth, SimpleNamespace(refresh=refresh, signed_personas=lambda: ["admin"]))
+        rt.auth = cast(Auth, SimpleNamespace(refresh=refresh))
 
-        async def go() -> tuple[PageOutcome, dict[str, StorageState | None]]:
-            with rt.cached_states({"admin": None}):
-                return await rt.page_check(task), runtime._PREPASS_STATES.get()[1]  # type: ignore[index]
+        async def go() -> tuple[PageOutcome, list[StorageState] | None]:
+            with rt.cached_states({"cookies": [], "origins": []}):
+                return await rt.page_check(task), runtime._PREPASS_STATES.get()
 
         outcome, cached = asyncio.run(go())
         assert not left
@@ -127,7 +132,7 @@ def test_a_page_on_a_sign_in_screen_is_checked_once_more_only_after_a_refresh_th
     clean = PageOutcome(PrepassResult.CLEAN)
     assert run(True, clean)[:2] == (clean, [])  # a signed-in page asks for nothing
     outcome, asked, cached = run(True, expired, clean)
-    assert outcome == clean and asked == ["admin"] and "admin" not in cached  # the stale state is read again
+    assert outcome == clean and asked == ["admin"] and cached == []  # the stale state is read again
     assert run(True, expired, expired)[:2] == (expired, ["admin"])  # one refresh, one more check, never a loop
     assert run(False, expired)[:2] == (expired, ["admin"])  # the refresh failed: the engine holds
 
@@ -240,36 +245,34 @@ def test_an_env_check_sent_to_sign_in_is_asked_again_after_a_refresh(monkeypatch
         return reports.pop(0)
 
     @contextlib.asynccontextmanager
-    async def fresh(persona: str) -> AsyncIterator[None]:
-        leased.append(persona)
+    async def fresh() -> AsyncIterator[None]:
+        leased.append("admin")
         yield None
 
-    async def refresh(_persona: str) -> bool:
+    async def refresh() -> bool:
         return True
 
     monkeypatch.setattr(runtime, "env_via", env_via)
     rt = object.__new__(BrowserRuntime)
     rt.fresh = fresh  # type: ignore[method-assign, assignment]
-    rt.auth = cast(Auth, SimpleNamespace(refresh=refresh, signed_personas=lambda: ["admin"]))
+    rt.auth = cast(Auth, SimpleNamespace(refresh=refresh))
     rt._settings = cast(Any, SimpleNamespace(config=SimpleNamespace(env=None)))
     reports[:] = [out, fine]
     assert asyncio.run(rt.env_check("https://app.staging.example.com")) == fine and leased == ["admin", "admin"]
     reports[:] = [fine]
-    assert asyncio.run(rt.env_check("https://app.staging.example.com", "readonly")) == fine and leased[2:] == [
-        "readonly"
-    ]
+    assert asyncio.run(rt.env_check("https://app.staging.example.com")) == fine and leased[2:] == ["admin"]
 
 
 def test_a_refresh_is_one_keep_alive_tick_and_says_whether_the_session_lives() -> None:
     auth, ticked = object.__new__(Auth), list[str]()
 
-    async def tick(persona: str) -> bool:
-        ticked.append(persona)
-        return persona == "admin"
+    async def tick() -> bool:
+        ticked.append("tick")
+        return len(ticked) == 1
 
-    auth._refreshing, auth._keep_alive = {}, tick  # type: ignore[method-assign, assignment]
+    auth._refreshing, auth._keep_alive = asyncio.Lock(), tick  # type: ignore[method-assign]
 
     async def go() -> list[bool]:
-        return [await auth.refresh("admin"), await auth.refresh("readonly")]
+        return [await auth.refresh(), await auth.refresh()]
 
-    assert asyncio.run(go()) == [True, False] and ticked == ["admin", "readonly"]
+    assert asyncio.run(go()) == [True, False] and ticked == ["tick", "tick"]

@@ -12,9 +12,9 @@ from typing import Literal
 from argus.core.auth import (
     CHECK_FAILED,
     SIGNED_IN,
+    AuthStatus,
     CookieReport,
     LoginResult,
-    PersonaAuthStatus,
     RefusedSummary,
     expiry_text,
     session_text,
@@ -95,7 +95,7 @@ class CheckKind(StrEnum):
     VAULT_DIR = "vault dir"
     DATA_DIR = "data dir"
     APPROVALS = "approvals"
-    PERSONA_SIGN_INS = "persona sign-ins"
+    SIGN_IN = "sign-in"
     SOCKET_DIR = "socket dir"
     DAEMON = "daemon"
     PYTHON3_FOR_HOOKS = "python3 for hooks"
@@ -128,9 +128,9 @@ _CHECK_RULES: dict[CheckKind, tuple[Literal["PASS", "WARN", "FAIL"], str]] = {
     CheckKind.VAULT_DIR: ("FAIL", "must be a real folder of yours that only you can open (0700)"),
     CheckKind.DATA_DIR: ("FAIL", "must be a real folder of yours that nobody else can write (no group or other w)"),
     CheckKind.APPROVALS: ("FAIL", "must be a real folder of yours that only you can open (0700)"),
-    CheckKind.PERSONA_SIGN_INS: (
+    CheckKind.SIGN_IN: (
         "WARN",
-        "argus auth login <persona>, sign in, then close the window when the app has loaded",
+        "argus auth login, sign in, then close the window when the app has loaded",
     ),
     CheckKind.SOCKET_DIR: ("FAIL", "must be mode 0700 and yours"),
     CheckKind.DAEMON: ("WARN", "any argus command starts it"),
@@ -216,8 +216,8 @@ __all__ = [
 ]
 
 
-def login_next(persona: str) -> str:
-    return f"argus auth login {persona}, sign in in its window, then close the window when the app has loaded"
+def login_next() -> str:
+    return "argus auth login, sign in in its window, then close the window when the app has loaded"
 
 
 def cookie_hosts_text(report: CookieReport, now: float) -> str:
@@ -255,17 +255,15 @@ def _warm_clock(ts: float | None) -> str:
     return time.strftime("%H:%M", time.localtime(ts)) if ts is not None else ""
 
 
-def _checks(p: PersonaAuthStatus) -> list[str]:
+def _checks(p: AuthStatus) -> list[str]:
     return [
-        f"{p.name} {c.origin}: {c.verdict}: {c.detail}"
-        if c.verdict == CHECK_FAILED
-        else f"{p.name} {c.origin}: {c.verdict} ({c.detail})"
+        f"{c.origin}: {c.verdict}: {c.detail}" if c.verdict == CHECK_FAILED else f"{c.origin}: {c.verdict} ({c.detail})"
         for c in p.checks
     ]
 
 
-def first_auth_problem(p: PersonaAuthStatus | None, fallback: str = "no reply") -> str:
-    """One-line reason a persona failed `auth status`, for `admin doctor`."""
+def first_auth_problem(p: AuthStatus | None, fallback: str = "no reply") -> str:
+    """One-line reason the session failed `auth status`, for `admin doctor`."""
     if p is None:
         return fallback
     if p.state == "in progress":
@@ -288,20 +286,20 @@ def signed_in(result: LoginResult, check_path: str) -> str:
     """`auth login`'s reply: per-origin check results, cookies, Warm profile deadline, refused hosts and check hint."""
     p = result.status
     if result.ok:
-        hint, step = [], f"argus auth status {p.name}"
+        hint, step = [], "argus auth status"
     elif not check_path:
-        hint, step = [BROWSER_CHECK], login_next(p.name)
+        hint, step = [BROWSER_CHECK], login_next()
     else:
         hint = ["the [auth] check did not say signed in: check_path or check_method may not fit this app"]
         sugg = result.suggested_check_path
         hint += [f'suggested: [auth] check_path = "{sugg}"'] if sugg else [NO_SUGGESTION]
-        step = f"set [auth] check_path in .argus/config.toml, then argus auth status {p.name}"
+        step = "set [auth] check_path in .argus/config.toml, then argus auth status"
     cookies = cookie_hosts_text(p.cookies, p.checked_at) if p.cookies is not None else ""
     warm = _warm_clock(p.warm_until)
     return "\n".join(
         [
             "window closed; visiting the app's origins in the background (no new window)",
-            f"saved {p.name}'s sign-in: the state is in the vault, the browser profile in argus's data folder",
+            "saved sign-in: the state is in the vault, the browser profile in argus's data folder",
             *_checks(p),
             cookies,
             *([f"argus keeps the profile warm until {warm}"] if warm else []),
@@ -313,21 +311,17 @@ def signed_in(result: LoginResult, check_path: str) -> str:
     )
 
 
-def auth_status(rows: Sequence[PersonaAuthStatus], check_path: str) -> tuple[str, bool]:
-    """`auth status`: per persona, origin checks, cookies per host and Warm profile deadline; whether all ok."""
-    lines, ok = [], True
-    for p in rows:
-        if p.state != "checked":
-            shown = IN_PROGRESS if p.state == "in progress" else p.state
-            lines += [f"{p.name}: {shown}"] + ([] if p.state == "in progress" else [f"next: {login_next(p.name)}"])
-            ok = False
-            continue
-        warm = _warm_clock(p.warm_until)
-        warm_s = f"; argus keeps the profile warm until {warm}" if warm else ""
-        cookies = cookie_hosts_text(p.cookies, p.checked_at) if p.cookies is not None else ""
-        lines += [*_checks(p), f"{p.name}: {cookies}{warm_s}"]
-        if not p.signed_in:
-            ok = False
-            what = "check [auth] check_path and check_method" if check_path else "set [auth] check_path"
-            lines.append(f"next: {login_next(p.name)}, or {what} if it is signed in")
-    return "\n".join(lines or ["no personas: add [[auth.personas]] to .argus/config.toml"]) + "\n", ok
+def auth_status(p: AuthStatus, check_path: str) -> tuple[str, bool]:
+    """Live sign-in checks and the Warm profile deadline."""
+    if p.state == "in progress":
+        return IN_PROGRESS + "\n", False
+    if p.state != "checked":
+        return f"{p.state}\nnext: {login_next()}\n", False
+    warm = _warm_clock(p.warm_until)
+    warm_s = f"; argus keeps the profile warm until {warm}" if warm else ""
+    cookies = cookie_hosts_text(p.cookies, p.checked_at) if p.cookies is not None else ""
+    lines = [*_checks(p), f"{cookies}{warm_s}"]
+    if not p.signed_in:
+        what = "check [auth] check_path and check_method" if check_path else "set [auth] check_path"
+        lines.append(f"next: {login_next()}, or {what} if it is signed in")
+    return "\n".join(lines) + "\n", p.signed_in

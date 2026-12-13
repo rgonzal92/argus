@@ -130,7 +130,7 @@ async def personas(pool: Pool, twin_ws: WorkspaceConfig) -> dict[str, StorageSta
     from synthetic_twin.app.server import PERSONAS
     from twin_browser import click_sign_in
 
-    states = await asyncio.gather(*(sign_in(pool, p, twin_ws.auth.origins, click_sign_in(p)) for p in PERSONAS))
+    states = await asyncio.gather(*(sign_in(pool, twin_ws.auth.origins, click_sign_in(p)) for p in PERSONAS))
     return dict(zip(PERSONAS, states, strict=True))
 
 

@@ -88,7 +88,7 @@ def test_setup_is_idempotent_and_stays_in_its_lane(env: dict[str, str]) -> None:
     assert all((home / rc).read_text(encoding="utf-8") == "# untouched\n" for rc in RC_FILES)
     assert "not on your PATH" in first.stderr
     steps = first.stdout.split("next steps:")[1]
-    assert "argus admin doctor" in steps and "argus auth login <persona>" in steps
+    assert "argus admin doctor" in steps and "argus auth login" in steps
     assert steps.index("argus admin setup") < steps.index("argus admin doctor") < steps.index("argus auth login")
 
 

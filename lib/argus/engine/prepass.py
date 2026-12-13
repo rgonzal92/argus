@@ -9,7 +9,7 @@ env.warning. A yes to an env hold lets the next check with the same failure on t
 The Build the env check read goes to build_change.seen: what another Build than the Run's means is its to say.
 
 A sign-in that expires mid-pre-pass (spec 8.1) ends the page as an error and takes T7 on a run-scoped blocking
-question that names the persona; nothing more is recorded until the human signs in again and answers. The next
+question about the expired session; nothing more is recorded until the human signs in again and answers. The next
 apply_env puts the pages the expiry left in error back in the queue. The only engine module with an event loop."""
 
 import asyncio
@@ -77,8 +77,7 @@ def _warn(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) ->
 
 
 def _signed_out(conn: sqlite3.Connection, run: RunRecord, now: int) -> None:
-    p = run.persona
-    say = f"persona '{p}' was signed out during the pre-pass. Run `argus auth login {p}`, then answer yes to re-check"
+    say = "Run `argus auth login`, then answer yes to re-check"
     fsm.pause(conn, run.run_id, "sign-in", f"sign-in expired: {say} the pages it left in error.", run.build, now)
 
 
@@ -121,7 +120,7 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
         key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
         names = [ac_macro_name(key, o.ref, o.text) for o in mine] if key else []
         acs = tuple(n for n in names if navigation.macro_by_name(conn, n))
-        task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build, persona=run.persona)
+        task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build)
         tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))
     return tasks
 

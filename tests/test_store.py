@@ -121,8 +121,8 @@ def _run(
     conn: sqlite3.Connection, run_id: str = "run_1", status: str = "CREATED", closed_ms: int | None = None
 ) -> None:
     conn.execute(
-        "INSERT INTO runs(run_id, mode, ticket_key, persona, status, created_ms, updated_ms, closed_ms)"
-        " VALUES (?, 'VERIFY', 'DEMO-1', 'admin', ?, 1, 1, ?)",
+        "INSERT INTO runs(run_id, mode, ticket_key, status, created_ms, updated_ms, closed_ms)"
+        " VALUES (?, 'VERIFY', 'DEMO-1', ?, 1, 1, ?)",
         (run_id, status, closed_ms),
     )
 

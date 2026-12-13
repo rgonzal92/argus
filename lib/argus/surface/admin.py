@@ -24,8 +24,8 @@ from argus.codemap import discover
 from argus.codemap.impact import MapFacts
 from argus.core import policy as pol
 from argus.core import sandbox
-from argus.core.auth import PersonaAuthStatus
-from argus.core.config import WorkspaceConfig, channel_installed, parse_config, parse_policy
+from argus.core.auth import AuthStatus
+from argus.core.config import SESSION, WorkspaceConfig, channel_installed, parse_config, parse_policy
 from argus.core.models import DoctorCheck, GrafanaSource
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, fs, grafana, navigation, pages
@@ -249,39 +249,33 @@ def _daemon(ws: Path) -> tuple[bool, str]:
     return ok, "running, same version" if ok else reply[1].strip() or f"ping exited {reply[2]}"
 
 
-def _sign_ins(ctx: Ctx, personas: list[str], daemon: bool) -> list[DoctorCheck]:
+def _sign_ins(ctx: Ctx, daemon: bool) -> list[DoctorCheck]:
     try:
-        saved = set(ctx.vault.names())
+        saved = ctx.vault.names()
     except VaultError as e:
-        return [chk(K.PERSONA_SIGN_INS, False, str(e))]
-    if not personas:
-        return [chk(K.PERSONA_SIGN_INS, True, "no personas listed in [auth]")]
-    rows: list[DoctorCheck] = []
-    for p in personas:
-        profile = ctx.data_dir / "profiles" / p
-        if p not in saved:
-            ok, detail = False, "not signed in"
-        elif not fs.inspect_private(profile, is_dir=True, exact_mode=0o700):
-            ok, detail = False, f"{fs.describe_path(profile)}; it must be a folder of yours with mode 0700"
-        elif not daemon:
-            ok, detail = True, "stored, not checked (no argus daemon to check it)"
+        return [chk(K.SIGN_IN, False, str(e))]
+    profile = ctx.profile
+    if SESSION not in saved:
+        ok, detail = False, "not signed in"
+    elif not fs.inspect_private(profile, is_dir=True, exact_mode=0o700):
+        ok, detail = False, f"{fs.describe_path(profile)}; it must be a folder of yours with mode 0700"
+    elif not daemon:
+        ok, detail = True, "stored, not checked (no argus daemon to check it)"
+    else:
+        req = {"v": cli.version(), "op": "auth status", "argv": ["--json"], "cwd": str(ctx.workspace)}
+        payload = json.dumps(req | {"stdin": None}).encode()
+        out, err, code = cli.ask(cli.socket_path(str(ctx.workspace)), payload) or ("", "", 3)
+        fallback = (err.removeprefix("argus: ").splitlines() or ["no reply"])[0]
+        if code == context.EXIT_UNAVAILABLE:
+            ok, detail = True, f"stored, not checked: {fallback}"
         else:
-            req = {"v": cli.version(), "op": "auth status", "argv": ["--json", p], "cwd": str(ctx.workspace)}
-            payload = json.dumps(req | {"stdin": None}).encode()
-            out, err, code = cli.ask(cli.socket_path(str(ctx.workspace)), payload) or ("", "", 3)
-            fallback = (err.removeprefix("argus: ").splitlines() or ["no reply"])[0]
-            if code == context.EXIT_UNAVAILABLE:
-                ok, detail = True, f"stored, not checked: {fallback}"
-            else:
-                try:
-                    rows_json = msgspec.json.decode(out, type=list[PersonaAuthStatus])
-                    row = rows_json[0] if rows_json else None
-                except msgspec.DecodeError:
-                    row = None
-                ok = row is not None and row.signed_in
-                detail = "signed in, checked live" if ok else setup.first_auth_problem(row, fallback)
-        rows.append(chk(K.PERSONA_SIGN_INS, ok, detail, name=f"persona {p}"))
-    return rows
+            try:
+                row = msgspec.json.decode(out, type=AuthStatus)
+            except msgspec.DecodeError:
+                row = None
+            ok = row is not None and row.signed_in
+            detail = "signed in, checked live" if ok else setup.first_auth_problem(row, fallback)
+    return [chk(K.SIGN_IN, ok, detail)]
 
 
 def _guard(ctx: Ctx) -> list[DoctorCheck]:
@@ -412,7 +406,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
             if os.path.lexists(approved)
             else f"{approved}: absent (made at the first Jira write token)",
         ),
-        *(_sign_ins(ctx, [p.name for p in cfg.auth.personas], daemon_ok) if cfg else []),
+        *(_sign_ins(ctx, daemon_ok) if cfg else []),
         chk(K.SOCKET_DIR, not os.path.lexists(sock) or cli.private(str(sock)), fs.describe_path(sock)),
         chk(K.DAEMON, daemon_ok, daemon_msg),
         chk(K.PYTHON3_FOR_HOOKS, bool(shutil.which("python3")), "on PATH"),

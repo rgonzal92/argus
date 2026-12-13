@@ -113,9 +113,8 @@ _Avoid_: lock
 **Lease availability**:
 Whether a **Run** has room for another **Lease** under the **Workspace**'s current limit across all Runs and a lean Run's limit of one. A lower limit restricts new claims and leaves live Leases intact.
 
-**Persona**:
-A signed-in identity argus tests as, defined by its role.
-_Avoid_: user, account, role (alone)
+**Test account**
+The single account the human signs in to for a **Workspace**. Every Run in that Workspace uses its session.
 
 **Sign-in host**:
 A host the sign-in chain passes through (an identity provider, an MFA host), which takes writes only while signing in; learned at `auth login` unless set.
@@ -137,7 +136,7 @@ _Avoid_: log scan
 The exact ordered set of log calls given to the **Coordinator** for a **Sweep**, including their time ranges and IDs. Results require a saved plan and exactly one reply per call in that order, even when a call returns no log lines.
 
 **Warm profile**:
-A persona's persistent browser profile kept open and refreshed between Runs so its sign-in stays active.
+The test account's persistent browser profile kept open and refreshed between Runs so its sign-in stays active.
 _Avoid_: browser session, warm context
 
 ### The app under test
@@ -151,7 +150,7 @@ A page with no URL of its own, identified by its host page plus the path of clic
 _Avoid_: subpage, tab
 
 **Tenant**:
-One of the separate sets of data the app keeps, which a persona can switch between.
+One of the separate sets of data the app keeps, which the test account can switch between.
 _Avoid_: customer, organization, account
 
 **Build**:
@@ -189,7 +188,7 @@ A passive watcher that records problems while pages are used: script errors, fai
 _Avoid_: listener, invariant
 
 **Probe**:
-A scripted action argus performs to provoke a fault: a double submit, boundary inputs, an interrupted navigation, a network fault, or a replay as another persona. A probe may change app data.
+A scripted action argus performs to provoke a fault: a double submit, boundary inputs, an interrupted navigation or a network fault. A probe may change app data.
 _Avoid_: heuristic, chaos test
 
 **Signal**:
@@ -274,7 +273,7 @@ _Avoid_: submit, file
 ### Building argus
 
 **Workspace**:
-The folder argus is used from: it holds the app's source repos and argus's own runtime data.
+The folder that holds `.argus/` for one staging app. Its sources may also live in nearby folders.
 _Avoid_: project dir
 
 **Brain**:

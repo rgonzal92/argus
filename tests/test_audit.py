@@ -126,7 +126,7 @@ async def test_seed(conn: sqlite3.Connection) -> None:
         await make("missing")
     assert not net.sent
     fx = await make(seedtest._new_run(conn, "run_seed"))
-    assert fx.teardown_args["persona"] == recipe.persona
+    assert "persona" not in fx.teardown_args
 
 
 def test_temp(conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

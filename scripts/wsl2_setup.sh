@@ -43,5 +43,5 @@ say "browsers folder $browsers (stays empty: argus uses the system browser chann
 say "next steps:"
 printf '  1. in your app workspace: argus admin setup   (prints the Claude Code permission rules to review)\n'
 printf '  2. in the same workspace: argus admin doctor    (fix its FAIL lines, then run it again)\n'
-printf '  3. sign in once per persona: argus auth login <persona>\n'
+printf '  3. sign in to this workspace: argus auth login\n'
 printf '  4. in Claude Code: /plugin marketplace add %s, then /plugin install argus@argus\n' "$repo"

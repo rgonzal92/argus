@@ -1,18 +1,17 @@
 """The five probes (spec section 8.6), each returning a ProbeResult.
 
-`nav_resilience` and `network_fault` only read. `boundary_inputs`, `double_submit` and `auth_matrix` write through
+`nav_resilience` and `network_fault` only read. `boundary_inputs`, `double_submit` write through
 `env_seed.WriteEnv`, which owns the single Staging write gate (Deny list review, Tenant allowlist, Run id), Seed
-vs Restore recipe provisioning, Persona Lease borrowing, and Fixture/Baseline cleanup."""
+vs Restore recipe provisioning, and Fixture/Baseline cleanup."""
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, WebError
 
-from argus.core.config import ANON
 from argus.core.enums import MacroOp, Severity
 from argus.core.fingerprint import normalize_error_class, normalize_route
 from argus.core.jsondoc import parse_json
@@ -43,7 +42,6 @@ BAD_FORMATS = {
     "credit_card": "0000000000000000",
 }
 _NOT_A_PATTERN = re.compile(r'@?".*|[A-Za-z_][\w.]*', re.S)  # C# verbatim text or a named constant, as codemap keeps it
-Oracles = Mapping[str, frozenset[str]]  # call key (operation or 'METHOD /path') -> personas that must be refused
 
 
 class Bound(Protocol):
@@ -145,34 +143,6 @@ async def network_fault(lease: Lease, *, base_url: str, route: str, match: str, 
 
 
 # ---------------------------------------------------------------- write probes
-
-
-async def auth_matrix(writes: WriteEnv, primary: Lease, *, oracles: Oracles, page_id: int | None = None) -> ProbeResult:
-    """Replay each captured sensitive call as every other Persona (plus anon) on freshly seeded Fixtures."""
-    try:
-        async with writes.matrix(primary, page_id=page_id) as matrix:
-            findings = [
-                _bug(
-                    r.call.path_pattern,
-                    f"{r.persona} can {r.key}",
-                    f"{r.call.method} {r.call.path_pattern} as {r.persona} returned {r.status};"
-                    " it must be refused (401 or 403)",
-                    Severity.HIGH,
-                    r.status,
-                )
-                async for r in matrix
-                if r.accepted
-                and (r.persona == ANON or any(r.persona in ps for k, ps in oracles.items() if r.matches(k)))
-            ]
-    except WriteRefused as e:
-        return _not_run("auth_matrix", str(e))
-    return ProbeResult(
-        probe="auth_matrix",
-        ran=matrix.replays > 0,
-        reason="; ".join(matrix.notes),
-        findings=tuple(findings),
-        created_ids=tuple(matrix.created_ids),
-    )
 
 
 def _outside(b: Bound) -> Sequence[tuple[JsonValue, str]]:
@@ -329,11 +299,10 @@ class ProbeEnv:
     """What the `probe` command needs beyond its Session: a `WriteEnv` builder plus Page oracles and constraints."""
 
     writes: Callable[[Session], WriteEnv]
-    oracles: Callable[[int], Oracles] = lambda _page_id: {}
     constraints: Callable[[int], Sequence[Bound]] = lambda _page_id: ()
 
 
-PROBE_NAMES = ("nav_resilience", "network_fault", "auth_matrix", "boundary_inputs", "double_submit")
+PROBE_NAMES = ("nav_resilience", "network_fault", "boundary_inputs", "double_submit")
 
 
 def dispatcher(env: ProbeEnv) -> ProbeRunner:
@@ -351,9 +320,6 @@ def dispatcher(env: ProbeEnv) -> ProbeRunner:
                     why = "name the call to fail: an operation or 'METHOD /path-glob'"
                     return render(_not_run("network_fault", why))
                 return render(await network_fault(s.lease, base_url=s.base_url, route=await here(s), match=form))
-            case "auth_matrix":
-                due = env.oracles(s.page_id) if s.page_id is not None else {}
-                return render(await auth_matrix(env.writes(s), s.lease, oracles=due, page_id=s.page_id))
             case "boundary_inputs":
                 if not form or s.page_id is None:
                     return render(_not_run("boundary_inputs", "name the call to aim at, on a stored page"))

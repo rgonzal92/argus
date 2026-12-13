@@ -19,8 +19,8 @@ SINCE = 1_000_000
 
 def _seed(conn: sqlite3.Connection) -> None:
     with db.write(conn):
-        run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=SINCE + 1)
-        old = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=SINCE - 1)
+        run = runs.create(conn, mode=RunMode.EXPLORE, ts_ms=SINCE + 1)
+        old = runs.create(conn, mode=RunMode.EXPLORE, ts_ms=SINCE - 1)
         pid = ensure_page(conn, "/items/:id")
         for r in (run, old):
             run_pages.add(conn, r.run_id, pid, PageReason.TARGET, 1.0)

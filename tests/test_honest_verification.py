@@ -51,7 +51,7 @@ K, OB, P = ObligationKind, ObligationStatus, PageQueueStatus
 def _run(conn: sqlite3.Connection, *, ac_text: str = FAULT) -> tuple[str, int, int, int]:
     """A dispatched VERIFY Run on UNIT: (run, page id, the criterion's obligation, the page's obligation), with the
     criterion's own step queued first."""
-    run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key="DEMO-7", budget=BudgetMode.STANDARD)
+    run = runs.create(conn, mode=RunMode.VERIFY, ticket_key="DEMO-7", budget=BudgetMode.STANDARD)
     conn.execute("UPDATE runs SET status = 'DISPATCHED' WHERE run_id = ?", (run.run_id,))
     page = ensure_page(conn, UNIT)
     run_pages.add(conn, run.run_id, page, PageReason.TICKET, 1.0)
@@ -359,7 +359,7 @@ def test_a_replay_says_its_verdict_why_and_the_matching_hits_evidence(monkeypatc
     lease = SimpleNamespace(network=SimpleNamespace(idle=idle), page=page)
 
     @contextlib.asynccontextmanager
-    async def fresh(persona: str) -> AsyncIterator[object]:
+    async def fresh() -> AsyncIterator[object]:
         yield lease
 
     async def run_step(*_: object, **__: object) -> None:
@@ -379,7 +379,7 @@ def test_a_replay_says_its_verdict_why_and_the_matching_hits_evidence(monkeypatc
     rt._contract = cast(Any, None)  # type: ignore[method-assign]
     rt._settings = cast(Any, SimpleNamespace(config=SimpleNamespace(app=SimpleNamespace(base_url=""))))
     step = (MacroStep(op=MacroOp.GOTO, target="/a"),)
-    plan = ReproPlan(run_id="r", bug_id="b", persona="admin", build=None, page_id=1, skip_reason="a log line")
+    plan = ReproPlan(run_id="r", bug_id="b", build=None, page_id=1, skip_reason="a log line")
     assert asyncio.run(rt.reproduce(plan)) == (None, "a log line", None)
     plan = msgspec.structs.replace(plan, steps=step, skip_reason="")
     assert asyncio.run(rt.reproduce(plan))[1].startswith("nothing was recorded to look for")

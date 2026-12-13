@@ -52,7 +52,7 @@ PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; 
 USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op> --help`; a test parses each synopsis
     "env check": ("", "GET the app's Build and health paths on staging"),
     "run start": (
-        "<ticket> [--persona <p>] [--budget <mode>] [--tenant <t>] [--review] | --explore --target <route>",
+        "<ticket> [--budget <mode>] [--tenant <t>] [--review] | --explore --target <route>",
         "start a Run: verify a ticket, or explore pages",
     ),
     "run plan": (
@@ -92,8 +92,8 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run abort": ("<run> <reason>", "abort a Run and remove its test records (also: run close --abort)"),
     "probe": ("<name> --lease <lease> [--form <form>]", "run one named probe on the lease's page"),
     "bug reverify": ("<bug> [--run <run>]", "replay a bug's steps in a fresh browser"),
-    "auth login": ("<persona>", "sign a persona in, in a browser window; close it when the app has loaded"),
-    "auth status": ("[--json] [<persona>]", "check each persona's sign-in"),
+    "auth login": ("", "sign in, in a browser window; close it when the app has loaded"),
+    "auth status": ("[--json]", "check the Workspace sign-in"),
     "browser goto": ("<route> --lease <lease>", "open a route"),
     "browser snapshot": ("--lease <lease> [--scope <ref>] [--depth <n>]", "the page's elements"),
     "browser click": ("<ref> --lease <lease>", "click an element"),

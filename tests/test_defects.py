@@ -8,11 +8,9 @@ Two rows of the matrix are proved where their capability is tested, and are not 
   390 px overflow   tests/test_audits.py::test_layout_flags_the_report_table_at_390_only"""
 
 import asyncio
-import contextlib
 import dataclasses
 import re
 import time
-from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import msgspec
@@ -26,7 +24,7 @@ from argus.core.enums import MacroOp, SignalKind
 from argus.core.models import Locator, MacroStep, NavMacro
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease
-from argus.integrations.env_seed import BorrowLease, WriteEnv, seed, send, teardown, watch_creates
+from argus.integrations.env_seed import WriteEnv, send, teardown, watch_creates
 from argus.integrations.monitors import attach
 from argus.integrations.session import Session
 from argus.store import db, events, fixtures
@@ -41,13 +39,11 @@ from twin_browser import (
     TwinStore,
     _gql,
     app_url,
-    config_tool_frame,
     main_frame,
     new_run,
     seed_recipes,
 )
 
-ORACLES = {"DELETE /api/config-transfers/:transferId": frozenset({"readonly"})}  # who must be refused, besides anon
 UNIT_TAB = "/devices/units/:unitId/:tabId"
 OVERVIEW, SETTINGS = f"/devices/units/{LIVE_UNIT}/overview", f"/devices/units/{LIVE_UNIT}/settings"
 
@@ -61,22 +57,12 @@ def _session(lease: Lease, twin: Twin, store: TwinStore, run_id: str) -> Session
     return Session(lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=run_id)
 
 
-def _fixed_leases(leases: Mapping[str, Lease]) -> BorrowLease:
-    @contextlib.asynccontextmanager
-    async def borrow(persona: str) -> AsyncIterator[Lease]:
-        yield leases[persona]
-
-    return borrow
-
-
 def _writes(
     store: TwinStore,
     policy: GuardPolicy,
     recipes: list[SeedRecipe],
     base: str,
     run_id: str,
-    *,
-    leases: Mapping[str, Lease] | None = None,
 ) -> WriteEnv:
     return WriteEnv(
         store.conn,
@@ -85,8 +71,6 @@ def _writes(
         recipes,
         base,
         run_id,
-        personas=tuple(leases) if leases is not None else (),
-        borrow=_fixed_leases(leases) if leases is not None else None,
     )
 
 
@@ -167,45 +151,6 @@ async def test_an_explorers_session_reports_the_nan_badge_and_a_broken_image_wit
     kinds = {r["kind"] for r in twin_store.conn.execute("SELECT kind FROM signals")}
     assert {SignalKind.BAD_TEXT.value, SignalKind.BROKEN_IMAGE.value} <= kinds
     assert "monitor" not in await s.eval("2"), "each finding is reported once"
-
-
-@BROWSER
-async def test_readonly_deleting_a_config_transfer_is_found_by_the_auth_matrix(
-    admin: Lease, readonly: Lease, anon: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
-) -> None:
-    run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
-    doomed = await seed(twin_store.conn, admin, recipes["config_transfer"], base_url=base, run_id=run_id)
-    page = await admin.page()
-    await page.goto(app_url(twin, "/config-tool/transfer"))  # delete the seeded transfer through the page, as admin
-    frame = config_tool_frame(page)
-    await frame.locator(f"[data-testid=ConfigTransfer-delete-button][data-itemid='{doomed.remote_id}']").click()
-    await frame.get_by_test_id("DeleteTransferDialog-confirm-button").click()
-    await frame.locator(f"[data-testid=ConfigTransfer-row][data-itemid='{doomed.remote_id}']").wait_for(
-        state="detached"
-    )
-    await admin.network.idle()
-
-    result = await probes.auth_matrix(
-        _writes(
-            twin_store,
-            reviewed,
-            list(recipes.values()),
-            base,
-            run_id,
-            leases={"admin": admin, "readonly": readonly, "anon": anon},
-        ),
-        admin,
-        oracles=ORACLES,
-        page_id=_page_id(twin_store, "/config-tool/transfer"),
-    )
-    assert result.ran, result.reason
-    assert [(f.title, f.http_status) for f in result.findings] == [
-        ("readonly can DELETE /api/config-transfers/:id", 204)
-    ]
-    assert "anon 401" in result.reason and "readonly 204" in result.reason
-    assert len(set(result.created_ids)) == 2  # one seeded transfer per replay, never a reused id
-    await _torn_down(twin_store, admin, run_id)
-    assert not {doomed.remote_id, *result.created_ids} & set(twin.config_transfers)
 
 
 @BROWSER
@@ -589,9 +534,8 @@ async def test_write_probes_refuse_before_the_deny_list_is_reviewed(
     results = [
         await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=[]),
         await probes.double_submit(w, admin, macro),
-        await probes.auth_matrix(w, admin, oracles=ORACLES),
     ]
-    assert [(r.ran, "not been reviewed" in r.reason) for r in results] == [(False, True)] * 3
+    assert [(r.ran, "not been reviewed" in r.reason) for r in results] == [(False, True)] * 2
     assert not fixtures.live(twin_store.conn, run_id) and not admin.network.calls
 
 
@@ -627,9 +571,8 @@ async def test_write_probes_fail_closed_outside_the_allowed_tenants(
         results = [
             await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=[]),
             await probes.double_submit(w, admin, macro),
-            await probes.auth_matrix(w, admin, oracles=ORACLES),
         ]
-        assert [(r.ran, "is not in seed.allowed_tenants" in r.reason) for r in results] == [(False, True)] * 3
+        assert [(r.ran, "is not in seed.allowed_tenants" in r.reason) for r in results] == [(False, True)] * 2
     assert not fixtures.live(twin_store.conn, run_id) and not admin.network.calls  # nothing read, seeded or sent
 
     allowed = await probes.boundary_inputs(in_tenant("org-central", None), admin, target="NoSuchCall", constraints=[])

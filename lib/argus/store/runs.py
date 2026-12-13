@@ -13,7 +13,7 @@ from argus.store.db import now_ms
 from argus.store.pages import finish_risk
 
 _COLS = (
-    "run_id, mode, status, budget, review, ticket_key, ticket_hash, persona, tenant, build, qa_status, dossier_cas,"
+    "run_id, mode, status, budget, review, ticket_key, ticket_hash, historical, tenant, build, qa_status, dossier_cas,"
     " abort_reason, created_ms, updated_ms, prepass_started_ms, closed_ms"
 )
 # What set_fields may change. status goes through set_status; the rest is fixed at create.
@@ -28,7 +28,6 @@ def create(
     conn: sqlite3.Connection,
     *,
     mode: RunMode,
-    persona: str,
     ticket_key: str | None = None,
     tenant: str | None = None,
     budget: BudgetMode = BudgetMode.STANDARD,
@@ -40,9 +39,9 @@ def create(
         raise ValueError("a VERIFY run needs a ticket key and an EXPLORE run takes none")
     ts = ts_ms or now_ms()
     row = conn.execute(
-        "INSERT INTO runs(run_id, mode, budget, review, ticket_key, persona, tenant, created_ms, updated_ms)"
-        f" VALUES (?,?,?,?,?,?,?,?,?) RETURNING {_COLS}",
-        (new_id("run", ts), mode.value, budget.value, int(review), ticket_key, persona, tenant, ts, ts),
+        "INSERT INTO runs(run_id, mode, budget, review, ticket_key, tenant, created_ms, updated_ms)"
+        f" VALUES (?,?,?,?,?,?,?,?) RETURNING {_COLS}",
+        (new_id("run", ts), mode.value, budget.value, int(review), ticket_key, tenant, ts, ts),
     ).fetchone()
     return _record(row)
 

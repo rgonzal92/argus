@@ -6,13 +6,12 @@ watchdog's drop_dead closes sessions of dead leases, and `auth login` signs in t
 `env_report` (surface/envcheck.py) is checked without a browser.
 
 The workspace holds the twin's config and policy, a copy of the e2e module's code map over git copies of the twin's
-sources, and the twin's personas in the vault. Skips without Chrome or Edge, like twin_browser, and fails instead
+sources, and one login in the vault. Skips without Chrome or Edge, like twin_browser, and fails instead
 under ARGUS_REQUIRE_BROWSER=1."""
 
 import asyncio
 import functools
 import json
-import math
 import re
 import shutil
 import time
@@ -28,15 +27,12 @@ from playwright.async_api import Page, StorageState
 
 import test_engine_e2e as e2e
 import twin_workspace as tw
-from argus.codemap import impact
 from argus.codemap.impact import MapFacts
-from argus.core.auth import PersonaAuthStatus
+from argus.core.auth import AuthStatus
 from argus.core.config import (
-    ANON,
     EnvConfig,
     GuardPolicy,
     JiraFields,
-    Persona,
     SeedCall,
     SeedConfig,
     SeedRecipe,
@@ -54,14 +50,14 @@ from argus.core.enums import (
     TokenKind,
 )
 from argus.core.jsondoc import resolve_baseline
-from argus.core.models import ApiCall, BugObservation, Fixture, JsonValue, MacroStep, NavMacro, ProbeResult, ReproPlan
+from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, NavMacro, ReproPlan
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, env_seed, jira, monitors, probes, reach, runtime
 from argus.integrations.auth import KEEP_ALIVE_S
-from argus.integrations.browser_pool import Pool, profile_dir
+from argus.integrations.browser_pool import Pool
 from argus.store import (
     bugs,
     coverage,
@@ -123,7 +119,7 @@ async def _fill_login(page: Page, persona: str) -> None:
 
 @pytest.fixture(scope="module")
 def vault_seed(tmp_path_factory: pytest.TempPathFactory, personas: dict[str, StorageState]) -> Path:
-    entries = {name: json.dumps(state).encode() for name, state in personas.items()}
+    entries = {"login": json.dumps(personas["admin"]).encode()}
     return tw.seed_vault(tmp_path_factory.mktemp("vault"), entries)
 
 
@@ -148,7 +144,7 @@ async def ctx(
     (argus_dir / "config.toml").write_text(tw.config_toml(ws), encoding="utf-8")
     (argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(twin_policy))
     shutil.copy(mapped.store, argus_dir / "argus.db")
-    tw.copy_vault(vault_seed, argus_dir, tmp_path / "data")  # every persona, signed in
+    tw.copy_vault(vault_seed, argus_dir, tmp_path / "data")  # one signed-in account
     c = Ctx(tmp_path / "ws", data_dir=tmp_path / "data")
     try:
         yield c
@@ -342,7 +338,7 @@ async def test_run_prepass_reads_the_ticket_with_the_mapped_jira_fields(ctx: Ctx
 
 
 @BROWSER
-async def test_the_prepass_env_check_goes_through_the_run_personas_session(
+async def test_the_prepass_env_check_goes_through_the_run_session(
     ctx: Ctx, twin: Twin, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A work PC's SSO app: /version without cookies redirected to sign-in, which held every Run."""
@@ -500,13 +496,13 @@ async def test_seed_teardown_and_run_abort_remove_seeded_fixtures(ctx: Ctx, twin
 
 
 @BROWSER
-async def test_seed_teardown_writes_a_crashed_runs_baseline_back_as_the_rows_own_persona(ctx: Ctx, twin: Twin) -> None:
+async def test_seed_teardown_writes_a_crashed_runs_baseline_back_with_the_active_login(ctx: Ctx, twin: Twin) -> None:
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     url = ctx.config.app.base_url.rstrip("/") + "/graphql"
     baseline = twin.units[LIVE_UNIT]["settings"]
     body = resolve_baseline(RESTORE_UNIT_SETTINGS.restore.body, baseline, LIVE_UNIT)
-    args: dict[str, JsonValue] = {"method": "POST", "url": url, "body": body, "persona": "admin", "restore": True}
+    args: dict[str, JsonValue] = {"method": "POST", "url": url, "body": body, "restore": True}
     with db.write(conn):  # captured, then the Run died mid-probe; the config no longer names the restore recipe
         fixtures.register(conn, Fixture(run_id, RESTORE_UNIT_SETTINGS.kind, LIVE_UNIT, f"POST {url}", args))
     twin.patch("units", LIVE_UNIT, {"settings": {**baseline, "airflowLimit": baseline["airflowLimit"] + 9}})
@@ -526,33 +522,7 @@ def _reconfigure(ctx: Ctx, **changes: object) -> None:
 
 
 @BROWSER
-async def test_the_prepass_auth_matrix_carries_the_tenant_allowlist_and_the_runs_tenant(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _reconfigure(ctx, seed=msgspec.structs.replace(ctx.config.seed, allowed_tenants=(ORG_CENTRAL,)))
-    conn = ctx.db()
-    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
-    page_id = pages.page_for_path(conn, UNITS)
-    assert page_id is not None
-    seen: list[env_seed.WriteEnv] = []
-    real = probes.auth_matrix
-
-    async def spy(w: env_seed.WriteEnv, *a: object, **kw: object) -> ProbeResult:
-        seen.append(w)
-        return await real(w, *a, **kw)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(probes, "auth_matrix", spy)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin", tenant=ORG_UTC)
-    await browser.runtime_for(ctx).page_check(task)
-    assert [(w.allowed_tenants, w.tenant) for w in seen] == [((ORG_CENTRAL,), ORG_UTC)]
-
-
-@BROWSER
-async def test_teardown_removes_each_fixture_as_its_recipes_persona_newest_first(
-    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
-) -> None:
-    """readonly may write nothing in Atlas Ops but its own preferences: its recipe sets its color scheme to light
-    (what headless Chrome shows for the default, system, so no other test sees a change) and puts system back."""
+async def test_teardown_removes_each_fixture_newest_first(ctx: Ctx, twin: Twin, twin_policy: GuardPolicy) -> None:
     recipes = seed_recipes(twin)
     scheme = (
         "mutation UpdateProfilePreferences($colorScheme: String!)"
@@ -564,24 +534,23 @@ async def test_teardown_removes_each_fixture_as_its_recipes_persona_newest_first
         body = {"operationName": "UpdateProfilePreferences", "query": scheme, "variables": variables}
         return SeedCall(method="POST", url="/graphql", body=body)
 
-    readonly_prefs = SeedRecipe(
+    prefs_recipe = SeedRecipe(
         kind="preferences",
         create=prefs("light"),
         id_path="data.updateProfilePreferences.colorScheme",
         teardown=prefs("system", fixture="{id}"),  # a variable the operation does not declare is ignored
-        persona="readonly",
     )
-    _reconfigure(ctx, seed=SeedConfig(recipes=(readonly_prefs, recipes["unit"])))  # the first recipe is readonly's
+    _reconfigure(ctx, seed=SeedConfig(recipes=(prefs_recipe, recipes["unit"])))
     _review(ctx, twin_policy)
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
-    await _ok(browser.seed_setup, ctx, run_id, "unit")  # as admin: readonly may not delete a unit
-    await _ok(browser.seed_setup, ctx, run_id, "preferences")  # as readonly
+    await _ok(browser.seed_setup, ctx, run_id, "unit")
+    await _ok(browser.seed_setup, ctx, run_id, "preferences")
     unit, light = (fixtures.live(conn, run_id)[i].remote_id for i in (1, 0))
-    assert twin.preferences["readonly"]["colorScheme"] == light == "light"
+    assert twin.preferences["admin"]["colorScheme"] == light == "light"
     out = await _ok(browser.seed_teardown, ctx, run_id)
     assert out.splitlines() == [f"preferences {light}: TORN_DOWN", f"unit {unit}: TORN_DOWN"]
-    assert unit not in twin.units and twin.preferences["readonly"]["colorScheme"] == "system"
+    assert unit not in twin.units and twin.preferences["admin"]["colorScheme"] == "system"
 
 
 @BROWSER
@@ -597,60 +566,16 @@ async def test_abort_lists_the_fixtures_it_could_not_remove(ctx: Ctx, twin: Twin
     assert run is not None and run.status is RunStatus.ABORTED
 
 
-ROLES = (Persona(name="admin", roles=("admin",)), Persona(name="readonly", roles=("viewer",)))
-
-
-def test_oracles_name_the_personas_an_authorize_guard_refuses(ctx: Ctx) -> None:
-    conn = ctx.db()
-    transfers, settings = (pages.page_for_path(conn, r) for r in (TRANSFER, f"/devices/units/{LIVE_UNIT}/settings"))
-    assert transfers is not None and settings is not None
-    found = impact.oracles(conn, transfers, (*ROLES, Persona(name="nobody-knows")))
-    assert found["DELETE /api/config-transfers/:p"] == {"readonly"}  # [Authorize(Roles = "admin")], readonly views
-    assert "GET /api/config-transfers" not in found and "POST /api/config-transfers" not in found  # no guard
-    operator = impact.oracles(conn, settings, (*ROLES, Persona(name="fixer", roles=("operator",))))
-    assert operator == {  # [Authorize(Roles = "operator")] on the resolver and on the REST action it calls
-        "RunUnitDiagnostics": {"admin", "readonly"},
-        "POST /api/units/:p/diagnostics": {"admin", "readonly"},
-    }
-    assert impact.oracles(conn, transfers, (Persona(name="admin"), Persona(name="readonly"))) == {}  # no roles
-
-
 def _review(ctx: Ctx, twin_policy: GuardPolicy) -> None:
     reviewed = msgspec.structs.replace(twin_policy, deny=msgspec.structs.replace(twin_policy.deny, reviewed_ms=1))
     (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(reviewed))
-
-
-async def _with_roles_and_reviewed_deny_list(ctx: Ctx, twin_policy: GuardPolicy) -> None:
-    _reconfigure(ctx, auth=msgspec.structs.replace(ctx.config.auth, personas=ROLES))
-    _review(ctx, twin_policy)
-
-
-@BROWSER
-async def test_the_probe_command_finds_readonly_deleting_a_config_transfer_from_the_roles(
-    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
-) -> None:
-    await _with_roles_and_reviewed_deny_list(ctx, twin_policy)
-    run_id, claims = await _dispatched(ctx)
-    await _ok(browser.seed_setup, ctx, run_id, "config_transfer")
-    doomed = fixtures.live(ctx.db(), run_id)[0].remote_id
-    lease = claims[UNITS].lease_id
-    await _ok(browser.browser_goto, ctx, lease, TRANSFER)
-    frame = (await browser.runtime_for(ctx).sessions[lease].lease.page()).frame_locator("#module-config-tool")
-    await frame.locator(f"[data-testid=ConfigTransfer-delete-button][data-itemid='{doomed}']").click()  # admin deletes
-    await frame.get_by_test_id("DeleteTransferDialog-confirm-button").click()
-    await frame.locator(f"[data-testid=ConfigTransfer-row][data-itemid='{doomed}']").wait_for(state="detached")
-    out = await _ok(browser.probe, ctx, lease, "auth_matrix")
-    assert "finding: readonly can DELETE /api/config-transfers/:id" in out, out
-    assert "finding: anon" not in out and "anon 401" in out
-    await _ok(browser.seed_teardown, ctx, run_id)
-    assert not fixtures.live(ctx.db(), run_id)
 
 
 @BROWSER
 async def test_the_probe_command_aims_boundary_inputs_at_the_pages_constraints(
     ctx: Ctx, twin: Twin, twin_policy: GuardPolicy
 ) -> None:
-    await _with_roles_and_reviewed_deny_list(ctx, twin_policy)
+    _review(ctx, twin_policy)
     run_id, claims = await _dispatched(ctx)
     lease = claims[UNITS].lease_id
     before = twin.units[LIVE_UNIT]["settings"]["airflowLimit"]
@@ -719,59 +644,6 @@ async def test_a_session_that_fails_to_open_leaks_no_context_and_its_lock_is_rea
 
 
 @BROWSER
-async def test_a_failed_extra_lease_in_the_auth_matrix_leaks_none(
-    ctx: Ctx, twin: Twin, twin_policy: GuardPolicy, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    reviewed = msgspec.structs.replace(twin_policy, deny=msgspec.structs.replace(twin_policy.deny, reviewed_ms=1))
-    (ctx.argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(reviewed))
-    conn = ctx.db()
-    run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
-    page_id = pages.page_for_path(conn, UNITS)
-    assert page_id is not None
-    # Record one covered sensitive call on the units page so lazy borrowing opens the extra Personas
-    sample = msgspec.json.encode(
-        {
-            "url": twin.origin("app") + "/graphql",
-            "body": msgspec.json.encode(
-                {"operationName": "UpdateUnitSettings", "variables": {"input": {"unitId": LIVE_UNIT}}}
-            ).decode(),
-        }
-    )
-    with db.write(conn):
-        signals.upsert_api_call(
-            conn,
-            ApiCall(
-                page_id=page_id,
-                method="POST",
-                path_pattern="/graphql",
-                operation="UpdateUnitSettings",
-                is_write=True,
-                sensitive=True,
-                request_cas=ctx.cas.put(sample),
-            ),
-        )
-    rt = browser.runtime_for(ctx)
-    pool = await rt.pool()
-    assert pool.net_cfg.policy.deny.reviewed_ms
-    real, made = pool.lease, [0]
-
-    async def second_extra_fails(lease_id: str, *a: object, **kw: object) -> object:
-        made[0] += 1
-        if made[0] == 3:  # the page's own lease, one extra persona, then this one
-            raise RuntimeError("no context for you")
-        return await real(lease_id, *a, **kw)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(pool, "lease", second_extra_fails)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin")
-    with (
-        pytest.raises(RuntimeError, match="no context"),
-        rt.cached_states({"admin": rt.auth.state("admin"), "readonly": None, ANON: None}),
-    ):
-        await rt.page_check(task)
-    assert made[0] == 3 and not pool.leases()
-
-
-@BROWSER
 async def test_drop_dead_closes_the_sessions_of_dead_leases(ctx: Ctx) -> None:
     _, claims = await _dispatched(ctx)
     live, dead = claims[UNITS].lease_id, claims[ZONE_REPORTS].lease_id
@@ -803,37 +675,36 @@ async def test_auth_login_signs_in_through_a_callback_and_auth_status_checks_it(
     ctx: Ctx, capsys: pytest.CaptureFixture[str]
 ) -> None:
     browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
-    ctx.vault.delete("readonly")
-    before = await _call(browser.auth_status, ctx, "readonly")
-    assert before.exit == EXIT_FAILED and "readonly: not signed in" in before.out
+    ctx.vault.delete("login")
+    before = await _call(browser.auth_status, ctx)
+    assert before.exit == EXIT_FAILED and "not signed in" in before.out
     assert "close the window when the app has loaded" in before.out  # the next step says how sign-in ends
-    out = await _ok(browser.auth_login, ctx, "readonly")
+    out = await _ok(browser.auth_login, ctx)
     lines = out.splitlines()
     assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
-    assert [f"readonly {o}: signed in (HTTP 200)" for o in ctx.config.auth.origins] == lines[2:6]  # checked, really
+    assert [f"{o}: signed in (HTTP 200)" for o in ctx.config.auth.origins] == lines[2:6]  # checked, really
     assert "cookies: 127.0.0.1 session only (0 cookies ending within 2 min skipped)" in lines and "suggested" not in out
     assert lines[-2].startswith("argus keeps the profile warm until ") and "headless" not in out
-    assert "readonly" in ctx.vault.names() and (ctx.data_dir / "profiles" / "readonly" / "Default").is_dir()
-    out = await _ok(browser.auth_status, ctx, "readonly")
+    assert "login" in ctx.vault.names() and (ctx.profile / "Default").is_dir()
+    out = await _ok(browser.auth_status, ctx)
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
     skipped = "(0 cookies ending within 2 min skipped)"
-    assert f"readonly: cookies: 127.0.0.1 session only {skipped}; argus keeps the profile warm until " in out
-    raw_json = await _ok(browser.auth_status, ctx, "--json", "readonly")
-    (parsed,) = msgspec.json.decode(raw_json, type=list[PersonaAuthStatus])
-    assert parsed.name == "readonly" and parsed.signed_in and len(parsed.checks) == 4
+    assert f"cookies: 127.0.0.1 session only {skipped}; argus keeps the profile warm until " in out
+    raw_json = await _ok(browser.auth_status, ctx, "--json")
+    parsed = msgspec.json.decode(raw_json, type=AuthStatus)
+    assert parsed.signed_in and len(parsed.checks) == 4
     log = capsys.readouterr().err  # the daemon's stderr is .argus/daemon.log
-    assert "argusd: session readonly:" in log and "127.0.0.1" in log
-    state = json.loads(ctx.vault.get("readonly"))
+    assert "argusd: session:" in log and "127.0.0.1" in log
+    state = json.loads(ctx.vault.get("login"))
     assert not [c["value"] for c in state["cookies"] if c["value"] in log], "a cookie value reached the log"
 
 
 @BROWSER
-async def test_auth_status_exits_non_zero_for_a_signed_out_persona(ctx: Ctx) -> None:
-    ctx.vault.put("readonly", json.dumps({"cookies": [], "origins": []}).encode())
-    r = await _call(browser.auth_status, ctx, "admin", "readonly")
-    assert r.exit == EXIT_FAILED and "readonly" in r.out and "signed out (HTTP 302" in r.out
-    assert "readonly: cookies: 127.0.0.1 none" in r.out
-    assert (await _call(browser.auth_status, ctx, "admin")).exit == 0
+async def test_auth_status_exits_non_zero_for_a_signed_out_session(ctx: Ctx) -> None:
+    ctx.vault.put("login", json.dumps({"cookies": [], "origins": []}).encode())
+    r = await _call(browser.auth_status, ctx)
+    assert r.exit == EXIT_FAILED and "signed out (HTTP 302" in r.out
+    assert "cookies: 127.0.0.1 none" in r.out
 
 
 @BROWSER
@@ -846,16 +717,16 @@ async def test_auth_status_says_a_sign_in_is_in_progress(ctx: Ctx) -> None:
         await _signs_in_and_closes(page)
 
     browser.runtime_for(ctx, waiter=ScriptedSignIn(slow_person, wait_close=True))
-    login = asyncio.ensure_future(_call(browser.auth_login, ctx, "readonly"))
+    login = asyncio.ensure_future(_call(browser.auth_login, ctx))
     await asyncio.wait_for(waiting.wait(), 10)
-    during = await _call(browser.auth_status, ctx, "readonly")
+    during = await _call(browser.auth_status, ctx)
     assert during.exit == EXIT_FAILED
-    assert during.out == "readonly: sign-in in progress: close the browser window to finish\n"
-    again = await _call(browser.auth_login, ctx, "readonly")
+    assert during.out == "sign-in in progress: close the browser window to finish\n"
+    again = await _call(browser.auth_login, ctx)
     assert again.exit == EXIT_FAILED and "already in progress" in again.err
     go.set()
     assert (await login).exit == 0
-    assert (await _call(browser.auth_status, ctx, "readonly")).exit == 0
+    assert (await _call(browser.auth_status, ctx)).exit == 0
 
 
 @BROWSER
@@ -867,13 +738,11 @@ async def test_auth_login_says_when_the_check_does_not_fit_and_suggests_one(ctx:
     (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(ctx.config, auth=auth)))
     before = (ctx.argus_dir / "config.toml").read_bytes()
     browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
-    r = await _call(browser.auth_login, ctx, "readonly")
-    assert r.exit == EXIT_FAILED and f"readonly {auth.origins[0]}: check failed: 404" in r.out
+    r = await _call(browser.auth_login, ctx)
+    assert r.exit == EXIT_FAILED and f"{auth.origins[0]}: check failed: 404" in r.out
     assert 'suggested: [auth] check_path = "/me"' in r.out  # the shell's: 200 signed in, 302 to sign-in without
-    assert (
-        r.out.splitlines()[-1] == "next: set [auth] check_path in .argus/config.toml, then argus auth status readonly"
-    )
-    assert (ctx.argus_dir / "config.toml").read_bytes() == before and "readonly" in ctx.vault.names()
+    assert r.out.splitlines()[-1] == "next: set [auth] check_path in .argus/config.toml, then argus auth status"
+    assert (ctx.argus_dir / "config.toml").read_bytes() == before and "login" in ctx.vault.names()
 
 
 @BROWSER
@@ -891,7 +760,7 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(ctx: Ctx, twin: T
         await page.close()
 
     browser.runtime_for(ctx, waiter=ScriptedSignIn(gives_up, wait_close=True))
-    r = await _call(browser.auth_login, ctx, "readonly")
+    r = await _call(browser.auth_login, ctx)
     login = f"127.0.0.1:{twin.ports['login']}"
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
     assert f"POST to {login} refused: add {login} to [app] auth_hosts" in r.err
@@ -901,21 +770,21 @@ async def test_auth_login_names_the_hosts_it_refused_writes_to(ctx: Ctx, twin: T
 
 
 @BROWSER
-async def test_the_hub_keeps_a_signed_in_persona_warm_then_lets_it_cool(ctx: Ctx) -> None:
+async def test_the_hub_keeps_a_signed_in_profile_warm_then_lets_it_cool(ctx: Ctx) -> None:
     rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
-    await _ok(browser.auth_login, ctx, "readonly")
+    await _ok(browser.auth_login, ctx)
     now = time.monotonic()
-    assert rt.warm(now) == ["readonly"]
-    ctx.vault.put("readonly", b"{}")  # the keep-alive must write the state over this
+    assert rt.warm(now)
+    ctx.vault.put("login", b"{}")  # the keep-alive must write the state over this
     await rt.keep_warm(now + 1)  # too soon for a keep-alive
-    assert ctx.vault.get("readonly") == b"{}"
+    assert ctx.vault.get("login") == b"{}"
     await rt.keep_warm(now + KEEP_ALIVE_S + 2)
-    state = json.loads(ctx.vault.get("readonly"))
+    state = json.loads(ctx.vault.get("login"))
     assert {"idp_sid", "app_sid"} <= {c["name"] for c in state["cookies"]}
     later = now + ctx.config.auth.keep_warm_hours * 3600 + 1  # no sign-in or use since: it cools down
-    assert rt.warm(later) == []
+    assert rt.warm(later) is False
     await rt.keep_warm(later)
-    assert (await rt.pool()).warm() == []
+    assert (await rt.pool()).warm() is False
 
 
 @BROWSER
@@ -923,53 +792,54 @@ async def test_a_keep_alive_reopens_a_profile_whose_browser_closed_and_never_rai
     ctx: Ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
-    await _ok(browser.auth_login, ctx, "readonly")
+    await _ok(browser.auth_login, ctx)
     pool, lines, now = await rt.pool(), list[str](), time.monotonic()
     monkeypatch.setattr(rt.auth, "_log", lines.append)
     real, calls = pool._keep, list[str]()
 
-    async def closes_first(persona: str, origins: object, state: object) -> object:
-        calls.append(persona)
+    async def closes_first(origins: object, state: object) -> object:
+        calls.append("tick")
         if len(calls) == 1:  # the browser goes away mid-tick
-            await pool._warm[persona].context.close()
+            assert pool._warm is not None
+            await pool._warm.context.close()
             raise PlaywrightError("Target page, context or browser has been closed")
-        return await real(persona, origins, state)  # type: ignore[arg-type]
+        return await real(origins, state)  # type: ignore[arg-type]
 
     monkeypatch.setattr(pool, "_keep", closes_first)
-    ctx.vault.put("readonly", ctx.vault.get("readonly"))
+    ctx.vault.put("login", ctx.vault.get("login"))
     await rt.keep_warm(now + KEEP_ALIVE_S + 2)
-    assert calls == ["readonly", "readonly"] and pool.warm() == ["readonly"]
+    assert calls == ["tick", "tick"] and pool.warm()
     assert any("kept alive" in line for line in lines), lines
-    assert await rt.auth.refresh("readonly") and not await rt.auth.refresh("admin")  # admin has no profile
+    assert await rt.auth.refresh()
 
-    async def fails(persona: str, origins: object, state: object) -> object:
+    async def fails(origins: object, state: object) -> object:
         raise PlaywrightError("Timeout 30000ms exceeded")
 
     monkeypatch.setattr(pool, "_keep", fails)
-    before = ctx.vault.get("readonly")
+    before = ctx.vault.get("login")
     await rt.keep_warm(now + 2 * KEEP_ALIVE_S + 4)  # an error stays in the log; the watchdog goes on
-    assert ctx.vault.get("readonly") == before and pool.warm() == ["readonly"]
+    assert ctx.vault.get("login") == before and pool.warm()
     assert "keep-alive failed (Timeout 30000ms exceeded)" in lines[-1]
-    assert not await rt.auth.refresh("readonly")
+    assert not await rt.auth.refresh()
 
 
 @BROWSER
 async def test_a_session_the_server_ended_cools_the_profile_and_keeps_the_vault(ctx: Ctx, twin: Twin) -> None:
     rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
     others = set(twin.sessions), set(twin.idp_sessions)  # the shared twin's other sign-ins stay valid
-    await _ok(browser.auth_login, ctx, "readonly")
+    await _ok(browser.auth_login, ctx)
     pool, lines, now = await rt.pool(), list[str](), time.monotonic()
     rt.auth._log = lines.append
-    used = dict(pool.used)
-    before = ctx.vault.get("readonly")
+    used = pool.used
+    before = ctx.vault.get("login")
     for sid in set(twin.sessions) - others[0]:  # the server ends this sign-in; the browser's cookies live on
         twin.patch("sessions", sid, None)
     for sid in set(twin.idp_sessions) - others[1]:
         twin.patch("idpSessions", sid, None)
     await rt.keep_warm(now + KEEP_ALIVE_S + 2)
-    assert ctx.vault.get("readonly") == before, "no signed-out state over the saved one"
-    assert pool.warm() == [] and pool.used == used, "the check is no use of the persona"
-    assert "the server ended its session; run `argus auth login readonly`" in lines[-1]
+    assert ctx.vault.get("login") == before, "no signed-out state over the saved one"
+    assert pool.warm() is False and pool.used == used, "the check does not count as use"
+    assert "the server ended its session; run `argus auth login`" in lines[-1]
 
 
 def _route_params(ctx: Ctx, params: dict[str, str]) -> None:
@@ -989,14 +859,19 @@ async def test_the_prepass_learns_a_route_value_from_a_link_on_the_page_above(ct
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, "/admin/users/usr-01")
     assert page_id is not None
-    task = PageTask(run_id=run_id, page_id=page_id, route="/admin/users/:userId", build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route="/admin/users/:userId",
+        build="a",
+    )
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is not PrepassResult.ERROR, outcome.error
     rows = conn.execute("SELECT source, path, detail FROM route_values WHERE route_pattern = '/admin/users/:userId'")
     got = {src: (path.rpartition("/")[0], detail) for src, path, detail in rows}
     # what opened it was a link on /admin/users; the user's page links to itself too, and the newest link is kept
     assert got["link"][0] == "/admin/users" and got["link"][1].startswith("a link on /admin/users"), got
-    assert got["visited"] == ("/admin/users", "seen by admin")  # and the page it opened, kept first from now on
+    assert got["visited"] == ("/admin/users", "seen in browser")  # and the page it opened, kept first from now on
     assert route_values.learned(conn)["/admin/users/:userId"][1] == "visited"
 
 
@@ -1008,7 +883,12 @@ async def test_a_planned_page_the_app_does_not_serve_is_an_error_never_clean(ctx
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, UNITS)
     assert page_id is not None
-    task = PageTask(run_id=run_id, page_id=page_id, route=f"{UNITS}/archive", build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=f"{UNITS}/archive",
+        build="a",
+    )
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and outcome.evidence_cas
     # a single-page app answers every path 200: its own "Not found" page says it
@@ -1041,7 +921,12 @@ async def test_the_prepass_opens_no_route_whose_parts_have_no_value_unless_a_mac
     page_id = pages.page_for_path(conn, overview)
     assert page_id is not None
     rt = browser.runtime_for(ctx)
-    known = PageTask(run_id=run_id, page_id=page_id, route=UNIT_PAGE, build="a", persona="admin")
+    known = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=UNIT_PAGE,
+        build="a",
+    )
     assert (await rt.page_check(known)).result is not PrepassResult.ERROR, "[app] route_params gives unitId, tabId"
 
     unset = msgspec.structs.replace(known, route=f"{UNIT_PAGE}/:widgetId")
@@ -1085,12 +970,24 @@ async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_che
     for name in runtime.PREPASS_PROBES:
         spy(probes, name)
     for page_id, route in ((section, f"{UNITS}#side-panel"), (units, UNITS)):
-        task = PageTask(run_id=run_id, page_id=page_id, route=route, build="a", persona="admin")
+        task = PageTask(
+            run_id=run_id,
+            page_id=page_id,
+            route=route,
+            build="a",
+        )
         outcome = await browser.runtime_for(ctx).page_check(task)
         assert outcome.result is not PrepassResult.ERROR and not outcome.auth_expired, outcome
     assert ran == [
-        *("perceptual_diff", "wcag", "auth_matrix"),  # the Section: no URL of its own to reload
-        *("perceptual_diff", "wcag", "nav_resilience", "auth_matrix"),
+        *(
+            "perceptual_diff",
+            "wcag",
+        ),  # the Section: no URL of its own to reload
+        *(
+            "perceptual_diff",
+            "wcag",
+            "nav_resilience",
+        ),
     ]
 
 
@@ -1111,7 +1008,12 @@ async def test_wcag_findings_a_page_starts_with_are_its_baseline_and_only_new_on
 
     monkeypatch.setattr(audits, "wcag", wcag)
     rt = browser.runtime_for(ctx)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=UNITS,
+        build="a",
+    )
     outcomes = [await rt.page_check(task), await rt.page_check(task)]
     planted.append("<input class='argus-b'>")
     outcomes.append(await rt.page_check(task))
@@ -1123,7 +1025,12 @@ async def test_wcag_findings_a_page_starts_with_are_its_baseline_and_only_new_on
     assert any("argus-a" in k for _, k in stored), "the baseline finding is still stored, quietly"
     with db.write(conn):
         section = pages.ensure_page(conn, f"{UNITS}#side-panel")  # its findings are stored on its host page
-    task = PageTask(run_id=run_id, page_id=section, route=f"{UNITS}#side-panel", build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=section,
+        route=f"{UNITS}#side-panel",
+        build="a",
+    )
     for _ in range(2):
         outcome = await rt.page_check(task)
         assert not [h for h in outcome.hits if h.kind is SignalKind.WCAG], "known on the host page: not news"
@@ -1131,7 +1038,7 @@ async def test_wcag_findings_a_page_starts_with_are_its_baseline_and_only_new_on
 
 @BROWSER
 async def test_a_page_looked_at_before_has_no_quiet_first_look(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stored look of any key (an older capture version, another persona's) means the page was audited before:
+    """A stored look of any key (an older capture version, an older login's) means the page was audited before:
     a WCAG finding not stored since is news, even on this key's first look."""
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
@@ -1146,7 +1053,12 @@ async def test_a_page_looked_at_before_has_no_quiet_first_look(ctx: Ctx, monkeyp
         return await real(page)
 
     monkeypatch.setattr(audits, "wcag", wcag)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=UNITS,
+        build="a",
+    )
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert [h for h in outcome.hits if h.kind is SignalKind.WCAG and "argus-new" in h.sig_key], outcome.hits
 
@@ -1171,28 +1083,32 @@ async def test_a_changing_canvas_is_no_visual_drift(ctx: Ctx, monkeypatch: pytes
 
     monkeypatch.setattr(audits, "screenshot", screenshot)
     rt = browser.runtime_for(ctx)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=UNITS,
+        build="a",
+    )
     for _ in range(2):
         outcome = await rt.page_check(task)
         assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], outcome.hits
 
 
 @BROWSER
-async def test_each_persona_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
+async def test_each_tenant_keeps_its_own_visual_baseline(ctx: Ctx) -> None:
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     page_id = pages.page_for_path(conn, UNITS)
     assert page_id is not None
     rt = browser.runtime_for(ctx)
 
-    def task(persona: str) -> PageTask:
-        return PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona=persona)
+    def task(tenant: str) -> PageTask:
+        return PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", tenant=tenant)
 
-    first = await asyncio.gather(rt.page_check(task("admin")), rt.page_check(task("readonly")))  # independent
-    again = await rt.page_check(task("admin"))  # against the baseline the first admin check stored
-    for persona, outcome in zip(("admin", "readonly", "admin"), (*first, again), strict=True):
-        assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], (persona, outcome.hits)
-    looks = {get_baseline(conn, page_id, "1440x900", tenant=f"|{p}|v2") for p in ("admin", "readonly")}
+    for tenant in ("north", "south", "north"):
+        outcome = await rt.page_check(task(tenant))
+        assert not [h for h in outcome.hits if h.kind is SignalKind.VISUAL_DRIFT], outcome
+    looks = {get_baseline(conn, page_id, "1440x900", tenant=f"{t}|v3") for t in ("north", "south")}
     assert None not in looks and get_baseline(conn, page_id, "1440x900") is None
 
 
@@ -1203,17 +1119,20 @@ async def test_a_page_check_that_lands_on_sign_in_reports_an_expired_sign_in(ctx
     page_id = pages.page_for_path(conn, UNITS)
     assert page_id is not None
     rt = browser.runtime_for(ctx)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin")
-    with rt.cached_states({"admin": None}):  # admin, but with no sign-in state
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=UNITS,
+        build="a",
+    )
+    with rt.cached_states({"cookies": [], "origins": []}):  # admin, but with no sign-in state
         outcome = await rt.page_check(task)
         assert (outcome.result, outcome.auth_expired) == (PrepassResult.ERROR, True), outcome
         assert "sign-in" in outcome.error and len(outcome.evidence_cas) == 1 and not outcome.findings
-        anon = await rt.page_check(msgspec.structs.replace(task, persona=ANON))  # anon on a sign-in screen is no expiry
-        assert not anon.auth_expired and anon.result is not PrepassResult.ERROR
 
 
 @BROWSER
-async def test_cached_states_decrypts_each_persona_once_across_prepass_pages(
+async def test_cached_states_decrypts_login_once_across_prepass_pages(
     ctx: Ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conn = ctx.db()
@@ -1223,12 +1142,17 @@ async def test_cached_states_decrypts_each_persona_once_across_prepass_pages(
     rt = browser.runtime_for(ctx)
     reads, real_state = list[str](), rt.auth.state
 
-    def spy_state(persona: str) -> object:
-        reads.append(persona)
-        return real_state(persona)
+    def spy_state() -> object:
+        reads.append("admin")
+        return real_state()
 
     monkeypatch.setattr(rt.auth, "state", spy_state)
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin")
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=UNITS,
+        build="a",
+    )
     with rt.cached_states():
         await rt.page_check(task)
         await rt.page_check(task)
@@ -1247,7 +1171,7 @@ async def test_a_page_check_requires_an_explicit_assertion(ctx: Ctx) -> None:
     with db.write(conn):
         step = MacroStep(op=MacroOp.GOTO, target=UNITS)
         navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin", ac_macros=(name,))
+    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", ac_macros=(name,))
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert not outcome.ac_passed
     with db.write(conn):
@@ -1271,9 +1195,9 @@ async def _closes_on(page: Page, url: str | None) -> None:
 @BROWSER
 async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(ctx: Ctx) -> None:
     browser.runtime_for(ctx, waiter=ScriptedSignIn(_signs_in_and_closes, wait_close=True))
-    ctx.vault.delete("readonly")
-    await _ok(browser.auth_login, ctx, "readonly")
-    out = await _ok(browser.auth_status, ctx, "readonly")  # the shell's and each module's origin
+    ctx.vault.delete("login")
+    await _ok(browser.auth_login, ctx)
+    out = await _ok(browser.auth_status, ctx)  # the shell's and each module's origin
     assert "signed in" in out and "signed out" not in out and "not signed in" not in out
 
 
@@ -1281,23 +1205,23 @@ async def test_auth_login_waits_for_the_window_to_close_then_saves_every_origin(
 @pytest.mark.parametrize("url", [None, "about:blank"])  # closed on the sign-in screen, or on a blank page
 async def test_auth_login_refuses_a_window_closed_before_signing_in(ctx: Ctx, url: str | None) -> None:
     browser.runtime_for(ctx, waiter=ScriptedSignIn(lambda page: _closes_on(page, url), wait_close=True))
-    ctx.vault.delete("readonly")
-    r = await _call(browser.auth_login, ctx, "readonly")
+    ctx.vault.delete("login")
+    r = await _call(browser.auth_login, ctx)
     assert r.exit == EXIT_FAILED and "closed before signing in" in r.err
-    assert "readonly" not in ctx.vault.names()
+    assert "login" not in ctx.vault.names()
 
 
 @BROWSER
 async def test_auth_login_gives_up_when_the_window_stays_open(ctx: Ctx) -> None:
     browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly"), wait_close=True, timeout_s=0.5))
-    ctx.vault.delete("readonly")
-    r = await _call(browser.auth_login, ctx, "readonly")
+    ctx.vault.delete("login")
+    r = await _call(browser.auth_login, ctx)
     assert r.exit == EXIT_FAILED and "not closed within 0.5 s" in r.err
-    assert "readonly" not in ctx.vault.names()
+    assert "login" not in ctx.vault.names()
 
 
 @BROWSER
-async def test_policy_reload_and_unsigned_personas_on_a_running_hub(ctx: Ctx) -> None:
+async def test_policy_reload_on_a_running_hub(ctx: Ctx) -> None:
     run_id, claims = await _dispatched(ctx)
     lease = claims[UNITS].lease_id
     await _ok(browser.browser_goto, ctx, lease, UNITS)
@@ -1308,10 +1232,7 @@ async def test_policy_reload_and_unsigned_personas_on_a_running_hub(ctx: Ctx) ->
     pol_path.write_text(json.dumps(pol), encoding="utf-8")
     out = await _ok(browser.browser_goto, ctx, lease, TRANSFER)
     assert "blocked" in out.lower() and TRANSFER in out
-    # Remove one configured persona from the vault: auth_matrix skips unsigned personas rather than crashing.
-    ctx.vault.delete("readonly")
-    probe_out = await _ok(browser.probe, ctx, lease, "auth_matrix")
-    assert "probe auth_matrix:" in probe_out
+    assert (await _call(browser.probe, ctx, lease, "auth_matrix")).exit != 0
     # Explorer API traffic during the session recorded net.trace events for the Run's backend sweep.
     await browser.runtime_for(ctx).drop(lease)
     assert events.of_type(ctx.db(), NET_TRACE, run_id=run_id)
@@ -1325,35 +1246,22 @@ async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselini
         section = pages.ensure_page(conn, f"{UNITS}#broken-tab")
         step = MacroStep(op=MacroOp.CLICK, target="no such intent")
         navigation.save_macro(conn, NavMacro(name="open-broken", target_page_id=section, steps=(step,)))
-    task = PageTask(
-        run_id=run_id, page_id=section, route=f"{UNITS}#broken-tab", build="a", persona="admin", macro="open-broken"
-    )
+    task = PageTask(run_id=run_id, page_id=section, route=f"{UNITS}#broken-tab", build="a", macro="open-broken")
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and "open-broken" in outcome.error
-    assert get_baseline(conn, section, "1440x900", tenant="|admin|v2") is None
+    assert get_baseline(conn, section, "1440x900", tenant="|v3") is None
 
 
 @BROWSER
-async def test_a_keep_warm_tick_never_cools_a_persona_leased_during_it(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("readonly")))
-    await _ok(browser.auth_login, ctx, "readonly")
-    pool, now = await rt.pool(), time.monotonic()
-    profile_dir(ctx.data_dir / "profiles", "admin")
-    await pool.lease("before", rt.auth.state("admin"), persona="admin")
-    await pool.release("before")
-    pool.used["admin"] = now - ctx.config.auth.keep_warm_hours * 3600 - 10  # cooled down: the tick may close it
-    assert rt.auth.warm_until("nobody") == -math.inf  # never signed in or used: not warm, whatever the uptime
-    assert pool.warm() == ["readonly", "admin"] and rt.warm(now + KEEP_ALIVE_S + 2) == ["readonly"]
-
-    async def leases_admin(persona: str) -> None:  # during readonly's keep-alive, an explorer leases admin
-        if persona == "readonly":
-            await pool.lease("during", rt.auth.state("admin"), persona="admin")
-
-    monkeypatch.setattr(rt.auth, "_keep_alive", leases_admin)
-    await rt.keep_warm(now + KEEP_ALIVE_S + 2)
-    assert pool.warm() == ["readonly", "admin"], "the profile closed under the lease"
+async def test_a_keep_warm_tick_never_cools_a_leased_profile(ctx: Ctx) -> None:
+    rt = browser.runtime_for(ctx, waiter=ScriptedSignIn(click_sign_in("admin")))
+    await _ok(browser.auth_login, ctx)
+    pool = await rt.pool()
+    await pool.lease("during", rt.auth.state())
+    later = time.monotonic() + ctx.config.auth.keep_warm_hours * 3600 + 1
+    await rt.keep_warm(later)
+    assert pool.warm()
+    await pool.release("during")
 
 
 @BROWSER
@@ -1366,7 +1274,7 @@ async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_a
     with db.write(conn):
         step = MacroStep(op=MacroOp.GOTO, target=ZONE_REPORTS)
         navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
-    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", persona="admin", ac_macros=(name,))
+    task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", ac_macros=(name,))
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert not outcome.ac_passed
     audited = (SignalKind.BAD_TEXT, SignalKind.OVERFLOW, SignalKind.WCAG, SignalKind.VISUAL_DRIFT)
@@ -1401,15 +1309,19 @@ async def test_a_page_check_or_reproduce_that_stops_early_still_settles_its_moni
     page_id = pages.page_for_path(conn, ZONE_REPORTS)
     assert page_id is not None
     rt = browser.runtime_for(ctx)
-    task = PageTask(run_id=run_id, page_id=page_id, route=ZONE_REPORTS, build="a", persona="admin")
-    with rt.cached_states({"admin": None}):  # no sign-in state: it ends on sign-in
+    task = PageTask(
+        run_id=run_id,
+        page_id=page_id,
+        route=ZONE_REPORTS,
+        build="a",
+    )
+    with rt.cached_states({"cookies": [], "origins": []}):  # no sign-in state: it ends on sign-in
         assert (await rt.page_check(task)).auth_expired and settled == [0]
     with db.write(conn):
         bug_id = triage.observe(conn, run_id, e2e.NAN, own_change=False, page_id=page_id, actor="prepass")
     plan = ReproPlan(
         run_id=run_id,
         bug_id=bug_id,
-        persona="admin",
         build="a",
         page_id=page_id,
         steps=(

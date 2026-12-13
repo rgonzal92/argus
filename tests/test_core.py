@@ -520,16 +520,9 @@ base_url = "http://127.0.0.1:8123"
 [auth]
 origins = ["http://127.0.0.1:8123", "http://127.0.0.1:8124"]
 check_path = "/api/me"
-[[auth.personas]]
-name = "admin"
-roles = ["admin"]
-[[auth.personas]]
-name = "readonly"
-roles = ["viewer"]
 [[seed.recipes]]
 kind = "item"
 id_path = "data.createItem.id"
-persona = "admin"
 warm_route = "/catalog"
 created_by = ["CreateItem", "POST /api/items"]
 stands_in_for = ["UpdateLoanLimits"]
@@ -548,9 +541,8 @@ def test_config_reads_auth_and_seed_recipes() -> None:
     cfg = parse_config(PHASE3)
     assert cfg.app.base_url == "http://127.0.0.1:8123"
     assert cfg.auth.check_path == "/api/me" and len(cfg.auth.origins) == 2
-    assert [(p.name, p.roles) for p in cfg.auth.personas] == [("admin", ("admin",)), ("readonly", ("viewer",))]
     (r,) = cfg.seed.recipes
-    assert r.kind == "item" and r.id_path == "data.createItem.id" and r.persona == "admin"
+    assert r.kind == "item" and r.id_path == "data.createItem.id"
     assert r.create.method == "POST" and r.create.body == {
         "operationName": "CreateItem",
         "query": "mutation CreateItem { createItem { id } }",
@@ -573,15 +565,13 @@ def test_teardown_id_may_sit_in_the_body() -> None:
 
 def test_config_defaults_leave_auth_and_seed_empty() -> None:
     cfg = parse_config(CONFIG)
-    assert cfg.app.base_url == "" and cfg.auth.personas == () and cfg.auth.check_path == ""
+    assert cfg.app.base_url == "" and cfg.auth.check_path == ""
     assert cfg.seed.recipes == ()
 
 
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        ('name = "readonly"', 'name = "admin"'),  # duplicate persona
-        ('persona = "admin"', 'persona = "nobody"'),  # recipe persona not configured
         ('url = "/api/items/{id}"', 'url = "/api/items/1"'),  # teardown cannot name the record
         ('id_path = "data.createItem.id"', 'id_path = ""'),
         ('method = "POST"', 'method = "post"'),
@@ -613,7 +603,6 @@ RESTORE = """
 [[seed.restores]]
 kind = "item-limits"
 target_id = "1"
-persona = "admin"
 tenant = "north"
 stands_in_for = ["UpdateLoanLimits"]
 baseline_path = "data.catalogItem"
@@ -661,7 +650,6 @@ def test_a_restore_body_is_an_object_of_fields() -> None:
             'method = "PUT"\nurl = "/graphql"\nbody = { operationName = "CatalogItem"',
         ),
         ('stands_in_for = ["UpdateLoanLimits"]\nbaseline_path', "stands_in_for = []\nbaseline_path"),
-        ('persona = "admin"\ntenant', 'persona = "nobody"\ntenant'),
         (
             'url = "/graphql"\nbody = { operationName = "CatalogItem"',
             'url = "http://elsewhere.example.org/graphql"\nbody = { operationName = "CatalogItem"',

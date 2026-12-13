@@ -10,7 +10,6 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Page, Response
 
-from argus.core.config import ANON
 from argus.core.enums import PrepassResult
 from argus.core.models import (
     BugObservation,
@@ -22,7 +21,7 @@ from argus.core.models import (
     ac_macro_id,
     sample_path,
 )
-from argus.integrations import audits, env_seed, macros, monitors, probes, reach
+from argus.integrations import audits, macros, monitors, probes, reach
 from argus.integrations.browser_pool import Lease
 from argus.integrations.netlayer import CallRecord, is_auth_call
 from argus.store import navigation, pages, route_values
@@ -53,7 +52,7 @@ class Browser(Protocol):
         """The visual baseline diff, DOM scan, layout and WCAG audit of the page."""
 
     async def findings(self, path: str | None) -> list[BugObservation]:
-        """The pre-pass probes' findings: auth_matrix, and nav_resilience on `path` when given."""
+        """The pre-pass probes' findings: nav_resilience on `path` when given."""
 
     async def hits(self) -> Sequence[MonitorHit]:
         """The Monitor hits so far, each one's recording finished."""
@@ -87,8 +86,8 @@ async def check(
             return await _not_found(conn, cas, browser, task, f"{path} was not found ({missing})", up, base_url)
     await browser.learn()
     shot = await browser.screenshot()
-    if task.persona != ANON and browser.at_sign_in():
-        why = f"{task.persona}'s sign-in expired: the page ended on a sign-in screen"
+    if browser.at_sign_in():
+        why = "sign-in expired: the page ended on a sign-in screen"
         return PageOutcome(PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=why, auth_expired=True)
     look = await browser.audit(shot)
     passed = [
@@ -154,12 +153,10 @@ class LeasePage:
         task: PageTask,
         *,
         base_url: str,
-        writes: env_seed.WriteEnv,
-        oracles: probes.Oracles,
         look_key: str,
     ) -> None:
         self.conn, self.lease, self.page, self.mon, self.task = conn, lease, page, mon, task
-        self.base_url, self.writes, self.oracles, self.look_key = base_url, writes, oracles, look_key
+        self.base_url, self.look_key = base_url, look_key
 
     async def open(self, url: str) -> str:
         response: Response | None = await self.page.goto(url)
@@ -167,7 +164,7 @@ class LeasePage:
         return await reach.not_found(self.page, response)
 
     async def learn(self) -> list[str]:
-        return await reach.learn(self.conn, self.page, self.lease.network.cfg, persona=self.task.persona)
+        return await reach.learn(self.conn, self.page, self.lease.network.cfg)
 
     async def replay(self, macro: NavMacro, *, settle: bool) -> tuple[bool, str]:
         t = self.task
@@ -191,9 +188,6 @@ class LeasePage:
         found: list[BugObservation] = []
         if path is not None:
             found += (await probes.nav_resilience(self.lease, base_url=self.base_url, route=path)).findings
-        found += (
-            await probes.auth_matrix(self.writes, self.lease, oracles=self.oracles, page_id=self.task.page_id)
-        ).findings
         return found
 
     async def hits(self) -> Sequence[MonitorHit]:

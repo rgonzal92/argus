@@ -29,13 +29,13 @@ async def links(page: Page, cfg: NetConfig) -> list[str]:
     return [u for u in dict.fromkeys(out) if is_staging(cfg, u)]
 
 
-async def learn(conn: sqlite3.Connection, page: Page, cfg: NetConfig, *, persona: str) -> list[str]:
+async def learn(conn: sqlite3.Connection, page: Page, cfg: NetConfig) -> list[str]:
     """Keep the route values the page's frames are on (visited) and its links hold (link). Returns the links."""
     hrefs = await links(page, cfg)
     seen = [f.url for f in page.frames if is_staging(cfg, f.url)]
     on = urlsplit(page.url).path
     async with awrite(conn):
-        route_values.learn(conn, seen, "visited", detail=f"seen by {persona}")
+        route_values.learn(conn, seen, "visited", detail="seen in browser")
         route_values.learn(conn, hrefs, "link", detail=f"a link on {on}")
     return hrefs
 

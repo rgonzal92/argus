@@ -334,7 +334,7 @@ CREATE TABLE api_calls(                     -- request shapes the flight recorde
   path_pattern TEXT NOT NULL,
   operation    TEXT NOT NULL DEFAULT '',    -- GraphQL operation name
   is_write     INTEGER NOT NULL CHECK(is_write IN (0,1)),
-  sensitive    INTEGER NOT NULL DEFAULT 0 CHECK(sensitive IN (0,1)),  -- replayed by probe_auth_matrix
+  sensitive    INTEGER NOT NULL DEFAULT 0 CHECK(sensitive IN (0,1)),  -- a write probe can use this request shape
   request_cas  TEXT,
   last_status  INTEGER,
   last_build   TEXT,

@@ -420,7 +420,10 @@ def test_bug_attach_logs_masks_and_stores_the_logs(ctx: Ctx) -> None:
     bug_id = _bug(ctx)
     conn = ctx.db()
     with db.write(conn):
-        run_id = runs.create(conn, mode=RunMode.EXPLORE, persona="anon").run_id
+        run_id = runs.create(
+            conn,
+            mode=RunMode.EXPLORE,
+        ).run_id
     logs = json.dumps([{"line": "boom", "token": "s3cr3t-value", "authorization": "Bearer abcdefghijkl"}]).encode()
     r = call(ctx, cmd_misc.bug_attach_logs, bug_id, "--run", run_id, "-", stdin=logs)
     assert r.exit == 0, r.err
@@ -437,7 +440,10 @@ def test_bug_attach_logs_defaults_to_the_run_that_last_saw_the_bug(ctx: Ctx) -> 
     conn = ctx.db()
     obs = BugObservation(route_pattern="/zone-reports", title="Drift NaN", symptom="NaN", severity=Severity.HIGH)
     with db.write(conn):
-        run_id = runs.create(conn, mode=RunMode.EXPLORE, persona="anon").run_id
+        run_id = runs.create(
+            conn,
+            mode=RunMode.EXPLORE,
+        ).run_id
         bug_id = triage.observe(conn, run_id, obs, own_change=None, page_id=_page(ctx, "/zone-reports"), actor="x")
     r = call(ctx, cmd_misc.bug_attach_logs, bug_id, "-", stdin=b"ERROR boom")
     assert r.exit == 0, r.err

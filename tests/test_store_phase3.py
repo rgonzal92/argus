@@ -20,8 +20,8 @@ from argus.store.write_queue import RETRY_S, WriteQueue, awrite
 
 def _run(conn: sqlite3.Connection, run_id: str, created_ms: int) -> None:
     conn.execute(
-        "INSERT INTO runs(run_id, mode, ticket_key, persona, status, created_ms, updated_ms)"
-        " VALUES (?, 'VERIFY', 'DEMO-1', 'admin', 'EXPLORING', ?, ?)",
+        "INSERT INTO runs(run_id, mode, ticket_key, status, created_ms, updated_ms)"
+        " VALUES (?, 'VERIFY', 'DEMO-1', 'EXPLORING', ?, ?)",
         (run_id, created_ms, created_ms),
     )
 

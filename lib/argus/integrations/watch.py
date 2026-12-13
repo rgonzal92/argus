@@ -26,7 +26,6 @@ Finding = tuple[SignalKind, str, str]  # (kind, signal key, message)
 DEPTH = 8
 SEEN_CAP = 200  # records one reply batch may add to observed_entities
 TENANT = re.compile(r"(tenant|org(ani[sz]ation)?)(_?id)?|tid", re.IGNORECASE)
-ROLE = re.compile(r"roles?", re.IGNORECASE)  # not "groups": a directory group is no app role
 
 
 def claims(bearer: str) -> JsonValue:
@@ -39,20 +38,15 @@ def claims(bearer: str) -> JsonValue:
     return {}
 
 
-def identity(doc: JsonValue, depth: int = 0) -> tuple[set[str], set[str]]:
-    """(tenants, roles) a who-am-I reply, a token payload or a write's body names. Objects are walked; lists are
-    not: a list of organizations names none of them as the session's."""
-    tenants, roles = set[str](), set[str]()
+def tenants(doc: JsonValue, depth: int = 0) -> set[str]:
+    """A list of organizations is not proof of the session's current Tenant."""
+    found = set[str]()
     for key, value in doc.items() if isinstance(doc, dict) and depth < DEPTH else ():
         if isinstance(value, dict):
-            inner = identity(value, depth + 1)
-            tenants |= inner[0]
-            roles |= inner[1]
+            found |= tenants(value, depth + 1)
         elif TENANT.fullmatch(key) and isinstance(value, (str, int)):
-            tenants.add(str(value))
-        elif ROLE.fullmatch(key):
-            roles |= {v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str)}
-    return tenants, roles
+            found.add(str(value))
+    return found
 
 
 def records(doc: JsonValue, depth: int = 0, under: str = "") -> Iterator[tuple[str, Fields, str]]:

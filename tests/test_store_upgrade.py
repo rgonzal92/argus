@@ -140,7 +140,7 @@ def test_v4_to_v5_migration_adds_criterion_steps_and_unverified_and_keeps_every_
     raw.execute("INSERT INTO pages(route_pattern) VALUES ('/units')")
     raw.execute(
         "INSERT INTO runs(run_id, mode, status, persona, budget, created_ms, updated_ms)"
-        " VALUES ('run_a', 'EXPLORE', 'EXPLORING', 'admin', 'standard', 1, 1)"
+        " VALUES ('run_a', 'EXPLORE', 'ABORTED', 'admin', 'standard', 1, 1)"
     )
     raw.execute(
         "INSERT INTO run_pages(run_id, page_id, reason, priority, lease_id) VALUES ('run_a', 1, 'target', 2, 'l1')"
@@ -238,8 +238,8 @@ def test_v8_to_v9_migration_gives_the_hint_its_own_column_and_old_rows_go_on_as_
             raw.execute(stmt)
     raw.execute("PRAGMA user_version = 8")
     raw.execute(
-        "INSERT INTO runs(run_id, mode, ticket_key, persona, created_ms, updated_ms)"
-        " VALUES ('run_1', 'VERIFY', 'DEMO-7', 'admin', 1, 1)"
+        "INSERT INTO runs(run_id, mode, ticket_key, persona, created_ms, updated_ms,status)"
+        " VALUES ('run_1', 'VERIFY', 'DEMO-7', 'admin', 1, 1,'REPORTED')"
     )
     hint = "not settled. A hint from the code: Größe ≤ 200 (LimitValidator)"
     old = [  # ref, kind, status, resolved by, reason: as the argus before this migration left them

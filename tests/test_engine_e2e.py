@@ -80,11 +80,15 @@ def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
 
 def _plan(conn: sqlite3.Connection, cas: CAS, facts: MapFacts) -> str:
     """run start, plan hydrate (the ticket read through acli), run plan. The plan Gate has nothing to decide."""
-    run = fsm.start(
-        conn, mode=RunMode.VERIFY, persona="admin", signed_in=True, ticket_key=KEY, budget=BudgetMode.STANDARD
-    )
+    run = fsm.start(conn, mode=RunMode.VERIFY, signed_in=True, ticket_key=KEY, budget=BudgetMode.STANDARD)
     ticket = hydrator.ticket_from_json(jira.view(KEY))
-    hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=ticket, personas=["admin", "readonly"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=facts,
+        ticket=ticket,
+    )
     assert planner.plan(conn, cas, run.run_id, facts).status is RunStatus.PREPASS_RUNNING
     return run.run_id
 
@@ -226,7 +230,10 @@ def _browser_look(pool: Pool, states: dict[str, StorageState], twin: Twin) -> Lo
     """An explorer's look in a fresh context: open the route and read the drift badge once the stats load."""
 
     async def look(route: str) -> bool:
-        lease = await pool.lease(f"look-{secrets.token_hex(4)}", states["admin"], persona="admin")
+        lease = await pool.lease(
+            f"look-{secrets.token_hex(4)}",
+            states["admin"],
+        )
         try:
             page = await lease.page()
             await page.goto(app_url(twin, route))
@@ -270,7 +277,7 @@ async def test_a_verify_run_end_to_end_in_the_browser(
     run_id = _plan(conn, cas, facts)
     rt, look = _runtime(pool, conn, cas, twin, tmp_path), _browser_look(pool, personas, twin)
 
-    with rt.cached_states(personas):
+    with rt.cached_states(personas["admin"]):
         run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
     assert (run.status, run.build) == (RunStatus.DISPATCHED, "a")
     results = {p.route: p.prepass for p in run_pages.for_run(conn, run_id)}
@@ -296,13 +303,13 @@ async def test_a_build_deployed_during_the_prepass_starts_it_over_without_a_huma
     rt = _runtime(pool, conn, cas, twin, tmp_path)
     assert prepass.apply_env(conn, run_id, _env(twin))  # the pre-pass starts on build a and is interrupted
     first, *rest = prepass.pending(conn, run_id)
-    with rt.cached_states(personas):
+    with rt.cached_states(personas["admin"]):
         assert prepass.record(conn, run_id, first.page_id, await rt.page_check(first), facts=facts)
     assert rest, "the interrupted pre-pass left pages to check"
 
     twin.build = "b"
     try:
-        with rt.cached_states(personas):
+        with rt.cached_states(personas["admin"]):
             run = await prepass.run(conn, run_id, _env(twin), rt.page_check, facts=facts, concurrency=3)
         assert not decisions.open_blocking(conn, KEY, run_id)  # the first Build change of a Run asks nobody
     finally:

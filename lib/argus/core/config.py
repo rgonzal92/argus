@@ -1,9 +1,7 @@
 """Workspace configuration, parsed from the text of `.argus/config.toml`, and the network sections of
 `guard_policy.json` (spec section 11.3). Reading either file is the caller's job."""
 
-import os
 import re
-import sys
 import time
 import tomllib
 from collections.abc import Callable
@@ -12,12 +10,16 @@ from urllib.parse import unquote, urlsplit
 
 import msgspec
 
+from argus.core.channels import CHANNELS as CHANNELS
+from argus.core.channels import Channel as Channel
+from argus.core.channels import channel_installed as channel_installed
+from argus.core.channels import find_channel as find_channel
 from argus.core.enums import BudgetMode
 from argus.core.fingerprint import content_hash
 from argus.core.models import JsonValue, Struct, encode_json
 
 HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
-ANON = "anon"  # the built-in persona with empty sign-in state
+SESSION = "login"  # single encrypted session in this Workspace
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]+")
 _SERVER = re.compile(r"[A-Za-z0-9_-]+")
@@ -125,29 +127,18 @@ class AppConfig(Struct, frozen=True):
             raise ValueError(f"app.route_params: {bad[0]!r} needs one path segment for each name, a route its table")
 
 
-class Persona(Struct, frozen=True):
-    name: str
-    # The app roles (or [Authorize] policy names) this persona holds. The auth matrix expects it refused a call
-    # that reaches an [Authorize] guard naming none of them; empty: no expectation beyond what anon gets.
-    roles: tuple[str, ...] = ()
-
-
 class AuthConfig(Struct, frozen=True):
     origins: tuple[str, ...] = ()  # signed into at `auth login`, each checked by `auth status`; unset: base_url's
-    # Unset: an origin is signed in when the persona's browser loads it without landing on a sign-in page. Set: a
+    # Unset: an origin is signed in when the browser loads it without landing on a sign-in page. Set: a
     # cheap authenticated request made on each origin instead, read with check_method, check_body, check_expect.
     check_path: str = ""
     check_method: Literal["GET", "POST"] = "GET"
     check_body: str = ""  # sent with a POST check, e.g. a read-only GraphQL query as JSON
     # What a 2xx check reply must hold to count as signed in: a dotted key with a value in a JSON body, else text.
     check_expect: str = ""
-    keep_warm_hours: int = 10  # the daemon keeps a persona's browser warm this long after its last sign-in or use
-    personas: tuple[Persona, ...] = ()
+    keep_warm_hours: int = 10  # the daemon keeps the browser warm this long after its last sign-in or use
 
     def __post_init__(self) -> None:
-        names = [p.name for p in self.personas]
-        if len(names) != len(set(names)) or not all(names) or ANON in names:
-            raise ValueError(f"auth.personas: names must be unique, non-empty and not {ANON!r} (built in)")
         if self.check_path:
             _check_path("auth.check_path", self.check_path)
         if self.check_body and self.check_method != "POST":
@@ -179,7 +170,6 @@ class SeedRecipe(Struct, frozen=True):
     create: SeedCall
     id_path: str  # dotted path to the new record's id in the create response's JSON, e.g. 'data.createItem.id'
     teardown: SeedCall  # '{id}' in its url or body is replaced by the created id
-    persona: str  # the configured persona that creates and removes it
     warm_route: str = ""  # a route to open before creating, so the session is fresh
     created_by: tuple[str, ...] = ()  # operation names or 'METHOD /path' that create this kind from the UI
     stands_in_for: tuple[str, ...] = ()  # operation names or 'METHOD /path' a write probe may aim at this record
@@ -203,7 +193,6 @@ class RestoreRecipe(Struct, frozen=True):
     read: SeedCall  # GET or POST that returns the record
     baseline_path: str  # dotted path to the baseline in the read response's JSON ('.': all of it)
     restore: SeedCall  # a JSON object body writing each field back: '"maxLoans": "{baseline.maxLoans}"'
-    persona: str  # the configured persona that reads and restores it
     tenant: str = ""  # the tenant the record belongs to; one of seed.allowed_tenants when that is set
     warm_route: str = ""
     stands_in_for: tuple[str, ...] = ()  # operation names or 'METHOD /path' a write probe may aim at this record
@@ -406,12 +395,9 @@ class WorkspaceConfig(Struct, frozen=True):
             raise ValueError("browser.max_explorers: must be 1 to 8")
         if self.retention_days < 1:
             raise ValueError("retention_days: must be at least 1")
-        personas = {p.name for p in self.auth.personas}
         both: tuple[SeedRecipe | RestoreRecipe, ...] = (*self.seed.recipes, *self.seed.found, *self.seed.restores)
         for r in both:
             where = f"seed.{'recipes' if isinstance(r, SeedRecipe) else 'restores'}[{r.kind}]"
-            if r.persona not in personas:
-                raise ValueError(f"{where}: persona {r.persona!r} is not in auth.personas")
             for call in (r.create, r.teardown) if isinstance(r, SeedRecipe) else (r.read, r.restore):
                 if not call.url.startswith("/"):
                     _check_url(where, call.url, self.app.staging_hosts)
@@ -438,7 +424,19 @@ def parse_config(text: str, over: Callable[[dict[str, Any]], dict[str, Any]] = d
     """Raises ValueError naming the first bad field. `over` gets the file's document and returns the one to use
     (what `admin setup --discover` found, under what the file says)."""
     try:
-        return msgspec.convert(_derive(over(tomllib.loads(text))), WorkspaceConfig)
+        doc = over(tomllib.loads(text))
+        auth, seed = doc.get("auth"), doc.get("seed")
+        if (isinstance(auth, dict) and "personas" in auth) or (
+            isinstance(seed, dict)
+            and any(
+                isinstance(item, dict) and "persona" in item
+                for key in ("recipes", "restores", "found")
+                if isinstance(seed.get(key), list)
+                for item in seed[key]
+            )
+        ):
+            raise ValueError("Legacy accounts in config. Run /argus:update before signing in.")
+        return msgspec.convert(_derive(doc), WorkspaceConfig)
     except (tomllib.TOMLDecodeError, msgspec.ValidationError) as e:
         raise ValueError(f"config.toml: {e}") from None
 
@@ -478,28 +476,6 @@ def parse_policy(text: str) -> GuardPolicy:
 
 
 # ---------------------------------------------------------------- system browser channels & shared Protocols
-
-Channel = Literal["chrome", "msedge"]
-CHANNELS: tuple[Channel, ...] = ("chrome", "msedge")
-CHANNEL_PATHS: dict[str, dict[Channel, str]] = {
-    "linux": {"chrome": "/opt/google/chrome/chrome", "msedge": "/opt/microsoft/msedge/msedge"},
-    "darwin": {
-        "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "msedge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    },
-}
-
-
-def find_channel(preferred: Channel = "chrome") -> Channel | None:
-    """The installed system channel, the preferred one first; None when neither is installed. Installed means
-    what `admin doctor` checks (`channel_installed`), so the two never disagree."""
-    return next((c for c in (preferred, *CHANNELS) if channel_installed(c)), None)
-
-
-def channel_installed(channel: Channel) -> bool:
-    """Whether `channel` is installed where Playwright launches it from: its fixed path, never a command on PATH."""
-    path = CHANNEL_PATHS.get(sys.platform, {}).get(channel)
-    return bool(path and os.access(path, os.X_OK))
 
 
 class Clock(Protocol):

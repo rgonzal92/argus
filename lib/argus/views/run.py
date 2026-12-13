@@ -49,7 +49,7 @@ def status(
     """`run status`, and the tail of every op that moves a Run: state, Gate, pages, obligations, next step (`most`
     is browser.max_explorers)."""
     run, pages, owed = run_of(conn, run_id), run_pages.for_run(conn, run_id), coverage.for_run(conn, run_id)
-    what = f"{run.mode} {run.ticket_key or 'explore'}, {run.budget}, persona {run.persona}, build {run.build or '-'}"
+    what = f"{run.mode} {run.ticket_key or 'explore'}, {run.budget}, build {run.build or '-'}"
     lines = [*([head] if head else []), f"run {run_id} {run.status} ({what})"]
     lines += [f"QA Status: {run.qa_status}"] if run.qa_status else []
     lines += fsm.unlinked_reason(conn, run)
@@ -235,8 +235,10 @@ def report_md(conn: sqlite3.Connection, run: RunRecord, draft: Draft | None) -> 
     """REPORT-<run>.md: QA Status, coverage, the bugs the Run saw, the page signals, and what is left by hand."""
     sightings = bugs.run_sightings(conn, run.run_id)
     lines = [f"# Run report: {run.run_id}", ""]
-    lines.append(f"- {run.mode} {run.ticket_key or '(explore)'}, budget {run.budget}, persona {run.persona}")
+    lines.append(f"- {run.mode} {run.ticket_key or '(explore)'}, budget {run.budget}")
     lines.append(f"- Build: {run.build or 'unknown'}; QA Status: {run.qa_status or 'none (explore)'}")
+    if not run.historical:
+        lines.append("- Tested with one signed-in account. Permissions for other accounts were not checked.")
     lines += fsm.unlinked_reason(conn, run)
     lines += [f"- Env warning: {fence(w)}"] if (w := env_warning(conn, run.run_id)) else []
     swept = events.of_type(conn, SWEEP_RECORDED, run_id=run.run_id)

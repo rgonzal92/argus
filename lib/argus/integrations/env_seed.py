@@ -2,8 +2,7 @@
 
 `WriteEnv` is the single Staging write gate (Deny list review, `seed.allowed_tenants`, Run id) and target
 provisioner for write Probes: `provision` aims a captured call at a freshly seeded Fixture or a Baseline-protected
-designated record (holding a per-record lock and restoring in `finally`, even on cancel); `matrix` replays captured
-sensitive calls across lazily borrowed Persona Leases with leak-free cleanup; `watch_creates` ledgers records a
+designated record (holding a per-record lock and restoring on cancellation). The ledger also tracks records the
 Page's UI creates. `seed` and `teardown` manage explicit Fixtures and crashed-Baseline restores."""
 
 import asyncio
@@ -11,7 +10,6 @@ import contextlib
 import sqlite3
 import weakref
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Sequence
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -19,7 +17,7 @@ from urllib.parse import urljoin, urlsplit
 import msgspec
 from playwright.async_api import APIResponse, Error, Response
 
-from argus.core.config import ANON, GuardPolicy, RestoreRecipe, SeedCall, SeedRecipe
+from argus.core.config import GuardPolicy, RestoreRecipe, SeedCall, SeedRecipe
 from argus.core.enums import FixtureStatus, RunStatus
 from argus.core.fingerprint import normalize_route
 from argus.core.ids import new_id
@@ -36,7 +34,6 @@ from argus.core.jsondoc import (
 from argus.core.models import ApiCall, Fixture, JsonValue, encode_json
 from argus.integrations import watch
 from argus.integrations.browser_pool import Lease
-from argus.integrations.macros import first_line
 from argus.integrations.netlayer import Blocked, Net
 from argus.store import events, fixtures, runs
 from argus.store.cas import CAS
@@ -51,7 +48,6 @@ RESTORE_S = 30.0  # how long a probe waits for its restore; past that the LIVE r
 _LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
 )
-BorrowLease = Callable[[str], AbstractAsyncContextManager[Lease]]
 _Cap = tuple[ApiCall, str, JsonValue, str]  # (call, url, body, key)
 
 
@@ -77,21 +73,6 @@ class ProvisionedTarget:
 
     def with_field(self, key: str, value: JsonValue) -> JsonValue:
         return _set_key(self.body, key, value)
-
-
-@dataclass(frozen=True)
-class Replay:
-    """One completed auth-matrix replay of a covered sensitive call as another Persona."""
-
-    call: ApiCall
-    url: str
-    key: str
-    persona: str
-    status: int
-    accepted: bool
-
-    def matches(self, oracle_key: str) -> bool:
-        return call_matches(oracle_key, self.call.method, self.url, self.call.operation)
 
 
 def call_matches(key: str, method: str, url: str, operation: str) -> bool:
@@ -192,7 +173,6 @@ async def aenter(conn: sqlite3.Connection, recipe: SeedRecipe, remote_id: str, b
     args: dict[str, JsonValue] = {
         "method": call.method,
         "url": url,
-        "persona": recipe.persona,
         "body": resolve_baseline(call.body, MISSING, remote_id),
     }
     fx = Fixture(run_id, recipe.kind, remote_id, f"{call.method} {url}", args)
@@ -216,7 +196,7 @@ async def send(net: Net, method: str, url: str, body: JsonValue = None) -> tuple
 
 
 async def seed(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, *, base_url: str, run_id: str) -> Fixture:
-    """Create one record as the recipe says, on a Lease of the recipe's Persona, and enter it in the ledger."""
+    """Create one record as the recipe says, on the signed-in Lease, and enter it in the ledger."""
     token = new_id("seed", now_ms())
     async with awrite(conn):
         run = runs.get(conn, run_id)
@@ -295,7 +275,6 @@ async def _capture_baseline(
         "method": call.method,
         "url": url,
         "body": resolve_baseline(call.body, got, tid),
-        "persona": recipe.persona,
         "restore": True,
     }
     fx = Fixture(run_id, recipe.kind, tid, f"{call.method} {url}", args, tenant=recipe.tenant or None)
@@ -407,62 +386,6 @@ async def teardown(
     return [(fx, await _restore_one(conn, net_for(fx), fx)) for fx in fixtures.live(conn, run_id)]
 
 
-class Matrix:
-    """Auth-matrix replay stream over covered sensitive calls, lazily borrowing extra Persona Leases."""
-
-    def __init__(
-        self, env: "WriteEnv", run_id: str, primary: Lease, caps: Sequence[_Cap], stack: contextlib.AsyncExitStack
-    ) -> None:
-        self._env, self._run_id, self._primary, self._caps, self._stack = env, run_id, primary, caps, stack
-        self._held, self.notes, self.created_ids, self.replays = {primary.persona: primary}, list[str](), list[str](), 0
-
-    async def _lease(self, persona: str) -> Lease:
-        if persona not in self._held:
-            if self._env.borrow is None:
-                raise KeyError(persona)
-            self._held[persona] = await self._stack.enter_async_context(self._env.borrow(persona))
-        return self._held[persona]
-
-    async def __aiter__(self) -> AsyncIterator[Replay]:
-        env, others = self._env, tuple(dict.fromkeys(p for p in self._env.personas if p != self._primary.persona))
-        for cap in self._caps:
-            if (cover := _covering(env.recipes, cap)) is None:
-                self.notes.append(f"{cap[3]}: skipped, no seed recipe covers it")
-                continue
-            recipe, key = cover
-            creates = key in recipe.created_by
-            for persona in others:
-                try:
-                    target_lease = await self._lease(persona)
-                    seeder = None if creates else await self._lease(recipe.persona)
-                except KeyError as e:
-                    self.notes.append(f"{cap[3]} as {persona}: not replayed ({first_line(e)})")
-                    continue
-                url, body = cap[1], cap[2]
-                try:
-                    await env.live(target_lease, body)
-                    if seeder is not None:
-                        await env.live(seeder)
-                        fx = await seed(env.conn, seeder, recipe, base_url=env.base_url, run_id=self._run_id)
-                        self.created_ids.append(fx.remote_id)
-                        if (aimed := _aim(cap, recipe, key, fx.remote_id)) is None:
-                            raise SeedError("the seeded id could not replace the captured one")
-                        url, body = aimed
-                    await _warm(target_lease, env.base_url, recipe.warm_route)
-                    status, raw = await send(target_lease.network, cap[0].method, url, body)
-                except (SeedError, Blocked, Error) as e:
-                    self.notes.append(f"{cap[3]} as {persona}: not replayed ({first_line(e)})")
-                    continue
-                self.replays += 1
-                self.notes.append(f"{cap[3]}: {persona} {status}")
-                ok = accepted(status, raw)
-                if ok and creates and (rid := value_at(parse_json(raw), recipe.id_path)):
-                    self.created_ids.append((await aenter(env.conn, recipe, rid, env.base_url, self._run_id)).remote_id)
-                elif ok and creates:
-                    self.notes.append(f"{cap[3]} as {persona}: created a record with no readable id; remove it by hand")
-                yield Replay(cap[0], cap[1], cap[3], persona, status, ok)
-
-
 _UNKNOWN_TENANT = (
     "its tenant is unknown (no tenant claim in its bearer token, none in the [auth] check_path reply);"
     " set [auth] check_path to the app's who-am-I call"
@@ -482,8 +405,6 @@ class WriteEnv:
     restores: Sequence[RestoreRecipe] = ()
     allowed_tenants: Sequence[str] = ()
     tenant: str | None = None
-    personas: Sequence[str] = (ANON,)
-    borrow: BorrowLease | None = None
     restore_s: float = RESTORE_S
     who: str = ""  # [auth] check_path: the call that says who a session is
 
@@ -499,11 +420,11 @@ class WriteEnv:
             with contextlib.suppress(Blocked, Error):
                 if self.who:
                     docs.append(parse_json((await send(lease.network, "GET", urljoin(self.base_url, self.who)))[1]))
-            lease.tenants.update(*(watch.identity(d)[0] for d in docs))
-        wrong = sorted((lease.tenants | watch.identity(body)[0]) - allowed)
+            lease.tenants.update(*(watch.tenants(d) for d in docs))
+        wrong = sorted((lease.tenants | watch.tenants(body)) - allowed)
         if wrong or not lease.tenants:
             why = f"tenant {wrong} is not in seed.allowed_tenants" if wrong else _UNKNOWN_TENANT
-            raise WriteRefused(f"{lease.persona}'s session: {why}; no write probe runs")
+            raise WriteRefused(f"session: {why}; no write probe runs")
 
     async def seed(self, lease: Lease, recipe: SeedRecipe) -> Fixture:
         """`argus seed`: the same gate as a write probe, then one record of the recipe's kind."""
@@ -558,19 +479,12 @@ class WriteEnv:
                 why = f"also writes {sorted(extra)}" if extra else "names another record's id too"
                 raise WriteRefused(f"{cap[3]} {why}, which {recipe.kind}'s restore does not undo")
         async with contextlib.AsyncExitStack() as stack:
-            on = (
-                await stack.enter_async_context(self.borrow(recipe.persona))
-                if recipe.persona != lease.persona and self.borrow is not None
-                else lease
-            )
-            await self.live(on, cap[2])
-            if on is not lease:  # the probe sends its writes through the caller's lease: prove that session too
-                await self.live(lease, cap[2])
+            await self.live(lease, cap[2])
             if isinstance(recipe, RestoreRecipe):
                 assert restore_aimed is not None
                 await stack.enter_async_context(_target_lock(recipe.kind, recipe.target_id))
                 try:
-                    fx = await _capture_baseline(self.conn, on, recipe, base_url=self.base_url, run_id=run)
+                    fx = await _capture_baseline(self.conn, lease, recipe, base_url=self.base_url, run_id=run)
                 except SeedError as e:
                     raise WriteRefused(str(e)) from None
                 out = ProvisionedTarget(cap[0], restore_aimed[0], restore_aimed[1], cap[3], mutable)
@@ -578,12 +492,12 @@ class WriteEnv:
                     yield out
                 finally:
                     if (
-                        restored := await _restore_finally(self.conn, on.network, fx, timeout_s=self.restore_s)
+                        restored := await _restore_finally(self.conn, lease.network, fx, timeout_s=self.restore_s)
                     ) is not FixtureStatus.TORN_DOWN:
                         out.warnings.append(f"{fx.kind} {fx.remote_id} not restored: {restored}")
             else:
                 try:
-                    fx = await seed(self.conn, on, recipe, base_url=self.base_url, run_id=run)
+                    fx = await seed(self.conn, lease, recipe, base_url=self.base_url, run_id=run)
                 except SeedError as e:
                     raise WriteRefused(str(e)) from None
                 await stack.aclose()
@@ -592,15 +506,6 @@ class WriteEnv:
                         f"{cap[3]}: the seeded id cannot replace the captured one", created_ids=(fx.remote_id,)
                     )
                 yield ProvisionedTarget(cap[0], aimed[0], aimed[1], cap[3], mutable, created_ids=(fx.remote_id,))
-
-    @contextlib.asynccontextmanager
-    async def matrix(self, primary: Lease, *, page_id: int | None = None) -> AsyncIterator[Matrix]:
-        """Gate and stream auth-matrix replays across lazily borrowed Persona Leases."""
-        run = self._gate()
-        if not (caps := _captured(self.conn, self.cas, page_id)):
-            raise WriteRefused("no sensitive call has been captured here")
-        async with contextlib.AsyncExitStack() as stack:
-            yield Matrix(self, run, primary, caps, stack)
 
     @contextlib.asynccontextmanager
     async def watch_creates(self, lease: Lease) -> AsyncIterator[CreateWatch]:

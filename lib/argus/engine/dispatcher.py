@@ -247,7 +247,7 @@ def brief(
         ' --verified <ids> takes --checked "<what you asserted, naming the content or interaction>"'
         + '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
         * (not page.step and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in obligations)),
-        f"Ticket {run.ticket_key or '-'}, persona {run.persona}, tenant {run.tenant or '-'}, build {run.build or '-'}",
+        f"Ticket {run.ticket_key or '-'}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
         *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),
         "Open acceptance criteria:" if ac_only else "Open obligations:",

@@ -58,7 +58,7 @@ Guard = Callable[[Conn, RunRecord, str, Payload], list[str]]
 T = Transition
 
 TRANSITIONS: dict[tuple[S | None, S], Transition] = {
-    (None, S.CREATED): T(id="T1", trigger="run start", guard="persona_signed_in"),
+    (None, S.CREATED): T(id="T1", trigger="run start", guard="signed_in"),
     (S.CREATED, S.HYDRATED): T(id="T2", trigger="plan hydrate", guard="dossier_stored"),
     (S.HYDRATED, S.PLANNED): T(id="T3", trigger="run plan", guard="plan_complete"),
     (S.PLANNED, S.AWAITING_PLAN_APPROVAL): T(id="T4", trigger="automatic"),
@@ -229,7 +229,7 @@ def _ask_reasons(found: list[Decision]) -> list[str]:
 # T1's payload is {"signed_in": bool} from the surface; T14's is {"reason": str}. T8 follows the claim that takes
 # the page, so a CLAIMED page counts. T5 also passes a Gate a human approved unless a blocking question is open.
 GUARDS: dict[str, Guard] = {
-    "persona_signed_in": lambda c, r, a, p: _unless(r.persona and p.get("signed_in") is True, "persona not signed in"),
+    "signed_in": lambda c, r, a, p: _unless(p.get("signed_in") is True, "not signed in"),
     "dossier_stored": lambda c, r, a, p: (
         _unless(r.dossier_cas, "no ticket dossier is stored")
         + _unless(r.mode is RunMode.EXPLORE or r.ticket_hash, "the ticket was neither read nor pasted")
@@ -336,7 +336,6 @@ def start(
     conn: Conn,
     *,
     mode: RunMode,
-    persona: str,
     signed_in: bool,
     ticket_key: str | None = None,
     targets: Sequence[str] = (),
@@ -344,14 +343,12 @@ def start(
     budget: BudgetMode,
     review: bool = False,
 ) -> RunRecord:
-    """T1. The surface says whether the persona is signed in. EXPLORE targets live in the run.started event."""
+    """T1. The surface says whether the account is signed in. EXPLORE targets live in the run.started event."""
     if mode is RunMode.EXPLORE and not targets:
         raise ValueError("an EXPLORE run needs at least one target page")
     t, body = TRANSITIONS[(None, S.CREATED)], {"signed_in": signed_in}
     with nullcontext() if conn.in_transaction else db.write(conn):
-        run = runs.create(
-            conn, mode=mode, persona=persona, ticket_key=ticket_key, tenant=tenant, budget=budget, review=review
-        )
+        run = runs.create(conn, mode=mode, ticket_key=ticket_key, tenant=tenant, budget=budget, review=review)
         _check(conn, t, run, COORDINATOR, body)
         moved: dict[str, JsonValue] = {**body, "transition": t.id, "from": None, "to": run.status.value}
         events.append(conn, run.run_id, COORDINATOR, TRANSITION_EVENT, moved, ts_ms=run.created_ms)

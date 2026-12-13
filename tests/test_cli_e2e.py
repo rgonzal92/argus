@@ -4,7 +4,7 @@ subprocess, on a temp workspace over the synthetic twin, as the verify skill and
 The workspace holds the twin's config (its ports filled in) and git copies of its sources with a commit naming the
 ticket; `admin setup` writes the guard policy, `admin setup --grafana @<file>` stores the Loki source and `map sync`
 builds the code map. The runtime folder (the daemon's socket) is short and private; XDG_DATA_HOME and HOME are temp
-folders; the personas' sign-in states go into the vault through the Vault API; the fake acli serves the ticket and
+folders; the test login goes into the vault through the Vault API; the fake acli serves the ticket and
 records every Jira write in writes.jsonl. The first command starts the real daemon, which serves the rest; the test
 stops it with `admin daemon-stop` and checks that no daemon process is left.
 
@@ -32,7 +32,7 @@ import pytest
 from playwright.async_api import StorageState
 
 import twin_workspace as tw
-from argus.core.config import AppConfig, AuthConfig, GrafanaConfig, Persona, WorkspaceConfig, parse_config
+from argus.core.config import AppConfig, AuthConfig, GrafanaConfig, WorkspaceConfig, parse_config
 from argus.engine.ports import ac_macro_name
 from argus.integrations.vault import Vault
 from argus.store import coverage, db, navigation
@@ -128,13 +128,11 @@ def ws(tmp_path: Path, mapped: tw.Mapped, acli: Path, runtime: Path, twin_ws: Wo
     yield from _stopped(_workspace(tmp_path, mapped, acli, runtime, twin_ws))
 
 
-# The whole config a user writes for the acceptance Run: base_url, one persona and the source checkouts. No host
+# The whole config a user writes for the acceptance Run: base_url, the source checkouts. No host
 # list, sign-in check, env path, route value or sandbox setting.
 MINIMAL = """[app]
 base_url = "{base}"
 
-[[auth.personas]]
-name = "admin"
 
 [[source_repos]]
 id = "web"
@@ -197,15 +195,14 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     ws: Workspace, twin: Twin, twin_ws: WorkspaceConfig, personas: dict[str, StorageState]
 ) -> None:
     vault = Vault(ws.root / ".argus" / "vault", Path(ws.env["XDG_DATA_HOME"]) / "argus")
-    for name, state in personas.items():
-        vault.put(name, json.dumps(state).encode())
+    vault.put("login", json.dumps(personas["admin"]).encode())
 
     assert "wrote " in ws.out("admin", "setup")  # guard_policy.json from config.toml; starts the daemon
     assert daemons(ws.root), "the first command did not start a daemon"
     assert f"loki 'Loki' (uid {LOKI_UID})" in ws.out("admin", "setup", "--grafana", "-", stdin=json.dumps(DATASOURCES))
     ws.out("map", "sync")
 
-    out = ws.out("run", "start", KEY, "--persona", "admin")
+    out = ws.out("run", "start", KEY)
     run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
     assert next_step(out) == f"argus plan hydrate {run_id}"
     assert next_step(ws.out("plan", "hydrate", run_id)) == f"argus run plan {run_id}"
@@ -293,14 +290,14 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
 async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
     minimal: Workspace, twin: Twin, personas: dict[str, StorageState], tmp_path: Path, acli: Path
 ) -> None:
-    """Acceptance: only base_url, one signed-in persona and the source checkouts. The Run reaches its report with
+    """Acceptance: only base_url, a saved login and the source checkouts. The Run reaches its report with
     no config edit, no sandbox retry and no route value typed in, its ':groupId' page opened on a learned value."""
     ws = minimal
     ticket = json.loads(json.dumps(tw.TICKET))  # DEMO-7 names no page with a route parameter: AC3 adds one
     ticket["fields"]["description"] += "\nAC3: the overview tab on /devices/groups/:groupId/overview lists its units"
     (acli / f"{KEY}.json").write_text(json.dumps(ticket), encoding="utf-8")
     vault = Vault(ws.root / ".argus" / "vault", Path(ws.env["XDG_DATA_HOME"]) / "argus")
-    vault.put("admin", json.dumps(personas["admin"]).encode())
+    vault.put("login", json.dumps(personas["admin"]).encode())
     before = (ws.root / ".argus" / "config.toml").read_text(encoding="utf-8")
     setup = ws.out("admin", "setup")
     assert "argus writes only to 127.0.0.1 (app.staging_hosts, or base_url's host)" in setup, setup
@@ -361,10 +358,10 @@ def test_store_ops_run_without_a_daemon(tmp_path: Path, mapped: tw.Mapped, acli:
     cfg = msgspec.structs.replace(
         base,
         app=AppConfig(staging_hosts=("127.0.0.1:1",), base_url="http://127.0.0.1:1"),
-        auth=AuthConfig(personas=(Persona(name="admin"),)),
+        auth=AuthConfig(),
     )
     ws = _workspace(tmp_path, mapped, acli, runtime, cfg)
-    Vault(ws.root / ".argus" / "vault", tmp_path / "data" / "argus").put("admin", b'{"cookies": [], "origins": []}')
+    Vault(ws.root / ".argus" / "vault", tmp_path / "data" / "argus").put("login", b'{"cookies": [], "origins": []}')
 
     ws.out("--no-daemon", "admin", "setup")
     assert ws.out("--no-daemon", "map", "sync").startswith("map synced: ")

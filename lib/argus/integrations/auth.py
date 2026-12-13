@@ -1,9 +1,8 @@
-"""Persona sign-in, live sign-in status inspection and Warm profile lifecycle (spec section 8.1)."""
+"""Workspace sign-in, live sign-in status inspection and Warm profile lifecycle (spec section 8.1)."""
 
 import asyncio
 import contextlib
 import json
-import math
 import secrets
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol, cast
@@ -17,10 +16,9 @@ from argus.core.auth import (
     SIGNED_IN,
     SIGNED_OUT,
     AuthCheck,
+    AuthStatus,
     AuthVerdict,
     LoginResult,
-    PersonaAuthStatus,
-    PersonaState,
     RefusedSummary,
     SessionSummary,
     classify_refused,
@@ -28,7 +26,7 @@ from argus.core.auth import (
     summarize_cookies,
     summarize_storage,
 )
-from argus.core.config import ANON, SYSTEM_CLOCK, AuthConfig, Clock, GuardPolicy, WorkspaceSettings
+from argus.core.config import SESSION, SYSTEM_CLOCK, AuthConfig, Clock, GuardPolicy, WorkspaceSettings
 from argus.core.jsondoc import MISSING, parse_json, raw_at
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease, Pool, ProfileError, Stored, split_state
@@ -52,7 +50,7 @@ MAX_LEARNED = 8  # sign-in hosts one login may add
 CHECK_S = 10  # a sign-in check waits this long for an answer
 KEEP_ALIVE_S = 600.0
 
-SaveState = Callable[[str, StorageState], None]
+SaveState = Callable[[StorageState], None]
 WaitForHuman = Callable[[Page], Awaitable[None]]
 Log = Callable[[str], None]
 
@@ -73,9 +71,7 @@ class AuthError(Exception):
 
 
 class AuthInProgress(AuthError):
-    def __init__(self, persona: str) -> None:
-        super().__init__(f"auth login {persona}: a sign-in is already in progress")
-        self.persona = persona
+    pass
 
 
 class AuthRefused(AuthError):
@@ -84,10 +80,8 @@ class AuthRefused(AuthError):
         self.reason, self.refused = reason, refused or RefusedSummary()
 
 
-class PersonaNotSignedIn(AuthError):
-    def __init__(self, persona: str) -> None:
-        super().__init__(f"persona {persona} is not signed in")
-        self.persona = persona
+class NotSignedIn(AuthError):
+    pass
 
 
 class WindowSignIn:
@@ -281,7 +275,6 @@ async def _human(
 
 async def sign_in(
     pool: Pool,
-    persona: str,
     origins: Sequence[str],
     wait_for_human: WaitForHuman | SignInWaiter,
     save: SaveState | None = None,
@@ -296,12 +289,10 @@ async def sign_in(
     finished: a sign-in that fails records none."""
     if not origins:
         raise ValueError("sign_in needs at least one origin (auth.origins)")
-    if persona == ANON:
-        raise ValueError(f"{ANON!r} is built in and never signs in")
     waiter = wait_for_human
     if headless is None:
         headless = True if callable(waiter) else waiter.headless
-    async with pool.sign_in_context(persona, headless=headless, learn=learned is not None) as (ctx, net):
+    async with pool.sign_in_context(headless=headless, learn=learned is not None) as (ctx, net):
 
         async def _wait(p: Page) -> None:
             await (waiter(p) if callable(waiter) else waiter.wait(p, net.cfg.policy))
@@ -309,7 +300,7 @@ async def sign_in(
         state = await _human(ctx, net, origins, _wait, blocked=blocked, seen=seen)
         if learned is not None:
             learned.extend(sorted(net.learned)[:MAX_LEARNED])
-    lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, persona=persona, signing_in=True)
+    lease = await pool.lease(f"sign-in-{secrets.token_hex(4)}", state, signing_in=True)
     stored: Stored = {}
     try:
         page = await lease.page()
@@ -324,7 +315,7 @@ async def sign_in(
             blocked.extend(lease.network.blocks)
         await pool.release(lease.lease_id)
     if save is not None:
-        save(persona, state)
+        save(state)
     return state
 
 
@@ -342,7 +333,7 @@ async def _session_storage(page: Page) -> Stored:
 
 
 class Auth:
-    """Owns Persona Vault state, interactive sign-in, live status checks and Warm profile cool-down/keep-alive."""
+    """Owns Workspace vault state, interactive sign-in, live status checks and Warm profile cool-down/keep-alive."""
 
     def __init__(
         self,
@@ -358,89 +349,70 @@ class Auth:
         self._pool, self._vault, self._settings = pool, vault, settings
         self._waiter: SignInWaiter = waiter or WindowSignIn()
         self._clock, self._keep_alive_s, self._log = clock, keep_alive_s, log
-        self._signing_in: set[str] = set()
-        self._signed: dict[str, float] = {}
-        self._kept: dict[str, float] = {}
-        self._refreshing: dict[str, asyncio.Lock] = {}
+        self._signing_in = False
+        self._kept = 0.0
+        self._refreshing = asyncio.Lock()
 
     def _emit(self, line: str) -> None:
         if self._log is not None:
             self._log(mask(line))
 
-    def state(self, persona: str) -> StorageState | None:
-        if persona == ANON:
-            return None
+    def state(self) -> StorageState:
         try:
-            return cast(StorageState, json.loads(self._vault.get(persona)))
-        except VaultError:
-            raise PersonaNotSignedIn(persona) from None
+            return cast(StorageState, json.loads(self._vault.get(SESSION)))
+        except (ValueError, VaultError):
+            raise NotSignedIn("not signed in") from None
 
-    def signed_personas(self) -> tuple[str, ...]:
-        saved = self._vault.names()
-        return (ANON, *(p.name for p in self._settings.config.auth.personas if p.name in saved))
-
-    def warm_until(self, persona: str) -> float:
-        never = -math.inf  # not monotonic 0: on a machine up for less than keep_warm_hours that reads as recent
-        used = self._pool.used.get(persona, never)
-        return max(self._signed.get(persona, never), used) + self._settings.config.auth.keep_warm_hours * 3600
+    def warm_until(self) -> float:
+        return self._pool.used + self._settings.config.auth.keep_warm_hours * 3600
 
     def _wall_of(self, monotonic_ts: float) -> float:
         return self._clock.wall() + monotonic_ts - self._clock.monotonic()
 
-    def warm(self, now: float | None = None) -> list[str]:
-        if not self._pool.started:
-            return []
+    def warm(self, now: float | None = None) -> bool:
         t = self._clock.monotonic() if now is None else now
-        leased = {self._pool.get(lid).persona for lid in self._pool.leases()}
-        return [p for p in self._pool.warm() if p in leased or t < self.warm_until(p)]
+        return self._pool.warm() and (bool(self._pool.leases()) or t < self.warm_until())
 
     async def keep_warm(self, now: float | None = None) -> None:
         if not self._pool.started:
             return
         self._pool.refresh_net_cfg()
         t = self._clock.monotonic() if now is None else now
-        for p in self._pool.warm():
-            if p not in self.warm(t):  # read live: a lease may open while an earlier persona's keep-alive runs
-                await self._pool.close_profile(p)
-                self._emit(f"argusd: session {p}: cooled down; its profile is closed until its next use")
-            elif t - self._kept.get(p, 0.0) >= self._keep_alive_s:
-                self._kept[p] = t
-                await self._keep_alive(p)
+        if not self._pool.warm():
+            return
+        if not self.warm(t):
+            await self._pool.close_profile()
+            self._emit("argusd: session cooled down")
+        elif t - self._kept >= self._keep_alive_s:
+            self._kept = t
+            await self.refresh()
 
-    async def refresh(self, p: str) -> bool:
-        """One silent refresh of a persona's session, asked for when a page of its lease ended on a sign-in screen:
-        a keep-alive tick now. Its pages may post to the sign-in hosts (a token refresh does); a lease's may not.
-        True when the server still knows the session afterwards. One at a time per persona; a persona with no
-        profile is never refreshed."""
-        async with self._refreshing.setdefault(p, asyncio.Lock()):
-            return await self._keep_alive(p)
+    async def refresh(self) -> bool:
+        """Allow a single refresh at a time. Keep the saved session if the server refuses it."""
+        async with self._refreshing:
+            return await self._keep_alive()
 
-    async def _keep_alive(self, p: str) -> bool:
-        """One persona's tick; True when the session is still alive. A failure is logged and left for the next
-        tick, never raised into the watchdog. A
-        server that says the session ended (its cookies may still be unexpired) closes the profile and keeps the vault
-        as it was. The check runs on the keep-alive pages' own network layer, which is not a use of the persona."""
+    async def _keep_alive(self) -> bool:
         auth = self._settings.config.auth
         try:
-            saved = json.loads(self._vault.get(p))
-            state, net, urls = await self._pool.keep_alive(p, auth.origins, state=saved)
+            saved = json.loads(self._vault.get(SESSION))
+            state, net, urls = await self._pool.keep_alive(auth.origins, state=saved)
             checks = await _checks(net, auth) if auth.check_path else [landed(net.cfg, *ou) for ou in urls]
         except (Error, ProfileError, VaultError, ValueError) as e:
-            self._emit(f"argusd: session {p}: keep-alive failed ({first_line(e)}); the next tick tries again")
+            self._emit(f"argusd: session: keep-alive failed ({first_line(e)}); the next tick tries again")
             return False
         if any(c.verdict == SIGNED_OUT for c in checks):
-            await self._pool.close_profile(p)
-            self._emit(f"argusd: session {p}: the server ended its session; run `argus auth login {p}`")
+            await self._pool.close_profile()
+            self._emit("argusd: session: the server ended its session; run `argus auth login`")
             return False
         _, stored, bearer = split_state(saved)
         kept = {**state, "sessionStorage": stored, "bearer": {**bearer, **net.bearer}}
-        self._vault.put(p, json.dumps(kept).encode())
-        self._emit(f"argusd: session {p}: kept alive; {session_text(summarize(state), self._clock.wall())}")
+        self._vault.put(SESSION, json.dumps(kept).encode())
+        self._emit(f"argusd: session: kept alive; {session_text(summarize(state), self._clock.wall())}")
         return True
 
     def reset_warm(self) -> None:
-        self._signed.clear()
-        self._kept.clear()
+        self._kept = 0.0
 
     def _classify_blocks(self, blocked: Sequence[Block]) -> RefusedSummary:
         pol = self._settings.policy
@@ -450,16 +422,13 @@ class Auth:
         ]
         return classify_refused(rows)
 
-    def _status_row(
-        self, persona: str, checks: Sequence[AuthCheck], state: StorageState, warm_ts: float | None
-    ) -> PersonaAuthStatus:
+    def _status_row(self, checks: Sequence[AuthCheck], state: StorageState, warm_ts: float | None) -> AuthStatus:
         cfg = self._settings.config
         urls = [*cfg.auth.origins, cfg.app.base_url, *(f"//{h}" for h in self._pool.net_cfg.policy.auth_hosts)]
         hosts = [h for h in (urlsplit(u).hostname for u in urls) if h]
         jar = [(str(c.get("domain", "")), float(c.get("expires", -1))) for c in state.get("cookies", [])]
         now = self._clock.wall()
-        return PersonaAuthStatus(
-            name=persona,
+        return AuthStatus(
             state="checked",
             checks=tuple(checks),
             cookies=summarize_cookies(jar, hosts, now),
@@ -467,26 +436,25 @@ class Auth:
             checked_at=now,
         )
 
-    async def _borrow(self, persona: str) -> Lease:
+    async def _borrow(self) -> Lease:
         await self._pool.ensure_started()
-        return await self._pool.lease(f"auth-{secrets.token_hex(4)}", self.state(persona), persona=persona)
+        return await self._pool.lease(f"auth-{secrets.token_hex(4)}", self.state())
 
-    async def login(self, persona: str) -> LoginResult:
-        if persona in self._signing_in:
-            raise AuthInProgress(persona)
-        self._signing_in.add(persona)
+    async def login(self) -> LoginResult:
+        if self._signing_in:
+            raise AuthInProgress("auth login: a sign-in is already in progress")
+        self._signing_in = True
         blocked: list[Block] = []
         seen: list[str] = []
         learned: list[str] | None = [] if self._settings.config.app.auth_hosts is None else None  # set: exact
         try:
             await self._pool.ensure_started()
-            self._emit(f"argusd: session {persona}: sign-in window open")
+            self._emit("argusd: session: sign-in window open")
             state = await sign_in(
                 self._pool,
-                persona,
                 self._settings.config.auth.origins,
                 self._waiter,
-                lambda name, st: self._vault.put(name, json.dumps(st).encode()),
+                lambda st: self._vault.put(SESSION, json.dumps(st).encode()),
                 blocked=blocked,
                 seen=seen,
                 learned=learned,
@@ -494,46 +462,42 @@ class Auth:
         except AuthRefused as e:
             raise AuthRefused(e.reason, refused=self._classify_blocks(blocked)) from None
         except (ValueError, Error, ProfileError) as e:
-            why = f"auth login {persona}: {first_line(e)}"
+            why = f"auth login: {first_line(e)}"
             raise AuthRefused(why, refused=self._classify_blocks(blocked)) from None
         finally:
-            self._signing_in.discard(persona)
+            self._signing_in = False
         if learned:  # before the checks below, whose pages may write there as a token refresh does
             self._vault.learn_hosts(learned)
             self._pool.refresh_net_cfg()
-        self._signed[persona] = self._kept[persona] = self._clock.monotonic()
-        self._emit(f"argusd: session {persona}: signed in; {session_text(summarize(state), self._clock.wall())}")
+        self._kept = self._clock.monotonic()
+        self._emit(f"argusd: session: signed in; {session_text(summarize(state), self._clock.wall())}")
         suggested: str | None = None
-        lease = await self._borrow(persona)
+        lease = await self._borrow()
         try:
             checks = await check_sign_in(lease, self._settings.config.auth)
             if self._settings.config.auth.check_path and not all(c.verdict == SIGNED_IN for c in checks):
-                bare = await self._borrow(ANON)
+                bare = await self._pool.lease("diagnose-" + secrets.token_hex(4), isolated=True)
                 try:
                     suggested = await suggest_check(lease, bare, seen)
                 finally:
                     await self._pool.release(bare.lease_id)
         finally:
             await self._pool.release(lease.lease_id)
-        row = self._status_row(persona, checks, state, self._wall_of(self.warm_until(persona)))
+        row = self._status_row(checks, state, self._wall_of(self.warm_until()))
         refused = self._classify_blocks(blocked)
         return LoginResult(status=row, refused=refused, suggested_check_path=suggested, learned=tuple(learned or ()))
 
-    async def status(self, personas: Sequence[str] = ()) -> list[PersonaAuthStatus]:
-        saved, rows = self._vault.names(), list[PersonaAuthStatus]()
-        names = list(personas) or [p.name for p in self._settings.config.auth.personas]
-        for p in names:
-            if p in self._signing_in or p not in saved:
-                st: PersonaState = "in progress" if p in self._signing_in else "not signed in"
-                rows.append(PersonaAuthStatus(name=p, state=st))
-                continue
-            lease = await self._borrow(p)
-            try:
-                checks = await check_sign_in(lease, self._settings.config.auth)
-                state = await lease.context.storage_state(indexed_db=True)
-            finally:
-                await self._pool.release(lease.lease_id)
-            self._emit(f"argusd: session {p}: checked; {session_text(summarize(state), self._clock.wall())}")
-            warm_ts = self._wall_of(self.warm_until(p)) if p in self._pool.warm() else None
-            rows.append(self._status_row(p, checks, state, warm_ts))
-        return rows
+    async def status(self) -> AuthStatus:
+        if self._signing_in:
+            return AuthStatus(state="in progress")
+        if SESSION not in self._vault.names():
+            return AuthStatus(state="not signed in")
+        lease = await self._borrow()
+        try:
+            checks = await check_sign_in(lease, self._settings.config.auth)
+            state = await lease.context.storage_state(indexed_db=True)
+        finally:
+            await self._pool.release(lease.lease_id)
+        self._emit(f"argusd: session: checked; {session_text(summarize(state), self._clock.wall())}")
+        warm_ts = self._wall_of(self.warm_until()) if self._pool.warm() else None
+        return self._status_row(checks, state, warm_ts)

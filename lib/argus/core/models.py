@@ -128,7 +128,7 @@ Viewport = Literal["1440x900", "390x844"]
 
 
 class ApiCall(Struct, frozen=True):
-    """A request shape seen on a page; scrubbed of credentials. `sensitive` ones are replayed by the auth matrix."""
+    """A request shape seen on a page; scrubbed of credentials. `sensitive` ones can supply write probes."""
 
     page_id: int
     method: str
@@ -187,7 +187,6 @@ class RunRecord(Struct, frozen=True):
     status: RunStatus
     budget: BudgetMode
     review: bool
-    persona: str
     created_ms: int
     updated_ms: int
     ticket_key: str | None = None
@@ -198,6 +197,7 @@ class RunRecord(Struct, frozen=True):
     dossier_cas: str | None = None
     abort_reason: str | None = None
     prepass_started_ms: int | None = None
+    historical: bool = False
     closed_ms: int | None = None
 
 
@@ -367,7 +367,6 @@ class ReproPlan(Struct, frozen=True):
 
     run_id: str
     bug_id: str
-    persona: str
     build: str | None
     page_id: int
     steps: tuple[MacroStep, ...] = ()
@@ -383,7 +382,6 @@ class PageTask(Struct, frozen=True):
     page_id: int
     route: str
     build: str | None
-    persona: str
     tenant: str | None = None
     macro: str | None = None
     ac_macros: tuple[str, ...] = ()

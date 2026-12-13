@@ -1,6 +1,6 @@
 """Persona browser profiles (spec section 8.1), in real headless Chrome on the synthetic twin: a sign-in into a
 profile survives a fresh pool (a daemon restart), the session cookies a closing browser drops come back from the
-saved state, two leases of one persona share its context but not their pages, events or calls, a keep-alive tick
+saved state, two leases of one account share its context but not their pages, events or calls, a keep-alive tick
 reloads the origins and exports the state, and sign-in names the hosts it refused writes to. Also the POST check
 against the twin's GraphQL endpoint (`[auth] check_method`). Skips without Chrome or Edge, like twin_browser."""
 
@@ -38,7 +38,7 @@ def shared(pool: Pool) -> Pool:
 
 @asynccontextmanager
 async def started(shared: Pool, net_cfg: NetConfig, tmp_path: Path, profiles: Path) -> AsyncIterator[Pool]:
-    """A pool with persona profiles under `profiles`, its own empty browser folder, stopped on the way out. It
+    """A pool with a profile under `profiles`, its own empty browser folder, stopped on the way out. It
     borrows the session's browser (BorrowedPool); its profiles launch and close for real."""
     pool = BorrowedPool(net_cfg, shared=shared, profiles=profiles)
     await pool.start(require_channel(), tmp_path / f"browsers-{secrets.token_hex(3)}")
@@ -64,14 +64,17 @@ async def test_a_sign_in_into_a_profile_survives_a_fresh_pool(
     monkeypatch.setattr(twin, "cookie_max_age", 3600)  # cookies a browser keeps on disk, as "stay signed in" sets
     profiles = tmp_path / "profiles"
     async with started(shared, net_cfg, tmp_path, profiles) as first:
-        await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
-        assert first.warm() == ["admin"]  # reopened headless after the sign-in, and kept open
-    assert (profiles / "admin" / "Default").is_dir() and (profiles / "admin").stat().st_mode & 0o777 == 0o700
+        await sign_in(first, twin_ws.auth.origins, click_sign_in("admin"))
+        assert first.warm()  # reopened headless after the sign-in, and kept open
+    assert (profiles / "Default").is_dir() and (profiles).stat().st_mode & 0o777 == 0o700
     async with started(shared, net_cfg, tmp_path, profiles) as second:  # a restarted daemon opens it on first use
-        assert second.warm() == []
-        lease = await second.lease("after-restart", None, persona="admin")  # no saved state: the profile alone
+        assert second.warm() is False
+        lease = await second.lease(
+            "after-restart",
+            None,
+        )  # no saved state: the profile alone
         assert await verdicts(lease, twin_ws.auth) == [SIGNED_IN] * 4
-        assert second.warm() == ["admin"]
+        assert second.warm()
 
 
 @BROWSER
@@ -80,23 +83,38 @@ async def test_session_cookies_come_back_from_the_saved_state_when_the_profile_r
 ) -> None:
     profiles = tmp_path / "profiles"
     async with started(shared, net_cfg, tmp_path, profiles) as first:  # the twin's cookies are session cookies
-        state = await sign_in(first, "admin", twin_ws.auth.origins, click_sign_in("admin"))
+        state = await sign_in(first, twin_ws.auth.origins, click_sign_in("admin"))
     async with started(shared, net_cfg, tmp_path, profiles) as second:
-        bare = await second.lease("bare", None, persona="admin")
+        bare = await second.lease(
+            "bare",
+            None,
+        )
         assert await verdicts(bare, twin_ws.auth) == [SIGNED_OUT] * 4  # the closed browser dropped them
         await second.release("bare")
-        await second.close_profile("admin")
-        restored = await second.lease("restored", state, persona="admin")
+        await second.close_profile()
+        restored = await second.lease(
+            "restored",
+            state,
+        )
         assert await verdicts(restored, twin_ws.auth) == [SIGNED_IN] * 4
 
 
 @BROWSER
-async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_or_calls(
+async def test_two_leases_of_one_account_share_the_context_but_not_pages_events_or_calls(
     shared: Pool, twin: Twin, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
-        a, b = await pool.lease("a", None, persona="admin"), await pool.lease("b", None, persona="admin")
+        await sign_in(pool, twin_ws.auth.origins, click_sign_in("admin"))
+        a, b = (
+            await pool.lease(
+                "a",
+                None,
+            ),
+            await pool.lease(
+                "b",
+                None,
+            ),
+        )
         pa, pb = await a.page(), await b.page()
         assert pa is not pb and pa.context is pb.context  # one browser context, a page each
         assert a.context.pages == [pa] and b.context.pages == [pb]
@@ -116,7 +134,7 @@ async def test_two_leases_of_one_persona_share_the_context_but_not_pages_events_
         assert "ZoneReportStats" not in ops_a and "UnitDetail" not in ops_b
         assert pb.url == app_url(twin, "/zone-reports")  # signed in through the shared cookies: no sign-in page
         await pool.release("a")
-        assert pa.is_closed() and not pb.is_closed() and pool.warm() == ["admin"]
+        assert pa.is_closed() and not pb.is_closed() and pool.warm()
 
 
 async def _token_in(page: Page) -> str | None:
@@ -135,7 +153,7 @@ async def test_a_sign_in_keeps_the_apps_session_storage_and_bearer_and_new_tabs_
     alone = config_tool + "/config-tool/transfer"
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
         state = await sign_in(
-            pool, "admin", [*twin_ws.auth.origins, app_url(twin, "/config-tool/transfer")], click_sign_in("admin")
+            pool, [*twin_ws.auth.origins, app_url(twin, "/config-tool/transfer")], click_sign_in("admin")
         )
         saved = cast(dict[str, Any], state)
         token = saved["sessionStorage"][config_tool][TOKEN_KEY]
@@ -156,12 +174,18 @@ async def test_a_sign_in_keeps_the_apps_session_storage_and_bearer_and_new_tabs_
             assert live != token and await _token_in(page) == live, "a tab's own value is never overwritten"
         finally:
             await ctx.close()
-        lease = await pool.lease("tab", state, persona="admin")  # a new tab of the profile
+        lease = await pool.lease(
+            "tab",
+            state,
+        )  # a new tab of the profile
         page = await lease.page()
         await page.goto(alone)
         await page.get_by_test_id("ConfigTransfer-row").first.wait_for()
         assert await _token_in(page) == token
-        fresh = await pool.lease("bare", state, persona="admin")  # no page has called the API yet
+        fresh = await pool.lease(
+            "bare",
+            state,
+        )  # no page has called the API yet
         resp = await fresh.network.request("GET", config_tool + "/api/config-transfers")
         assert resp.status == 200, "the saved bearer goes with a direct call"
         await resp.dispose()
@@ -172,19 +196,19 @@ async def test_a_keep_alive_never_reopens_a_profile_a_sign_in_or_a_stop_is_closi
     shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
-        await pool.keep_alive("admin", twin_ws.auth.origins)
+        await sign_in(pool, twin_ws.auth.origins, click_sign_in("admin"))
+        await pool.keep_alive(twin_ws.auth.origins)
         real, seen = pool.close_profile, list[bool]()
 
-        async def closing(persona: str) -> None:
-            seen.append(pool._profiled(persona))  # what a keep-alive failing right now would see
-            await real(persona)
+        async def closing() -> None:
+            seen.append(pool._profiled())  # what a keep-alive failing right now would see
+            await real()
 
         monkeypatch.setattr(pool, "close_profile", closing)
-        async with pool.sign_in_context("admin"):
+        async with pool.sign_in_context():
             with pytest.raises(ProfileError):
-                await pool.keep_alive("admin", twin_ws.auth.origins)
-        await pool.keep_alive("admin", twin_ws.auth.origins)  # the sign-in over, the profile opens again
+                await pool.keep_alive(twin_ws.auth.origins)
+        await pool.keep_alive(twin_ws.auth.origins)  # the sign-in over, the profile opens again
     assert seen == [False, False], "closed by a sign-in, then by stop(): never one to reopen"
 
 
@@ -193,15 +217,18 @@ async def test_a_keep_alive_reloads_the_origins_and_exports_the_state(
     shared: Pool, twin_ws: WorkspaceConfig, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins, click_sign_in("admin"))
-        used = pool.used["admin"]
-        state, _, urls = await pool.keep_alive("admin", twin_ws.auth.origins)
+        await sign_in(pool, twin_ws.auth.origins, click_sign_in("admin"))
+        used = pool.used
+        state, _, urls = await pool.keep_alive(twin_ws.auth.origins)
         assert [o for o, _ in urls] == list(twin_ws.auth.origins) and all(u.startswith(o) for o, u in urls)
         assert {c["name"] for c in state["cookies"]} >= SESSION_COOKIES
-        again, _, _ = await pool.keep_alive("admin", twin_ws.auth.origins)  # the same pages, reloaded
+        again, _, _ = await pool.keep_alive(twin_ws.auth.origins)  # the same pages, reloaded
         assert {c["name"] for c in again["cookies"]} == {c["name"] for c in state["cookies"]}
-        assert pool.used["admin"] == used  # a keep-alive is not a use: the persona still cools down
-        lease = await pool.lease("worker", None, persona="admin")
+        assert pool.used == used  # a keep-alive is not a use: the profile still cools down
+        lease = await pool.lease(
+            "worker",
+            None,
+        )
         assert lease.context.pages == []  # the keep-alive's pages are its own
 
 
@@ -221,7 +248,7 @@ async def test_sign_in_names_the_hosts_it_refused_writes_to(
 
     blocked: list[Block] = []
     async with started(shared, no_login, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins, tries, blocked=blocked)
+        await sign_in(pool, twin_ws.auth.origins, tries, blocked=blocked)
     login = f"127.0.0.1:{twin.ports['login']}"
     found = {(b.rule, b.entry, b.method, b.resource) for b in blocked}
     assert ("staging_hosts", login, "POST", "document") in found  # the sign-in form: a navigation
@@ -246,7 +273,7 @@ async def test_a_learning_sign_in_lets_its_form_reach_the_new_host_and_records_i
     blocked: list[Block] = []
     learned: list[str] = []
     async with started(shared, no_login, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins, tries, blocked=blocked, learned=learned)
+        await sign_in(pool, twin_ws.auth.origins, tries, blocked=blocked, learned=learned)
     login = f"127.0.0.1:{twin.ports['login']}"
     assert learned == [login]
     found = {(b.rule, b.entry) for b in blocked}
@@ -259,7 +286,7 @@ async def test_sign_in_records_the_same_origin_gets_that_answered_2xx_path_only(
 ) -> None:
     seen: list[str] = []
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        await sign_in(pool, "admin", twin_ws.auth.origins[:1], click_sign_in("admin"), seen=seen)
+        await sign_in(pool, twin_ws.auth.origins[:1], click_sign_in("admin"), seen=seen)
     app = twin_ws.auth.origins[0]
     # the shell's own API call first (fetch and xhr come first: the better check), then the page the person landed on
     assert seen[:2] == [f"{app}/me", f"{app}/"], seen
@@ -301,7 +328,7 @@ async def test_a_get_check_reads_a_redirect_to_the_sign_in_host_as_signed_out(
 
 @BROWSER
 async def test_with_no_check_path_a_page_load_is_the_check(twin_ws: WorkspaceConfig, admin: Lease, anon: Lease) -> None:
-    """The app loads for a signed-in persona; without a session it lands on the sign-in host's page."""
+    """The app loads for a signed-in account; without a session it lands on the sign-in host's page."""
     auth = msgspec.structs.replace(twin_ws.auth, check_path="")
     signed = await check_sign_in(admin, auth)
     assert [(c.verdict, c.detail) for c in signed] == [(SIGNED_IN, "the app loaded")] * 4
@@ -314,8 +341,8 @@ async def _pause_first_open(pool: Pool, monkeypatch: pytest.MonkeyPatch) -> tupl
     """The pool's first profile launch waits, its Chrome up, until `go` is set; `live` lists the open profiles."""
     opened, go, real, live = Event(), Event(), pool.launch_profile, list[object]()
 
-    async def launching(persona: str, *, headless: bool = True) -> BrowserContext:
-        ctx = await real(persona, headless=headless)
+    async def launching(*, headless: bool = True) -> BrowserContext:
+        ctx = await real(headless=headless)
         live.append(ctx)
         ctx.on("close", lambda _: live.remove(ctx))
         if not opened.is_set():
@@ -332,14 +359,19 @@ async def test_a_sign_in_waits_for_a_profile_a_lease_is_opening(
     shared: Pool, net_cfg: NetConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:
-        profile_dir(tmp_path / "profiles", "admin")
+        profile_dir(tmp_path, "profiles")
         opened, go, live = await _pause_first_open(pool, monkeypatch)
-        leasing = create_task(pool.lease("a", None, persona="admin"))
+        leasing = create_task(
+            pool.lease(
+                "a",
+                None,
+            )
+        )
         await opened.wait()
         during: list[int] = []
 
         async def signing() -> None:
-            async with pool.sign_in_context("admin"):
+            async with pool.sign_in_context():
                 during.append(len(live))
 
         task = create_task(signing())
@@ -356,16 +388,21 @@ async def test_stop_closes_a_profile_a_lease_is_opening(
 ) -> None:
     pool = Pool(net_cfg, profiles=tmp_path / "profiles")
     await pool.start(require_channel(), tmp_path / "browsers")
-    profile_dir(tmp_path / "profiles", "admin")
+    profile_dir(tmp_path, "profiles")
     opened, go, live = await _pause_first_open(pool, monkeypatch)
-    leasing = create_task(pool.lease("a", None, persona="admin"))
+    leasing = create_task(
+        pool.lease(
+            "a",
+            None,
+        )
+    )
     await opened.wait()
     stopping = create_task(pool.stop())
     await sleep(0)
     go.set()
     await stopping
     await gather(leasing, return_exceptions=True)
-    assert live == [] and pool.warm() == []
+    assert live == [] and pool.warm() is False
 
 
 IDB_PUT = """() => new Promise((ok, no) => {
@@ -395,7 +432,7 @@ IDB_GET = """() => new Promise((ok) => {
 async def test_indexed_db_survives_the_vault_and_comes_back_in_a_new_context(
     shared: Pool, twin: Twin, net_cfg: NetConfig, tmp_path: Path
 ) -> None:
-    """A persona with no profile keeps only what its saved state holds: IndexedDB rides in it (indexed_db=True, as
+    """An account with no profile keeps only what its saved state holds: IndexedDB rides in it (indexed_db=True, as
     auth and the pool save it), through the vault and split_state, into the next context."""
     where = app_url(twin, "/version")
     async with started(shared, net_cfg, tmp_path, tmp_path / "profiles") as pool:

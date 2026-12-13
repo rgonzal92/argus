@@ -1,6 +1,6 @@
 """surface/cmd_run.py and the views it renders (views/run.py, views/inbox.py), on a temp workspace: the twin's
 config with its personas, a copy of the twin's code map store (twin_workspace's `mapped`), the fake acli, a vault
-holding the admin persona. The one call the run commands make to the app (`env check`, and the Build read again
+holding the test login. The one call the run commands make to the app (`env check`, and the Build read again
 at close) is answered as the twin answers it, so the file runs in CI; the `served` tests ask the twin itself. The
 pre-pass (daemon only) is stood in for by prepass.run with a fake page check; everything else goes through the
 handlers, as `--no-daemon`."""
@@ -87,7 +87,6 @@ AC1, AC9 = f"AC-{1}", f"AC-{9}"  # spelled so no ticket-key-shaped literal sits 
 def _config(base_url: str, **env: str) -> str:
     text = (ROOT / "tests" / "synthetic_twin" / "config.toml").read_text(encoding="utf-8")
     text = text.replace("[app]\n", f'[app]\nbase_url = "{base_url}"\n', 1)
-    text += "".join(f'\n[[auth.personas]]\nname = "{p}"\n' for p in ("admin", "readonly"))
     for k, v in env.items():  # the twin config sets both paths: override in place
         text = re.sub(rf"^{k} = .*$", f'{k} = "{v}"', text, count=1, flags=re.M)
     return text
@@ -99,7 +98,7 @@ def _policy(*hosts: str) -> str:
 
 @pytest.fixture(scope="module")
 def vault_seed(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tw.seed_vault(tmp_path_factory.mktemp("vault"), {"admin": b'{"cookies": [], "origins": []}'})
+    return tw.seed_vault(tmp_path_factory.mktemp("vault"), {"login": b'{"cookies": [], "origins": []}'})
 
 
 @pytest.fixture
@@ -129,7 +128,7 @@ def _workspace(base_url: str, mapped: tw.Mapped, vault_seed: Path, tmp_path: Pat
     (root / ".argus" / "config.toml").write_text(_config(base_url), encoding="utf-8")
     (root / ".argus" / "guard_policy.json").write_text(_policy(), encoding="utf-8")
     shutil.copy(mapped.store, root / ".argus" / "argus.db")
-    tw.copy_vault(vault_seed, root / ".argus", tmp_path / "data")  # the admin persona, signed in
+    tw.copy_vault(vault_seed, root / ".argus", tmp_path / "data")  # the test login, signed in
     c = Ctx(root, data_dir=tmp_path / "data")
     yield c
     c.close()
@@ -166,7 +165,7 @@ def _run_id(out: str) -> str:
 
 def planned(ctx: Ctx) -> str:
     """run start, plan hydrate (the ticket through acli), run plan: the plan Gate has nothing to decide."""
-    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     ok(ctx, cmd_run.plan_hydrate, run_id)
     assert last(ok(ctx, cmd_run.run_plan, run_id)) == f"next: argus run prepass {run_id}"
     return run_id
@@ -295,11 +294,11 @@ def test_env_check_refuses_an_app_outside_the_policy_hosts(ctx: Ctx) -> None:
 
 
 def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
-    out = ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--budget", "lean")
+    out = ok(ctx, cmd_run.run_start, KEY, "--budget", "lean")
     run_id = _run_id(out)
     assert last(out) == f"next: argus plan hydrate {run_id}"
     run = runs.get(ctx.db(), run_id)
-    assert run and (run.status, run.budget, run.persona) == (RunStatus.CREATED, BudgetMode.LEAN, "admin")
+    assert run and (run.status, run.budget) == (RunStatus.CREATED, BudgetMode.LEAN)
 
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
     assert "<untrusted_evidence" in out and f"{AC1}: the drift badge on /zone-reports" in out
@@ -329,11 +328,11 @@ def test_hydrate_reads_the_mapped_jira_fields_and_drift_watches_them(ctx: Ctx, a
     assert "drift" in ok(ctx, cmd_run.run_claim_page, run_id).lower()
 
 
-def test_a_persona_without_a_vault_entry_is_sent_to_sign_in(ctx: Ctx) -> None:
-    r = call(ctx, cmd_run.run_start, KEY, "--persona", "readonly", exit=1)
-    assert r.err == "argus: persona readonly is not signed in\nnext: argus auth login readonly\n"
-    assert "not in auth.personas" in call(ctx, cmd_run.run_start, KEY, "--persona", "nobody", exit=2).err
-    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started run_")  # built in, no state
+def test_run_needs_login_and_refuses_account_selection(ctx: Ctx) -> None:
+    ctx.vault.delete("login")
+    for args in [(KEY,), ("--explore", "--target", "/devices/units")]:
+        assert "argus auth login" in call(ctx, cmd_run.run_start, *args, exit=1).err
+    call(ctx, cmd_run.run_start, KEY, "--persona", "anon", exit=2)
 
 
 @pytest.mark.parametrize("key", ["10248", KEY.lower(), f"{KEY} "])
@@ -348,7 +347,7 @@ def test_run_start_refuses_what_is_not_a_ticket_key_before_writing(ctx: Ctx, key
 def test_an_explore_run_takes_targets_and_no_ticket(ctx: Ctx) -> None:
     run_id = _run_id(ok(ctx, cmd_run.run_start, "--explore", "--target", "/devices/units,/zone-reports"))
     run = runs.get(ctx.db(), run_id)
-    assert run and run.ticket_key is None and run.persona == "admin"  # the first configured persona
+    assert run and run.ticket_key is None
     assert "/devices/units" in ok(ctx, cmd_run.plan_hydrate, run_id)
     assert call(ctx, cmd_run.run_start, "--explore", exit=1).err.startswith("argus: an EXPLORE run needs")
     assert "expected 1 arguments" in call(ctx, cmd_run.run_start, exit=2).err
@@ -493,7 +492,7 @@ def test_an_answered_standalone_decision_is_recalled_by_a_later_runs_dossier(ctx
     with db.write(ctx.db()):  # a Run's own question, answered: no other Run recalls it
         own = decisions.ask(ctx.db(), "Is the dashboard stale?", ticket_key=KEY, run_id="run_old1", gate="plan")
         decisions.answer(ctx.db(), own, "answer-scoped")
-    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "acme"))
+    run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--tenant", "acme"))
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
     assert {k for k in (*ids, "scoped") if f"-> answer-{k}" in out} == {"page", "ticket", "words", "mine"}
     assert "Decision: Who owns the stats call? -> answer-ticket" in out
@@ -541,7 +540,7 @@ def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> 
     run_id = dispatched(ctx)
     lease, _ = claim(ctx, run_id)
     assert last(ok(ctx, cmd_run.run_status, run_id)) == f"next: argus run record-page {lease}"
-    assert last(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin")) == f"next: argus run record-page {lease}"
+    assert last(ok(ctx, cmd_run.run_start, KEY)) == f"next: argus run record-page {lease}"
     out = ok(ctx, cmd_run.run_claim_page, run_id)
     assert "no page claimed" in out and last(out) == f"next: argus run record-page {lease}"
     out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")
@@ -1105,7 +1104,7 @@ def test_status_lists_pages_obligations_and_events(ctx: Ctx) -> None:
     run_id = planned(ctx)
     out = ok(ctx, cmd_run.run_status, run_id, "--events")
     lines = out.splitlines()
-    assert lines[0] == f"run {run_id} PREPASS_RUNNING (VERIFY {KEY}, standard, persona admin, build -)"
+    assert lines[0] == f"run {run_id} PREPASS_RUNNING (VERIFY {KEY}, standard, build -)"
     assert (
         "pages (3, and 2 criterion steps [AC id]):" in lines
         and f"- /zone-reports [{AC1}] QUEUED prepass - tries 0" in lines
@@ -1405,24 +1404,23 @@ def test_untrusted_text_in_the_run_views_is_fenced(ctx: Ctx) -> None:
 
 def test_run_start_resumes_the_open_run_for_the_ticket_and_says_so(ctx: Ctx) -> None:
     """A second start of the same ticket does not leave a stale Run behind: it picks the open one up again."""
-    first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
-    again = ok(ctx, cmd_run.run_start, KEY, "--persona", "admin")
+    first = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    again = ok(ctx, cmd_run.run_start, KEY)
     assert again.startswith(f"resumed {first}: an open Run for {KEY}") and len(runs.open_runs(ctx.db())) == 1
 
 
 @pytest.mark.parametrize("end", ["ABORTED", "CLOSED", "REPORTED"])
 def test_a_run_that_ended_is_never_resumed(ctx: Ctx, end: str) -> None:
-    first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
+    first = _run_id(ok(ctx, cmd_run.run_start, KEY))
     ctx.db().execute("UPDATE runs SET status = ? WHERE run_id = ?", (end, first))
-    out = ok(ctx, cmd_run.run_start, KEY, "--persona", "admin")
+    out = ok(ctx, cmd_run.run_start, KEY)
     assert out.startswith("started ") and first not in out.splitlines()[0]
 
 
-def test_another_persona_or_tenant_starts_a_new_run(ctx: Ctx) -> None:
-    first = _run_id(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin"))
-    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "anon").startswith("started ")
-    assert ok(ctx, cmd_run.run_start, KEY, "--persona", "admin", "--tenant", "org-central").startswith("started ")
-    assert len({r.run_id for r in runs.open_runs(ctx.db())} - {first}) == 2
+def test_another_tenant_starts_a_new_run(ctx: Ctx) -> None:
+    first = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    assert ok(ctx, cmd_run.run_start, KEY, "--tenant", "org-central").startswith("started ")
+    assert len({r.run_id for r in runs.open_runs(ctx.db())} - {first}) == 1
 
 
 def test_sweep_calls_say_how_many_ids_the_cap_left_out() -> None:
@@ -1535,7 +1533,7 @@ def test_simultaneous_starts_share_one_run(ctx: Ctx) -> None:
 
     def start() -> str:
         both.wait()
-        return ok(ctx, cmd_run.run_start, KEY, "--persona", "admin").split()[1].rstrip(":")
+        return ok(ctx, cmd_run.run_start, KEY).split()[1].rstrip(":")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(start) for _ in range(2)]

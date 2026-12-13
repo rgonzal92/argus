@@ -74,7 +74,7 @@ def _bullets(*items: str) -> JsonValue:
 
 
 def _verify_run(conn: sqlite3.Connection) -> RunRecord:
-    return runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, ts_ms=1)
+    return runs.create(conn, mode=RunMode.VERIFY, ticket_key=KEY, ts_ms=1)
 
 
 def _get(conn: sqlite3.Connection, run_id: str) -> RunRecord:
@@ -271,7 +271,7 @@ def test_no_criteria_at_all_makes_the_summary_the_one_criterion_with_an_ambiguit
     t = hydrator.ticket_from_paste("Fix the badge count\nIt is wrong sometimes.", KEY)
     assert t.acs == (AcceptanceCriterion(id=AC1, text="Fix the badge count"),)
     assert t.acs_inferred
-    amb = hydrator.ambiguities(t, ["admin"])
+    amb = hydrator.ambiguities(t)
     assert len(amb) == 1
     assert not amb[0].blocking
     assert amb[0].assumption
@@ -294,7 +294,7 @@ def test_an_unsettled_criterion_is_a_blocking_ambiguity() -> None:
     t = hydrator.ticket_from_paste(
         "Limits\nAC1: the limit is TBD\nAC2: should it sort by date?\nAC3: the list loads quickly", KEY
     )
-    amb = hydrator.ambiguities(t, ["admin"])
+    amb = hydrator.ambiguities(t)
     blocking = [a for a in amb if a.blocking]
     assert [AC1 in blocking[0].question, AC2 in blocking[1].question] == [True, True]
     assert len(blocking) == 2
@@ -311,17 +311,17 @@ def test_a_question_mark_in_a_url_settles_nothing_but_a_real_question_does() -> 
         "AC3: does /catalog?sort=name work?\nAC4: the limit is TBD",
         KEY,
     )
-    blocking = [a.question for a in hydrator.ambiguities(t, ["admin"]) if a.blocking]
+    blocking = [a.question for a in hydrator.ambiguities(t) if a.blocking]
     assert [q.split(":")[0] for q in blocking] == [f"{KEY} {AC3} is not settled", f"{KEY} {AC4} is not settled"]
 
 
-def test_a_role_without_a_persona_is_a_non_blocking_ambiguity() -> None:
+def test_each_role_is_a_non_blocking_ambiguity() -> None:
     t = hydrator.ticket_from_paste("Roles\nAC1: as an auditor I see the log\nAC2: as an admin I edit it", KEY)
-    amb = hydrator.ambiguities(t, ["admin", "viewer"])
-    assert len(amb) == 1
+    amb = hydrator.ambiguities(t)
+    assert len(amb) == 2 and "admin" in amb[1].question
     assert "auditor" in amb[0].question
     assert not amb[0].blocking
-    assert amb[0].assumption and "admin" in amb[0].assumption
+    assert amb[0].assumption and "one signed-in account" in amb[0].assumption
 
 
 # ---------------------------------------------------------------- hydrate (T2)
@@ -352,7 +352,13 @@ def test_hydrate_stores_the_dossier_and_moves_to_hydrated(conn: sqlite3.Connecti
         ],
     )
     t = hydrator.ticket_from_paste("Badge count\nAC1: the limit is TBD\nAC2: the badge shows the count", KEY)
-    after = hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"])
+    after = hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=facts,
+        ticket=t,
+    )
     assert after.status is RunStatus.HYDRATED
     assert after.ticket_hash == hydrator.ticket_hash(t)
     d = _dossier(cas, after)
@@ -376,7 +382,16 @@ def test_without_a_commit_naming_the_ticket_the_code_search_finds_the_pages(conn
     found = [ImpactHit(page_id=inbox, route="/inbox", score=4.0, depth=1)]
     facts = FakeFacts(set(), [ImpactHit(page_id=dash, route="/dashboard", score=3.0, depth=0)], found)
     t = hydrator.ticket_from_paste("Badge count\nAC1: the inbox badge shows the unread count", KEY)
-    d = _dossier(cas, hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"]))
+    d = _dossier(
+        cas,
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=facts,
+            ticket=t,
+        ),
+    )
     assert d.touched_files == ()
     assert [(p.page_id, p.score) for p in d.impact] == [(inbox, 4.0)]
     assert facts.searches == [("Badge count the inbox badge shows the unread count", hydrator.SEARCH_ALONE)]
@@ -394,7 +409,16 @@ def test_the_code_search_supplements_the_commits_impact_below_it(conn: sqlite3.C
     ]
     facts = FakeFacts({"web:src/Dashboard.tsx"}, hits, found)
     t = hydrator.ticket_from_paste("Badge count\nAC1: the badge shows the count", KEY)
-    d = _dossier(cas, hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"]))
+    d = _dossier(
+        cas,
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=facts,
+            ticket=t,
+        ),
+    )
     assert [(p.page_id, p.score) for p in d.impact] == [(dash, 3.0), (inbox, 1.0), (other, 1.0)]
     assert facts.searches == [("Badge count the badge shows the count", hydrator.SEARCH_SUPPLEMENT)]
 
@@ -418,7 +442,16 @@ def test_hydrate_recalls_no_other_runs_own_questions(conn: sqlite3.Connection, c
         run = _verify_run(conn)
     facts = FakeFacts({"web:src/Dashboard.tsx"}, [ImpactHit(page_id=dash, route="/dashboard", score=3.0, depth=0)])
     t = hydrator.ticket_from_paste("Badge count\nAC1: the badge count shows the unread count", KEY)
-    d = _dossier(cas, hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"]))
+    d = _dossier(
+        cas,
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=facts,
+            ticket=t,
+        ),
+    )
     assert [x.question for x in d.decisions] == [f"{KEY}: which count does the badge show"]
 
 
@@ -426,15 +459,39 @@ def test_hydrate_twice_is_refused_and_a_verify_run_needs_its_ticket(conn: sqlite
     with db.write(conn):
         run = _verify_run(conn)
     with pytest.raises(HydrateError):
-        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=None, personas=["admin"])
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=FakeFacts(),
+            ticket=None,
+        )
     other = hydrator.ticket_from_paste("Other\nAC1: x", "DEMO-8")
     with pytest.raises(HydrateError):
-        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=other, personas=["admin"])
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=FakeFacts(),
+            ticket=other,
+        )
     assert _get(conn, run.run_id).status is RunStatus.CREATED
     t = hydrator.ticket_from_paste("Badge\nAC1: x", KEY)
-    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=FakeFacts(),
+        ticket=t,
+    )
     with pytest.raises(fsm.IllegalTransition):
-        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=FakeFacts(),
+            ticket=t,
+        )
 
 
 def test_a_refused_guard_leaves_the_run_created(
@@ -445,7 +502,13 @@ def test_a_refused_guard_leaves_the_run_created(
         run = _verify_run(conn)
     t = hydrator.ticket_from_paste("Badge\nAC1: TBD", KEY)
     with pytest.raises(fsm.GuardRefused):
-        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=FakeFacts(),
+            ticket=t,
+        )
     after = _get(conn, run.run_id)
     assert (after.status, after.dossier_cas, after.ticket_hash) == (RunStatus.CREATED, None, None)
     assert decisions.open_blocking(conn, KEY, run.run_id) == []
@@ -453,7 +516,7 @@ def test_a_refused_guard_leaves_the_run_created(
 
 def _explore_run(conn: sqlite3.Connection, targets: list[str]) -> RunRecord:
     with db.write(conn):
-        run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=1)
+        run = runs.create(conn, mode=RunMode.EXPLORE, ts_ms=1)
         events.append(conn, run.run_id, "human", "run.started", {"targets": list(targets)}, ts_ms=1)
     return run
 
@@ -464,7 +527,13 @@ def test_an_explore_run_resolves_its_targets(conn: sqlite3.Connection, cas: CAS)
         detail = ensure_page(conn, "/items/:itemId/detail")
     run = _explore_run(conn, ["/items/42"])
     facts = FakeFacts(hits=[ImpactHit(page_id=detail, route="/items/:itemId/detail", score=1.0, depth=1)])
-    after = hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=None, personas=["admin"])
+    after = hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=facts,
+        ticket=None,
+    )
     d = _dossier(cas, after)
     assert [(p.page_id, p.route) for p in d.targets] == [(items, "/items/:itemId")]
     assert facts.page_calls == [{items}]
@@ -478,11 +547,23 @@ def test_an_unresolved_explore_target_is_refused(conn: sqlite3.Connection, cas: 
         ensure_page(conn, "/items/:itemId")
     run = _explore_run(conn, ["/items/42", "/nowhere"])
     with pytest.raises(HydrateError, match="/nowhere"):
-        hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=None, personas=["admin"])
+        hydrator.hydrate(
+            conn,
+            cas,
+            run.run_id,
+            facts=FakeFacts(),
+            ticket=None,
+        )
     assert _get(conn, run.run_id).status is RunStatus.CREATED
     empty = _explore_run(conn, [])
     with pytest.raises(HydrateError):
-        hydrator.hydrate(conn, cas, empty.run_id, facts=FakeFacts(), ticket=None, personas=["admin"])
+        hydrator.hydrate(
+            conn,
+            cas,
+            empty.run_id,
+            facts=FakeFacts(),
+            ticket=None,
+        )
 
 
 # ---------------------------------------------------------------- render
@@ -494,7 +575,11 @@ def test_the_rendered_dossier_is_fenced_and_capped_even_for_a_huge_ticket(conn: 
     lines = ["Huge ticket", "x" * 50_000] + [f"AC{n}: criterion number {n} " + "word " * 40 for n in range(1, 400)]
     t = hydrator.ticket_from_paste("\n".join(lines), KEY)
     after = hydrator.hydrate(
-        conn, cas, run.run_id, facts=FakeFacts({f"web:f{n}.ts" for n in range(500)}), ticket=t, personas=["admin"]
+        conn,
+        cas,
+        run.run_id,
+        facts=FakeFacts({f"web:f{n}.ts" for n in range(500)}),
+        ticket=t,
     )
     out = hydrator.render(_dossier(cas, after))
     assert est_tokens(out) <= hydrator.RENDER_CAP == 800
@@ -510,7 +595,13 @@ def test_a_changed_ticket_opens_one_drift_obligation_without_a_transition(conn: 
     with db.write(conn):
         run = _verify_run(conn)
     t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
-    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=FakeFacts(),
+        ticket=t,
+    )
     assert not hydrator.check_drift(
         conn, cas, run.run_id, hydrator.ticket_from_paste("Badge \n AC1:  shows the count", KEY)
     )
@@ -534,7 +625,6 @@ def test_a_closed_run_takes_no_drift(conn: sqlite3.Connection, cas: CAS) -> None
         run.run_id,
         facts=FakeFacts(),
         ticket=hydrator.ticket_from_paste("B\nAC1: x", KEY),
-        personas=["admin"],
     )
     conn.execute("UPDATE runs SET status = 'CLOSED' WHERE run_id = ?", (run.run_id,))
     assert not hydrator.check_drift(conn, cas, run.run_id, hydrator.ticket_from_paste("B\nAC1: y", KEY))
@@ -546,7 +636,13 @@ def test_a_change_that_leaves_the_criteria_alone_is_a_verified_note(conn: sqlite
     with db.write(conn):
         run = _verify_run(conn)
     t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
-    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=FakeFacts(),
+        ticket=t,
+    )
     reworded = hydrator.ticket_from_paste("Badge, reworded\nAC1: shows the count\nSee the design doc.", KEY)
     assert hydrator.check_drift(conn, cas, run.run_id, reworded) == "text"
     (note,) = coverage.for_run(conn, run.run_id)
@@ -563,7 +659,13 @@ def test_a_dossier_that_cannot_be_read_counts_as_changed_criteria(conn: sqlite3.
     with db.write(conn):
         run = _verify_run(conn)
     t = hydrator.ticket_from_paste("Badge\nAC1: shows the count", KEY)
-    hydrator.hydrate(conn, cas, run.run_id, facts=FakeFacts(), ticket=t, personas=["admin"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=FakeFacts(),
+        ticket=t,
+    )
     conn.execute("UPDATE runs SET dossier_cas = ? WHERE run_id = ?", ("0" * 64, run.run_id))
     reworded = hydrator.ticket_from_paste("Badge, reworded\nAC1: shows the count", KEY)
     assert hydrator.check_drift(conn, cas, run.run_id, reworded) == "criteria"

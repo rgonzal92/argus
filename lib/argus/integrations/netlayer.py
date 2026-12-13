@@ -215,7 +215,7 @@ def check(policy: GuardPolicy, method: str, url: str, body: bytes | None, *, sig
 
 class Shape(msgspec.Struct, frozen=True, kw_only=True):
     """How a call is classified. `sensitive` calls (first-party writes that are not sign-in, session or token
-    calls) are the ones probe_auth_matrix replays."""
+    calls) supply write probes."""
 
     method: str
     path_pattern: str
