@@ -6,7 +6,7 @@ globs), then staging-only writes, with the sign-in hosts taking writes only whil
 given a traceparent, is sent by the layer without following redirects; a redirect's target must pass `check` before
 it is followed. A write's next hop is sent by the layer, checked, up to five; the browser follows a redirect that
 makes a read itself, and any further redirect of that read unchecked. A direct read follows up to five, each
-checked, and a stream is passed on unchecked when no redirect answers it within 2 s. On first-party API origins
+checked, and Chromium checks redirected streams before each hop when read rules apply. On first-party API origins
 (`app.api_origins`; unset, every origin on a staging host) the layer also adds a `traceparent` when a request has
 none (an existing one is never replaced), records the trace id with the response's correlation headers, classifies
 each call and upserts its shape into `api_calls`, keeps the last bearer header per origin in memory only, and can
@@ -26,11 +26,11 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, unquote_plus, urljoin, urlsplit
 
 import msgspec
-from playwright.async_api import APIResponse, BrowserContext, Error, Request, Response, Route
+from playwright.async_api import APIResponse, BrowserContext, Error, Page, Request, Response, Route
 from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core import traceparent
@@ -388,6 +388,7 @@ class Net:
         self.bearer: dict[str, str] = {}  # origin -> last Authorization header; kept only in the vault
         self.learned: set[str] = set()  # sign-in hosts _excused let a write reach (cfg.learn only)
         self._faults: list[Fault] = []
+        self._protected: weakref.WeakSet[Page] = weakref.WeakSet()
         self._inflight: set[Request] = set()
         self._pending: dict[Request, _Pending] = {}
         self._faulted: weakref.WeakSet[Request] = weakref.WeakSet()
@@ -420,6 +421,45 @@ class Net:
         return how, nxt, data, headers
 
     # -------------------------------------------------- route handler
+    async def _protect_streams(self, page: Page) -> None:
+        """Enable interception before the document can start a stream. Playwright routes only the first hop."""
+        if page in self._protected:
+            return
+        try:
+            session = await self.ctx.new_cdp_session(page)
+
+            async def paused(event: dict[str, Any]) -> None:
+                params = {"requestId": event["requestId"]}
+                request = event["request"]
+                with contextlib.suppress(Error):  # page closed during interception
+                    if "redirectedRequestId" in event and request["method"] in READ_METHODS:
+                        block = check(
+                            self.cfg.policy, request["method"], request["url"], None, signing_in=self.cfg.signing_in
+                        )
+                        if block:
+                            resource = event["resourceType"].lower()
+                            # Chromium reports EventSource as XHR at the request pause.
+                            if resource == "xhr" and request["headers"].get("Accept") == "text/event-stream":
+                                resource = "eventsource"
+                            self._record_block(msgspec.structs.replace(block, resource=resource), None)
+                            await session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
+                            return
+                    await session.send("Fetch.continueRequest", params)
+
+            session.on("Fetch.requestPaused", paused)
+            session.on("close", lambda _: self._protected.discard(page))
+            patterns = [{"resourceType": kind} for kind in ("EventSource", "Fetch", "XHR")]
+            await session.send("Fetch.enable", {"patterns": patterns})
+        except Error:
+            return  # keep the bounded route.fetch check
+        self._protected.add(page)
+
+    def _protected_stream(self, request: Request) -> bool:
+        with contextlib.suppress(Error):
+            frame = request.frame
+            return frame == frame.page.main_frame and frame.page in self._protected
+        return False
+
     async def _route(self, route: Route, request: Request) -> None:
         try:
             await self._handle(route, request)
@@ -483,7 +523,16 @@ class Net:
         deny = self.cfg.policy.deny
         read_deny = bool(deny.routes or deny.graphql_operations or any(h.method in ("*", method) for h in deny.http))
         stream = method in READ_METHODS and "text/event-stream" in request.headers.get("accept", "").lower()
-        if method in READ_METHODS and not read_deny and (headers is None or stream):
+        if read_deny and request.resource_type == "document":
+            with contextlib.suppress(Error):
+                await self._protect_streams(request.frame.page)
+        protected = (
+            stream
+            and method == "GET"
+            and request.resource_type in ("eventsource", "fetch", "xhr")
+            and self._protected_stream(request)
+        )
+        if protected or (method in READ_METHODS and not read_deny and (headers is None or stream)):
             await route.continue_()  # a stream: route.fetch() would wait for a body that never ends
             return
         # Sent from here, without following redirects: the browser would send headers set by continue_() on to any
@@ -509,7 +558,15 @@ class Net:
                         self._record_block(block, request)
                         await route.abort("blockedbyclient")
                         return
-                    if how not in READ_METHODS:
+                    # Without Chromium interception, never hand an unchecked stream redirect back to the browser.
+                    if stream and origin_of(nxt) != origin:
+                        self._record_block(
+                            Block(rule="redirect.unverified", entry="cross-origin stream", method=how, url=mask(nxt)),
+                            request,
+                        )
+                        await route.abort("blockedbyclient")
+                        return
+                    if stream or how not in READ_METHODS:
                         url, headers = nxt, next_headers
                         continue
                     await route.fulfill(response=resp, headers={**resp.headers, "location": nxt})
@@ -519,7 +576,7 @@ class Net:
             finally:  # the browser holds the body until it is disposed
                 with contextlib.suppress(Error):
                     await resp.dispose()
-        raise ValueError(f"a write redirected more than {_MAX_HOPS} times")  # aborted and recorded by _route
+        raise ValueError(f"a request redirected more than {_MAX_HOPS} times")  # aborted and recorded by _route
 
     def _excused(self, block: Block, request: Request) -> bool:
         """In the `auth login` window only (cfg.learn), a write refused for nothing but leaving the staging hosts goes
@@ -578,6 +635,13 @@ class Net:
             self._finish(pending, request.url, None, {}, request.failure)
 
     def _on_response(self, response: Response) -> None:
+        if (
+            response.request in self._inflight
+            and response.status == 200
+            and response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
+        ):
+            self._inflight.discard(response.request)
+            self._last_activity = time.monotonic()
         pending = self._pending.get(response.request)
         if pending is None:
             return

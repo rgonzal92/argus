@@ -50,7 +50,7 @@ class _Handler(BaseHTTPRequestHandler):
             to = self.path.split("?to=", 1)[1]
             location = bytes.fromhex(to[4:]).decode() if to.startswith("hex:") else to
             status, extra, payload = int(self.path[2:5]), {"location": location}, b""
-        elif self.path == "/sse":
+        elif self.path in ("/sse", "/unfinished"):
             self._stream()
             return
         elif self.path.startswith("/html?fetch="):  # a page that calls the given URL as soon as it loads
@@ -65,7 +65,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _stream(self) -> None:
         """One event, then a comment line every 100 ms for up to 20 s: a stream whose body never ends on its own."""
         self.send_response(200)
-        for k, v in {"content-type": "text/event-stream", "cache-control": "no-cache"}.items():
+        mime = "text/event-stream" if self.path == "/sse" else "text/plain"
+        for k, v in {"content-type": mime, "cache-control": "no-cache"}.items():
             self.send_header(k, v)
         self.send_header("access-control-allow-origin", "*")
         self.end_headers()
