@@ -13,7 +13,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
 from argus.core.enums import ResolvedBy
-from argus.core.models import Obligation, RunPage, Struct
+from argus.core.models import JsonValue, Obligation, RunPage, Struct
 from argus.engine import unverified
 from argus.store import coverage, research, run_pages
 
@@ -113,10 +113,9 @@ def explored(
     own takes `bug_id`, the bug the explorer filed with the record."""
     mine = {o.obligation_id: o for o in owed}
     acs = {o.ref: o.obligation_id for o in mine.values() if o.kind is K.ACCEPTANCE_CRITERION}
-    fell = {i: unsound for i, r in said.items() if r[0] is O.VERIFIED and unsound}
+    fell = (missing or {}) | {i: unsound for i, r in said.items() if r[0] is O.VERIFIED and unsound}
     retry, why = (fell, {}) if tries_left else ({}, fell)  # with tries left it is a slip: the step is tried again
     why |= {acs[ref]: "no matching item" for ref in no_match}
-    why.update(missing or {})
     resolved, verified, reasons = [], [], dict[int, str]()
     for i, (status, bug, evidence) in {**dict.fromkeys(why, (O.UNVERIFIED, None, None)), **said}.items():
         if i in retry:
@@ -157,19 +156,25 @@ def prepass_checked(
     page_id: int,
     *,
     clean: bool,
-    passed: Collection[str] = (),
+    passed: Mapping[str, str] | None = None,
     evidence_cas: str | None = None,
     now: int | None = None,
-) -> None:
-    """The pre-pass checked a page: a clean load verifies the page's impacted_page obligation, and each criterion
-    whose recorded macro passed (`passed`, by AC id) is VERIFIED, but for one with a hint: UNVERIFIED, as for any
-    recorder."""
-    for o in coverage.for_run(conn, run_id, status=O.OPEN):
-        page = clean and o.kind is K.IMPACTED_PAGE and o.page_id == page_id and not o.ref.startswith("target:")
-        if page or (o.kind is K.ACCEPTANCE_CRITERION and o.page_id == page_id and o.ref in passed):
-            _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
-    if passed:
+) -> dict[str, JsonValue]:
+    """Credit a clean page only for a replay that actually verified a criterion on that page."""
+    owed = [o for o in coverage.for_run(conn, run_id, status=O.OPEN, active=True) if o.page_id == page_id]
+    checks: dict[str, JsonValue] = {}
+    for o in owed:
+        if o.kind is K.ACCEPTANCE_CRITERION and (text := (passed or {}).get(o.ref)):
+            moved, why = _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
+            if moved and not why:
+                checks[str(o.obligation_id)] = text[:300]
+    if checks:
+        for o in owed:
+            if clean and o.kind is K.IMPACTED_PAGE and not o.ref.startswith("target:"):
+                _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
+                checks[str(o.obligation_id)] = next(iter(checks.values()))
         satisfy_alternatives(conn, run_id)
+    return checks
 
 
 def by_step(conn: Conn, run_id: str, *, status: O | None = None) -> dict[tuple[int, str], list[Obligation]]:

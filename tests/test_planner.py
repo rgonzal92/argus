@@ -545,7 +545,11 @@ def test_a_criterion_is_its_own_step_and_a_page_step_cannot_resolve_it(conn: sql
         held_res = {impacted.obligation_id: (ObligationStatus.VERIFIED, None, None)}
         leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=held_res, now=1_004)
     failed = {ac.obligation_id: (ObligationStatus.FAILED, "bug_1", None)}
-    leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=failed, now=1_005)
+    first = leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=failed, now=1_005)
+    assert ac.obligation_id in first.retried
+    again = leases.claim(conn, run.run_id, now=1_006)
+    assert again and AC[1] in again.brief
+    leases.record_page(conn, again.lease_id, outcome="done", resolutions=failed, now=1_007)
     assert next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1]).status is ObligationStatus.UNVERIFIED
 
 
@@ -710,10 +714,13 @@ def test_an_alternative_does_not_create_an_extra_obligation(conn: sqlite3.Connec
     planner.plan(conn, cas, run.run_id, facts, sweep=False)
     checks = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
     winner = next(o.ref for o in checks if o.page_id == routes["/report"])
-    obligations.prepass_checked(conn, run.run_id, routes["/report"], clean=True, passed=[winner])
+    obligations.prepass_checked(conn, run.run_id, routes["/report"], clean=True, passed={winner: "Orders"})
     assert fsm.qa_status(conn, run) is (QAStatus.BLOCKED if ranked else QAStatus.PASSED)
     if ranked:
         obligations.prepass_checked(conn, run.run_id, routes["/list"], clean=True)
+        assert fsm.qa_status(conn, run) is QAStatus.BLOCKED
+        page = next(o for o in coverage.for_run(conn, run.run_id, kind=K.IMPACTED_PAGE) if o.page_id == routes["/list"])
+        obligations.explored(conn, [page], {page.obligation_id: (ObligationStatus.VERIFIED, None, None)})
         assert fsm.qa_status(conn, run) is QAStatus.PASSED
 
 
@@ -730,7 +737,7 @@ def test_source_routed_unsettled_criterion_keeps_its_hint_and_cap(conn: sqlite3.
     planner.plan(conn, cas, rid, facts)
     ob = coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)[0]
     assert ob.hint and "max 200" in ob.hint and ob.status is ObligationStatus.OPEN
-    obligations.prepass_checked(conn, rid, pid, clean=True, passed=[ob.ref])
+    obligations.prepass_checked(conn, rid, pid, clean=True, passed={ob.ref: "Ready"})
     assert coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)[0].status is ObligationStatus.UNVERIFIED
 
 

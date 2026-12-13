@@ -547,7 +547,7 @@ class BrowserRuntime:
                     if failures and failed is None:
                         out = f"Incomplete lookup: {failures}\n" + out
             taken = [(st.op.value, st.target, st.value) for st in s.last_steps]
-            taken += [("eval", "", "")] if op == "eval" and failed is None else []  # an assertion: no macro step
+            taken += [("eval", "", "")] if op == "eval" and failed is None else []
             kept, s.evidence = list(dict.fromkeys(s.evidence)), []  # also a failed command's: its blobs exist
             if taken or kept:  # the steps taken, also by a command that failed after them
                 async with awrite(self.conn):
@@ -571,6 +571,11 @@ class BrowserRuntime:
                             body.update(
                                 {
                                     "session": s.session_id,
+                                    "asserted": idx == len(taken) - 1
+                                    and o == "wait"
+                                    and failed is None
+                                    and isinstance(adapter, LeaseBrowser)
+                                    and bool(adapter.proof),
                                     "graphql": list(getattr(s, "graphql", [])) if idx == len(taken) - 1 else [],
                                     "path": mask(path),
                                     "frame": mask(frame),
@@ -636,7 +641,11 @@ class BrowserRuntime:
         return self._locks.setdefault(lease_id, asyncio.Lock())
 
     async def recheck(self, lease_id: str) -> None:
-        if (s := self.sessions.get(lease_id)) and isinstance(b := s.browser, LeaseBrowser) and b.lease.network.research:
+        if (
+            (s := self.sessions.get(lease_id))
+            and isinstance(b := s.browser, LeaseBrowser)
+            and (b.lease.network.research or b.proof)
+        ):
             with contextlib.suppress(Error):
                 if (
                     b.proof
@@ -651,32 +660,31 @@ class BrowserRuntime:
     def reached(self, lease_id: str, *, require_complete: bool = False) -> tuple[int | None, str] | None:
         """Where the lease's browser is now: (the stored page, None on a page the store lacks; its URL path). None
         with no session."""
-        s = self.sessions.get(lease_id)
         if (
-            require_complete
-            and s
-            and isinstance(adapter := getattr(s, "browser", None), LeaseBrowser)
-            and adapter.lease.network.research
+            (s := self.sessions.get(lease_id)) is None
+            or not require_complete
+            or not isinstance(adapter := getattr(s, "browser", None), LeaseBrowser)
         ):
-            net = adapter.lease.network
-            if adapter.proof:
-                page, frame, top, url, *_ = adapter.proof
-                if (
-                    not adapter.lease.context.pages
-                    or page is not adapter.lease.context.pages[-1]
-                    or page.url != top
-                    or frame not in page.frames
-                    or frame.url != url
-                    or (adapter.live and not net.lookup.live(adapter.live, required=adapter.required))
-                ):
-                    raise ValueError(
-                        f"Page or live evidence changed. Repeat the scoped wait on lease {lease_id} or use --missing."
-                    )
-            if net.incomplete:
+            return (s.page_id, s.path) if s is not None else None
+        net = adapter.lease.network
+        if adapter.proof:
+            page, frame, top, url, *_ = adapter.proof
+            if (
+                not adapter.lease.context.pages
+                or page is not adapter.lease.context.pages[-1]
+                or page.url != top
+                or frame not in page.frames
+                or frame.url != url
+                or (adapter.live and not net.lookup.live(adapter.live, required=adapter.required))
+            ):
                 raise ValueError(
-                    f'Incomplete lookup. argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
+                    f"Page or live evidence changed. Repeat the scoped wait on lease {lease_id} or use --missing."
                 )
-        return (s.page_id, s.path) if s is not None else None
+        if (net.research or adapter.proof) and net.incomplete:
+            raise ValueError(
+                f'Incomplete lookup. argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
+            )
+        return (s.page_id, s.path) if adapter.proof and not self.fails.get(lease_id) else None
 
     async def finish(self, lease_id: str, ac_macros: dict[str, str | None], *, source_run: str) -> None:
         async with self.record_lock(lease_id):

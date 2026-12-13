@@ -77,7 +77,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "[--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
         "[--top-frame <frame>] [--trace-id <id>] --done | --blocked [--reason <step that failed>] | --release",
-        "record an explorer's page and end its lease",
+        "record a page after a scoped browser wait matching --expected, or explain --missing evidence",
     ),
     "run status": ("[<run>] [--events]", "a Run's state and next step (the newest open Run by default)"),
     "run report": ("<run> [--restage-comment [--confirmed-absent]]", "a Run's report"),

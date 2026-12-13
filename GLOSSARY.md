@@ -88,7 +88,7 @@ How much LLM exploration a Run may dispatch: lean, standard or deep. It chooses 
 _Avoid_: limit, cap, quota
 
 **Pre-pass**:
-The deterministic checks a **Run** performs on its **Pages** before any LLM is involved. A blocked **Page step** reopens its Page's clean Pre-pass check, while a blocked **Criterion step** leaves it intact.
+The deterministic checks a **Run** performs on its **Pages** before any LLM is involved. A clean load leaves the Page open until a content check succeeds. A blocked **Page step** reopens its Page's clean Pre-pass check, while a blocked **Criterion step** leaves it intact.
 _Avoid_: precheck, dry run
 
 ### Actors

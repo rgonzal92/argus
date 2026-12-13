@@ -389,7 +389,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     if (verified and not (checked and checked.strip())) or (checked and not (verified or failed)):
         raise Usage(
             f"--verified needs --checked. argus run record-page --lease {lease} --done --verified <ids> "
-            '--checked "<what you asserted, naming the content or interaction>"'
+            '--checked "<what you asserted>" --expected "<exact text of the final scoped wait>"'
         )
     if reason and outcome != ["blocked"]:
         raise Usage("--reason says which step failed: it goes with --blocked only")

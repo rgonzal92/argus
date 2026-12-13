@@ -145,7 +145,22 @@ its own check. Use the full criterion reference from the brief.
    an explicit empty result such as `No results`. Use
    `--no-match <AC> --found-by <AC>="/units | Fault"` only after checking all pages.
    Use `--missing` for a missing input, blocked read or incomplete search.
-   Both outcomes leave the criterion unverified.
+   Argus retries missing evidence while the step has another try. A complete search with
+   no match immediately leaves the criterion unverified.
+
+### Page evidence
+
+A clean Pre-pass means the automatic checks found no problem. Argus credits an impacted page
+only after a reusable criterion check on that page succeeds or an Explorer checks its content.
+An Explorer finishes with `argus browser wait "<text>" --scope <ref> --lease L` on the intended
+screen. The page result must include `--expected "<text>"` and `--checked "<description>"`.
+A click or an idle wait cannot verify a page.
+
+Use `--no-preconditions` only when source evidence establishes the exact static display or
+the browser confirmed all inputs to a record-independent rule. Otherwise record the qualifying
+item and filter or give the missing evidence. After two attempts, unresolved checks are
+`UNVERIFIED`. Reports include the expected result, observed text, evidence and any unresolved
+reason. Older Runs retain their original results and available evidence.
 
 ### Verify, review and report
 

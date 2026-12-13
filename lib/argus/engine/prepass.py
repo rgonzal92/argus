@@ -18,7 +18,16 @@ from collections.abc import Awaitable, Callable
 from types import EllipsisType
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
-from argus.core.models import JsonValue, RunRecord, ticket_result
+from argus.core.models import (
+    JsonValue,
+    NavMacro,
+    Obligation,
+    RunPage,
+    RunRecord,
+    ac_macro_id,
+    matches_assertion,
+    ticket_result,
+)
 from argus.engine import build_change, decisions, fsm, hydrator, leases, obligations, triage
 from argus.engine.ports import (
     ENV_WARNING,
@@ -94,42 +103,48 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
         return True
 
 
+def _replays(conn: sqlite3.Connection, run: RunRecord, page: RunPage, criteria: list[Obligation]) -> list[NavMacro]:
+    """Recheck eligibility at recording time in case the expected result or its prerequisites changed."""
+    return [
+        saved
+        for o in criteria
+        if run.ticket_key
+        and o.page_id == page.page_id
+        and not o.hint
+        and (saved := navigation.macro_by_name(conn, ac_macro_name(run.ticket_key, o.ref, o.text), run.run_id))
+        and saved.target_page_id == page.page_id
+        and saved.steps
+        and not saved.writes
+        and matches_assertion(saved.assert_text, saved.steps[-1].op, saved.steps[-1].value)
+        and ticket_result(o.text, saved.assert_text)
+        and not hydrator.preconditions(o.text)
+        and not research.binding(conn, run.run_id, o.ref)
+        and not research.needs_live(
+            conn, subject := research.key(conn, run.run_id, o.ref, o.text), saved.assert_text, route=page.route
+        )
+        and not research.requires_updates(conn, subject)
+        and not any(k == "data" for k, _, _ in research.facts(conn, subject))
+    ]
+
+
 def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     """The Run's pages without a pre-pass result, highest priority first, each with its macro and the macros
     recorded for its open acceptance criteria. An interrupted pre-pass resumes from these."""
     run = fsm.require(conn, run_id, missing=PrepassError)
-    open_acs = coverage.for_run(conn, run_id, status=OB.OPEN, kind=K.ACCEPTANCE_CRITERION)
-    tasks = []
-    for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None and not p.step):
-        macro = navigation.macro_for_page(conn, p.page_id, run_id=run_id)
-        key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
-        names = (
-            [
-                name
-                for o in mine
-                for name in [ac_macro_name(key, o.ref, o.text)]
-                if (saved := navigation.macro_by_name(conn, name, run_id)) and ticket_result(o.text, saved.assert_text)
-                if not research.binding(conn, run_id, o.ref)
-                and not research.needs_live(conn, research.key(conn, run_id, o.ref, o.text), saved.assert_text)
-                and not research.requires_updates(conn, research.key(conn, run_id, o.ref, o.text))
-                and not hydrator.preconditions(o.text)
-                and not any(k == "data" for k, _, _ in research.facts(conn, research.key(conn, run_id, o.ref, o.text)))
-            ]
-            if key
-            else []
+    open_acs = coverage.for_run(conn, run_id, status=OB.OPEN, kind=K.ACCEPTANCE_CRITERION, active=True)
+    return [
+        PageTask(
+            run_id=run_id,
+            page_id=p.page_id,
+            route=p.route,
+            build=run.build,
+            tenant=run.tenant,
+            macro=macro.name if (macro := navigation.macro_for_page(conn, p.page_id, run_id=run_id)) else None,
+            ac_macros=tuple(m.name for m in _replays(conn, run, p, open_acs)),
         )
-        tasks.append(
-            PageTask(
-                run_id=run_id,
-                page_id=p.page_id,
-                route=p.route,
-                build=run.build,
-                tenant=run.tenant,
-                macro=macro.name if macro else None,
-                ac_macros=tuple(names),
-            )
-        )
-    return tasks
+        for p in run_pages.for_run(conn, run_id)
+        if p.prepass is None and not p.step
+    ]
 
 
 def record(
@@ -143,8 +158,8 @@ def record(
     now: int = 0,
 ) -> bool:
     """Store one page's outcome in one write; False (nothing written) unless the Run is PREPASS_RUNNING and the page
-    has no result yet. A hit or a finding makes a clean page an anomaly. Clean: its impacted_page obligation is
-    VERIFIED. Passed criteria are VERIFIED. Each finding is observed (a SUSPECTED bug), each trace id logged as
+    has no result yet. A hit or a finding makes a clean page an anomaly. Only a successful content check can
+    verify a clean page. Each finding is observed (a SUSPECTED bug), each trace id logged as
     net.trace with the page's first service (and, for a call that failed, what failed), then prepass.page with the
     evidence and the first hits. The code map is asked first.
     An expired sign-in keeps only the error and its evidence (the rest is a sign-in screen's), then takes T7."""
@@ -162,12 +177,29 @@ def record(
         current = fsm.require(conn, run_id, missing=PrepassError)
         if current.status is not S.PREPASS_RUNNING or (build is not ... and current.build != build):
             return False
-        if not any(p.page_id == page_id and p.prepass is None and not p.step for p in run_pages.for_run(conn, run_id)):
+        target = next((p for p in run_pages.for_run(conn, run_id) if p.page_id == page_id and not p.step), None)
+        if not target or target.prepass is not None:
             return False
         run_pages.set_prepass(conn, run_id, page_id, result)
-        clean = result is PrepassResult.CLEAN
-        obligations.prepass_checked(
-            conn, run_id, page_id, clean=clean, passed=outcome.ac_passed, evidence_cas=cas, now=now
+        checks = obligations.prepass_checked(
+            conn,
+            run_id,
+            page_id,
+            clean=result is PrepassResult.CLEAN,
+            passed={
+                ref: m.steps[-1].value
+                for m in _replays(
+                    conn,
+                    current,
+                    target,
+                    coverage.for_run(conn, run_id, status=OB.OPEN, kind=K.ACCEPTANCE_CRITERION, active=True),
+                )
+                if outcome.ac_passed.get(ref := ac_macro_id(m.name)) == m.assert_text
+            }
+            if outcome.ac_passed and result is not PrepassResult.ERROR
+            else {},
+            evidence_cas=cas,
+            now=now,
         )
         trace = next(iter(traces), None)
         found = [
@@ -194,7 +226,7 @@ def record(
                 "failed": failed.get(t),
             }
             events.append(conn, run_id, ACTOR, NET_TRACE, body, page_id=page_id, trace_id=t, ts_ms=now)
-        page: dict[str, JsonValue] = {"result": result.value, "cas": list(outcome.evidence_cas)}
+        page: dict[str, JsonValue] = {"result": result.value, "cas": list(outcome.evidence_cas), "checks": checks}
         page |= {"hits": len(outcome.hits), "bugs": list(dict.fromkeys(found)), "error": outcome.error}
         page |= {"auth_expired": outcome.auth_expired, "found": [f"{h.kind}: {h.message}" for h in outcome.hits[:5]]}
         events.append(conn, run_id, ACTOR, PREPASS_PAGE, page, page_id=page_id, ts_ms=now)

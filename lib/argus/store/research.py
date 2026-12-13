@@ -150,7 +150,8 @@ def requires_updates(conn: sqlite3.Connection, text: str) -> bool:
     )
 
 
-def needs_live(conn: sqlite3.Connection, text: str, assertion: str | None = None) -> bool:
+def needs_live(conn: sqlite3.Connection, text: str, assertion: str | None = None, *, route: str = "") -> bool:
+    """Waiving the record search requires positive evidence for this screen, even without indexed repos."""
     kinds = {k for k, _, _ in facts(conn, text)}
     static = {
         r[0]
@@ -162,6 +163,7 @@ def needs_live(conn: sqlite3.Connection, text: str, assertion: str | None = None
     }
     return (
         "rule" in kinds
+        or (bool(route) and route not in static)
         or bool(facts(conn, text, stale=True))
         or (
             bool(conn.execute("SELECT 1 FROM repos").fetchone())

@@ -184,20 +184,21 @@ def report_md(data: ReportSummary) -> str:
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})")
     lines.extend(v.screens)
-    rows, why, saw = [], v.doubts, data.check_evidence
+    groups: dict[str, list[str]] = {}
+    why, saw = v.doubts, data.check_evidence
     for o in v.obligations:
         waived = o.status == "WAIVED" and o.waiver_reason
         note = f" (waived: {o.waiver_reason})" if waived else f" (bug {o.bug_id})" if o.bug_id else ""
-        note += (
-            f" ({saw[o.obligation_id]})"
-            if o.status in ("VERIFIED", "FAILED") and o.resolved_by == "explorer" and o.obligation_id in saw
-            else ""
-        )
         note += f" (unverified: {why[o.obligation_id]})" if o.status == "UNVERIFIED" and o.obligation_id in why else ""
+        if o.resolved_by in ("explorer", "prepass") and o.obligation_id in saw:
+            note += f" ({saw[o.obligation_id]})"
         if o.evidence_cas:
             note += f" (evidence {o.evidence_cas})"
-        rows.append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
-    lines += ["", "## Coverage", "", *([fence("\n".join(rows))] if rows else [])]
+        group = "SKIPPED" if o.status == "WAIVED" or o.waiver_reason == "alternative verified" else o.status.value
+        groups.setdefault(group, []).append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
+    lines += ["", "## Coverage", ""]
+    for group, checks in groups.items():
+        lines += [f"### {group}", "", fence("\n".join(checks)), ""]
     rows = []
     for item in v.bugs:
         bug, own = item.bug, item.own_change

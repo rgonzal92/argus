@@ -215,13 +215,13 @@ def test_the_prepass_verifies_a_clean_pages_obligation_and_each_criterion_whose_
     conn: sqlite3.Connection, run_id: str
 ) -> None:
     units, other = _two_pages(conn, run_id)
-    obligations.prepass_checked(conn, run_id, units, clean=True, passed=[AC1], evidence_cas="cd" * 32, now=5)
+    obligations.prepass_checked(conn, run_id, units, clean=True, passed={AC1: "Saved"}, evidence_cas="cd" * 32, now=5)
     assert _statuses(conn, run_id, "/units", "/other", AC1, AC2) == [O.VERIFIED, O.OPEN, O.VERIFIED, O.OPEN]
     row = _owed(conn, run_id)[AC1]
     assert (row.resolved_by, row.evidence_cas, row.updated_ms) == (BY.PREPASS, "cd" * 32, 5)
-    obligations.prepass_checked(conn, run_id, other, clean=False, passed=[AC2])  # a page with an anomaly
+    obligations.prepass_checked(conn, run_id, other, clean=False, passed={AC2: "Ready"})  # a page with an anomaly
     assert _statuses(conn, run_id, "/other", AC2) == [O.OPEN, O.OPEN]
-    obligations.prepass_checked(conn, run_id, units, clean=False, passed=[AC2])
+    obligations.prepass_checked(conn, run_id, units, clean=False, passed={AC2: "Ready"})
     assert _statuses(conn, run_id, "/other", AC2) == [O.OPEN, O.VERIFIED]
 
 
@@ -232,7 +232,9 @@ def test_a_hinted_criterion_ends_unverified_when_its_macro_passes_in_the_prepass
     record is capped like an explorer's."""
     page = ensure_page(conn, "/units")
     obligations.planned(conn, run_id, _criteria((AC1, AC2), page), {AC1: HINT}, [(AC1, page), (AC2, page)])
-    obligations.prepass_checked(conn, run_id, page, clean=True, passed=[AC1, AC2], evidence_cas="cd" * 32)
+    obligations.prepass_checked(
+        conn, run_id, page, clean=True, passed={AC1: "Saved", AC2: "Ready"}, evidence_cas="cd" * 32
+    )
     got = _owed(conn, run_id)
     assert (got[AC1].status, got[AC1].resolved_by) == (O.UNVERIFIED, BY.PREPASS)
     assert (got[AC1].waiver_reason, got[AC1].evidence_cas) == (unverified.recorded(HINT, "VERIFIED"), "cd" * 32)
@@ -243,7 +245,7 @@ def test_a_blocked_page_owes_its_page_check_again_unless_an_explorer_verified_it
     conn: sqlite3.Connection, run_id: str
 ) -> None:
     units, other = _two_pages(conn, run_id)
-    obligations.prepass_checked(conn, run_id, units, clean=True)
+    obligations.prepass_checked(conn, run_id, units, clean=True, passed={AC1: "Saved"})
     mine = _owed(conn, run_id)["/other"]
     obligations.explored(conn, [mine], {mine.obligation_id: (O.VERIFIED, None, None)})
     for pid in (units, other):
@@ -324,7 +326,7 @@ def test_a_build_change_owes_again_what_the_old_build_decided(conn: sqlite3.Conn
         (K.BACKEND_SWEEP, "backend", "no backend errors", None),
     ]
     obligations.planned(conn, run_id, owed, {AC2: HINT, AC3: unverified.NOT_SETTLED}, [(AC2, page)])
-    obligations.prepass_checked(conn, run_id, page, clean=True, passed=[AC1])
+    obligations.prepass_checked(conn, run_id, page, clean=True, passed={AC1: "Saved"})
     ids = {ref: o.obligation_id for ref, o in _owed(conn, run_id).items()}
     said = {ids[AC2]: (O.VERIFIED, None, None), ids[AC4]: (O.FAILED, "bug_1", None)}
     obligations.explored(conn, coverage.for_run(conn, run_id), said)

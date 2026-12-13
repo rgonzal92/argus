@@ -118,8 +118,8 @@ async def check(
             PrepassResult.ERROR, evidence_cas=(cas.put(shot),), error=f"{path} redirected to another page"
         )
     look = await browser.audit(shot)
-    passed = [
-        ac_macro_id(name)
+    passed = {
+        ac_macro_id(name): found.steps[-1].value
         for name in task.ac_macros
         if (found := navigation.macro_by_name(conn, name, task.run_id))
         and found.target_page_id == task.page_id
@@ -127,7 +127,7 @@ async def check(
         and not found.writes
         and matches_assertion(found.assert_text, found.steps[-1].op, found.steps[-1].value)
         and (await browser.replay(found, settle=False))[0]
-    ]
+    }
     bad = await browser.findings(None if unset or section else path)
     hits, calls = tuple(await browser.hits()), browser.calls()
     failed = tuple(  # not one argus failed on purpose: a probe's fault is no finding of the page's
@@ -140,7 +140,7 @@ async def check(
         PrepassResult.ANOMALY if hits else PrepassResult.CLEAN,
         hits,
         tuple(bad),
-        ac_passed=tuple(passed),
+        ac_passed=passed,
         trace_ids=tuple(dict.fromkeys(c.trace_id for c in calls if c.trace_id)),
         evidence_cas=evidence + (look.image_cas,) * look.drifted,
         failed_calls=failed,

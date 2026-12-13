@@ -241,7 +241,7 @@ def test_only_the_criteria_whose_macros_replay_pass(conn: sqlite3.Connection, ca
         navigation.save_macro(
             conn, NavMacro(name, task.page_id, (MacroStep(op=MacroOp.WAIT, value="Saved"),), assert_text="Saved")
         )
-    assert _check(conn, cas, browser, task).ac_passed == (f"AC-{1}",)
+    assert _check(conn, cas, browser, task).ac_passed == {f"AC-{1}": "Saved"}
 
 
 def test_the_runtime_checks_a_page_through_the_playwright_adapter(
