@@ -7,9 +7,10 @@ import os
 import time
 from pathlib import Path
 from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from playwright.async_api import StorageState
+from playwright.async_api import BrowserContext, Page, StorageState
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 import test_admin
@@ -33,8 +34,8 @@ from argus.integrations import auth as auth_mod
 from argus.integrations.auth import summarize, verdict
 from argus.integrations.browser_pool import ProfileError, profile_dir
 from argus.integrations.netlayer import Net
-from argus.surface import admin, cli
-from argus.surface.context import Ctx
+from argus.surface import admin, browser, cli
+from argus.surface.context import Args, Ctx
 from argus.views import setup
 
 ctx, home, runtime = test_admin.ctx, test_admin.home, test_admin.runtime  # fixtures
@@ -399,3 +400,55 @@ def test_a_page_load_that_ends_off_staging_or_on_a_sign_in_url_is_signed_out() -
     assert landed(cfg, app, "https://sso.example.net/authorize?code=abc").verdict == SIGNED_OUT  # an unlearned IdP
     assert landed(cfg, app, "chrome-error://chromewebdata/").verdict == CHECK_FAILED  # no verdict either way
     assert "abcdef123456" not in landed(cfg, app, "https://sso.example.net/x?access_token=abcdef123456").detail
+
+
+@pytest.mark.asyncio
+async def test_workspace_login_owns_one_profile_across_checks_and_expiry(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replace Playwright's process boundary only. Exercise the command, vault, leases and refresh in CI."""
+    (ctx.argus_dir / "config.toml").write_text(f'[app]\nbase_url="{APP}"\n')
+    call(ctx)
+    page = MagicMock(spec=Page, url=APP, frames=[])
+    page.is_closed.return_value = False
+    profile = MagicMock(spec=BrowserContext, pages=[])
+    profile.cookies.return_value = []
+    profile.new_page.return_value = page
+    profile.storage_state.return_value = {"cookies": [], "origins": []}
+    driver = MagicMock()
+    launch = driver.chromium.launch_persistent_context = AsyncMock(return_value=profile)
+    waiter = AsyncMock()
+    rt = browser.runtime_for(ctx, waiter=waiter)
+    pool = rt._pool
+    monkeypatch.setattr(pool, "_pw", driver)
+    monkeypatch.setattr(pool, "_browser", MagicMock())
+    monkeypatch.setattr(Net, "idle", AsyncMock())
+
+    async def sign_in_window(_page: Page) -> None:
+        assert (await rt.auth.status()).state == "in progress"
+        with pytest.raises(auth_mod.AuthInProgress):
+            await rt.auth.login()
+        assert not pool.warm()
+
+    waiter.side_effect = sign_in_window
+    with pytest.raises(auth_mod.NotSignedIn):
+        rt.auth.state()
+    assert (await browser.auth_status(ctx, Args([]))).exit == 1
+    assert (await browser.auth_login(ctx, Args([]))).exit == 0
+    assert ctx.vault.names() == ["login"] and pool.warm() and pool.leases() == []
+    assert all(args.args[0] == ctx.profile for args in launch.await_args_list)
+    status = await browser.auth_status(ctx, Args(["--json"]))
+    row = json.loads(status.out)
+    assert status.exit == 0 and row["state"] == "checked" and row["checks"][0]["origin"] == APP
+    assert launch.await_count == 2
+    used = pool.used
+    await rt.keep_warm(used + auth_mod.KEEP_ALIVE_S + 1)
+    assert pool.used == used and pool.warm() and pool.leases() == []
+    before = ctx.vault.get("login")
+    page.url = "https://login.example.com"
+    assert not await rt.auth.refresh()
+    assert not pool.warm() and ctx.vault.get("login") == before
+    assert (await browser.auth_status(ctx, Args([]))).exit == 1
+    assert pool.warm() and launch.await_count == 3
+    await rt.keep_warm(rt.auth.warm_until() + 1)
+    assert not pool.warm()
