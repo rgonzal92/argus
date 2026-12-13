@@ -17,7 +17,7 @@ from argus.core.policy import FIELD_EXPORT
 from argus.engine import build_change, fsm, hydrator, leases, planner, spec_compiler, sweeps, triage, unverified
 from argus.integrations import jira
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, events, grafana, pages, route_values, run_pages, runs
+from argus.store import bugs, db, events, pages, route_values, run_pages, runs
 from argus.store.db import now_ms
 from argus.surface.admin import grafana_sources
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
@@ -363,7 +363,7 @@ def run_close(ctx: Ctx, args: Args) -> str:
     if bool(reason) != bool(waive):
         raise Usage("--waive <id> needs a reason, and nothing else takes one")
     try:
-        lines = triage.parse_loki_results(args.stdin()) if results else None
+        lines = sweeps.parse_loki_results(args.stdin()) if results else None
         reply = json.loads(args.stdin()) if listed else None  # garbled: sent again, never "no source"
     except ValueError as e:
         raise Usage(f"--grafana: {e}" if listed else str(e)) from None
@@ -379,23 +379,20 @@ def run_close(ctx: Ctx, args: Args) -> str:
                 else:  # shortcut: no session here, so a version page behind a sign-in is never read at close
                     note += f"\nBuild not re-checked at close: {report.warning or report.detail}"
         if sweep and results is None:
-            sweeps.open_run(conn, run_id)
-        if listed:  # the Coordinator's list_datasources reply: store its one Loki source, or give the sweep up
-            with suppress(ValueError), db.write(conn):  # none or two Loki sources: nothing stored
-                grafana.put_sources(conn, [s for s, _ in grafana_sources(reply, g.service_label, kinds=("loki",))])
-            if grafana.source(conn, "loki") is None:
-                triage.record_sweep(conn, run_id, None, facts=facts, config=g, plan_id=None, no_source=True)
-                return view.status(conn, run_id, most=_most(ctx), head=unverified.NO_LOG_SOURCE)
-        if sweep and results is None:
-            with db.write(conn):
-                source = grafana.source(conn, "loki")
-                if source is None:
+            source = None
+            if listed:
+                with suppress(ValueError):
+                    source = grafana_sources(reply, g.service_label, kinds=("loki",))[0][0]
+            plan = sweeps.prepare(conn, run_id, g, facts, source=source)
+            if plan is None:
+                if not listed:
                     return view.sweep_calls(run_id, None, [], g, plan_id="")
-                plan = sweeps.pending(conn, run_id, g, facts)
+                sweeps.record(conn, run_id, None, facts=facts, config=g, plan_id=None, no_source=True)
+                return view.status(conn, run_id, most=_most(ctx), head=unverified.NO_LOG_SOURCE)
             return view.sweep_calls(run_id, plan.commands, plan.left, g, plan_id=plan.id)
         if sweep:
             try:
-                outcome, left_out = triage.record_sweep(conn, run_id, lines, facts=facts, config=g, plan_id=plan_id)
+                outcome, left_out = sweeps.record(conn, run_id, lines, facts=facts, config=g, plan_id=plan_id)
             except ValueError as e:  # replies that do not match the printed calls: send them again
                 raise Usage(f"--results: {e}") from None
             note += "\n" + (view.partial(conn, run_id) or f"sweep {outcome}" + view.left_out(left_out))

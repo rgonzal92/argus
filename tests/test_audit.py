@@ -31,7 +31,7 @@ def test_windows() -> None:
 @pytest.mark.parametrize("raw", [b'[{"isError":true,"content":[]}]', b'[{"values":[["bad"]]}]', b'[{"type":"text"}]'])
 def test_errors(raw: bytes) -> None:
     with pytest.raises(ValueError):
-        triage.parse_loki_results(raw)
+        sweeps.parse_loki_results(raw)
 
 
 def test_build(conn: sqlite3.Connection) -> None:

@@ -7,6 +7,7 @@ from pathlib import Path
 import msgspec
 import pytest
 
+import sweep_support as logs
 from argus.codemap.impact import ImpactHit
 from argus.core.enums import (
     BudgetMode,
@@ -20,7 +21,7 @@ from argus.core.enums import (
     RunStatus,
 )
 from argus.core.models import BugObservation, RunRecord, encode_json
-from argus.engine import fsm, hydrator, leases, planner, prepass, triage, unverified
+from argus.engine import fsm, hydrator, leases, planner, prepass, unverified
 from argus.engine.planner import PlanError
 from argus.engine.ports import EnvReport, PageOutcome
 from argus.store import coverage, db, decisions, events, run_pages, runs
@@ -479,7 +480,8 @@ def test_drift_keeps_pages_open_through_replan_and_build_change(conn: sqlite3.Co
         leases.claim(conn, run_id, now=start + 2 * n * leases.LEASE_TTL_MS)
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: is blue", KEY)
     assert hydrator.check_drift(conn, cas, run_id, new) == "criteria"
-    triage._record_sweep(conn, run_id, [[]], planned=1)  # the last thing owed before the close Gate
+    logs.trace(conn, run_id)
+    logs.submit(conn, run_id, [[]])  # the last thing owed before the close Gate
 
     def on_page() -> dict[str, tuple[ObligationStatus, ResolvedBy | None]]:
         return {o.ref: (o.status, o.resolved_by) for o in coverage.for_run(conn, run_id) if o.page_id}
