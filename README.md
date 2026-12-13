@@ -14,64 +14,54 @@ staged as drafts, and `argus bug publish` posts one only with a single-use token
 - Google Chrome or Microsoft Edge installed on the system (argus never downloads a browser)
 - Claude Code; for Jira, the Atlassian `acli` on `PATH`; for logs, a Grafana MCP server in Claude Code
 
-## Day 1 on WSL2
+## First setup
 
-```sh
-# 1. Get the code (keep it on the Linux filesystem, not under /mnt/c)
-gh repo clone rgonzal92/argus ~/argus   # or git clone over HTTPS/SSH
-cd ~/argus
+1. Install the plugin in Claude Code.
 
-# 2. Install: uv sync --frozen with native TLS, no browser download, links ~/.local/bin/argus
-./scripts/wsl2_setup.sh
+   ```
+   /plugin marketplace add rgonzal92/argus
+   /plugin install argus@argus
+   /reload-plugins
+   ```
 
-# 3. Create a workspace for your app and describe it: base_url and a persona are enough;
-#    every other key in the example is an optional override
-mkdir -p ~/qa/myapp/.argus && cd ~/qa/myapp
-cp ~/argus/config.example.toml .argus/config.toml
-$EDITOR .argus/config.toml
+2. Open Claude Code in the folder for the app. On WSL2, use the Linux filesystem.
+3. Run `/argus:setup`. Enter the staging URL. Review the browser, source folders, Grafana choices, CLI path and
+   permission changes. Edit the choices, cancel, or approve. No separate checkout is needed.
+4. Sign in to the browser window with your test account. Close it once the app loads. Argus checks the session.
+5. Review the proposed deny rules and test data recipes separately. Until approved, write probes stay blocked.
 
-# 4. Let argus read your source checkouts (the folders in the workspace, or the git repos next to it). It writes
-#    .argus/discovered.json (repos, [codemap.names], [deny] candidates, seed recipes from the tests repo), builds the
-#    code map, writes the guard policy and prints the diff. Add --write-settings to merge the Claude Code permission
-#    rules it prints. In a git work tree it also adds .argus/ to .git/info/exclude.
-argus admin setup --discover
-argus admin setup --deny-reviewed      # after you have read the diff: the [deny] list and the seed recipes
+Setup keeps the CLI in `~/.local/lib/argus/` and links `~/.local/bin/argus`. Put `~/.local/bin` first on PATH.
+It writes local configuration, a database and a guard policy under `.argus/`. In Git work trees it adds a local
+exclusion for that directory. By default it merges rules into `.claude/settings.local.json`, including a Bash
+sandbox exception so Argus can reach its daemon. You can skip the merge. A sandboxed shell may then need
+a manual exception. The [example config](config.example.toml) explains optional settings such as API hosts,
+health checks and allowed tenants.
 
-# 5. Check everything
-argus admin doctor
+Source discovery checks folders here first, then nearby Git repositories if it finds none. With no source,
+code mapping is limited. Without Loki, a required backend log check can leave a Run blocked.
+Use `argus admin doctor` for diagnostics, `argus auth login` to sign in again and `argus auth status` to check.
+Each Workspace uses **one test account**. A Run can select a tenant. It cannot prove what a different role can do.
 
-# 6. Sign in once per persona (a browser window opens; sign in, then close it)
-argus auth login admin
-argus auth status admin
-```
+## After a plugin update
 
-## Install the Claude Code plugin
+1. Finish open Runs and remove live test records with the previous CLI.
+2. Update the plugin in your shell if you have not already done so.
 
-The repo is its own plugin marketplace (`.claude-plugin/marketplace.json`). In Claude Code:
+   ```sh
+   claude plugin marketplace update argus
+   claude plugin update argus@argus
+   ```
 
-```
-/plugin marketplace add rgonzal92/argus
-/plugin install argus@argus
-```
+3. Run `/reload-plugins` in Claude Code.
+4. Run `/argus:update` in each Workspace. Review the proposed changes. A current Workspace needs no action.
 
-From a local checkout instead: `/plugin marketplace add ~/argus`. From a shell:
-`claude plugin marketplace add rgonzal92/argus` then `claude plugin install argus@argus`.
+Update uses the installed plugin. It compares a content hash with `.argus/setup.json`, so it works without
+Git history. It preserves your configuration and previous reports. Older account settings are backed up next to
+`config.toml` before conversion. Sign in again after conversion. Old profiles and encrypted files stay untouched.
+To recheck an old Bug, observe it in a new Run first.
 
-Claude Code runs a GitHub-marketplace install from its own cached copy, not from your checkout, so after a
-`git pull` update that copy too (the plugin pins no version, so the update follows the commits):
-
-```
-claude plugin marketplace update argus
-claude plugin update argus@argus
-```
-
-then `/reload-plugins` in Claude Code (or restart it). A marketplace added from a local folder
-(`/plugin marketplace add ~/argus`) loads the checkout in place: after a `git pull` it only needs
-`/reload-plugins` or a new session. `argus admin doctor` warns (`plugin copy`) when the cached copy's guard
-differs from the checkout's.
-
-The plugin adds ten `/argus:*` skills (`verify`, `explore`, `inbox`, `map`, `explain`, `bug`, `publish`, `reverify`,
-`triage`, `feedback`), the `argus-explorer` and `argus-mapper` agents, and the hook guard (`hooks/`).
+For local development, add a checkout with `/plugin marketplace add ~/argus`. The manual CLI install
+`./scripts/wsl2_setup.sh` and `argus admin setup --discover` remain available.
 
 ## Everyday use
 
@@ -90,7 +80,7 @@ Each `argus run …` command ends with a `next:` line naming the one command tha
 A verify Run asks you nothing between its start and its report. What it could not settle (an open `TBD` criterion, a bug the code map cannot place, a page nobody resolved, a missing log source) is recorded UNVERIFIED with its reason, and the Run ends BLOCKED: read the report, then answer or re-run. Add `--review` to get the plan and close pauses back. Jira is written only by `/argus:publish`.
 
 From a shell: `argus help` lists every command, `argus <command> --help` (for example `argus map sync --help`)
-prints its usage, and `argus --version` prints the version and the checkout's commit.
+prints its usage. `argus --version` shows the installed runtime ID or the checkout commit.
 
 ## Development
 

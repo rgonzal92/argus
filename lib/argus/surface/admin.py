@@ -27,9 +27,10 @@ from argus.core import sandbox
 from argus.core.auth import AuthStatus
 from argus.core.config import SESSION, WorkspaceConfig, channel_installed, parse_config, parse_policy
 from argus.core.models import DoctorCheck, GrafanaSource
+from argus.core.sanitize import mask
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, fs, grafana, navigation, pages
-from argus.surface import cli, context
+from argus.surface import cli, context, workspace
 from argus.surface.context import Args, Ctx, Failure, Refused, Reply, Usage, write_file
 from argus.views import setup
 from argus.views.setup import CheckKind as K
@@ -152,7 +153,51 @@ def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:
     return True, ", ".join(f"{r} = {f} ({names[f]})" for r, f in mapped.items())
 
 
-def admin_setup(ctx: Ctx, args: Args) -> str:
+def apply_workspace(plan: workspace.Plan, cli: Path) -> None:
+    """Apply an approved Workspace change from the installed runtime."""
+
+    root = plan.root
+    ctx = context.Ctx(root)
+    cfg = parse_config(plan.config)
+    if plan.settings:
+        merged = merge_settings(
+            json.loads(workspace.read(root / workspace.SETTINGS) or b"{}"),
+            settings_rules(cfg, ctx.argus_dir, ctx.data_dir),
+        )
+        sandbox_settings(merged.get("sandbox"))
+    if plan.original:
+        subprocess.run([cli, "admin", "daemon-stop"], cwd=root, check=True)
+    folder = ctx.argus_dir
+    folder.mkdir(mode=0o700, exist_ok=True)
+    workspace.inspect_store(folder / "argus.db")
+    if workspace.read(folder / "config.toml") != plan.original:
+        raise ValueError("The configuration changed. Preview again.")
+    legacy = plan.preview["backup_and_convert"]
+    if legacy:
+        backup = folder / f"config.toml.{workspace.digest(plan.original)[:12]}.bak"
+        if not fs.exclusive_create(backup, plan.original) and workspace.read(backup) != plan.original:
+            raise ValueError(f"Backup already exists with different content at {backup}")
+        print(f"Backed up config at {backup}")
+    if legacy or not plan.original:
+        fs.atomic_write(folder / "config.toml", plan.config.encode())
+    try:
+        ctx.db()
+        flags = ["--discover"] * plan.discover + ["--write-settings"] * plan.settings
+        report = admin_setup(ctx, context.Args(flags), selected=plan.selected, reset_review=legacy)
+        print(mask(report))
+        plan.state.update(workspace.snapshot(root, plan.settings))
+        fs.atomic_write(folder / "setup.json", (json.dumps(plan.state, indent=2) + "\n").encode())
+    except Exception:
+        if legacy and workspace.read(folder / "config.toml") == plan.config.encode():
+            fs.atomic_write(folder / "config.toml", plan.original)
+        raise
+    finally:
+        ctx.close()
+
+
+def admin_setup(
+    ctx: Ctx, args: Args, *, selected: list[dict[str, str]] | None = None, reset_review: bool = False
+) -> str:
     source, picks = args.opt("--grafana"), args.many("--uid") + args.many("--name")
     reviewed, write, boxed = args.flag("--deny-reviewed"), args.flag("--write-settings"), args.flag("--sandbox")
     learn = args.flag("--discover")
@@ -160,7 +205,7 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
     cfg = ctx.config
     if learn and (reviewed or source is not None):
         raise Usage("--discover goes alone: read what it found, then run argus admin setup --deny-reviewed")
-    change = _discover(ctx) if learn else ""
+    change = _discover(ctx, selected) if learn else ""
     cfg = ctx.config
     if picks and source is None:
         raise Usage("--uid and --name pick a datasource for --grafana -")
@@ -184,7 +229,9 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
         previous = parse_policy(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         previous = None
-    text, reviewed_ms = pol.guard_policy(cfg, previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None)
+    text, reviewed_ms = pol.guard_policy(
+        cfg, None if reset_review else previous, ctx.data_dir, reviewed_ms=db.now_ms() if reviewed else None
+    )
     write_file(path, text)
     rules = settings_rules(cfg, ctx.argus_dir, ctx.data_dir)
     if write:
@@ -205,13 +252,13 @@ def admin_setup(ctx: Ctx, args: Args) -> str:
     return change + report + done
 
 
-def _discover(ctx: Ctx) -> str:
+def _discover(ctx: Ctx, selected: list[dict[str, str]] | None) -> str:
     """Write .argus/discovered.json from the local source and return its diff. A discovery the config cannot take
     is undone and refused."""
     path = ctx.argus_dir / context.DISCOVERED
     old = path.read_text(encoding="utf-8") if path.exists() else ""
     mine = parse_config((ctx.argus_dir / "config.toml").read_text(encoding="utf-8"))
-    new, change = discover.diff(old, discover.learn(ctx.db(), ctx.workspace, mine))
+    new, change = discover.diff(old, discover.learn(ctx.db(), ctx.workspace, mine, selected=selected))
     write_file(path, new)
     if ctx.config and ctx.discovered_error:
         write_file(path, old) if old else path.unlink()

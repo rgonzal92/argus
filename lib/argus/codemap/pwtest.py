@@ -32,13 +32,13 @@ from ast_grep_py import SgNode
 
 from argus.codemap import typescript
 from argus.codemap.facts import FileFacts
+from argus.codemap.sources import SPEC_SUFFIXES
 from argus.core.enums import MacroOp
 from argus.core.models import FRAME_SEP, Locator, MacroStep, NavMacro
 from argus.store import navigation, route_values
 from argus.store.navigation import SPEC_MACRO
 from argus.store.pages import page_for_path
 
-SPEC_SUFFIXES = (".spec.ts", ".test.ts")
 TEST_MODIFIERS = {"only", "skip", "fixme", "fail", "slow"}
 SUITE_MODIFIERS = {"only", "skip", "fixme", "serial", "parallel"}
 FUNCTIONS = {"arrow_function", "function_expression", "function"}

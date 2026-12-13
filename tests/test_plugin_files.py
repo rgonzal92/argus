@@ -26,7 +26,20 @@ SKILLS = ROOT / "skills"
 AGENTS = ROOT / "agents"
 ENGINE = ROOT / "lib" / "argus" / "engine"
 PRINTED = [*sorted((ROOT / "lib" / "argus").rglob("*.py")), ROOT / "hooks" / "guard.py"]  # where printed text lives
-SKILL_NAMES = {"inbox", "verify", "explore", "map", "explain", "bug", "publish", "feedback", "reverify", "triage"}
+SKILL_NAMES = {
+    "setup",
+    "update",
+    "inbox",
+    "verify",
+    "explore",
+    "map",
+    "explain",
+    "bug",
+    "publish",
+    "feedback",
+    "reverify",
+    "triage",
+}
 SKILL_MAX_LINES = 40
 AGENT_BASE_TOOLS = {"Bash", "Read", "Grep", "Glob"}
 GRAFANA_READ_TOOLS = {"mcp__grafana__list_datasources", "mcp__grafana__query_loki_logs"}

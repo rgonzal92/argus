@@ -494,14 +494,18 @@ class Call:
             return "deny", "jira.acli_write", "only listed acli reads may run, written out; writes: argus bug publish"
         # (family, verb) is any two adjacent non-option words: options may come first. A program that is a shell word
         # ($A, `...`) may be argus; an argus given fewer than two words (`... | xargs argus`) gets its op elsewhere
-        for a in runs(c, "argus") + [c[1:]] * bool(c and set(c[0]) & set("$`")):
+        for a in (
+            runs(c, "argus")
+            + [["admin", "setup"] for argv in runs(c, "workspace.py") if opt(argv, "--apply") is not None]
+            + [c[1:]] * bool(c and set(c[0]) & set("$`"))
+        ):
             nf, token = [w for w in a if w[:1] != "-"], opt(a, "--approve-token")
             ops, told = (
                 {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)},
                 re.search(r"publish|--mint|--approve-", self.text),
             )
             publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2]) or (len(nf) < 2 and told)
-            if ("admin", "setup") in ops:  # it rewrites guard_policy.json and the permission rules
+            if ("admin", "setup") in ops:
                 return "deny" if self.agent else "ask", "policy.setup", "`argus admin setup` rewrites the guard policy"
             seen = ("bug", "publish") in ops and not any(set(w) & set("$`{*?[") for w in a)  # a shell word may hide one
             if not publish or (seen and "--preview" in a and "--mint" not in a and token is None):

@@ -180,11 +180,12 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | `bug-submit` | `bug publish --approve-token` | |
 | `inbox` | `inbox` | |
 
-### 4.2 The 11 skills, 2 subagents and 5 hook events
+### 4.2 The 12 skills, 2 subagents and 5 hook events
 
 | v1 | Argus | Note |
 |---|---|---|
-| `qa-setup` | No skill | `scripts/wsl2_setup.sh` and `argus admin setup`. A human runs them once. |
+| `qa-setup` | `/argus:setup` | Ask for the staging URL and review the setup before writing. |
+| (new) | `/argus:update` | Reconcile the Workspace with the installed plugin after a reload. |
 | `qa-login` | No skill | `argus auth login`. A human signs in. |
 | `qa-inbox` | `/argus:inbox` | |
 | `qa-verify` | `/argus:verify` | |
@@ -204,6 +205,19 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | `PostToolUseFailure` | `hooks/guard.py` | Counts toward the lease's circuit breaker. |
 | `PermissionDenied` | `hooks/guard.py` | Records the denial for `clean-diag`. |
 | `SubagentStop` | `hooks/guard.py` | Calls `argus run record-page --release` so a stopped explorer's lease returns to the queue. |
+
+### 4.3 Workspace setup and updates
+
+The coordinator runs the installed plugin's `scripts/workspace.py` from the app folder. The first call
+previews changes. The second requires approval of that preview and checks it again. A change of choices,
+configuration or runtime requires a new preview. Setup proposes installed Chrome or Edge, detected repositories
+and a local settings merge. Missing source and missing log access are warnings. Grafana choices use
+`admin setup --grafana` after approval. Only a human signs in and approves the deny rules separately.
+
+`.argus/setup.json` records the Workspace format, installed content hash, mapping inputs and settings choice.
+Update leaves the plugin installation alone. A changed runtime can be installed without indexing again.
+A change to mapping inputs runs discovery with the approved sources. A current Workspace needs no writes.
+See [the update decision](adr/0007-workspace-updates.md).
 
 ## 5. Store
 
@@ -1110,7 +1124,7 @@ All values below are fictional.
 - Each connection's peer uid is checked with `SO_PEERCRED` and must equal the daemon's.
 - Frames: a 4-byte big-endian length, then one JSON object (D6). Request: `{v, op, argv, cwd, stdin}`: `cwd` is the client's working folder, which relative path arguments (`ci triage <file>` and its `--tests-root`) are read from, never the daemon's; `stdin` is the op's body as Base64 text, or null when the op reads none. Reply: `{ok, out, err, exit}`.
 - Bodies: where an op takes `-` (the value of `--results`, `--resolve`, `--paste` or `--grafana`; the body word of `browser batch` and `bug attach-logs`), the client also takes `@<path>`, a file it reads, or the body inline; either is sent as `stdin` with the word turned into `-`, so no call needs a pipe or heredoc (Claude Code's Bash sandbox runs a piped call sandboxed even when `argus` is excluded). The client resolves the path (symlinks too) and refuses any file under the workspace's `.argus/` or argus's data folder, and anything but a regular file of at most 8 MiB; its error names the path as typed, never the content. The guard's secret-path check reads `@path` words as paths too. One body per call. `-` still reads standard input. A flag's value may follow `=` (`--paste=@<path>`): it is read as the two-word form.
-- `v` is the code version: a hash of the argus checkout's current commit id and of `schema.sql`. The client computes it by reading two files under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
+- `v` is the code version: a hash of the installed runtime ID (or the commit ID in a checkout) and metadata for `schema.sql`. The client reads the runtime marker or metadata under `.git`, with no subprocess. When it differs from the daemon's, the daemon finishes the requests in flight and exits; the client starts a new one, which applies any forward migration before serving. This is how a `git pull` takes effect.
 - The daemon holds the browser. It exits after 15 minutes idle, but not while the account's profile is kept warm (8.1, `auth.keep_warm_hours`). A `browser` or `probe` command that runs past 120 seconds is cancelled and counts as a failure toward the lease's circuit breaker. When the daemon stops it closes the explorers' browser sessions first, which ends any command still running on them, then finishes the other requests in flight.
 - Its stdout and stderr go to `.argus/daemon.log`, which the client moves to `daemon.log.1` before starting a daemon once it is over 1 MiB. A failed browser chore is logged masked (`core/sanitize.py`).
 
