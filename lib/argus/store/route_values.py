@@ -103,11 +103,19 @@ def unset(conn: sqlite3.Connection, run_id: str | None = None) -> list[str]:
     return [str(r[0]) for r in conn.execute(sql, (research.live(conn, run_id),))]
 
 
-def forget(conn: sqlite3.Connection, route: str, run_id: str | None = None) -> None:
+def forget(conn: sqlite3.Connection, route: str, run_id: str | None = None, path: str | None = None) -> None:
     """Drop a route's learned values (a page they opened said not found); the caller holds the write."""
     scope = research.live(conn, run_id)
-    conn.execute("DELETE FROM route_values WHERE route_pattern=? AND scope=?", (route, scope))
-    conn.execute("DELETE FROM confirmed_paths WHERE route=? AND scope=?", (route, scope))
+    if path and (serving := research.serving(conn, route)):
+        path = path.removeprefix(serving.prefix(route))
+    conn.execute(
+        """DELETE FROM route_values WHERE route_pattern=? AND
+        (scope=? OR (source='ticket' AND scope=?)) AND (? IS NULL OR path=?)""",
+        (route, scope, research.scope(run_id or ""), path, path),
+    )
+    conn.execute(
+        "DELETE FROM confirmed_paths WHERE route=? AND scope=? AND (? IS NULL OR path=?)", (route, scope, path, path)
+    )
 
 
 def learned(
@@ -121,11 +129,12 @@ def learned(
     order = " ".join(f"WHEN '{s}' THEN {i}" for i, s in enumerate(SOURCES))
     keep = None if routes is None else json.dumps(list(routes))
     rows = conn.execute(
-        f"SELECT route_pattern, path, source, detail FROM route_values "
+        f"SELECT route_pattern,path,source,detail FROM (SELECT * FROM route_values UNION ALL "
+        f"SELECT route,'confirmed',path,'',0,scope FROM confirmed_paths WHERE scope=? AND ? IS NOT NULL) "
         f"WHERE (scope=? OR ? IS NULL OR source='spec' OR (source='ticket' AND scope=?)) "
         f"AND (? IS NULL OR route_pattern IN (SELECT value FROM json_each(?))) "
-        f"ORDER BY CASE source {order} END, seen_ms DESC",
-        (research.live(conn, run_id), run_id, research.scope(run_id or ""), keep, keep),
+        f"ORDER BY CASE source {order} ELSE 99 END, seen_ms DESC",
+        ((scope := research.live(conn, run_id)), run_id, scope, run_id, research.scope(run_id or ""), keep, keep),
     )
     out: dict[str, tuple[str, str, str]] = {}
     frontend = (
@@ -192,6 +201,12 @@ def resolve(
         if fields.get(key) not in ids:
             fields[key] = ids[0] if ids else ":" + key
     path, missing = sample_path(route, {k: v for k, v in fields.items() if not v.startswith(":")})
+    if (
+        len(serving.entities) > 1
+        and not missing
+        and not valid(conn, route, serving.prefix(route) + path, run_id, serving)
+    ):
+        return path, ("unconfirmed record combination",)
     if not serving.allows(fields):
         return path, ("unconfirmed screen parameters",)
     if serving.mode in ("frame", "overlay", "popup"):
@@ -234,6 +249,8 @@ def valid(
         "SELECT 1 FROM confirmed_paths WHERE scope=? AND route=? AND path=?",
         (research.live(conn, run_id), route, path.removeprefix(serving.prefix(route)) if serving else path),
     ).fetchone()
+    if serving and len(serving.entities) > 1 and not confirmed:
+        return False
     configured_path, missing = sample_path(route, configured or {})
     trusted = not missing and path == (serving.prefix(route) if serving else "") + configured_path
     return (not serving or serving.allows(fields)) and all(
@@ -258,7 +275,7 @@ def on_screen(conn: sqlite3.Connection, route: str, run_id: str, ref: str, path:
         return False
     serving, params = routes[hit][2], research.binding(conn, run_id, ref)
     if not serving:
-        return not params and (not strict or valid(conn, route, path, run_id, None))
+        return mode == "shell" and not params and (not strict or valid(conn, route, path, run_id, None))
     return (
         (
             mode == "overlay:" + serving.marker and bool(serving.marker)

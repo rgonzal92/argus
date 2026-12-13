@@ -12,7 +12,7 @@ from argus.engine import fsm, leases, obligations, sweeps, triage
 from argus.engine.leases import Claim as Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, TRANSITION_EVENT
 from argus.engine.unverified import NO_LOG_CHECK
-from argus.store import bugs, coverage, db, drafts, events, pages, route_values, run_pages, signals
+from argus.store import bugs, coverage, db, drafts, events, route_values, run_pages, signals
 
 Conn = sqlite3.Connection
 EVENTS = 30
@@ -89,12 +89,14 @@ def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, .
     satisfied = obligations.alternatives(conn, rid, rows)
     lines = []
     checks_by_ref = {o.ref: o for o in rows if o.kind is K.ACCEPTANCE_CRITERION}
-    for ac, group, ref, params in conn.execute(
-        "SELECT criterion,alternative,ref,params FROM screens WHERE run_id=? ORDER BY criterion,ref", (rid,)
+    for ac, group, ref, params, route in conn.execute(
+        """SELECT s.criterion,s.alternative,s.ref,s.params,coalesce(p.route_pattern,'unknown') FROM screens s
+        JOIN coverage_obligations o USING(run_id,ref) LEFT JOIN pages p USING(page_id)
+        WHERE s.run_id=? AND o.kind='acceptance_criterion' AND NOT o.archived ORDER BY s.criterion,s.ref""",
+        (rid,),
     ):
         if not (o := checks_by_ref.get(ref)):
             continue
-        route = pages.route(conn, o.page_id) if o.page_id else "unknown"
         route = str(route) + "".join(f" {k}={v}" for k, v in json.loads(params).items())
         status = o.status.value
         groups.setdefault(ac, set()).add("VERIFIED" if ref in satisfied else status)

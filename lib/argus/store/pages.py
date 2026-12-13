@@ -87,7 +87,7 @@ def resolve_page(conn: sqlite3.Connection, target: str) -> int | None:
     host = page_for_path(conn, path)
     if host is None or not section:
         return host
-    return page_id(conn, section_route(route(conn, host) or path, section)) or host
+    return page_id(conn, section_route(route(conn, host) or path, section))
 
 
 def page_id(conn: sqlite3.Connection, route_pattern: str) -> int | None:
