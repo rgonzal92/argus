@@ -67,7 +67,7 @@ from argus.store import (
     signals,
 )
 from argus.store.grafana import GrafanaSource
-from argus.surface import admin, browser, cmd_run
+from argus.surface import admin, browser, cmd_misc, cmd_run
 from argus.surface.context import Ctx, Handler, Reply, ainvoke, invoke
 from argus.views import inbox as inbox_view
 from argus.views import run as view
@@ -1593,3 +1593,19 @@ def test_local_agent_checked_before_claim(ctx: Ctx) -> None:
     assert not any(p.lease_id for p in run_pages.for_run(ctx.db(), run_id))
     change.path.write_bytes(change.content)
     assert ok(ctx, cmd_run.run_claim_page, run_id).startswith("subagent: argus-explorer\n")
+
+
+def test_research_before_planning(ctx: Ctx) -> None:
+    rid = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    assert "before planning" in call(ctx, cmd_run.run_plan, rid, "--research", "[]", exit=2).err
+    ok(ctx, cmd_run.plan_hydrate, rid)
+    repo, path, line = (
+        ctx.db()
+        .execute("""SELECT repo_id,rel_path,line FROM pages JOIN page_nodes USING(page_id)
+        JOIN code_nodes USING(node_id) WHERE route_pattern='/zone-reports' LIMIT 1""")
+        .fetchone()
+    )
+    assert path in ok(ctx, cmd_misc.map_dossier, "--find", path)
+    raw = json.dumps([{"kind": "route", "ac": AC1, "note": "/zone-reports", "sources": [[repo, path, line]]}])
+    assert "HYDRATED" in ok(ctx, cmd_run.run_plan, rid, "--research", raw)
+    assert "PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, rid)

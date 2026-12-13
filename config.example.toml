@@ -22,6 +22,8 @@ retention_days = 14   # how long `admin gc` keeps evidence
 # effort = "low"
 
 [app]
+# qa_tenant_id = "example-tenant"   # requires a source-confirmed local switch
+# expected_redirects = [{ source = "/", destination = "/dashboard" }]
 base_url = "https://app.staging.example.com"       # where routes are opened; the one key [app] needs
 # The only hosts argus may write to ("host" or "host:port"). Unset: base_url's host and the host of each
 # [auth] origins entry (any port). Set it when the app writes to another staging host, such as a separate API host.

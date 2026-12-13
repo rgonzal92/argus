@@ -18,7 +18,7 @@ from argus.core.sanitize import clean, mask
 from argus.engine import decisions, fsm, hydrator, obligations, unverified
 from argus.engine.hydrator import ACTOR, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
-from argus.store import coverage, db, events, pages, run_pages, runs
+from argus.store import coverage, db, events, pages, research, run_pages, runs
 from argus.store.cas import CAS
 
 K = ObligationKind
@@ -66,6 +66,9 @@ def _ac_page(
 ) -> int | None:
     """A route in the criterion's text; else the page sharing most words with it (planned pages first on a tie);
     else the top impact hit."""
+    traced = {pages.page_id(conn, n) for k, n, _ in research.facts(conn, ac.text) if k == "route"}
+    if len(traced) == 1 and (target := traced.pop()) in table:
+        return target
     for path in _PATH.findall(ac.text):
         if (found := pages.resolve_page(conn, path.rstrip(".-"))) is not None:
             return found

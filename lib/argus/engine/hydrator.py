@@ -17,7 +17,7 @@ from argus.core.models import Bug, Decision, JsonValue, RawTicket, RunRecord, St
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import decisions, fsm, obligations
 from argus.engine.ports import CodeFacts
-from argus.store import bugs, db, events, pages, route_values, runs
+from argus.store import bugs, db, events, pages, research, route_values, runs
 from argus.store.cas import CAS
 
 ACTOR = "coordinator"
@@ -88,6 +88,7 @@ class Dossier(Struct, frozen=True):
     mode: RunMode
     ticket: Ticket | None = None
     targets: tuple[PageRef, ...] = ()
+    research_notes: tuple[str, ...] = ()
     missing_history: bool = False
     touched_files: tuple[str, ...] = ()
     impact: tuple[PageRef, ...] = ()  # best first: the commits' impact, then what the code search adds
@@ -327,6 +328,10 @@ def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket:
     return msgspec.structs.replace(
         d,
         missing_history=missing,
+        research_notes=(
+            *research.notes(conn, ""),
+            *(f"{a.id} {n}" for a in (ticket.acs if ticket else ()) for n in research.notes(conn, a.text)),
+        ),
         known_bugs=known,
         decisions=tuple(_answered(conn, run, ticket, page_ids)),
         ambiguities=amb,
@@ -373,6 +378,7 @@ def render(dossier: Dossier) -> str:
     if d.missing_history:
         lines.insert(0, "Git history unavailable. Impact based on code search only.")
     lines += [f"  {a.id}: {a.text}" for a in t.acs] if t else []
+    lines.extend(dossier.research_notes)
     lines += [f"Targets: {', '.join(p.route for p in d.targets)}"] if d.targets else []
     lines += [
         f"{'Blocking' if a.blocking else 'Assumed'}: {a.question} -> {a.assumption or 'ask'}" for a in d.ambiguities

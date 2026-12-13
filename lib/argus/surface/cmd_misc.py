@@ -7,7 +7,7 @@ from contextlib import contextmanager, suppress
 
 import msgspec
 
-from argus.codemap import explain, sync
+from argus.codemap import explain, research, sync
 from argus.codemap.impact import MapFacts
 from argus.codemap.sync import ResolvePair, resolve_pairs, unresolved_by_repo_kind
 from argus.core.enums import BugStatus, DraftStatus, TokenKind
@@ -122,8 +122,10 @@ def map_impact(ctx: Ctx, args: Args) -> str:
 
 
 def map_dossier(ctx: Ctx, args: Args) -> str:
-    route = args.opt("--route")
+    route, term = args.opt("--route"), args.opt("--find")
     args.finish(0, 0)
+    if term:
+        return research.find(ctx.db(), term)
     if route:
         return dossier.page_dossier(ctx.db(), _page(ctx.db(), route))
     return _view_file(ctx, "APP_DOSSIER.md", *dossier.app_dossier(ctx.db()))

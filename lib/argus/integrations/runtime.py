@@ -4,6 +4,7 @@ page checks, Bug reverification replay, session-backed `env check`, and Fixture 
 import asyncio
 import contextlib
 import contextvars
+import json
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from sqlite3 import Connection
@@ -30,9 +31,9 @@ from argus.core.models import (
 from argus.integrations import env_seed, macros, monitors, page_check, probes
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
-from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
+from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call, origin_of
 from argus.integrations.session import LeaseBrowser, Session, SessionError
-from argus.store import events, fixtures, run_pages, runs
+from argus.store import events, fixtures, research, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
@@ -131,6 +132,8 @@ class PoolDriver:
     ) -> None:
         self._pool, self.auth, self.conn, self.cas, self._settings = pool, auth, conn, cas, settings
         self._intel = intel
+        self._prepared: dict[str, str] = {}
+        self._switch = asyncio.Lock()
         self._states: contextvars.ContextVar[list[StorageState] | None] = contextvars.ContextVar(
             "prepass_states", default=None
         )
@@ -186,6 +189,70 @@ class PoolDriver:
         async with self.fresh() as lease:
             return await env_via(lease, base_url, self._settings.config.env)
 
+    async def tenant(self, lease: Lease, run_id: str, *, prepare: bool = False) -> None:
+        app = self._settings.config.app
+        expected = app.qa_tenant_id
+        if not expected:
+            return
+        selectors = [n for k, n, _ in research.facts(self.conn, "") if k == "tenant"]
+        run = runs.get(self.conn, run_id)
+        if not run or (run.tenant and run.tenant != expected) or len(selectors) != 1:
+            raise LeaseRefused("QA tenant conflict or missing source-confirmed local switch")
+        page = await lease.page()
+        old = lease.network.research
+        lease.network.research = True
+        try:
+            async with self._switch:
+                if page.url == "about:blank":
+                    if run_id in self._prepared and not self._pool.warm():
+                        await page.add_init_script(self._prepared[run_id])
+                    await page.goto(app.base_url)
+                control = page.get_by_test_id(selectors[0])
+
+                async def active() -> str:
+                    await control.wait_for(state="visible", timeout=5000)
+                    if origin_of(page.url) != origin_of(app.base_url) or not await control.evaluate(
+                        "e=>e.tagName==='SELECT'"
+                    ):
+                        raise LeaseRefused("Cannot verify QA tenant control")
+                    return await control.input_value()
+
+                async def matches() -> bool:
+                    try:
+                        return await active() == expected
+                    except Error:
+                        return False
+
+                lease.tenant_matches = matches
+                if await active() != expected:
+                    if not prepare or run_id in self._prepared:
+                        raise LeaseRefused("QA tenant mismatch. Lease blocked.")
+                    before = tuple(lease.network.blocks)
+                    await control.select_option(value=expected, timeout=5000)
+                    await lease.network.idle()
+                    if any(
+                        b not in before and b.method not in ("GET", "HEAD", "OPTIONS") for b in lease.network.blocks
+                    ):
+                        raise LeaseRefused("Tenant switch attempted a write. Lease blocked.")
+                    await page.reload()
+                    if await active() != expected:
+                        raise LeaseRefused("QA tenant switch did not persist")
+                if prepare and run_id not in self._prepared:
+                    keys = await page.evaluate(
+                        "id=>Object.keys(localStorage).filter(k=>localStorage.getItem(k)===id)", expected
+                    )
+                    if len(keys) > 1:
+                        keys = []
+                    self._prepared[run_id] = (
+                        f"if (window===top && location.origin===new URL({json.dumps(app.base_url)}).origin) "
+                        f"for(const key of {json.dumps(keys)}) if(localStorage.getItem(key)===null) "
+                        f"localStorage.setItem(key,{json.dumps(expected)})"
+                    )
+        except Error:
+            raise LeaseRefused("Cannot confirm active QA tenant. Lease blocked.") from None
+        finally:
+            lease.network.research = old
+
     async def page_check(self, task: PageTask) -> PageOutcome:
         """Pre-pass check of one page (page_check.check) on a fresh lease with its monitors attached, then reach it,
         compare its visual baseline, scan, audit layout and WCAG, replay its AC macros and run PREPASS_PROBES."""
@@ -193,6 +260,8 @@ class PoolDriver:
         mon: monitors.LeaseMonitor | None = None
         async with self.fresh() as lease:
             try:
+                if cfg.app.qa_tenant_id:
+                    await self.tenant(lease, task.run_id, prepare=True)
                 mon = monitors.attach(
                     lease, self.conn, self.cas, run_id=task.run_id, build=task.build, contract=self._contract
                 )
@@ -247,6 +316,7 @@ class PoolDriver:
         sink = StoreSink(self.conn, cas=self.cas, run_id=rid, actor=actor, build=bld)
         lease = await pool.lease(lease_id, self.auth.state(), sink=sink)
         try:
+            await self.tenant(lease, rid)
             mon = monitors.attach(lease, self.conn, self.cas, run_id=rid, build=bld, contract=self._contract)
             s = Session(
                 LeaseBrowser(lease, self.conn, base, rid, bld, actor, mon),
@@ -386,6 +456,11 @@ class BrowserRuntime:
             if not await self._heartbeat(lease_id):
                 raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
             s = await self.session(lease_id)
+            if isinstance(adapter := getattr(s, "browser", None), LeaseBrowser):
+                if op == "lookup":
+                    adapter.lease.network.research = True
+                if adapter.lease.network.research and op in ("probe", "eval"):
+                    raise LeaseRefused("Only read-only browsing during criterion research")
             limit = asyncio.timeout(self.command_s)
             failed: Exception | None = None
             try:
@@ -417,7 +492,7 @@ class BrowserRuntime:
     ) -> str:
         def call(s: Session) -> Awaitable[str]:
             match op:
-                case "goto":
+                case "goto" | "lookup":
                     return s.goto(args[0])
                 case "snapshot":
                     return s.snapshot(scope, depth or None)

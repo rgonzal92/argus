@@ -247,7 +247,9 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
         set_viewport_size=lambda size: step(f"viewport {size['width']}x{size['height']}"),
     )
     network = SimpleNamespace(
-        idle=lambda **kw: step(f"idle {kw['quiet_ms']}"), cfg=SimpleNamespace(policy=None), calls=[_call("t1", 500)]
+        idle=lambda **kw: step(f"idle {kw['quiet_ms']}"),
+        cfg=SimpleNamespace(policy=None, redirects=()),
+        calls=[_call("t1", 500)],
     )
     lease = SimpleNamespace(network=network, page=lambda: step("page", page))
     found = SimpleNamespace(findings=(BUG,))
@@ -273,6 +275,7 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
     pool = Mock(ensure_started=AsyncMock(), release=AsyncMock(), lease=lambda *a: step("lease", lease))
     lease.lease_id = "prepass"
     settings = Mock()
+    settings.config.app.qa_tenant_id = None
     settings.config.app.base_url = BASE
     settings.config.app.route_params = {}
     rt = runtime.BrowserRuntime(pool, Mock(), conn, cas, settings)

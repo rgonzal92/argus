@@ -34,7 +34,7 @@ from playwright.async_api import APIResponse, BrowserContext, Error, Page, Reque
 from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core import traceparent
-from argus.core.config import GuardPolicy, WorkspaceConfig, ambiguous_url, host_allowed
+from argus.core.config import GuardPolicy, Redirect, WorkspaceConfig, ambiguous_url, host_allowed
 from argus.core.fingerprint import normalize_route
 from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import mask, mask_json
@@ -89,6 +89,7 @@ class Blocked(Exception):
 
 class NetConfig(msgspec.Struct, frozen=True, kw_only=True):
     policy: GuardPolicy
+    redirects: tuple[Redirect, ...] = ()
     api_origins: frozenset[str] | None = frozenset()  # normalized with origin_of; None: every staging host's origin
     mutations: frozenset[str] = frozenset()  # GraphQL mutation names from the code map (store.pages.mutation_names)
     signing_in: bool = False
@@ -103,7 +104,13 @@ def net_config(
     origins = None if ws.app.api_origins is None else frozenset(origin_of(o) for o in ws.app.api_origins)
     if ws.app.auth_hosts is None and learned:
         policy = msgspec.structs.replace(policy, auth_hosts=tuple(dict.fromkeys((*policy.auth_hosts, *learned))))
-    return NetConfig(policy=policy, api_origins=origins, mutations=mutations, ignore_noise=ws.app.ignore_noise)
+    return NetConfig(
+        policy=policy,
+        redirects=ws.app.expected_redirects,
+        api_origins=origins,
+        mutations=mutations,
+        ignore_noise=ws.app.ignore_noise,
+    )
 
 
 def first_party(cfg: NetConfig, url: str) -> bool:
@@ -375,10 +382,38 @@ class _Pending:
     faulted: bool = False
 
 
+def read_only(cfg: NetConfig, method: str, url: str, body: bytes | None) -> bool:
+    ops = graphql_ops(urlsplit(url).path, body, urlsplit(url).query)
+    if any(m or name in cfg.mutations for name, m in ops):
+        return False
+    if method in READ_METHODS:
+        return True
+    if (
+        method != "POST"
+        or not ops
+        or not first_party(cfg, url)
+        or not urlsplit(url).path.rstrip("/").endswith("/graphql")
+    ):
+        return False
+    try:
+        doc = msgspec.json.decode(body or b"")
+    except msgspec.DecodeError:
+        return False
+    if not isinstance(doc, dict) or set(doc) - {"query", "operationName", "variables", "extensions"}:
+        return False
+    query = doc.get("query")
+    return bool(
+        isinstance(query, str)
+        and re.match(r"\s*query\b", query)
+        and not re.search(r"\b(mutation|subscription)\b", query)
+    )
+
+
 class Net:
     """The network layer of one context; made by `install`."""
 
     def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = None) -> None:
+        self.research = False
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
         # Hosts a write was refused to for not being a staging host (a page's telemetry, its feature flags), lower
@@ -472,9 +507,15 @@ class Net:
             with contextlib.suppress(Error):
                 await route.abort("failed")
 
+    def _check(self, method: str, url: str, body: bytes | None) -> Block | None:
+        block = check(self.cfg.policy, method, url, body, signing_in=self.cfg.signing_in)
+        if not block and self.research and not read_only(self.cfg, method.upper(), url, body):
+            return Block(rule="research", entry="read only", method=method, url="[masked]")
+        return block
+
     async def _handle(self, route: Route, request: Request) -> None:
         method, url, body = request.method.upper(), request.url, request.post_data_buffer
-        block = check(self.cfg.policy, method, url, body, signing_in=self.cfg.signing_in)
+        block = self._check(method, url, body)
         if block is not None and not self._excused(block, request):
             self._record_block(block, request)
             await route.abort("blockedbyclient")
@@ -553,7 +594,7 @@ class Net:
             try:
                 if (hop := self._next_hop(resp, method, url, body, origin, headers, request.headers)) is not None:
                     how, nxt, data, next_headers = hop
-                    block = check(self.cfg.policy, how, nxt, data, signing_in=self.cfg.signing_in)
+                    block = self._check(how, nxt, data)
                     if block is not None and not self._excused(block, request):
                         self._record_block(block, request)
                         await route.abort("blockedbyclient")
@@ -779,7 +820,8 @@ class Net:
         )
         target = url
         for hop in range(hops + 1):
-            if (block := check(self.cfg.policy, method, target, body, signing_in=self.cfg.signing_in)) is not None:
+            block = self._check(method, target, body)
+            if block is not None:
                 self._record_block(block, None)
                 raise Blocked(block)
             resp = await self.ctx.request.fetch(

@@ -39,7 +39,7 @@ from argus.integrations.macros import (
     wait_for_text,
 )
 from argus.integrations.netlayer import Block, origin_of
-from argus.integrations.reach import learn, not_found
+from argus.integrations.reach import arrival, checked_missing, declared, learn
 from argus.integrations.snapshot import diff, render, snapshot
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -150,6 +150,7 @@ class LeaseBrowser:
     monitor: PageMonitor | None
     timeout_ms: int = ACTION_TIMEOUT_MS
     _response: Response | None = None
+    requested: str = ""
     _settled_page: Page | None = None
 
     async def snapshot(self, scope: str | None = None, depth: int | None = None, *, refs: str = "") -> str:
@@ -246,20 +247,29 @@ class LeaseBrowser:
             page = await self.lease.page()
             hits = await self.monitor.collect(page) if self.monitor is not None else ()
             pid, path = page_id_of(self.conn, page), path_of(page)
+            pid = arrival(self.conn, self.lease.network.cfg, self.base_url, self.requested, page.url, pid)
             await learn(self.conn, page, self.lease.network.cfg)
             return hits, pid, path
 
     async def open(self, url: str) -> None:
         self._response = None
+        self.requested = ""
+        if not declared(self.conn, url):
+            raise SessionError("No current route declaration. Follow a link from the app.")
         with _errors():
             self._response = await (await self.lease.page()).goto(url, timeout=self.timeout_ms)
 
+            self.requested = url
+
     async def missing(self) -> str:
         with _errors():
-            return await not_found(await self.lease.page(), self._response)
+            return await checked_missing(self.lease, await self.lease.page(), self._response)
 
     async def replay(self, macro: NavMacro) -> Replay:
         self._response = None
+        self.requested = next(
+            (urljoin(self.base_url, s.target) for s in reversed(macro.steps) if s.op == MacroOp.GOTO), ""
+        )
         with _errors():
             return await replay(
                 self.conn, self.lease, macro, base_url=self.base_url, build=self.build, run_id=self.run_id

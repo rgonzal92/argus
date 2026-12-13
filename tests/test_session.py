@@ -664,6 +664,7 @@ async def test_lease_browser_masks_secrets_and_scopes_evaluation(conn: sqlite3.C
     page.get_by_ref.return_value = target
     lease = Mock(page=AsyncMock(return_value=page))
     lease.network.idle = AsyncMock(return_value=True)
+    lease.network.cfg.redirects = ()
     lease.network.allowed_writes = 2
     lease.network.drain_blocks.return_value = []
     browser = LeaseBrowser(lease, conn, "https://example.test", None, None, "tester", None)

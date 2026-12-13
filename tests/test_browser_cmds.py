@@ -27,12 +27,14 @@ from playwright.async_api import Page, StorageState
 
 import test_engine_e2e as e2e
 import twin_workspace as tw
+from argus.codemap import research
 from argus.codemap.impact import MapFacts
 from argus.core.auth import AuthStatus
 from argus.core.config import (
     EnvConfig,
     GuardPolicy,
     JiraFields,
+    Redirect,
     SeedCall,
     SeedConfig,
     SeedRecipe,
@@ -819,7 +821,7 @@ async def test_a_keep_alive_reopens_a_profile_whose_browser_closed_and_never_rai
     before = ctx.vault.get("login")
     await rt.keep_warm(now + 2 * KEEP_ALIVE_S + 4)  # an error stays in the log; the watchdog goes on
     assert ctx.vault.get("login") == before and pool.warm()
-    assert "keep-alive failed (Timeout 30000ms exceeded)" in lines[-1]
+    assert "keep-alive failed (Error)" in lines[-1]
     assert not await rt.auth.refresh()
 
 
@@ -890,6 +892,11 @@ async def test_a_planned_page_the_app_does_not_serve_is_an_error_never_clean(ctx
         route=f"{UNITS}/archive",
         build="a",
     )
+    outcome = await browser.runtime_for(ctx).page_check(task)
+    assert outcome.result is PrepassResult.ERROR and "No current route declaration" in outcome.error
+    # Declare a real route in the index to exercise the separate runtime 404 fallback.
+    archive = pages.ensure_page(conn, task.route)
+    conn.execute("INSERT INTO page_nodes SELECT ?,node_id FROM page_nodes WHERE page_id=?", (archive, page_id))
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and outcome.evidence_cas
     # a single-page app answers every path 200: its own "Not found" page says it
@@ -1387,7 +1394,8 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     run_id, _ = await _dispatched(ctx)
     lease = next(p.lease_id for p in run_pages.for_run(conn, run_id) if p.step == ac3)
     assert lease is not None
-    await _ok(browser.browser_goto, ctx, lease, UNITS)
+    await _ok(browser.browser_goto, ctx, lease, UNITS, "--lookup")
+    assert (await _call(browser.browser_eval, ctx, lease, "document.title")).exit == EXIT_FAILED
     await _ok(browser.browser_click, ctx, lease, tw.ref(await _frame_snapshot(ctx, lease), r'button "Fault"'))
     await _ok(browser.browser_wait, ctx, lease, "1 shown")  # the check: the filter left one unit
     shown = await _frame_snapshot(ctx, lease)
@@ -1396,11 +1404,63 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     (ac,) = [o for o in coverage.for_run(conn, run_id) if o.ref == ac3]
     record = [lease, "--done", "--verified", str(ac.obligation_id), "--checked", "the Fault filter lists one unit"]
     assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err  # its preconditions name a Fault unit
+    fact = {
+        "ac": ac3,
+        "kind": "rule",
+        "note": "Read the active organization and status",
+        "sources": [["web", "apps/main/src/devices/UnitsListPage.tsx", 56]],
+    }
+    research.save(conn, json.dumps([fact]), {ac3: ac.text})
+    record += ["--rule", "Current organization, status Fault, only matching rows"]
     used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])
     assert r.exit == 0 and "recorded UNVERIFIED" not in r.out, r.out + r.err
     assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.VERIFIED
     (ev,) = [e for e in events.of_type(conn, leases.RECORDED, run_id=run_id) if e.payload["lease_id"] == lease]
+    assert ev.payload["rule"] == record[-1]
     assert ev.payload["data"] == {ac3: {"item": found[1], "found_by": "units list, status filter Fault"}}
     path, source, _ = route_values.learned(conn)[UNIT_PAGE]
     assert (path, source) == (found[1], "discovered")
+
+
+@BROWSER
+async def test_source_confirmed_tenant_persists_across_leases(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id, claims = await _dispatched(ctx)
+    cfg = ctx.config
+    updated = msgspec.structs.replace(cfg, app=msgspec.structs.replace(cfg.app, qa_tenant_id="org-utc"))
+    (ctx.argus_dir / "config.toml").write_text(tw.config_toml(updated))
+    selector = "TopNav-orgSwitcher-select"
+    sources = [["web", "apps/shell/src/TopNav.tsx", 30], ["web", "apps/shell/src/ShellStore.ts", 129]]
+    research.save(conn, json.dumps([{"kind": "tenant", "note": selector, "sources": sources}]), {})
+    rt = browser.runtime_for(ctx)
+    assert isinstance(rt.driver, runtime.PoolDriver)
+    async with rt.driver.fresh() as lease:
+        await rt.driver.tenant(lease, run_id, prepare=True)
+        assert await (await lease.page()).get_by_test_id(selector).input_value() == "org-utc"
+    lease_id = claims[UNITS].lease_id
+    await _ok(browser.browser_goto, ctx, lease_id, UNITS, "--lookup")
+    page = await (await rt.pool()).get(lease_id).page()
+    assert await page.get_by_test_id(selector).input_value() == "org-utc"
+    await page.get_by_test_id(selector).select_option(value="org-central")
+    with pytest.raises(runtime.LeaseRefused, match="mismatch"):
+        await rt.driver.tenant((await rt.pool()).get(lease_id), run_id)
+
+
+@BROWSER
+async def test_redirect_must_be_listed_for_the_leased_root(ctx: Ctx) -> None:
+    conn = ctx.db()
+    run_id, claims = await _dispatched(ctx)
+    root = pages.ensure_page(conn, "/")
+    task = PageTask(run_id=run_id, page_id=root, route="/", build="a")
+    rt = browser.runtime_for(ctx)
+    assert "redirected" in (await rt.page_check(task)).error
+    cfg = ctx.config
+    app = msgspec.structs.replace(cfg.app, expected_redirects=(Redirect(source="/", destination=UNITS),))
+    (ctx.argus_dir / "config.toml").write_text(tw.config_toml(msgspec.structs.replace(cfg, app=app)))
+    assert (await rt.page_check(task)).result is not PrepassResult.ERROR
+    lease = claims[UNITS].lease_id
+    await _ok(browser.browser_goto, ctx, lease, "/", "--lookup")
+    assert rt.reached(lease) == (root, UNITS)
+    await _ok(browser.browser_goto, ctx, lease, UNITS)
+    assert rt.reached(lease) == (claims[UNITS].page_id, UNITS)

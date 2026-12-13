@@ -122,7 +122,9 @@ def known(conn: sqlite3.Connection, configured: RouteParams) -> RouteParams:
     configured value, by name or by route, still wins)."""
     named = {k: v for k, v in configured.items() if isinstance(v, str)}
     out: dict[str, str | Mapping[str, str]] = dict(configured)
-    for route, (path, _, _) in learned(conn).items():
+    for route, (path, source, _) in learned(conn).items():
+        if source == "ticket" and conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
+            continue
         own = configured.get(route)
         out[route] = values(route, path) | named | (dict(own) if isinstance(own, Mapping) else {})
     return out

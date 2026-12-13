@@ -64,7 +64,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "start a Run: verify a ticket, or explore pages",
     ),
     "run plan": (
-        "<run> [--page <route>] [--approve | --replan | --answer <id> <text>] "
+        "<run> [--research <json>] [--page <route>] [--approve | --replan | --answer <id> <text>] "
         "| --ask <question> | --answer <id> <text>",
         "plan a Run's pages or settle its plan Gate; or park or answer a question",
     ),
@@ -73,7 +73,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run record-page": (
         "--lease <lease> [--verified <ids> --checked <what was asserted>] [--assert-text"
         " <AC>=<text>] [--data <AC>=<item> --found-by <AC>=<how>] "
-        "[--no-preconditions <AC>] [--no-match <AC>] "
+        "[--no-preconditions <AC>] [--no-match <AC>] [--rule <evidence>] [--missing <piece>] "
         "[--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
         "[--top-frame <frame>] [--trace-id <id>] --done | --blocked [--reason <step that failed>] | --release",
@@ -103,7 +103,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "bug reverify": ("<bug> [--run <run>]", "replay a bug's steps in a fresh browser"),
     "auth login": ("", "sign in, in a browser window; close it when the app has loaded"),
     "auth status": ("[--json]", "check the Workspace sign-in"),
-    "browser goto": ("<route> --lease <lease>", "open a route"),
+    "browser goto": ("<route> --lease <lease> [--lookup]", "open a route"),
     "browser snapshot": ("--lease <lease> [--scope <ref>] [--depth <n>]", "the page's elements"),
     "browser click": ("<ref> --lease <lease>", "click an element"),
     "browser fill": ("<ref> <text> --lease <lease>", "fill a field"),
@@ -120,7 +120,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "up to 20 goto/click/fill/select/press/wait steps (a JSON list, inline or in a file), one output",
     ),
     "map impact": ("[<ticket>] [--top <n>]", "the pages a ticket's change reaches, or the riskiest pages"),
-    "map dossier": ("[--route <route>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
+    "map dossier": ("[--route <route> | --find <term>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
     "map explain": ("<target> [--jira] [--tenant <t>]", "explain a ticket, a page or a code symbol"),
     "bug search": (
         "[<words>|<bug>] [--run <run>] [--status <status>] [--route <route>] [--signals] [--jira]",

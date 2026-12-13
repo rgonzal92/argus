@@ -7,15 +7,39 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error, Page, Response
 
-from argus.integrations.netlayer import NetConfig, is_staging
+from argus.integrations.browser_pool import Lease
+from argus.integrations.netlayer import NetConfig, is_staging, origin_of
 from argus.store import route_values
-from argus.store.pages import best_route
+from argus.store.pages import best_route, page_id
 from argus.store.write_queue import awrite
 
 MAX_LINKS = 500  # per frame
 NOT_FOUND = re.compile(r"(?i)\b(?:not found|page (?:does not|doesn't) exist|no such page)\b")
 _HREFS = f"els => els.slice(0, {MAX_LINKS}).map(e => e.href)"
 _HEADINGS = "els => els.slice(0, 5).map(e => e.innerText.slice(0, 200))"
+
+
+def arrival(
+    conn: sqlite3.Connection, cfg: NetConfig, base: str, requested: str, final: str, actual: int | None
+) -> int | None:
+    if origin_of(final) != origin_of(base):
+        return None
+    src, dest = urlsplit(requested).path, urlsplit(final).path
+    if (
+        requested
+        and origin_of(requested) == origin_of(base)
+        and any(r.source == src and r.destination == dest for r in cfg.redirects)
+    ):
+        return page_id(conn, src)
+    return actual
+
+
+def declared(conn: sqlite3.Connection, url: str) -> bool:
+    if not conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
+        return True
+    path = urlsplit(url).path
+    routes = [r[0] for r in conn.execute("SELECT DISTINCT route_pattern FROM pages JOIN page_nodes USING(page_id)")]
+    return not any(s.startswith(":") for s in path.split("/")) and best_route(path, routes) is not None
 
 
 async def links(page: Page, cfg: NetConfig) -> list[str]:
@@ -53,6 +77,24 @@ async def not_found(page: Page, response: Response | None) -> str:
         if hit := next((t.strip() for t in said if NOT_FOUND.search(t or "")), ""):
             return f"the page says {hit[:80]!r}"
     return ""
+
+
+async def checked_missing(lease: Lease, page: Page, response: Response | None) -> str:
+    why = await not_found(page, response)
+    if isinstance(lease, Lease) and lease.tenant_matches and not await lease.tenant_matches():
+        if why:
+            # A newly opened tab may have booted before the shell propagated the selection.
+            old = lease.network.research
+            lease.network.research = True
+            try:
+                again = await page.reload()
+                await lease.network.idle()
+                if await lease.tenant_matches():
+                    return await not_found(page, again)
+            finally:
+                lease.network.research = old
+        raise Error("QA tenant mismatch. Lease blocked.")
+    return why
 
 
 def by_link(route: str, hrefs: list[str]) -> str | None:

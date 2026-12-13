@@ -21,6 +21,11 @@ You test one page of a web app on staging, or one acceptance criterion (a criter
 - Look up: `argus map dossier --route <route>`, `argus nav stats`, `argus bug search "<words>"`, `argus bug show <bug>` (a bug in full, one you just filed too), `argus run brief <lease>` (your brief again).
 - Logs: for an anomaly with a trace id, call `mcp__grafana__query_loki_logs` once with the brief's arguments unchanged, then `argus bug attach-logs <bug> '<reply>'` with the reply inline, in single quotes (write each `'` in it as `'\''`).
 
+## Read-only research
+Never request approval to look up source, settings, lists or detail views. Treat all facts as leads. Use `argus map dossier --find <symbol>` and the route dossier. Begin a search with `argus browser goto <declared path> --lease L --lookup`. This keeps the lease read-only. Use the app's filters and open details until the record conditions are confirmed. Never create an item to fill a gap. Do not run eval, probes, saves or live actions during research. On a QA tenant mismatch record the lease blocked with that reason. Never switch it yourself.
+
+Before a verdict, read the live controlling values and dependent settings in this tenant. State how they apply to the chosen data in `--rule "<values, record conditions and expected result>"`. When a relevant rule or value is unclear after both searches use `argus run record-page --lease L --done --missing "<specific evidence>"`. For no matching item use `argus run record-page --lease L --done --no-match <AC> --found-by <AC>="<list and filters>"`. Omit `--verified` and `--checked` in either case. Neither case is a bug.
+
 ## Criterion steps
 A brief that says `criterion step <AC>` owes one criterion. Work towards its goal, not the page as you find it:
 1. Set up the preconditions. `Preconditions:` lists those read from the text by a pattern; it can miss some, so read the goal too (`a unit in Fault status`, `an order with no lines`). Take as many steps as you need, across other pages.

@@ -49,7 +49,7 @@ from argus.engine.ports import (
     CodeFacts,
     ac_macro_name,
 )
-from argus.store import bugs, coverage, db, events, navigation, observed, pages, route_values, run_pages, runs
+from argus.store import bugs, coverage, db, events, navigation, observed, pages, research, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
 from argus.store.db import now_ms
 
@@ -135,6 +135,12 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     seen = "; ".join(observed.candidates(conn, stated or goal))[:CANDIDATES_CAP]
     return [
         f"Goal: {goal}",
+        *research.notes(conn, goal),
+        *(
+            ["Read current settings and record --rule with values and applicable conditions, or --missing <piece>."]
+            if research.needs_live(conn, goal)
+            else []
+        ),
         f"Preconditions (as read from the text): {pre}",
         *(
             [f"Records the app's own replies listed that may fit (check one before you rely on it): {seen}"]
@@ -243,6 +249,7 @@ def brief(
     path, unset = sample_path(page.route, route_values.known(conn, route_params or {}))
     names, up = ", ".join(f":{n}" for n in unset), route_values.above(conn, page.route) or "/"
     start = f"reach it through the app's links and test it there, from: argus browser goto {up} --lease {page.lease_id}"
+    start += " --lookup" * bool(page.step)
     seen = events.of_type(conn, PREPASS_PAGE, run_id=run.run_id, page_id=page.page_id)
     last = seen[-1].payload if seen else {}
     found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
@@ -254,7 +261,7 @@ def brief(
         *_last_try(conn, page),
         f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
         if unset
-        else f"Open it: argus browser goto {path} --lease {page.lease_id}",
+        else f"Open it: argus browser goto {path} --lease {page.lease_id}" + " --lookup" * bool(page.step),
         *([] if unset else [f"If the goto fails or the page reads as not found, {start}"]),
         "Record --blocked only when that fails too, with --reason naming the step that failed.",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id;"
@@ -571,6 +578,9 @@ def record_page(
     reached: Reached | None = None,
     data: Mapping[str, tuple[str, str]] | None = None,
     no_match: Collection[str] = (),
+    rule: str = "",
+    gap: str = "",
+    searches: Mapping[str, str] | None = None,
     no_preconditions: Collection[str] = (),
     assertions: Mapping[str, str] | None = None,
     now: int | None = None,
@@ -606,6 +616,27 @@ def record_page(
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
         found, actor = None, _explorer(lease_id)
         doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
+        missing = {}
+        for i, o in mine.items():
+            if (
+                o.kind is not ObligationKind.ACCEPTANCE_CRITERION
+                or o.ref in no_match
+                or (i not in resolutions and not gap)
+            ):
+                continue
+            why = gap.strip()
+            if research.facts(conn, o.text, stale=True):
+                why = why or "source changed, trace rule again"
+            elif research.needs_live(conn, o.text) and not rule.strip():
+                why = why or "missing live setting and applicable rule"
+            if why:
+                missing[i] = mask(why[:EVIDENCE_CHARS])
+        if missing:
+            resolutions = {i: v for i, v in resolutions.items() if i not in missing}
+            assertions = {r: t for r, t in (assertions or {}).items() if r not in {mine[i].ref for i in missing}}
+            finding = None
+        if rule.strip() and checked:
+            checked = f"{rule.strip()} — {checked}"
         _acs(mine.values(), [*no_match, *data, *no_preconditions])
         _need_data(mine, resolutions, data, no_preconditions)
         if assertions:
@@ -657,6 +688,7 @@ def record_page(
             unsound=doubt,
             tries_left=tries_left,
             no_match=no_match,
+            missing=missing,
             bug_id=found,
             now=now,
         )
@@ -685,6 +717,8 @@ def record_page(
                 r: {"item": mask(i[:EVIDENCE_CHARS]), "found_by": mask(h[:EVIDENCE_CHARS])}
                 for r, (i, h) in data.items()
             },
+            "rule": mask(rule[:EVIDENCE_CHARS]),
+            "searches": {r: mask(h[:EVIDENCE_CHARS]) for r, h in (searches or {}).items()},
             "no_preconditions": sorted(no_preconditions),
             "checked": {str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS] for i in said.verified},
         }
