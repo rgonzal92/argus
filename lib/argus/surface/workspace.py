@@ -58,8 +58,8 @@ def convert(text: str) -> str:
     section = ""
     pending = ""
     for line in text.splitlines(keepends=True):
-        if not pending and (header := re.match(r"^\s*\[+([^\]]+)\]+", line)):
-            section = header[1].strip()
+        if not pending and line.lstrip().startswith("["):
+            section = line.lstrip().lstrip("[").partition("]")[0].strip()
         if section == "auth.personas" and not line.lstrip().startswith("#") and line.strip():
             continue
         if (
