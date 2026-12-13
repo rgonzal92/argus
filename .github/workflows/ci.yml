@@ -96,8 +96,14 @@ jobs:
         if: github.event_name == 'pull_request' && steps.sonar.outcome == 'success'
         env:
           PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
+          # SonarQube returns no measures for changes outside the scanned sources.
+          if git diff --quiet "$BASE"...HEAD -- lib/argus; then
+            echo "No changes to application code"
+            exit 0
+          fi
           server=$(sed -n 's/^serverUrl=//p' .scannerwork/report-task.txt)
           project=$(sed -n 's/^projectKey=//p' .scannerwork/report-task.txt)
           curl --fail --silent --show-error --retry 3 --max-time 30 --get \
