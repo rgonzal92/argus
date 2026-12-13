@@ -754,3 +754,27 @@ def test_hundred_tabs_share_lookup_and_report_queries(conn: sqlite3.Connection, 
     assert len(summary.screen_results(conn, rid, rows)) == 101
     assert len(queries) == 2
     conn.set_trace_callback(None)
+
+
+@pytest.mark.parametrize("mode", [RunMode.EXPLORE, RunMode.VERIFY])
+def test_requested_records_get_independent_checks(conn: sqlite3.Connection, cas: CAS, mode: RunMode) -> None:
+    from argus.engine import obligations
+
+    pid = ensure_page(conn, "/items/:id")
+    targets = ["/items/1", "/items/2?unrelated=yes", "/items/2"]
+    facts = FakeFacts()
+    if mode is RunMode.EXPLORE:
+        with db.write(conn):
+            run = runs.create(conn, mode=mode, ts_ms=1)
+            events.append(conn, run.run_id, "human", "run.started", {"targets": targets}, ts_ms=1)
+        hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=None)
+        targets = []
+    else:
+        run = _hydrated(conn, cas, facts, "Check items")
+    planner.plan(conn, cas, run.run_id, facts, extra_routes=targets, sweep=False)
+    obligations.prepass_checked(conn, run.run_id, pid, clean=True)
+    opened = obligations.by_step(conn, run.run_id, status=ObligationStatus.OPEN)
+    assert {k for k in opened if k[1].startswith("target:")} == {(pid, "target:/items/1"), (pid, "target:/items/2")}
+    for step in run_pages.for_run(conn, run.run_id):
+        if step.step.startswith("target:"):
+            assert leases._doubt(conn, step, [], (pid, "/items/3"), "checked") == "wrong requested record or path"

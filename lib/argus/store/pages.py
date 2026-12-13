@@ -78,6 +78,11 @@ def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
     return page_id(conn, normalize_route(path)) if "#" in path else None
 
 
+def target_path(target: str) -> str:
+    parts = urlsplit(target)
+    return parts.path + ("#" + parts.fragment if parts.fragment else "")
+
+
 def resolve_page(conn: sqlite3.Connection, target: str) -> int | None:
     """A route pattern or Section ('<host>#<section>') exactly, else the page a path is on; a '#<section>' suffix
     resolves against the matched host route when that Section exists."""

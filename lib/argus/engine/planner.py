@@ -104,9 +104,11 @@ def build(
     table = _page_table(conn)
     page_ids = {row.route: pid for pid, row in table.items()}
     named: dict[int, PageReason] = {}
+    targets = {t.target: t.page_id for t in dossier.targets if t.target}
     for route in extra:
         if (page_id := pages.resolve_page(conn, route)) is None:
             raise PlanError(f"no page for {route}; sync the map or fix the route")
+        targets[pages.target_path(route)] = page_id
         named[page_id] = PageReason.TARGET if run.mode is RunMode.EXPLORE else PageReason.TICKET
     named |= {t.page_id: PageReason.TARGET for t in dossier.targets}
     ranked = [h.page_id for h in dossier.impact]
@@ -115,6 +117,13 @@ def build(
     acs = dossier.ticket.acs if dossier.ticket else ()
     obligations: list[tuple[ObligationKind, str, str, int | None]] = []
     steps: list[tuple[str, int]] = []
+    for target, pid in targets.items():
+        if target != table[pid].route:
+            if not re.fullmatch(r"/[\w./#-]+", target) or target.startswith("//") or mask(target) != target:
+                raise PlanError("Unsafe target path")
+            ref = "target:" + target
+            steps.append((ref, pid))
+            obligations.append((K.IMPACTED_PAGE, ref, f"Check {target}", pid))
     # without --review a criterion whose blocking question nobody answered is not explored: there is nothing
     # settled to check it against. It is recorded UNVERIFIED at once, and the Run goes on to end BLOCKED. The
     # dossier names the questions: a re-plan builds this before it stores the ones its new ticket text raises.
@@ -206,7 +215,14 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = 
     for page_id, (reason, priority) in plan.pages.items():
         run_pages.add(conn, run_id, page_id, reason, priority)
     for ref, page_id in plan.steps:  # each criterion its own step, at its page's (the ticket's) priority
-        run_pages.add(conn, run_id, page_id, PageReason.TICKET, plan.pages[page_id][1], step=ref)
+        run_pages.add(
+            conn,
+            run_id,
+            page_id,
+            PageReason.TARGET if ref.startswith("target:") else PageReason.TICKET,
+            plan.pages[page_id][1],
+            step=ref,
+        )
     return obligations.planned(conn, run_id, plan.obligations, plan.unsettled, plan.steps, replan=replan)
 
 
@@ -250,7 +266,8 @@ def replan(
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
     dossier = hydrator.discover(conn, run, facts, ticket)
     amb = dossier.ambiguities
-    p = build(conn, run, dossier, facts, (), sweep)
+    targets = [p.step[7:] for p in run_pages.for_run(conn, run_id) if p.step.startswith("target:")]
+    p = build(conn, run, dossier, facts, targets, sweep)
     h = cas.put(encode_json(dossier))
     with db.write(conn):
         hydrator.learn_routes(conn, ticket, base_url, run_id)
@@ -266,7 +283,9 @@ def replan(
             ref for kind, ref, text, _ in p.obligations if kind is K.ACCEPTANCE_CRITERION and (ref, text) in previous
         }
         obligations.exploration_resumed(conn, run_id)
-        run_pages.drop_steps(conn, run_id, keep=[step for step in p.steps if step[0] in unchanged])
+        run_pages.drop_steps(
+            conn, run_id, keep=[step for step in p.steps if step[0] in unchanged or step[0].startswith("target:")]
+        )
         for ref in _apply(conn, run_id, p, replan=True):
             events.append(conn, run_id, ACTOR, OBLIGATION_DELETED, {"kind": K.ACCEPTANCE_CRITERION.value, "ref": ref})
         return fsm.advance(conn, run_id)

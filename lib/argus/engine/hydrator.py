@@ -81,6 +81,7 @@ class PageRef(Struct, frozen=True):
     page_id: int
     route: str
     score: float = 0.0
+    target: str = ""
 
 
 class Dossier(Struct, frozen=True):
@@ -276,7 +277,11 @@ def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
     if missing := [t for t, p in ids.items() if p is None]:
         raise HydrateError(f"{run_id}: no page for target(s) {', '.join(missing)}; sync the map or fix the route")
     return tuple(
-        dict.fromkeys(PageRef(page_id=p, route=pages.route(conn, p) or "") for p in ids.values() if p is not None)
+        dict.fromkeys(
+            PageRef(page_id=p, route=pages.route(conn, p) or "", target=pages.target_path(t))
+            for t, p in ids.items()
+            if p is not None
+        )
     )
 
 
@@ -383,7 +388,7 @@ def render(dossier: Dossier) -> str:
         lines.insert(0, "Git history unavailable. Impact based on code search only.")
     lines += [f"  {a.id}: {a.text}" for a in t.acs] if t else []
     lines.extend(dossier.research_notes)
-    lines += [f"Targets: {', '.join(p.route for p in d.targets)}"] if d.targets else []
+    lines += [f"Targets: {', '.join(p.target or p.route for p in d.targets)}"] if d.targets else []
     lines += [
         f"{'Blocking' if a.blocking else 'Assumed'}: {a.question} -> {a.assumption or 'ask'}" for a in d.ambiguities
     ]

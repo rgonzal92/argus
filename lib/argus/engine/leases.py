@@ -260,6 +260,9 @@ def brief(
     path, unset = route_values.resolve(
         conn, page.route, route_params or {}, run.run_id, research.binding(conn, page.run_id, page.step)
     )
+    target = page.step.startswith("target:")
+    if target:
+        path, unset = page.step[7:].partition("#")[0], ()
     if not unset and not route_values.direct(conn, path, run.run_id, route_params):
         unset = ("current route declaration or confirmed parameters",)
     names, up = ", ".join(f":{n}" for n in unset), route_values.above(conn, page.route) or "/"
@@ -271,11 +274,12 @@ def brief(
     seen = events.of_type(conn, PREPASS_PAGE, run_id=run.run_id, page_id=page.page_id)
     last = seen[-1].payload if seen else {}
     found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
+    label = f", {page.step}" if target else f", criterion step {page.step}" * bool(page.step)
     lines = [
         f"Explorer brief: run {run.run_id} ({run.mode.value}, {run.budget.value}), page {page.route}"
-        f" (page {page.page_id}){f', criterion step {page.step}' * bool(page.step)}, lease {page.lease_id},"
+        f" (page {page.page_id}){label}, lease {page.lease_id},"
         f" pre-pass {page.prepass.value if page.prepass else 'none'}",
-        *(_criterion(conn, page) if page.step else []),
+        *(_criterion(conn, page) if page.step and not target else []),
         *_last_try(conn, page),
         f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
         if unset
@@ -555,6 +559,11 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached:
     if pid != page.page_id:
         where = (pages.route(conn, pid) if pid else None) or (f"{path} (not a mapped page)" if path else "no page")
         return f"reached {where}, leased {page.route}"
+    if (
+        page.step.startswith("target:")
+        and (path or (steps and steps[-1].payload.get("frame"))) != page.step[7:].partition("#")[0]
+    ):
+        return "wrong requested record or path"
     if not any(e.payload.get("op") in CHECK_OPS for e in steps):
         return "no interaction or assertion recorded"
     return "" if checked.strip() else "no check recorded (--checked)"
