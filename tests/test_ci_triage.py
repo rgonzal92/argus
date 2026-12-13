@@ -380,3 +380,11 @@ def test_ci_names() -> None:
     log = "=== FAILURES ===\n" + "".join(f"___ test_a ___\n{x}.py:2: Error\n" for x in "ba")
     failed = triage(log + "=== short test summary info ===\nFAILED a.py::test_a\nFAILED b.py::test_a")
     assert [f.file for f in failed] == ["b.py", "a.py"]
+
+
+def test_same_pytest_title_in_two_files() -> None:
+    log = _pytest("test_case", "x", "AssertionError")
+    assert [f.test for f in triage(log.replace("test_app.py", "test_other.py") + log)] == [
+        "tests/test_other.py::test_case",
+        "tests/test_app.py::test_case",
+    ]
