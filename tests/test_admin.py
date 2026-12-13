@@ -167,10 +167,16 @@ def test_setup_denies_built_in_reads_of_the_secret_folders(ctx: Ctx) -> None:
     assert call(ctx, "--write-settings").exit == 0
     deny = json.loads(path.read_text())["permissions"]["deny"]
     want = [ctx.argus_dir / "vault", ctx.argus_dir / "approvals", ctx.data_dir]
-    assert deny == [f"Read(/{p.resolve()}/**)" for p in want] + [
+    assert [r for r in deny if r.startswith("Read(")] == [f"Read(/{p.resolve()}/**)" for p in want] + [
         f"Read(/{(ctx.argus_dir / 'guard_policy.json').resolve()})"
     ]
-    assert all(rule.startswith("Read(//") for rule in deny)  # '//' is an absolute path in a permission rule
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "argus"
+    edits = [f"Edit(/{p.resolve()}/**)" for p in [*want, runtime] if p.resolve().is_relative_to("/tmp")]
+    policy = (ctx.argus_dir / "guard_policy.json").resolve()
+    if policy.is_relative_to("/tmp"):
+        edits.append(f"Edit(/{policy})")
+    assert sorted(r for r in deny if r.startswith("Edit(")) == sorted([*edits, f"Edit(//tmp/argus-{os.getuid()}/**)"])
+    assert all(rule.startswith(("Read(//", "Edit(//")) for rule in deny)
     assert f"deny Read(/{ctx.data_dir.resolve()}/**)" in call(ctx).out
 
 

@@ -795,6 +795,19 @@ def test_grafana_denials_name_the_broken_bound(ws: Ws) -> None:
 
 
 # ---------------------------------------------------------------------------------------- fence 4: secrets
+def test_tmp_writes_respect_private_paths(ws: Ws, tmp_path: Path) -> None:
+    assert ws.pre("Write", {"file_path": "/tmp/report.json"}) is None
+    assert ws.pre("Edit", {"file_path": "/tmp/build/output.txt"}) is None
+    assert ws.bash("echo ok > /tmp/report.json") is None
+    assert ws.bash("cp .argus/vault/key /tmp/report.json") == "deny"
+    link = tmp_path / "link"
+    link.symlink_to(ws.root / ".argus" / "vault")
+    assert ws.pre("Write", {"file_path": str(link / "key")}) == "deny"
+    assert ws.bash(f"echo x > {ws.env['XDG_RUNTIME_DIR']}/argus/leases/id") == "deny"
+    del ws.env["XDG_RUNTIME_DIR"]
+    assert ws.pre("Edit", {"file_path": f"/tmp/argus-{os.getuid()}/agents/id"}) == "deny"
+
+
 def test_vault_reads_are_denied_through_any_tool(ws: Ws) -> None:
     vault = ws.root / ".argus" / "vault"
     vault.mkdir()

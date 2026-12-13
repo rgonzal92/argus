@@ -646,10 +646,11 @@ class Call:
         return [*reqs, (method or ("POST" if (data and not get) or up else None), urls)]
 
     def fence_secrets(self) -> Hit | None:
-        """Fence 4: no path reaches the vault, approvals, data folder or guard policy, or walks a folder holding one."""
+        """Fence 4: block protected paths and recursive walks of their parents."""
         # the path checks' budget: a 400-line Python heredoc spends about 55000, and 60000 runs out in about 0.5 s
         deny, inp, self.bases, _WORK[0] = self.pol.lists["secrets.deny_paths"], self.inp, {self.cwd}, 60_000
         dirs = [_resolve(self.ws, p) for p in [*deny, ".argus/guard_policy.json"]]  # the keyfile's folder: deny_paths
+        dirs.append(self.runtime_root())
         dirs += list(map(os.path.realpath, dirs))
         for d in (cds := [a[-1] if a else "~" for c in self.cmds for a in runs(c, "cd", "pushd")]):  # every folder a
             self.bases |= {_resolve(b, d) for b in self.bases}  # later word may start in, from each: subshells undo cds
@@ -704,7 +705,11 @@ class Call:
         pairs += [(n, 0) for n in names] + [("$/" + n, 0) for n in names]  # code may join a name to any folder
         judged = [(p, self.bases) for p in dict.fromkeys(pairs)] + [(p, first) for p in dict.fromkeys(firsts)]
         if any(self.is_secret(w, dirs, up, b) for (w, up), b in judged):
-            return "deny", "secrets.path", "the vault, approval tokens, keyfile and guard policy are off limits"
+            return (
+                "deny",
+                "secrets.path",
+                "the vault, approval tokens, keyfile, runtime and guard policy are off limits",
+            )
         return None
 
     def is_secret(self, word: str, dirs: list[str], up: int, bases: set[str]) -> bool:
@@ -723,10 +728,13 @@ class Call:
                         return True
         return False
 
-    def runtime_dir(self, sub: str) -> str:
-        """<XDG_RUNTIME_DIR>/argus/<sub>, else /tmp/argus-<uid>/<sub>; each level must be ours and 0700."""
+    def runtime_root(self) -> str:
+        """Locate the private runtime without creating it during guard checks."""
         x = os.environ.get("XDG_RUNTIME_DIR")
-        base = os.path.join(x, "argus") if x else f"/tmp/argus-{os.getuid()}"  # noqa: S108 - owner, mode checked
+        return os.path.join(x, "argus") if x else f"/tmp/argus-{os.getuid()}"  # noqa: S108 - owner, mode checked
+
+    def runtime_dir(self, sub: str) -> str:
+        base = self.runtime_root()
         for d in (base, os.path.join(base, sub)):
             os.makedirs(d, 0o700, exist_ok=True)
             if (st := os.lstat(d)).st_mode & 0o170777 != 0o040700 or st.st_uid != os.getuid():

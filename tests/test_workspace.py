@@ -83,6 +83,7 @@ def test_preview_is_read_only_and_settings_are_additive(root: Path) -> None:
     settings.write_text('{"permissions":{"allow":["Read"]},"sandbox":{"excludedCommands":["other"]}}')
     first = preview(root, new=True)
     assert not (root / ".argus").exists() and first.preview["browser"] == "msedge"
+    assert "Edit(//tmp/**)" in first.preview["settings"]
     assert first.selected == [{"id": "web", "role": "frontend", "root": "web"}] and first.discover
     assert first.approval() != preview(root, new=True, settings=False).approval()
     admin.apply_workspace(first, Path("/bin/true"))
@@ -91,6 +92,7 @@ def test_preview_is_read_only_and_settings_are_additive(root: Path) -> None:
     assert ctx.config.source_repos[0].id == "web"
     merged = json.loads(settings.read_text())
     assert merged["permissions"]["allow"][:2] == ["Read", "Bash(argus:*)"]
+    assert merged["permissions"]["allow"].count("Edit(//tmp/**)") == 1
     assert merged["sandbox"]["excludedCommands"] == ["other", "argus", "argus *"]
     assert not ctx.policy.deny.reviewed_ms
     admin.admin_setup(ctx, Args(["--deny-reviewed"]))
@@ -107,6 +109,22 @@ def test_preview_is_read_only_and_settings_are_additive(root: Path) -> None:
     assert not preview(root).discover
     (root / ".argus/config.toml").write_text(first.config + '\n[deny]\nroutes=["/billing"]\n')
     assert preview(root).discover
+
+
+def test_update_adds_tmp_once_and_honours_no_settings(root: Path) -> None:
+    admin.apply_workspace(preview(root, new=True), Path("/bin/true"))
+    settings = root / workspace.SETTINGS
+    old = '{"permissions":{"allow":["Read"],"deny":["Edit(//tmp/private/**)"]}}'
+    settings.write_text(old)
+    skip = preview(root, settings=False)
+    assert skip.preview["settings"] == "leave unchanged"
+    admin.apply_workspace(skip, Path("/bin/true"))
+    assert settings.read_text() == old
+    admin.apply_workspace(preview(root, settings=True), Path("/bin/true"))
+    admin.apply_workspace(preview(root, runtime="r2"), Path("/bin/true"))
+    perms = json.loads(settings.read_text())["permissions"]
+    assert perms["allow"][0] == "Read" and perms["allow"].count("Edit(//tmp/**)") == 1
+    assert perms["deny"][0] == "Edit(//tmp/private/**)"
 
 
 def test_skip_settings_and_no_sources_stay_skipped(root: Path) -> None:
