@@ -8,6 +8,7 @@ is replayed only by a write probe. Harvest never keeps a password field's value 
 
 import asyncio
 import contextlib
+import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -67,6 +68,40 @@ async def act(target: Target, op: MacroOp, value: str, timeout_ms: float = STEP_
         raise ValueError(f"{op} does not act on an element")
 
 
+RENDERED = r"""el => {
+    const ids = new Set();
+    for(let node=el; node; node=node.parentElement) {
+        for(const id of [node.dataset.id,node.dataset.itemid,node.dataset.recordId,
+            node.origin===location.origin && node.pathname]) if(id) ids.add(id);
+    }
+    const overlay = el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
+    const label = overlay && (overlay.getAttribute("aria-label") ||
+        overlay.querySelector('h1,h2,h3,[role="heading"]')?.innerText || overlay.innerText);
+    const visible = node => node.checkVisibility({opacityProperty:true,visibilityProperty:true})
+        && !node.closest('[hidden],[inert],[aria-hidden="true"]')
+        && !/rgba\(.*?, 0\)$/.test(getComputedStyle(node).color);
+    const rendered = visible(el) && [...el.querySelectorAll('*')].every(n=>!n.textContent.trim() || visible(n));
+    return [label, [...ids], rendered ? el.innerText.trim().replace(/\s+/g, " ") : ""];
+}"""
+
+_ELIGIBLE = (
+    """(elements, [text, section]) => elements.flatMap((el,i)=>{
+    const [overlay,ids,value]=("""
+    + RENDERED
+    + """)(el);
+    if (value!==text) return [];
+    if (!section) return [i];
+    if (el.closest('details[open],dialog[open]')) return [i];
+    for(const control of document.querySelectorAll('[aria-controls]')){
+        const target=document.getElementById(control.getAttribute('aria-controls'));
+        if(target?.contains(el) && target.checkVisibility({opacityProperty:true,visibilityProperty:true})
+           && control.matches('[aria-expanded=true],[aria-selected=true]')) return [i];
+    }
+    return [];
+})"""
+)
+
+
 async def wait_for_text(
     page: Page,
     text: str,
@@ -75,28 +110,32 @@ async def wait_for_text(
     exact: bool = False,
     section: bool = False,
     accepts: Callable[[str], bool] | None = None,
-) -> Frame:
-    """Wait until visible text appears in any frame of the page. Raises TimeoutError."""
+    scope: Target | None = None,
+) -> tuple[Frame, Target]:
+    """Require a unique exact rendered result across eligible frames."""
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
-        for frame in page.frames:
-            with contextlib.suppress(Error):  # a frame detached meanwhile
-                if (
-                    (not accepts or accepts(frame.url))
-                    and await (matches := frame.get_by_text(text, exact=exact).filter(visible=True)).count()
-                    and (
-                        not section
-                        or await matches.first.evaluate("""el => !!el.closest(
-                      'dialog[open],[role="dialog"],[role="alertdialog"],details[open],[role="tabpanel"],[aria-expanded="true"],[aria-selected="true"]'
-                    )""")
-                    )
-                    and (
-                        not exact or " ".join((await matches.first.inner_text(timeout=timeout_ms or 1)).split()) == text
-                    )
-                ):
-                    return frame
+        found: list[tuple[Frame, Target]] = []
+        for frame in page.frames[:1] if scope or (exact and accepts) else page.frames:
+            if accepts and not accepts(frame.url):
+                continue
+            with contextlib.suppress(Error):
+                matches = (scope or frame).get_by_text(text, exact=exact)
+                if scope:
+                    matches = matches.or_(scope.filter(has_text=re.compile("^" + re.escape(text) + "$")))
+                matches = matches.filter(visible=True)
+                if not await matches.count():
+                    continue
+                if not exact:
+                    return frame, matches.first
+                found.extend(
+                    (frame, matches.nth(i) if i else matches.first)
+                    for i in await matches.evaluate_all(_ELIGIBLE, [text, section])
+                )
+        if len(found) == 1:
+            return found[0]
         if time.monotonic() >= deadline:
-            raise TimeoutError(f"text {text!r} did not appear within {timeout_ms:.0f} ms")
+            raise TimeoutError(f"Wait for the exact rendered text {text!r} in one visible location")
         await asyncio.sleep(_POLL_S)
 
 

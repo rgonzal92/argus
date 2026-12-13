@@ -53,6 +53,8 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path in ("/sse", "/unfinished"):
             self._stream()
             return
+        elif self.path.startswith("/current?"):
+            extra, payload = {"content-type": "application/json"}, b'{"agencyId":"north"}'
         elif self.path == "/picker":
             extra = {"content-type": "text/html"}
             payload = b"""<button>Menu</button><script>

@@ -117,7 +117,12 @@ def _graphql_error(doc: JsonValue) -> str | None:
     if not isinstance(errors, list) or not errors:
         return _data_error(doc.get("data"))
     first = errors[0]
-    return str(first.get("message") or "") if isinstance(first, dict) else str(first)
+    if not isinstance(first, dict):
+        return str(first)
+    ext, path = first.get("extensions"), first.get("path")
+    code = ext.get("code") if isinstance(ext, dict) else None
+    fields = ".".join(str(x) for x in path if isinstance(x, str)) if isinstance(path, list) else ""
+    return " ".join(str(x) for x in (code, fields, first.get("message")) if x)
 
 
 def _graphql(body: bytes | None) -> tuple[JsonValue, str | None, str | None]:
@@ -592,7 +597,7 @@ class Monitor:
             if error is not None:
                 hit(
                     SignalKind.GRAPHQL_ERROR,
-                    f"{status} {call}: {normalize_message(error)}",
+                    f"{status} {call}: {_one_line(error)[:KEY_CAP]}",
                     f"{call} returned errors (HTTP {status}): {error}",
                 )
                 return

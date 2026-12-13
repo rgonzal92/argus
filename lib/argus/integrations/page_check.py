@@ -302,7 +302,7 @@ async def reproduce(browser: ReproBrowser, plan: ReproPlan) -> tuple[bool | None
         matched = [h for h in await browser.hits() if plan.matches_hit(h)]
     except ReproStepError as e:
         return None, str(e), None
-    return shown or bool(matched), "", next((c for h in matched for c in h.evidence_cas), None)
+    return (bool(matched) if plan.match_keys else shown), "", next((c for h in matched for c in h.evidence_cas), None)
 
 
 @dataclass

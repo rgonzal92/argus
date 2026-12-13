@@ -455,6 +455,12 @@ class ReproPlan(Struct, frozen=True):
                 and self.match_keys
                 and all(k in hit.sig_key.partition(": ")[0].split() for k in self.match_keys)
             )
+        if any(k.startswith("/") or re.fullmatch(r"[1-5]\d\d", k) for k in self.match_keys):
+            return (
+                not self.graphql
+                and hit.kind is SignalKind.HTTP_ERROR
+                and all(k in hit.sig_key.split() for k in self.match_keys)
+            )
         return bool(
             not self.graphql and self.match_keys and all(k in f"{hit.sig_key} {hit.message}" for k in self.match_keys)
         )
