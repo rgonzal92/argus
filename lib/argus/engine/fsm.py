@@ -424,10 +424,9 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
     """T12: the pages of the OPEN obligations go back to QUEUED with their attempts reset."""
     with db.write(conn):
         _get(conn, run_id, live=True)
-        steps = {(p.page_id, p.step) for p in run_pages.for_run(conn, run_id)}
-        own = [(o.page_id, o.ref if (o.page_id, o.ref) in steps else "") for o in _open(conn, run_id) if o.page_id]
+        own = obligations.by_step(conn, run_id, status=O.OPEN)
         pages = sorted({p for p, _ in own})
-        if not pages or not run_pages.requeue(conn, run_id, set(own)):
+        if not pages or not run_pages.requeue(conn, run_id, own):
             raise FsmError(f"{run_id}: no OPEN obligation has a page to re-queue")
         obligations.exploration_resumed(conn, run_id)
         transition(conn, run_id, S.EXPLORING, actor=actor, payload={"pages": list(pages)})

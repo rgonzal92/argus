@@ -753,3 +753,30 @@ def test_criterion_blocks_are_independent_of_the_page_and_each_other(conn: sqlit
         leases.release(conn, claim.lease_id, reason="SubagentStop", now=2000 + n)
     out = view.status(conn, run_id)
     assert "first issue" not in out and f"/a [{AC1}]: Lease released on last attempt" in out
+
+
+def test_close_requeues_only_the_blocked_criterion(conn: sqlite3.Connection) -> None:
+    run_id, ids = _run(conn, {"/a": 1.0}, review=True)
+    pid = ids["/a"]
+    run_pages.set_status_many(conn, run_id, {pid: P.CLEARED})
+    second = f"AC-{2}"
+    for ref in (AC1, second):
+        run_pages.add(conn, run_id, pid, PageReason.TICKET, 1, step=ref)
+        coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, ref, ref, page_id=pid)
+    first, other = coverage.for_run(conn, run_id)
+    lease = _claim(conn, run_id, 1000).lease_id
+    _did(conn, run_id, lease, pid)
+    leases.record_page(
+        conn,
+        lease,
+        outcome="done",
+        resolutions={first.obligation_id: (ObligationStatus.VERIFIED, None, None)},
+        checked="shows result",
+        no_preconditions=[AC1],
+        now=1001,
+    )
+    leases.record_page(conn, _claim(conn, run_id, 1002).lease_id, outcome="blocked", resolutions={}, now=1003)
+    fsm.requeue(conn, run_id)
+    again = _claim(conn, run_id, 1004)
+    assert other.ref in again.brief and AC1 not in again.brief
+    assert leases.claim(conn, run_id, now=1005) is None

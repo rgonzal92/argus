@@ -13,9 +13,9 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
 from argus.core.enums import ResolvedBy
-from argus.core.models import Obligation, Struct
+from argus.core.models import Obligation, RunPage, Struct
 from argus.engine import unverified
-from argus.store import coverage
+from argus.store import coverage, run_pages
 
 Conn = sqlite3.Connection
 _TICKET = "ticket"  # the ref of the drift obligation a changed ticket leaves; a Build seen late leaves `build <new>`
@@ -141,10 +141,24 @@ def prepass_checked(
             _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
 
 
-def page_blocked(conn: Conn, run_id: str, page_id: int, *, now: int | None = None) -> None:
-    """A page ended BLOCKED: its explorer could not reach or test it, so the clean pre-pass load no longer stands
-    for the page and its impacted_page obligation is owed again. One an explorer verified stays."""
-    coverage.reopen_page_check(conn, run_id, page_id, ts_ms=now)
+def by_step(conn: Conn, run_id: str, *, status: O | None = None) -> dict[tuple[int, str], list[Obligation]]:
+    """A criterion belongs to its own step on this Page if present, otherwise to the Page step."""
+    steps = {(p.page_id, p.step) for p in run_pages.for_run(conn, run_id) if p.step}
+    grouped: dict[tuple[int, str], list[Obligation]] = {}
+    for o in coverage.for_run(conn, run_id, status=status, active=True):
+        if o.page_id is None:
+            continue
+        key = (o.page_id, o.ref)
+        if o.kind is not K.ACCEPTANCE_CRITERION or key not in steps:
+            key = (o.page_id, "")
+        grouped.setdefault(key, []).append(o)
+    return grouped
+
+
+def step_blocked(conn: Conn, page: RunPage, *, now: int | None = None) -> None:
+    """Only blocking the Page step invalidates its clean Pre-pass result."""
+    if not page.step:
+        coverage.reopen_page_check(conn, page.run_id, page.page_id, ts_ms=now)
 
 
 def exploration_resumed(conn: Conn, run_id: str) -> None:

@@ -76,8 +76,7 @@ def _explorer(lease_id: str) -> str:
 def _block(conn: sqlite3.Connection, p: RunPage, now: int) -> None:
     """A step out of attempts is BLOCKED; a page step's clean pre-pass load no longer stands for the page."""
     run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED}, step=p.step)
-    if not p.step:
-        obligations.page_blocked(conn, p.run_id, p.page_id, now=now)
+    obligations.step_blocked(conn, p, now=now)
 
 
 def _expire(conn: sqlite3.Connection, now: int) -> None:
@@ -356,8 +355,8 @@ def record_page(
         )
         if done is None:
             raise StaleLease(f"lease {lease_id} is not held")
-        if outcome == "blocked" and not page.step:
-            obligations.page_blocked(conn, page.run_id, page.page_id, now=now)
+        if outcome == "blocked":
+            obligations.step_blocked(conn, page, now=now)
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
             "step": page.step,
