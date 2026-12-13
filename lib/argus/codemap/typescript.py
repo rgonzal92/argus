@@ -660,55 +660,75 @@ class _File:
 
     # ---------------------------------------------------------------- routes
     def routes(self) -> None:
+        constants = {
+            ident.text(): value
+            for d in self.root.find_all(kind="variable_declarator")
+            if (ident := d.field("name"))
+            and (value := d.field("value"))
+            and (decl := d.parent())
+            and decl.text().startswith("const ")
+        }
+        routers = [
+            call
+            for call in self.root.find_all(kind="call_expression")
+            if (fn := callee(call))
+            and fn.text() in ("useRoutes", "createBrowserRouter", "createHashRouter", "createMemoryRouter")
+            and call_args(call)
+        ]
+        names = {call_args(call)[0].text() for call in routers}
+        self.facts.routers = [(spec[1:], sym) for key, (spec, sym, _) in self.imports.items() if key in names]
         for el in _jsx(self.root, self.tsx):
-            if _tag(el) != "Route":
-                continue
-            paths = [
-                _jsx_attrs(a).get("path") for a in el.ancestors() if a.kind() == "jsx_element" and _tag(a) == "Route"
-            ]
-            prefix = [string_literal(p) or "" for p in paths]
-            attrs = _jsx_attrs(el)
-            path = nest(*reversed(prefix), string_literal(attrs.get("path")) or "")
-            target = attrs.get("element") or attrs.get("Component")
-            inner = next(iter(_jsx(target, self.tsx)), None)
-            tag = _tag(inner) if inner else (target.text().strip("{}") if target else "")
-            route = self._route(path, el, tag, "route-jsx", _literal(attrs.get("path")))
-            self.facts.tally("route-nesting", False, n=not all(map(_literal, paths)))
-            if prefix and nest(*reversed(prefix)) != path:  # a nested page renders inside its parent's layout
-                route.refs.append(("renders", f"node:{self.key}#route#{nest(*reversed(prefix))}", ""))
-                self.facts.tally("route-nesting")
+            if _tag(el) == "Route":
+                self._route(el, _jsx_attrs(el), constants, True)
         for obj in self.root.find_all(kind="object"):
             pairs = self._pairs(obj)
             if "path" not in pairs or not ({"element", "Component"} & pairs.keys()):
                 continue
-            paths = [self._pairs(a).get("path") for a in obj.ancestors() if a.kind() == "object"]
-            prefix = [string_literal(p) or "" for p in paths]
-            path = nest(*reversed(prefix), string_literal(pairs["path"]) or "")
-            target = pairs.get("element") or pairs.get("Component")
-            inner = next(iter(_jsx(target, self.tsx)), None)
-            tag = _tag(inner) if inner else (target.text() if target else "")
-            route = self._route(path, obj, tag, "route-object", _literal(pairs["path"]))
-            self.facts.tally("route-nesting", False, n=not all(map(_literal, paths)))
-            if any(prefix) and nest(*reversed(prefix)) != path:  # a child renders inside its parent
-                route.refs.append(("renders", f"node:{self.key}#route#{nest(*reversed(prefix))}", ""))
-                self.facts.tally("route-nesting")
+            parents = obj.ancestors()
+            name = next((n.text() for d in parents if d.kind() == "variable_declarator" and (n := d.field("name"))), "")
+            external = not (name in names or any(c in routers for c in parents))
+            if external and not (name and any(d.kind() == "export_statement" for d in parents)):
+                continue
+            self._route(obj, dict(pairs), constants, False, name if external else "")
+
+    def _route(
+        self, at: SgNode, attrs: dict[str, SgNode | None], constants: dict[str, SgNode], jsx: bool, exported: str = ""
+    ) -> None:
+        rule = "route-jsx" if jsx else "route-object"
+        parents = [
+            a
+            for a in at.ancestors()
+            if (a.kind() == "jsx_element" and _tag(a) == "Route" if jsx else a.kind() == "object")
+        ]
+        prefix = [_path((_jsx_attrs(a) if jsx else self._pairs(a)).get("path"), constants) for a in reversed(parents)]
+        part = _path(attrs.get("path"), constants)
+        target = attrs.get("element") or attrs.get("Component")
+        inner = next(iter(_jsx(target, self.tsx)), None)
+        tag = _tag(inner) if inner else (target.text().strip("{}") if target else "")
+        component = self.comp_target(tag) if tag else None
+        self.facts.tally(rule, part is not None and (component is not None or not tag))
+        parent = nest(*(p or "" for p in prefix))
+        path = nest(parent, part or "")
+        if (any(prefix) and parent != path) or None in prefix:
+            self.facts.tally("route-nesting")
+        if None in prefix or part is None:
+            self.facts.tally("route-nesting", False, n=None in prefix)
+            return
+        node = self.facts.node("route", path, self.line(at))
+        if exported:
+            node.attrs["route_export"] = exported
+        if component:
+            node.refs.append(("imports" if component[1] else "renders", component[0], ""))
+            self.facts.tally("route-lazy", n=component[1])
+        if prefix and parent != path:
+            node.refs.append(("renders", f"node:{self.key}#route#{parent}", ""))
 
     def _pairs(self, obj: SgNode) -> dict[str, SgNode]:
-        out: dict[str, SgNode] = {}
-        for p in obj.children():
-            if p.kind() == "pair" and p.field("key") and p.field("value"):
-                out[p.field("key").text()] = p.field("value")  # type: ignore[union-attr,assignment]
-        return out
-
-    def _route(self, path: str, at: SgNode, tag: str, rule: str, literal: bool) -> NodeFact:
-        """A route node; the rule misses when the path is not a literal or the element names nothing in scope."""
-        route = self.facts.node("route", path, self.line(at))
-        target = self.comp_target(tag) if tag else None
-        self.facts.tally(rule, literal and (target is not None or not tag))
-        if target:
-            route.refs.append(("imports" if target[1] else "renders", target[0], ""))
-            self.facts.tally("route-lazy", n=target[1])
-        return route
+        return {
+            key.text(): value
+            for p in obj.children()
+            if p.kind() == "pair" and (key := p.field("key")) and (value := p.field("value"))
+        }
 
 
 _ZOD_RULES = {"regex": "regex", "email": "type", "url": "type", "optional": "nullable", "nullable": "nullable"}
@@ -771,9 +791,37 @@ def _client_call(call: SgNode) -> str | None:
     )
 
 
-def _literal(node: SgNode | None) -> bool:
-    """No value, or a static one."""
-    return node is None or string_literal(node) is not None
+def _path(node: SgNode | None, constants: dict[str, SgNode], depth: int = 0) -> str | None:
+    if node is None:
+        return ""
+    if depth > 12:
+        return None
+    kind = node.kind()
+    if kind == "identifier" and node.text() in constants:
+        return _path(constants[node.text()], constants, depth + 1)
+    if (
+        kind == "member_expression"
+        and (key := node.field("property"))
+        and (obj := node.field("object"))
+        and (source := constants.get(obj.text()))
+        and source.kind() == "object"
+    ):
+        return next(
+            (
+                _path(p.field("value"), constants, depth + 1)
+                for p in source.children()
+                if (k := p.field("key")) and k.text() == key.text()
+            ),
+            None,
+        )
+    if kind in ("string", "string_fragment"):
+        return node.text() if kind == "string_fragment" else string_literal(node)
+    if kind in ("jsx_expression", "template_string", "template_substitution", "parenthesized_expression") or (
+        kind == "binary_expression" and any(c.text() == "+" for c in node.children())
+    ):
+        parts = [_path(c, constants, depth + 1) for c in node.children() if c.is_named()]
+        return None if None in parts else "".join(p or "" for p in parts)
+    return None
 
 
 def add_operation(facts: FileFacts, op: graphql.Operation, **attrs: Any) -> None:

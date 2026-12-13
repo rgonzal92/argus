@@ -27,6 +27,7 @@ class NodeFact(msgspec.Struct):
 class FileFacts(msgspec.Struct):
     nodes: list[NodeFact] = []
     unresolved: list[tuple[str, str]] = []  # (what the source wrote, reason), for imports no file can satisfy
+    routers: list[tuple[str, str]] = []
     imports: list[str] = []  # every import spec, resolved later against the files indexed then
     reexports: dict[str, list[str]] = {}  # exported name -> [spec, original name]; '*' -> [specs]
     counts: dict[str, int] = {}  # 'rule.<name>.matches' | 'rule.<name>.missed' -> times (sync.rule_counts)

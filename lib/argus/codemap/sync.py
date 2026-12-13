@@ -346,6 +346,7 @@ def _insert(conn: Any, file: tuple[str, str, str, str, int], facts: FileFacts) -
         ("schemas", facts.schemas),
         ("exports", facts.exports),
         ("imports", imports),
+        ("routers", facts.routers),
         ("reexports", facts.reexports),
         ("unresolved", facts.unresolved),
     )
@@ -470,7 +471,18 @@ def resolve_all(conn: Any, contexts: dict[str, typescript.TsContext]) -> tuple[i
         modules,
         lambda r, p, s: resolve(r, p, s)[0],
     )
+    routed = {
+        (path, sym)
+        for (repo, file), module in modules.items()
+        for spec, sym in module.get("routers", [])
+        if (path := resolve(repo, file, spec)[0])
+    }
     for node_id, repo_id, rel, kind, name, a in nodes:
+        if kind == "route" and "route_export" in a:
+            conn.execute(
+                "UPDATE code_nodes SET attrs=json_set(attrs,'$.unrouted',?) WHERE node_id=?",
+                (int(((repo_id, rel), a["route_export"]) not in routed), node_id),
+            )
         # Rebuild only consumers of imports. Their dependencies may have changed independently.
         if "local_rules" in a:
             conn.execute("DELETE FROM schema_constraints WHERE node_id=?", (node_id,))
@@ -575,7 +587,8 @@ def sync_pages(conn: Any) -> None:
     routes is planned as its owning shell page, the mount itself."""
     mounted = _mounted(conn)
     conn.execute("DELETE FROM page_nodes")
-    for node_id, name in conn.execute("SELECT node_id, name FROM code_nodes WHERE kind = 'route'").fetchall():
+    for node_id, name in conn.execute("""SELECT node_id,name FROM code_nodes WHERE kind='route'
+        AND coalesce(attrs->>'unrouted',0)=0""").fetchall():
         if "*" not in name:
             mount = mounted.get(node_id, "/")
             url = route_join(mount_prefix(mount, name), name)

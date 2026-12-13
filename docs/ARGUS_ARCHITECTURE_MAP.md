@@ -224,7 +224,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.surface.daemon`: argusd (spec section 12.1): one asyncio Unix-socket server per workspace that runs the OPS handlers for the thin client.
   - public: `MAX_FRAME`, `READ_S`, `LOCK_WAIT_S`, `Request`, `peer_uid`, `admin_daemon_stop`, `Daemon`, `main`
 - `argus.surface.workspace`: Plan a Workspace change without importing the runtime.
-  - public: `FORMAT`, `SETTINGS`, `digest`, `read`, `target`, `convert`, `runtime_files`, `fingerprint`, `previous_cli`, `mismatch`, `inspect_store`, `snapshot`, `Plan`, `plan`
+  - public: `FORMAT`, `SETTINGS`, `digest`, `read`, `target`, `convert`, `HOOKS`, `runtime_files`, `fingerprint`, `previous_cli`, `mismatch`, `inspect_store`, `snapshot`, `Plan`, `plan`
 
 ### views (level 3)
 
@@ -279,7 +279,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.engine.ports` | `argus.core.models` |
 | `argus.engine.prepass` | `argus.core.enums`, `argus.core.models`, `argus.engine.build_change`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.triage`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.navigation`, `argus.store.research`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.spec_compiler` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.ports`, `argus.store.cas`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals` |
-| `argus.engine.summary` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.leases`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.sweeps`, `argus.engine.triage`, `argus.engine.unverified`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.pages`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.signals` |
+| `argus.engine.summary` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.leases`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.sweeps`, `argus.engine.triage`, `argus.engine.unverified`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.signals` |
 | `argus.engine.sweeps` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.observability`, `argus.engine.fsm`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.triage`, `argus.engine.unverified`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures`, `argus.store.grafana`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.triage` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.obligations`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.pages`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.unverified` | `argus.core.observability` |
