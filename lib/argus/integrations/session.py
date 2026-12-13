@@ -238,6 +238,7 @@ class Session:
         self.steps: list[Taken] = []  # since the last goto
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
+        self._settled_page: Page | None = None
         self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self.path = ""  # and its URL path: a page the store does not know is still somewhere
@@ -273,7 +274,8 @@ class Session:
             notes.append(f"goto failed: {first_line(e)}")
         self.steps = [Taken(step, started) for step in steps]
         self.last_steps = [MacroStep(op=MacroOp.GOTO, target=target)]
-        await self.browser.settle()
+        if await self.browser.settle() and self._quiet is not None:
+            self._settled_page = page
         if why := await self.browser.missing(page, response):
             notes.append(
                 f"{target} reads as not found ({why}): reach the page through the app's links and test it there"
@@ -343,6 +345,7 @@ class Session:
         done, self._quiet = 0, notes
         try:
             for op, target, value in steps:
+                self._settled_page = None
                 args = [a for a, takes in zip((target, value), BATCH_OPS[op], strict=True) if takes]
                 try:
                     await getattr(self, op)(*args)  # goto, click, fill, select, press or wait
@@ -355,7 +358,9 @@ class Session:
             self._quiet, self.last_steps = None, taken
         notes.insert(0, f"batch: {done} of {len(steps)} steps ran")
         page = await self.lease.page()
-        await self.browser.settle()
+        if done < len(steps) or page is not self._settled_page:
+            await self.browser.settle()
+        self._settled_page = None
         if done < len(steps) or any(op in ("goto", "wait") for op, _, _ in steps[:done]):
             return await self._output(page, await self._full(page), notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
@@ -477,8 +482,9 @@ class Session:
 
     async def _changes(self, page: Page, before: str, notes: list[str]) -> str:
         """What changed since `before`; snapshot() has masked every password value."""
-        await self.browser.settle()
+        settled = await self.browser.settle()
         if self._quiet is not None:  # in a batch: no snapshot until its end
+            self._settled_page = page if settled else None
             return await self._output(page, "", notes)
         return await self._output(page, diff(before, await self._full(page)), notes, CHANGE_TOKENS)
 

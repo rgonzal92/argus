@@ -7,6 +7,7 @@ import io
 import sqlite3
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image, ImageDraw
@@ -292,3 +293,20 @@ async def test_layout_returns_with_a_hidden_cross_origin_iframe(admin: Lease, tw
     assert frame.url.startswith(twin.origin("config_tool"))
     async with asyncio.timeout(10):
         assert await layout(page, viewports=("1440x900",)) == []
+
+
+@pytest.mark.asyncio
+async def test_frame_checks_overlap_and_keep_frame_order() -> None:
+    ready = asyncio.Event()
+    entered = []
+
+    async def evaluate(js: str, limit: int) -> list[dict[str, str]]:
+        entered.append(js)
+        if len(entered) == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 1)
+        return [{"kind": "bad_text", "rule": "text", "selector": "p", "message": "NaN"}]
+
+    frames = [Mock(url=url, evaluate=evaluate) for url in ("first", "second")]
+    findings = await audits.run_in_frames(Mock(frames=frames), audits.LAYOUT_JS)
+    assert [f.frame_url for f in findings] == ["first", "second"]

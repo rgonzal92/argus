@@ -24,7 +24,7 @@ from playwright.async_api import ConsoleMessage, Error, Page, Request, Response,
 
 from argus.core.enums import SignalKind
 from argus.core.fingerprint import ID_IN_TEXT, normalize_frame, normalize_route
-from argus.core.models import MonitorHit, encode_json
+from argus.core.models import JsonValue, MonitorHit, encode_json
 from argus.core.sanitize import clean, mask
 from argus.integrations import audits, watch
 from argus.integrations.browser_pool import Lease, page_of
@@ -110,14 +110,7 @@ def _data_error(obj: object, depth: int = 0) -> str | None:
     return next((e for v in obj.values() if (e := _data_error(v, depth + 1))), None)
 
 
-def _graphql_error(body: bytes | None) -> str | None:
-    """The first message of a GraphQL errors[] in a JSON body, else of an error inside its data; None when neither."""
-    if not body or len(body) > JSON_CAP:
-        return None
-    try:
-        doc = json.loads(body)
-    except ValueError:
-        return None
+def _graphql_error(doc: JsonValue) -> str | None:
     if not isinstance(doc, dict):
         return None
     errors = doc.get("errors")
@@ -127,16 +120,16 @@ def _graphql_error(body: bytes | None) -> str | None:
     return str(first.get("message") or "") if isinstance(first, dict) else str(first)
 
 
-def _graphql_drift(body: bytes | None) -> str | None:
-    """How a 2xx JSON answer to a GraphQL call breaks the contract: 'invalid-json', or 'missing-data' for an object
-    with neither data nor errors. None when it holds, is empty, or is over JSON_CAP; a batched list is not read."""
+def _graphql(body: bytes | None) -> tuple[JsonValue, str | None, str | None]:
+    """Decode once for learning, error detection and response checks."""
     if not body or len(body) > JSON_CAP:
-        return None
+        return None, None, None
     try:
         doc = json.loads(body)
     except ValueError:
-        return "invalid-json"
-    return "missing-data" if isinstance(doc, dict) and not doc.keys() & {"data", "errors"} else None
+        return None, None, "invalid-json"
+    drift = "missing-data" if isinstance(doc, dict) and not doc.keys() & {"data", "errors"} else None
+    return doc, _graphql_error(doc), drift
 
 
 class Monitor:
@@ -166,6 +159,7 @@ class Monitor:
         self._started: dict[Request, float] = {}
         self.watch = watch.Watch(contract)
         self._unset = route_values.unset(conn)  # ':name' routes with no value yet: an API reply may hold one
+        self._pending: dict[tuple[Page | None, str], list[tuple[str | None, SignalKind, str, str, str]]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
     # -------------------------------------------------- public
@@ -353,9 +347,31 @@ class Monitor:
         if not fresh or self._quiet(route, kind, sig_key):
             return
 
+        # Playwright delivers a single console burst across separate event loop turns.
+        key = (page, url)
+        batch = self._pending.setdefault(key, [])
+        batch.append((route, kind, sig_key, message, frame_url))
+        if len(batch) > 1:
+            return
+
+        def stop(*_: object) -> None:
+            if self._pending.get(key) is batch:
+                del self._pending[key]
+
+        if page is not None:
+            page.on("framenavigated", stop)
+
         async def record() -> None:
-            evidence = await self._flush(page, f"{kind}: {message}")
-            self._store(url, route, kind, sig_key, message, evidence, frame_url)
+            try:
+                await asyncio.sleep(0.01)
+                current = self._pending.get(key) is batch and page is not None and page.url == url
+            finally:
+                stop()
+                if page is not None:
+                    page.remove_listener("framenavigated", stop)
+            evidence = await self._flush(page if current else None, f"{kind}: {message}")
+            for item_route, item_kind, sig, text, frame in batch:
+                self._store(url, item_route, item_kind, sig, text, evidence, frame)
 
         self._spawn(record())
 
@@ -421,16 +437,24 @@ class Monitor:
         elif response.status >= 400:
             self._http_error(response, shape)
         elif "json" in ctype and request.resource_type in API_RESOURCE_TYPES and not shape.auth:
-            self._spawn(self._learn(response, shape, None))
+            self._spawn(self._learn_rest(response, shape))
 
-    async def _learn(self, response: Response, shape: Shape, body: bytes | None) -> None:
-        """Feed one 2xx first-party JSON exchange to the lease's watcher; the body is read here unless given.
-        A body over JSON_CAP is not parsed: a chunked reply has no Content-Length to tell beforehand."""
-        with contextlib.suppress(Error, ValueError):  # the page closed meanwhile, or no JSON after all
-            body = body if body is not None else await response.body()
-            if len(body) > JSON_CAP:
-                return
-            sent, got = response.request.post_data_json if response.request.post_data else None, json.loads(body)
+    async def _learn_rest(self, response: Response, shape: Shape) -> None:
+        size = response.headers.get("content-length", "")
+        if (
+            response.headers.get("content-encoding", "identity").lower() == "identity"
+            and size.isdecimal()
+            and int(size) > JSON_CAP
+        ):
+            return
+        with contextlib.suppress(Error, ValueError):
+            body = await response.body()
+            if len(body) <= JSON_CAP:
+                self._learn(response, shape, json.loads(body))
+
+    def _learn(self, response: Response, shape: Shape, got: JsonValue) -> None:
+        with contextlib.suppress(Error, ValueError):
+            sent = response.request.post_data_json if response.request.post_data else None
             call = shape.call_key
             for kind, key, message in self.watch.saw(
                 shape.method,
@@ -461,8 +485,10 @@ class Monitor:
         if size.isdigit() and int(size) <= JSON_CAP:  # no header (chunked): read, then capped by _graphql_error
             with contextlib.suppress(Error):  # the page or context closed meanwhile
                 body = await response.body()
-        error, status, call = _graphql_error(body), response.status, shape.call_key
-        drift = _graphql_drift(body) if is_json else "non-json" if body else None
+        status, call = response.status, shape.call_key
+        doc, error, drift = _graphql(body)
+        if not is_json:
+            drift = "non-json" if body else None
         if error is not None:
             key, message = f"{status} {call}: {normalize_message(error)}", f"{call} returned errors (HTTP {status})"
             self._hit(page_of(response.request), SignalKind.GRAPHQL_ERROR, key, f"{message}: {error}")
@@ -471,8 +497,8 @@ class Monitor:
         elif drift and status < 300 and not shape.auth:
             key, message = f"{status} {call}: {drift}", f"{call} returned {drift} (HTTP {status})"
             self._hit(page_of(response.request), SignalKind.SCHEMA_DRIFT, key, message)
-        elif body and is_json and status < 300 and not shape.auth:
-            await self._learn(response, shape, body)
+        elif body and len(body) <= JSON_CAP and is_json and status < 300 and not shape.auth:
+            self._learn(response, shape, doc)
 
 
 def attach(

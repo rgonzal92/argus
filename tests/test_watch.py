@@ -220,11 +220,11 @@ def test_the_monitor_feeds_each_json_reply_once_and_queues_what_it_learns(tmp_pa
 
     async def go() -> tuple[list[tuple[SignalKind, str]], list[Any]]:
         mon, hits, queued = _fake_monitor(conn, read)
-        await mon._learn(_response(listed), read, None)
-        await mon._learn(_response(b'{"data": {"saveAdminAlertRules": {"ok": true}}}', _sent(9)), save, None)
+        await mon._learn_rest(_response(listed), read)
+        await mon._learn_rest(_response(b'{"data": {"saveAdminAlertRules": {"ok": true}}}', _sent(9)), save)
         await mon._check_graphql(_response(listed), read, True)  # the GraphQL path hands its body on
-        await mon._learn(_response(b"x" * (monitors.JSON_CAP + 1)), read, None)  # over the cap: not parsed
-        await mon._learn(_response(b"<html>"), read, None)  # no JSON after all
+        await mon._learn_rest(_response(b"x" * (monitors.JSON_CAP + 1)), read)  # over the cap: not parsed
+        await mon._learn_rest(_response(b"<html>"), read)  # no JSON after all
         mon._on_response(_response(b"[]"))  # GraphQL: checked, then learned from
         mon.lease.network.shape = lambda _r: _shape("", False, "/api/units")  # type: ignore[method-assign, assignment]
         mon._on_response(_response(b'[{"id": "u1", "mode": "Auto"}]'))  # a plain REST reply
@@ -283,3 +283,33 @@ def test_a_refresh_is_one_keep_alive_tick_and_says_whether_the_session_lives() -
         return [await auth.refresh(), await auth.refresh()]
 
     assert asyncio.run(go()) == [True, False] and ticked == ["tick", "tick"]
+
+
+@pytest.mark.asyncio
+async def test_response_work_is_bounded(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _shape("List", False)
+    mon, _, _ = _fake_monitor(conn, shape)
+    loads = json.loads
+    calls = []
+
+    def decode(body: bytes) -> Any:
+        calls.append(body)
+        return loads(body)
+
+    monkeypatch.setattr(json, "loads", decode)
+    body = b'{"data": {"items":[]}}'
+    await mon._check_graphql(_response(body), shape, True)
+    assert calls == [body]
+    response = _response(body)
+    response.headers["content-length"] = str(monitors.JSON_CAP + 1)
+    read = response.body
+
+    async def forbidden() -> bytes:
+        raise AssertionError("oversized response read")
+
+    response.body = forbidden
+    await mon._learn_rest(response, shape)
+    response.headers["content-encoding"] = "gzip"
+    response.body = read
+    await mon._learn_rest(response, shape)
+    assert calls == [body, body]
