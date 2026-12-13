@@ -626,6 +626,17 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     first, last = events.of_type(conn, BROWSER_STEP, run_id=rid)
     assert first.page_id == last.page_id == pid and first.payload["frame"] == last.payload["frame"] == "/units/u7"
     assert "live" not in first.payload and last.payload["live"] == [research.scope("u7")]
+    match.is_visible = AsyncMock(return_value=True)
+    await rt.recheck(lid)
+    match.evaluate.return_value = [False, ["u8"], "red"]
+    with pytest.raises(ValueError, match="evidence changed"):
+        await rt.recheck(lid)
+    match.evaluate.return_value = [False, ["u7"], "red chip"]
+    with pytest.raises(session.SessionError, match="exact rendered"):
+        await b.assertion("red", "row", "")
+    match.element_handle.return_value.owner_frame.return_value = None
+    with pytest.raises(session.SessionError, match="exact rendered"):
+        await b.assertion("red", "row", "")
     net.lookup.streams.clear()
     with pytest.raises(ValueError, match="live evidence"):
         rt.reached(lid, require_complete=True)
@@ -1069,6 +1080,9 @@ def test_overlay_needs_its_source_and_a_scoped_dialog(
     with pytest.raises(ValueError, match="overlay"):
         mapper.save(conn, json.dumps([overlay]), {AC1: FAULT})
     overlay["sources"].append(["web", "App.tsx", 2])
+    forged = overlay | {"serving": overlay["serving"] | {"marker": "invented"}}
+    with pytest.raises(ValueError, match="identity"):
+        mapper.save(conn, json.dumps([forged]), {AC1: FAULT})
     mapper.save(conn, json.dumps([overlay]), {AC1: FAULT})
     assert not route_values.direct(conn, "/orders")
     assert not route_values.on_screen(conn, "/orders", "run", AC1, "/orders", "shell")
@@ -1445,3 +1459,39 @@ def test_ticket_result_excludes_precondition() -> None:
     goal = "a unit with status Fault shows a red chip"
     assert not ticket_result(goal, "Fault")
     assert ticket_result(goal, "red chip")
+
+
+def test_agency_query_requires_contiguous_citation(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    git(tmp_path, "init", "-q")
+    (tmp_path / "Store.ts").write_text(
+        'localStorage.getItem("agency"); localStorage.setItem("agency", id); fetch("/graphql")\n'
+        "const query = `query Current($agencyId: ID!) {\n"
+        "  viewer(agencyId: $agencyId) { id } }`\n"
+        "other(agencyId: $agencyId)\n"
+    )
+    commit(tmp_path, "store")
+    sync.sync(conn, [RepoConfig(id="web", role="frontend", root=".")], tmp_path)
+    agency = {
+        "key": "agency",
+        "storage": ["localStorage"],
+        "field": "agencyId",
+        "path": "/graphql",
+        "operation": "Current",
+    }
+
+    def save(line: int, root: str) -> None:
+        fact = {
+            "kind": "tenant",
+            "note": "active agency",
+            "agency": agency | {"root": root},
+            "sources": [["web", "Store.ts", n] for n in (1, 2, line)],
+        }
+        mapper.save(conn, json.dumps([fact]), {})
+
+    with pytest.raises(ValueError, match="root field"):
+        save(4, "")
+    with pytest.raises(ValueError, match="root field"):
+        save(3, "other")
+    save(3, "")
+    stored = research.agency(conn)
+    assert stored and stored.root == "viewer"
