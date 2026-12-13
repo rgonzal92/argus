@@ -360,6 +360,7 @@ def test_a_locator_the_file_repeats_is_patched_in_the_failing_test_only(
     (root / "tests" / "app.spec.ts").write_text(TWO_TESTS)
     _store(conn, healed=True)
     [f] = triage(_playwright("second", CTA))
+    assert suggest_patch(conn, msgspec.structs.replace(f, line=None), root) is None
     patch = suggest_patch(conn, msgspec.structs.replace(f, line=line), root)
     assert patch is not None and patch.count('\n-  await page.getByTestId("cta-7")') == 1
     assert "@@ -7," in patch or "@@ -6," in patch or "@@ -5," in patch  # the hunk sits in the second test
@@ -369,3 +370,13 @@ def test_a_locator_the_file_repeats_is_patched_in_the_failing_test_only(
     text = (root / "tests" / "app.spec.ts").read_text()
     assert text.index('getByTestId("cta-7")') < text.index("test.only")  # the first test keeps its call
     assert text.count('getByTestId("save-button")') == 1
+
+
+def test_ci_names() -> None:
+    [pw] = triage("  1) [Mobile Chrome] › test file.ts:5:2 › abc")
+    assert pw.file == "test file.ts"
+    [py] = triage("FAILED a.py::test_x[one two] - Error")
+    assert py.test.endswith("[one two]")
+    log = "=== FAILURES ===\n" + "".join(f"___ test_a ___\n{x}.py:2: Error\n" for x in "ba")
+    failed = triage(log + "=== short test summary info ===\nFAILED a.py::test_a\nFAILED b.py::test_a")
+    assert [f.file for f in failed] == ["b.py", "a.py"]
