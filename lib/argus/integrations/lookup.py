@@ -11,13 +11,15 @@ from playwright.async_api import WebSocketRoute
 from argus.store.research import Agency, scope
 
 
-def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    if len(dict(pairs)) != len(pairs):
-        raise ValueError("duplicate field")
+def unique(pairs: list[tuple[str, Any]], *, complete: bool = False) -> dict[str, Any]:
+    if len(dict(pairs)) != len(pairs) or (complete and ("hasNextPage", True) in pairs):
+        raise ValueError("duplicate field or incomplete page")
     return dict(pairs)
 
 
-def operation(doc: Any, mutations: frozenset[str], kind: str = "query", field: str = "") -> str | None:
+def operation(
+    doc: Any, mutations: frozenset[str], kind: str = "query", field: str = "", root_name: str = ""
+) -> str | None:
     if (
         not isinstance(doc, dict)
         or set(doc) - {"query", "operationName", "variables"}
@@ -41,15 +43,29 @@ def operation(doc: Any, mutations: frozenset[str], kind: str = "query", field: s
     selected = doc.get("operationName", names[0] if len(names) == 1 else None)
     if not isinstance(selected, str) or selected not in names:
         return None
-    if field:
+    if field or root_name:
         node = next(
             n for n in defs if isinstance(n, OperationDefinitionNode) and (n.name.value if n.name else "") == selected
         )
-        if field not in {v.variable.name.value for v in node.variable_definitions or ()} or not any(
-            arg.name.value == field and isinstance(arg.value, VariableNode) and arg.value.name.value == field
-            for root in node.selection_set.selections
-            if isinstance(root, FieldNode)
-            for arg in root.arguments or ()
+        if (
+            (field and sum(v.variable.name.value == field for v in node.variable_definitions or ()) != 1)
+            or len(node.selection_set.selections) != 1
+            or not isinstance(first := node.selection_set.selections[0], FieldNode)
+            or first.alias
+            or first.directives
+            or (root_name and first.name.value != root_name)
+            or (
+                field
+                and (
+                    sum(arg.name.value == field for arg in first.arguments or ()) != 1
+                    or not any(
+                        arg.name.value == field
+                        and isinstance(arg.value, VariableNode)
+                        and arg.value.name.value == field
+                        for arg in first.arguments or ()
+                    )
+                )
+            )
         ):
             return None
     return selected
@@ -97,13 +113,21 @@ class Lookup:
     def __init__(self) -> None:
         self.failures: Counter[str] = Counter()
         self.agency: Agency | None = None
-        self.expected = ""
-        self.blocked_sockets = 0
+        self.expected, self.blocked_sockets, self.proven = "", 0, False
+        self.used: set[str] = set()
         self.streams: dict[WebSocketRoute, dict[str, set[str]]] = {}
-        self.proven = False
 
-    def live(self, records: tuple[str, ...]) -> list[str]:
-        return [rid for rid in records if any(rid in ids for subs in self.streams.values() for ids in subs.values())]
+    def invalidate_records(self) -> None:
+        for subs in self.streams.values():
+            subs.update({key: set() for key in subs})
+
+    def live(self, records: tuple[str, ...], *, fresh: bool = False) -> list[str]:
+        return [
+            rid
+            for rid in records
+            if (not fresh or rid not in self.used)
+            and any(rid in ids for subs in self.streams.values() for ids in subs.values())
+        ]
 
     def fail(self, why: str) -> None:
         self.failures[why] += 1
@@ -119,7 +143,7 @@ class Lookup:
         a, path = self.agency, urlsplit(url).path
         try:
             if path.rstrip("/").lower().endswith("/graphql"):
-                reply = json.loads(response)
+                reply = json.loads(response, object_pairs_hook=lambda pairs: unique(pairs, complete=True))
                 if (
                     not isinstance(reply, dict)
                     or reply.get("errors")
@@ -140,7 +164,18 @@ class Lookup:
                     return
             if a and path == a.path:
                 doc = payload(method, url, body) if a.operation else {}
-                if a.operation and operation(doc, frozenset(), field="" if a.header else a.field) != a.operation:
+                if a.operation and (
+                    operation(
+                        doc,
+                        frozenset(),
+                        field="" if a.header else a.field,
+                        root_name=(root := a.root or a.operation[:1].lower() + a.operation[1:]),
+                    )
+                    != a.operation
+                    or not path.rstrip("/").lower().endswith("/graphql")
+                    or not isinstance(reply["data"], dict)
+                    or reply["data"].get(root) is None
+                ):
                     return
                 value = (
                     headers.get(a.header.lower())
@@ -163,8 +198,7 @@ class Lookup:
                 self.fail("live updates unavailable")
             await ws.close()
             return
-        server = ws.connect_to_server()
-        subscriptions: dict[str, set[str]] = {}
+        server, subscriptions = ws.connect_to_server(), dict[str, set[str]]()
         self.streams[ws] = subscriptions
 
         async def disconnected(code: int | None, reason: str | None) -> None:
@@ -196,6 +230,7 @@ class Lookup:
                                     and msg["id"] not in subscriptions
                                     and operation(doc, mutations, "subscription", a.field) is not None
                                     and doc["query"] == a.subscription
+                                    and type(doc["variables"][a.field]) in (int, str)
                                     and str(doc["variables"][a.field]) == self.expected
                                 )
                             )
@@ -215,7 +250,7 @@ class Lookup:
 
         def receive(message: str | bytes) -> None:
             try:
-                msg = json.loads(message, object_pairs_hook=unique)
+                msg = json.loads(message, object_pairs_hook=lambda pairs: unique(pairs, complete=True))
                 kind = msg.get("type")
                 if kind in ("next", "error", "complete") and msg.get("id") not in subscriptions:
                     self.fail("unknown live response")
@@ -232,6 +267,7 @@ class Lookup:
                     self.fail("subscription error")
                 elif kind == "next" and msg.get("id") in subscriptions:
                     subscriptions[msg["id"]] = _record_ids(msg["payload"]["data"])
+                    self.used.difference_update(subscriptions[msg["id"]])
             except (ValueError, TypeError, AttributeError, RecursionError):
                 self.fail("unknown live response")
             ws.send(message)

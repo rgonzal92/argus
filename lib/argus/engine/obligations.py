@@ -124,17 +124,18 @@ def explored(
     return Explored(tuple(resolved), tuple(verified), reasons, retry)
 
 
-def alternatives(conn: Conn, run_id: str) -> set[str]:
+def alternatives(conn: Conn, run_id: str, rows: list[Obligation] | None = None) -> set[str]:
+    checks = rows if rows is not None else coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION, active=True)
+    verified = {o.ref for o in checks if not o.archived and o.kind is K.ACCEPTANCE_CRITERION and o.status is O.VERIFIED}
     return {
-        row[0]
-        for row in conn.execute(
+        ref
+        for ref, winner in conn.execute(
             """
-        SELECT s.ref FROM screens s JOIN screens winner USING(run_id,criterion,alternative)
-        JOIN coverage_obligations o ON o.run_id=winner.run_id AND o.ref=winner.ref
-        WHERE s.run_id=? AND s.alternative<>'' AND o.kind='acceptance_criterion'
-            AND o.status='VERIFIED' AND o.archived=0 AND winner.ref<>s.ref""",
+        SELECT s.ref,winner.ref FROM screens s JOIN screens winner USING(run_id,criterion,alternative)
+        WHERE s.run_id=? AND s.alternative<>'' AND winner.ref<>s.ref""",
             (run_id,),
         )
+        if winner in verified
     }
 
 

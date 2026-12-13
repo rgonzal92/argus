@@ -17,8 +17,6 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from types import EllipsisType
 
-import msgspec
-
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
 from argus.core.models import JsonValue, RunRecord, ticket_result
 from argus.engine import build_change, decisions, fsm, hydrator, leases, obligations, triage
@@ -43,13 +41,6 @@ S, K, OB = RunStatus, ObligationKind, ObligationStatus
 
 class PrepassError(Exception):
     pass
-
-
-def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
-    run = runs.get(conn, run_id)
-    if run is None:
-        raise PrepassError(f"no run {run_id}")
-    return run
 
 
 def _env_failed(conn: sqlite3.Connection, run: RunRecord, env: EnvReport, now: int) -> None:
@@ -86,7 +77,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
     that is all. Else prepass_started_ms is stamped, once, and a warning is logged."""
     now = now or now_ms()
     with db.write(conn):
-        run = _run(conn, run_id)
+        run = fsm.require(conn, run_id, missing=PrepassError)
         running = run.status is S.PREPASS_RUNNING
         if running:
             conn.execute("UPDATE investigation SET blocked=NULL WHERE run_id=?", (run_id,))
@@ -106,7 +97,7 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
 def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     """The Run's pages without a pre-pass result, highest priority first, each with its macro and the macros
     recorded for its open acceptance criteria. An interrupted pre-pass resumes from these."""
-    run = _run(conn, run_id)
+    run = fsm.require(conn, run_id, missing=PrepassError)
     open_acs = coverage.for_run(conn, run_id, status=OB.OPEN, kind=K.ACCEPTANCE_CRITERION)
     tasks = []
     for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None and not p.step):
@@ -127,9 +118,17 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
             if key
             else []
         )
-        acs = tuple(names)
-        task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build)
-        tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))
+        tasks.append(
+            PageTask(
+                run_id=run_id,
+                page_id=p.page_id,
+                route=p.route,
+                build=run.build,
+                tenant=run.tenant,
+                macro=macro.name if macro else None,
+                ac_macros=tuple(names),
+            )
+        )
     return tasks
 
 
@@ -160,7 +159,7 @@ def record(
     owns = [triage.own_change(conn, run_id, page_id, f, facts) for f in outcome.findings]
     service = next(iter(facts.services(page_id)), None)
     with db.write(conn):
-        current = _run(conn, run_id)
+        current = fsm.require(conn, run_id, missing=PrepassError)
         if current.status is not S.PREPASS_RUNNING or (build is not ... and current.build != build):
             return False
         if not any(p.page_id == page_id and p.prepass is None and not p.step for p in run_pages.for_run(conn, run_id)):
@@ -173,7 +172,16 @@ def record(
         trace = next(iter(traces), None)
         found = [
             triage.observe(
-                conn, run_id, f, own_change=own, via=via, page_id=page_id, trace_id=trace, evidence_cas=cas, actor=ACTOR
+                conn,
+                run_id,
+                f,
+                own_change=own,
+                via=via,
+                page_id=page_id,
+                trace_id=trace,
+                evidence_cas=cas,
+                actor=ACTOR,
+                hits=outcome.hits,
             )
             for f, (own, via) in zip(outcome.findings, owns, strict=True)
         ]
@@ -191,7 +199,7 @@ def record(
         page |= {"auth_expired": outcome.auth_expired, "found": [f"{h.kind}: {h.message}" for h in outcome.hits[:5]]}
         events.append(conn, run_id, ACTOR, PREPASS_PAGE, page, page_id=page_id, ts_ms=now)
         if outcome.auth_expired:
-            _signed_out(conn, _run(conn, run_id), now)
+            _signed_out(conn, fsm.require(conn, run_id, missing=PrepassError), now)
         return True
 
 
@@ -199,7 +207,7 @@ def finish(conn: sqlite3.Connection, run_id: str) -> RunRecord:
     """T6, the dispatch policy, then advance (T9 when nothing is queued), in one write. A Run no longer
     PREPASS_RUNNING (another process moved it) is returned as it is."""
     with db.write(conn):
-        if (run := _run(conn, run_id)).status is not S.PREPASS_RUNNING:
+        if (run := fsm.require(conn, run_id, missing=PrepassError)).status is not S.PREPASS_RUNNING:
             return run
         fsm.transition(conn, run_id, S.DISPATCHED, actor=ACTOR)
         leases.apply(conn, run_id)
@@ -225,12 +233,12 @@ async def run(
     # on the daemon's event loop, so while another connection holds the lock, every command the daemon is serving
     # waits with them, up to the 5 s busy timeout. Writes are short; if the wait shows, open them with awrite.
     if not apply_env(conn, run_id, env):
-        return _run(conn, run_id)
+        return fsm.require(conn, run_id, missing=PrepassError)
     if prepare:
         await prepare()
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
 
-    ticket_key = _run(conn, run_id).ticket_key
+    ticket_key = fsm.require(conn, run_id, missing=PrepassError).ticket_key
     history: asyncio.Task[None] | None = None
 
     async def one(task: PageTask) -> None:
@@ -265,6 +273,6 @@ async def run(
     todo = pending(conn, run_id)  # pages without ':name' parts first: their links teach the others' values
     for wave in ([t for t in todo if ":" not in t.route], [t for t in todo if ":" in t.route]):
         await asyncio.gather(*(one(t) for t in wave))
-    if _run(conn, run_id).status is S.PREPASS_RUNNING and not pending(conn, run_id):
+    if fsm.require(conn, run_id, missing=PrepassError).status is S.PREPASS_RUNNING and not pending(conn, run_id):
         return finish(conn, run_id)
-    return _run(conn, run_id)
+    return fsm.require(conn, run_id, missing=PrepassError)

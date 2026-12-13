@@ -77,9 +77,13 @@ async def env_via(lease: Lease, base: str, env: EnvConfig) -> EnvReport:
             return Answer(url=url, error=macros.first_line(e)[:200])
         try:
             to = urljoin(url, where) if (where := resp.headers.get("location", "")) else ""
-            body = await resp.body() if 200 <= resp.status < 300 else b""
-            sign_in = bool(to) and is_auth_call(lease.network.cfg.policy, to)
-            return Answer(url=url, status=resp.status, body=body, location=to, sign_in=sign_in)
+            return Answer(
+                url=url,
+                status=resp.status,
+                body=await resp.body() if 200 <= resp.status < 300 else b"",
+                location=to,
+                sign_in=bool(to) and is_auth_call(lease.network.cfg.policy, to),
+            )
         finally:
             await resp.dispose()
 
@@ -560,6 +564,7 @@ class BrowserRuntime:
                             body.update(
                                 {
                                     "session": s.session_id,
+                                    "graphql": list(getattr(s, "graphql", [])) if idx == len(taken) - 1 else [],
                                     "path": mask(path),
                                     "frame": mask(frame),
                                     "records": list(records),

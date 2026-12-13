@@ -358,7 +358,8 @@ class LeaseBrowser:
                 else "shell"
             )
             self.records = tuple(research.scope(v) for v in identity) if target else ()
-            self.live = tuple(self.lease.network.lookup.live(self.records))
+            self.live = tuple(self.lease.network.lookup.live(self.records, fresh=True))
+            self.lease.network.lookup.used.update(self.live)
 
     async def eval(self, expression: str, scope: str | None = None, *, refs: str = "") -> object:
         with _errors("eval: "):
@@ -410,8 +411,7 @@ class Session:
         self._quiet: list[str] | None = None  # in a batch: where a step's notes go instead of an output
         self.page_id: int | None = None  # the stored page the browser was on at the last output
         self.path = ""  # and its URL path: a page the store does not know is still somewhere
-        self._shown = ""  # the latest full snapshot the model saw: change reports compare against it
-        self._scoped = ""  # the latest scoped snapshot, for the role and name of its refs
+        self._shown = self._scoped = ""  # full and scoped snapshots
         self._told: set[str] = set()  # hosts whose refused writes an output has named
         self._write_mark = browser.allowed_writes()  # allowed writes since the last goto
 
@@ -652,6 +652,11 @@ class Session:
             frame_pid, path, frame, *_ = self.locations[-1]
             if frame != path:
                 self.page_id = frame_pid
+        self.graphql = [
+            mask(h.sig_key)
+            for h in hits
+            if h.kind == "graphql_error" and urlsplit(h.frame_url or h.url).path == self.path
+        ]
         self.evidence += [c for h in hits for c in h.evidence_cas]
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         for b in self.browser.drain_blocks():  # a deny rule's block every time; a host that is no staging

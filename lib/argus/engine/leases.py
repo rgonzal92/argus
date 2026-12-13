@@ -560,13 +560,17 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached:
     return "" if checked.strip() else "no check recorded (--checked)"
 
 
-def _empty_search(steps: list[Event], search: str) -> bool:
+def _empty_search(steps: list[Event], search: str, goal: str) -> bool:
     """Require a filter on the named list and an explicit empty result after it."""
     source, _, value = map(str.strip, search.partition("|"))
     final = steps[-1].payload
     if not (
         source
         and value
+        and (
+            not (pre := hydrator.preconditions(goal))
+            or re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", " ".join(pre), re.I)
+        )
         and final.get("target")
         and final.get("op") == "wait"
         and final.get("frame") == source
@@ -737,7 +741,7 @@ def record_page(
                 raise ValueError(
                     f'No live update observed. argus run record-page --lease {lease_id} --done --missing "live updates"'
                 )
-            if o.ref in no_match and not (steps and _empty_search(steps, (searches or {}).get(o.ref, ""))):
+            if o.ref in no_match and not (steps and _empty_search(steps, (searches or {}).get(o.ref, ""), o.text)):
                 raise ValueError(
                     f"No search recorded with a matching filter and scoped empty result. "
                     f'argus run record-page --lease {lease_id} --done --missing "complete search"'
@@ -762,6 +766,7 @@ def record_page(
                         rule,
                         steps[:-1],
                         research.scope(data[o.ref][0]) if o.ref in data else "",
+                        research.settings(conn, key, per_record=True),
                     )
             elif (
                 resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED

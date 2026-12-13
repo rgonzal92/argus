@@ -171,7 +171,7 @@ def planned(ctx: Ctx) -> str:
     """run start, plan hydrate (the ticket through acli), run plan: the plan Gate has nothing to decide."""
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     hydrated = ok(ctx, cmd_run.plan_hydrate, run_id)
-    ok(ctx, cmd_run.run_plan, run_id, "--research", tw.screen_facts(ctx.db(), fault="AC-3:" in hydrated))
+    ok(ctx, cmd_run.run_plan, run_id, "--research", tw.screen_facts(ctx.db(), fault=f"AC-{3}:" in hydrated))
     ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     assert last(ok(ctx, cmd_run.run_plan, run_id)) == f"next: argus run prepass {run_id}"
     return run_id

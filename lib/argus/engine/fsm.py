@@ -85,10 +85,10 @@ class GuardRefused(FsmError):
         self.reasons = reasons
 
 
-def require(conn: Conn, run_id: str, *, live: bool = False) -> RunRecord:
+def require(conn: Conn, run_id: str, *, live: bool = False, missing: type[Exception] = FsmError) -> RunRecord:
     run = runs.get(conn, run_id)
     if run is None:
-        raise FsmError(f"no run {run_id}")
+        raise missing(f"no run {run_id}")
     if live and run.status in TERMINAL:
         raise IllegalTransition(f"{run_id} is {run.status}: it takes no more commands")
     return run
@@ -269,7 +269,7 @@ def _result(conn: Conn, run: RunRecord) -> tuple[QAStatus | None, list[str]]:
     missing = sorted(own - linked)
     if own & linked:
         return QAStatus.FAILED, missing
-    satisfied = obligations.alternatives(conn, run.run_id)
+    satisfied = obligations.alternatives(conn, run.run_id, owed)
     if missing or any(
         o.status is not O.VERIFIED
         and not (o.kind is K.ACCEPTANCE_CRITERION and o.status is O.UNVERIFIED and o.ref in satisfied)

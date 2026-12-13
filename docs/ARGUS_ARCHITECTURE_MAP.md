@@ -41,7 +41,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.minhash`: MinHash over character shingles, 64 values packed into 128 bytes: the tier-3 rerank of bug search.
   - public: `NUM_BINS`, `SHINGLE`, `shingles`, `signature`, `similarity`
 - `argus.core.models`: Structs that cross layer boundaries.
-  - public: `JsonValue`, `encode_json`, `decode_json_object`, `Struct`, `Event`, `TokenTotals`, `BugObservation`, `BugHit`, `FRAME_SEP`, `Locator`, `MacroStep`, `NavMacro`, `Fixture`, `ApprovalToken`, `Viewport`, `ApiCall`, `MonitorHit`, `ProbeResult`, `Draft`, `RunRecord`, `RunPage`, `Obligation`, `Decision`, `Bug`, `Sighting`, `GrafanaSource`, `DoctorCheck`, `TicketSummary`, `RawTicket`, `BROWSER_STEP`, `BROWSER_EVIDENCE`, `EXPECT_OP`, `NET_TRACE`, `ENV_WARNING`, `matches_assertion`, `missing_settings`, `mount_prefix`, `ac_macro_prefix`, `ac_macro_name`, `ac_macro_id`, `RouteParams`, `sample_path`, `ReproPlan`, `PageTask`, `PageOutcome`, `EnvReport`
+  - public: `JsonValue`, `encode_json`, `decode_json_object`, `Struct`, `Event`, `TokenTotals`, `BugObservation`, `BugHit`, `FRAME_SEP`, `Locator`, `MacroStep`, `NavMacro`, `Fixture`, `ApprovalToken`, `Viewport`, `ApiCall`, `MonitorHit`, `ProbeResult`, `Draft`, `RunRecord`, `RunPage`, `Obligation`, `Decision`, `Bug`, `Sighting`, `GrafanaSource`, `DoctorCheck`, `TicketSummary`, `RawTicket`, `BROWSER_STEP`, `BROWSER_EVIDENCE`, `EXPECT_OP`, `NET_TRACE`, `ENV_WARNING`, `ticket_result`, `matches_assertion`, `missing_settings`, `best_route`, `mount_prefix`, `ac_macro_prefix`, `ac_macro_name`, `ac_macro_id`, `RouteParams`, `sample_path`, `ReproPlan`, `PageTask`, `PageOutcome`, `EnvReport`
 - `argus.core.observability`: Loki LogQL query plans and MCP tool argument binding; stays inside the guard's Grafana fence (limit <= 50, <= 1h).
   - public: `MAX_LIMIT`, `MAX_RANGE_MS`, `MAX_IDS_PER_QUERY`, `MAX_SWEEP_CALLS`, `SWEEP_PAD_MS`, `ERROR_PATTERN`, `LogQuery`, `rfc3339`, `extract_trace_id`, `group_log_records`, `stream_selector`, `logs_for_trace`, `sweep`, `bind_loki`, `grafana_sources`
 - `argus.core.policy`: Canonical guard_policy.json generation and policy drift checks (spec section 11.3).
@@ -86,7 +86,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.observed`: What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each, never a name or free text).
   - public: `KEEP_MS`, `record`, `candidates`
 - `argus.store.pages`: Pages and Sections.
-  - public: `scale_risk`, `finish_risk`, `best_route`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
+  - public: `scale_risk`, `finish_risk`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
 - `argus.store.preflight`: Checks safe to run before installing dependencies or changing an older store.
   - public: `Unfinished`, `check_idle`
 - `argus.store.research`: Source-backed facts.
@@ -201,7 +201,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.integrations.runtime`: Browser runtime supervision (spec section 8.3): per-Lease Sessions with locks, timeout and breaker, Pre-pass page checks, Bug reverification replay, session-backed `env check`, and Fixture seeding/teardown.
   - public: `BREAKER`, `COMMAND_S`, `PREPASS_PROBES`, `LeaseRefused`, `PageIntel`, `look_key`, `env_via`, `Settle`, `Verdict`, `AuthPort`, `RuntimeDriver`, `PoolDriver`, `BrowserRuntime`
 - `argus.integrations.session`: The `browser` command handlers (spec section 8.3), transport-neutral: the daemon maps each command onto a method of a Session bound to the command's lease, and passes the returned text to the model.
-  - public: `PageMonitor`, `ProbeRunner`, `Found`, `SETTLE_QUIET_MS`, `ACTION_TIMEOUT_MS`, `CHANGE_TOKENS`, `MAX_NOTE_LINES`, `MAX_BATCH`, `BATCH_OPS`, `batch_steps`, `SessionError`, `Collected`, `ActResult`, `Browser`, `LeaseBrowser`, `Session`
+  - public: `PageMonitor`, `ProbeRunner`, `Found`, `SETTLE_QUIET_MS`, `ACTION_TIMEOUT_MS`, `CHANGE_TOKENS`, `MAX_NOTE_LINES`, `MAX_BATCH`, `BATCH_OPS`, `batch_steps`, `SessionError`, `Collected`, `ActResult`, `Browser`, `RENDERED`, `LeaseBrowser`, `Session`
 - `argus.integrations.snapshot`: What the model sees of a page (spec section 8.3): the ai-mode aria snapshot with element refs, a change report that compares two snapshots line by line with the refs stripped, and the rendering every browser output goes through: notes first, then the body, cleaned, masked, capped at 250 to 600 tokens (a snapshot: 1,200, its navigation and repeated rows folded first) with a count of what was cut, fenced as untrusted evidence, and booked in the token ledger as `browser_output`.
   - public: `MIN_TOKENS`, `MAX_TOKENS`, `SNAPSHOT_TOKENS`, `SNAPSHOT_TIMEOUT_MS`, `NO_CHANGE`, `CUT`, `MASKED_INPUTS`, `snapshot`, `password_values`, `hide_passwords`, `strip_refs`, `diff`, `fold`, `render`
 - `argus.integrations.vault`: The vault (spec section 8.1): small secrets, such as an account's browser state, encrypted at rest.
@@ -279,7 +279,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.engine.ports` | `argus.core.models` |
 | `argus.engine.prepass` | `argus.core.enums`, `argus.core.models`, `argus.engine.build_change`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.triage`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.navigation`, `argus.store.research`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.spec_compiler` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.ports`, `argus.store.cas`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals` |
-| `argus.engine.summary` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.leases`, `argus.engine.ports`, `argus.engine.sweeps`, `argus.engine.triage`, `argus.engine.unverified`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.pages`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.signals` |
+| `argus.engine.summary` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.leases`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.sweeps`, `argus.engine.triage`, `argus.engine.unverified`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.pages`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.signals` |
 | `argus.engine.sweeps` | `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.observability`, `argus.engine.fsm`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.triage`, `argus.engine.unverified`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures`, `argus.store.grafana`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.triage` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.obligations`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.pages`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.unverified` | `argus.core.observability` |
@@ -315,7 +315,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.store.grafana` | `argus.core.models`, `argus.store.db` |
 | `argus.store.navigation` | `argus.core.models`, `argus.store.db`, `argus.store.research` |
 | `argus.store.observed` | `argus.store.db`, `argus.store.research` |
-| `argus.store.pages` | `argus.core.fingerprint`, `argus.store.research` |
+| `argus.store.pages` | `argus.core.fingerprint`, `argus.core.models`, `argus.store.research` |
 | `argus.store.research` | `argus.core.fingerprint`, `argus.core.models` |
 | `argus.store.route_values` | `argus.core.models`, `argus.store.db`, `argus.store.pages`, `argus.store.research` |
 | `argus.store.run_pages` | `argus.core.enums`, `argus.core.ids`, `argus.core.models` |

@@ -416,6 +416,17 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
     name = twin.units[unit]["name"]
     twin.patch("units", unit, {"name": None})
     try:
+        from argus.core.models import MonitorHit
+
+        out = await _ok(browser.bug_reverify, ctx, bug_id)
+        assert "could not be checked" in out
+        signal = next(h for h in signals.active(conn, page_id) if h.kind == "graphql_error")
+        hit = MonitorHit(signal.kind, signal.sig_key, "", plan.steps[0].target, now_ms())
+        with db.write(conn):
+            assert (
+                triage.observe(conn, run_id, obs, own_change=False, page_id=page_id, actor="prepass", hits=[hit])
+                == bug_id
+            )
         out = await _ok(browser.bug_reverify, ctx, bug_id)
     finally:
         twin.patch("units", unit, {"name": name})
@@ -423,7 +434,7 @@ async def test_bug_reverify_goes_to_the_page_of_a_bug_no_explorer_saw(ctx: Ctx, 
     assert bug is not None and bug.status is BugStatus.CONFIRMED, out
     assert out.startswith(f"bug {bug_id}: CONFIRMED, reproduced\n")
     seen = [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)]
-    assert seen == [False, True]
+    assert seen == [False, None, True]
     (again,) = [s for s in bugs.run_sightings(conn, run_id) if s.strike == 2]
     assert again.evidence_cas is not None and ctx.cas.get(again.evidence_cas)  # the replay's Monitor hit
 
@@ -1506,7 +1517,12 @@ async def test_source_confirmed_tenant_persists_across_leases(ctx: Ctx) -> None:
         "operation": "Units",
         "field": "organizationId",
     }
-    research.save(conn, json.dumps([{"kind": "tenant", "note": selector, "sources": sources, "agency": agency}]), {})
+    fact = {"kind": "tenant", "note": selector, "sources": sources, "agency": agency}
+    with pytest.raises(ValueError, match="root field"):
+        research.save(conn, json.dumps([fact]), {})
+    repo, file, line_no = sources[-2]
+    sources.append([repo, file, int(str(line_no)) + 1])
+    research.save(conn, json.dumps([fact]), {})
     rt = browser.runtime_for(ctx)
     assert isinstance(rt.driver, runtime.PoolDriver)
     async with rt.driver.fresh(run_id) as lease:

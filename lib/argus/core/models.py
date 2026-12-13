@@ -337,6 +337,7 @@ ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning
 
 
 def ticket_result(goal: str, text: str | None) -> bool:
+    goal = re.split(r"\b(?:shows?|displays?|renders?|then)\s+", goal, flags=re.I)[-1]
     return bool(text and re.search(r"(?<!\w)" + re.escape(text) + r"(?!\w)", goal))
 
 
@@ -355,7 +356,7 @@ def matches_assertion(text: str | None, op: object, value: object, expected: str
     )
 
 
-def missing_settings(settings: set[str], rule: str, prior: list[Event], record: str = "") -> str:
+def missing_settings(settings: set[str], rule: str, prior: list[Event], record: str, per_record: set[str]) -> str:
     """Bind each named input to a scoped, exact wait before the result. The latest observation wins."""
     seen = {}
     for step in prior:
@@ -368,7 +369,11 @@ def missing_settings(settings: set[str], rule: str, prior: list[Event], record: 
             and (m := re.fullmatch(r"([^:=|]+?)\s*[:=]\s*(.+)", value))
         ):
             records = p.get("records")
-            seen[m[1]] = m[2] if not records or (isinstance(records, list) and record in records) else ""
+            seen[m[1]] = (
+                m[2]
+                if (not records and m[1] not in per_record) or (isinstance(records, list) and record in records)
+                else ""
+            )
     claimed = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
     missing = sorted(k for k in settings | claimed.keys() if not claimed.get(k) or seen.get(k) != claimed[k])
     return "missing scoped setting wait for " + (", ".join(missing) or "name=value") if missing or not claimed else ""
@@ -439,16 +444,27 @@ class ReproPlan(Struct, frozen=True):
     skip_reason: str = ""  # why a browser cannot check it; set where `steps` is empty
     path: str = ""  # actual target of a recorded sighting, including record and tab
 
+    graphql: str = ""
+
+    def matches_hit(self, hit: MonitorHit) -> bool:
+        if hit.kind is SignalKind.GRAPHQL_ERROR:
+            return bool(
+                self.path
+                and self.graphql
+                and self.graphql == mask(hit.sig_key)
+                and self.match_keys
+                and all(k in hit.sig_key.partition(": ")[0].split() for k in self.match_keys)
+            )
+        return bool(
+            not self.graphql and self.match_keys and all(k in f"{hit.sig_key} {hit.message}" for k in self.match_keys)
+        )
+
     def reproduced_error(self, failures: Mapping[str, int], hits: list[MonitorHit]) -> bool:
         """A single completed GraphQL error can itself be the bug. It can never prove a text assertion."""
         return (
             not self.expect_texts
             and failures == {"GraphQL response error": 1}
-            and any(
-                h.kind is SignalKind.GRAPHQL_ERROR and self.match_keys == (h.sig_key.partition(":")[0].split()[-1],)
-                for h in hits
-                if h.sig_key.startswith("200 ")
-            )
+            and any(h.kind is SignalKind.GRAPHQL_ERROR and self.matches_hit(h) for h in hits)
         )
 
 
