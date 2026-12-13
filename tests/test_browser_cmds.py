@@ -226,7 +226,7 @@ async def test_verbs_drive_a_live_lease_and_log_their_steps_with_secrets_masked(
         ("goto", SETTINGS_2, ""),
         ("click", "edit button", ""),
         ("fill", "airflow limit spinbutton", "150"),
-        ("eval", "", ""),  # an assertion step for record-page's check: the expression is not kept
+        ("eval", "", ""),  # the expression is not kept and cannot verify a page
         ("fill", "password textbox", MASK),
         ("press", "", "Tab"),
     ]
@@ -1236,7 +1236,7 @@ async def test_a_page_check_requires_an_explicit_assertion(ctx: Ctx) -> None:
         wait = MacroStep(op=MacroOp.WAIT, value="Units")
         navigation.save_macro(conn, NavMacro(name, page_id, (step, wait), assert_text="Units"), source_run=run_id)
     outcome = await browser.runtime_for(ctx).page_check(task)
-    assert outcome.ac_passed == (f"AC-{2}",), outcome
+    assert outcome.ac_passed == {f"AC-{2}": "Units"}, outcome
 
 
 async def _signs_in_and_closes(page: Page) -> None:
@@ -1487,7 +1487,8 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])
     # The organization assignment at line 56 cannot predict a matching row's label.
     assert r.exit == 0 and "unsupported setting rule" in r.out, r.out + r.err
-    assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.UNVERIFIED
+    assert "another try is queued" in r.out
+    assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.OPEN
     (ev,) = [e for e in events.of_type(conn, leases.RECORDED, run_id=run_id) if e.payload["lease_id"] == lease]
     assert ev.payload["rule"] == record[-1]
     assert ev.payload["data"] == {ac3: {"item": found[1], "found_by": "units list, status filter Fault"}}

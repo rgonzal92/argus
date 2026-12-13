@@ -504,7 +504,7 @@ class PageOutcome(Struct, frozen=True):
     result: PrepassResult
     hits: tuple[MonitorHit, ...] = ()
     findings: tuple[BugObservation, ...] = ()
-    ac_passed: tuple[str, ...] = ()
+    ac_passed: dict[str, str] = {}  # criterion ref to exact text matched on replay
     trace_ids: tuple[str, ...] = ()
     evidence_cas: tuple[str, ...] = ()
     error: str = ""

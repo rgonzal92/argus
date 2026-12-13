@@ -295,7 +295,7 @@ def bare(conn: sqlite3.Connection, run_id: str, ids: list[int]) -> list[str]:
             *(v for r in acs for v in ("--assert-text", r + "=12 minutes")),
         ]
         if acs
-        else []
+        else ["--expected", "12 minutes"]
     )
 
 
@@ -648,7 +648,9 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
     r = call(ctx, cmd_run.run_record_page, *argv)
     out = r.out
     assert out.startswith(f"lease {lease}: ") and " DONE" in out.splitlines()[0]
-    assert {o.status for o in coverage.for_run(conn, run_id) if o.page_id == page_id} == {ObligationStatus.VERIFIED}
+    results = [o for o in coverage.for_run(conn, run_id) if o.page_id == page_id]
+    assert {o.status for o in results if o.obligation_id in owed} == {ObligationStatus.VERIFIED}
+    assert {o.status for o in results if o.kind is ObligationKind.IMPACTED_PAGE} == {ObligationStatus.OPEN}
     assert last(out) == f"next: argus run claim-page {run_id}"
     acs = [
         ac_macro_name(KEY, o.ref, o.text)

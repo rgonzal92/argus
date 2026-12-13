@@ -118,7 +118,25 @@ def test_a_criterion_with_preconditions_is_not_verified_without_its_data(conn: s
     assert route_values.learned(conn)[UNIT] == ("/units/u-fault-7", "discovered", f"{AC1}: /units | Fault")
 
 
-def test_a_criterion_the_regex_reads_no_preconditions_in_still_needs_data_or_the_explorers_word(
+def test_one_match_cannot_establish_two_prerequisites(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn, ac_text="Given an active account, " + FAULT)
+    lid = _claim(conn, rid)
+    _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lid, pid, value="Fault", frame="/units")
+    _step(conn, rid, lid, pid)
+    rec = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="the chip is red",
+        data={AC1: ("u-fault-7", "/units | Fault")},
+        assertions={AC1: "red"},
+    )
+    assert "filter" in rec.retried[ac]
+
+
+def test_a_missed_precondition_cannot_be_waived_by_the_explorer(
     conn: sqlite3.Connection,
 ) -> None:
     """The regex misses a phrasing: the explorer verified with whatever item was in view."""
@@ -137,7 +155,7 @@ def test_a_criterion_the_regex_reads_no_preconditions_in_still_needs_data_or_the
         no_preconditions=[AC1],
         assertions={AC1: "red"},
     )
-    assert rec.downgraded == {} and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.VERIFIED
+    assert rec.retried[ac] and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.OPEN
     (ev,) = events.of_type(conn, leases.RECORDED, run_id=run_id)
     assert ev.payload["no_preconditions"] == [AC1]
 
@@ -178,9 +196,26 @@ def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: 
     assert f"- #{ac} UNVERIFIED acceptance_criterion {AC1}: reached no page, leased {UNIT}" in lines
 
 
+@pytest.mark.parametrize("asserted,live", [(False, True), (True, False)])
+def test_page_requires_success_in_the_current_browser(conn: sqlite3.Connection, asserted: bool, live: bool) -> None:
+    rid, pid, _, oid = _run(conn)
+    _claim(conn, rid)
+    lease = _claim(conn, rid)
+    _step(conn, rid, lease, pid, session="session1", asserted=asserted)
+    rec = leases.record_page(
+        conn,
+        lease,
+        outcome="done",
+        resolutions={oid: (OB.VERIFIED, None, None)},
+        checked="chip",
+        expected="red",
+        reached=(pid, UNIT) if live else None,
+    )
+    assert "session" in rec.retried[oid]
+
+
 def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_used(conn: sqlite3.Connection) -> None:
-    """A VERIFIED row names its check and the item used (or the explorer's word that none was needed); the page's
-    obligation, never verified, shows neither."""
+    """Show the check and item, preserve older reports and leave open rows free of evidence."""
     run_id, page, ac, own = _run(conn)
     other = coverage.add(conn, run_id, K.ACCEPTANCE_CRITERION, AC9, "the list shows a count", page_id=page)
     conn.execute("UPDATE coverage_obligations SET page_id = NULL WHERE obligation_id = ?", (other,))
@@ -198,8 +233,8 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
     report = view.report_md(summary.report_data(conn, run.run_id))
     assert (
         f"- #{ac} VERIFIED acceptance_criterion {AC1}: {FAULT}"
-        " (checked: the chip is red; data: u-fault-7, found by /units | Fault; assertions: red; filters: Fault)"
-        in report
+        " (checked: the chip is red; data: u-fault-7, found by /units | Fault; assertions: red; filters: Fault;"
+        " expected: red; observed: red; browser step:" in report
     )
     assert f"- #{own} OPEN impacted_page {UNIT}: works\n" in report  # nothing verified: no evidence
     with db.write(conn):  # the explorer's word that a criterion needs no particular data
@@ -212,7 +247,7 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
         )
         coverage.resolve(conn, other, OB.VERIFIED, ResolvedBy.EXPLORER)
     report = view.report_md(summary.report_data(conn, run.run_id))
-    said = "(checked: the count reads 16; no preconditions, the explorer's word)"
+    said = "(checked: the count reads 16; no record requested)"
     assert f"{AC9}: the list shows a count {said}" in report
 
 
@@ -224,7 +259,9 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
         _step(conn, run_id, lease, page)
     verified = {ac: (OB.VERIFIED, None, None)}
     leases.record_page(conn, criterion, outcome="done", resolutions=verified, no_preconditions=[AC1])  # no --checked
-    leases.record_page(conn, page_step, outcome="done", resolutions={own: (OB.VERIFIED, None, None)}, checked="loads")
+    leases.record_page(
+        conn, page_step, outcome="done", resolutions={own: (OB.VERIFIED, None, None)}, checked="chip", expected="red"
+    )
     with db.write(conn):
         for i in range(485):
             events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}")
@@ -239,6 +276,7 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
         f"- {partial}" in text
         and f"UNVERIFIED backend_sweep backend: No backend errors (unverified: {partial})" in text
     )
+    assert "### VERIFIED" in text and "### UNVERIFIED" in text
     assert f"UNVERIFIED acceptance_criterion {AC1}: the chip is red (unverified: no check recorded (--checked))" in text
     assert (
         f"- #{sweep} UNVERIFIED backend_sweep backend: {partial}"
@@ -438,6 +476,7 @@ def test_an_engine_set_unverified_shows_its_reason_and_only_a_waiver_reads_waive
     text = view.report_md(summary.report_data(conn, run.run_id))
     assert "(unverified: not settled in the ticket)" in text and "(waived: not settled" not in text
     assert "(waived: out of scope)" in text
+    assert "### SKIPPED" in text and "### UNVERIFIED" in text
 
 
 @pytest.mark.parametrize("value", ["Fault", "Other"])

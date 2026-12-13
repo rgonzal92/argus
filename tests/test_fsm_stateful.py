@@ -49,6 +49,7 @@ from argus.store import bugs, coverage, db, decisions, events, fixtures, grafana
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
+from twin_workspace import reusable_check
 
 S, OB, K, Q = RunStatus, ObligationStatus, ObligationKind, PageQueueStatus
 KEY = "DEMO-7"
@@ -261,7 +262,7 @@ class RunMachine(RuleBasedStateMachine):
             if kind == "finding":
                 return PageOutcome(result=PrepassResult.ANOMALY, findings=(_bug_obs(task.route),), trace_ids=("t1",))
             ac = {"/dashboard": f"AC-{1}", "/items": f"AC-{2}"}.get(task.route, "")
-            passed = (ac,) if kind == "ac" and ac else ()
+            passed = {ac: "count"} if kind == "ac" and ac else {}
             return PageOutcome(result=PrepassResult(kind if kind == "anomaly" else "clean"), ac_passed=passed)
 
         concurrency = data.draw(st.integers(1, 3))
@@ -462,12 +463,17 @@ def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_pa
         cas,
         r,
         facts=facts,
-        ticket=hydrator.ticket_from_paste(TICKET, KEY),
+        ticket=hydrator.ticket_from_paste(TICKET.replace("loads", "shows Items"), KEY),
     )
     assert planner.plan(conn, cas, r, facts).status is S.PREPASS_RUNNING
+    prepass.apply_env(conn, r, EnvReport(build="a", healthy=True))
+    results = {f"AC-{i}": text for i, text in enumerate(("count", "Items"), 1)}
+    for ac in coverage.for_run(conn, r, kind=K.ACCEPTANCE_CRITERION):
+        assert ac.page_id
+        reusable_check(conn, r, ac.page_id, facts.route[ac.page_id], ac.ref, ac.text, results[ac.ref])
 
     async def clean(task: PageTask) -> PageOutcome:
-        return PageOutcome(result=PrepassResult.CLEAN, ac_passed=(f"AC-{1}", f"AC-{2}"))
+        return PageOutcome(result=PrepassResult.CLEAN, ac_passed=results)
 
     asyncio.run(prepass.run(conn, r, EnvReport(build="a", healthy=True), clean, facts=facts))
     logs.trace(conn, r)

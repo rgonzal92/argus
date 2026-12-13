@@ -44,6 +44,7 @@ from argus.store.db import now_ms
 from argus.store.pages import ensure_page
 from argus.store.pages import route as page_route
 from argus.views import run as view
+from twin_workspace import static_result
 
 S, P = RunStatus, PageQueueStatus
 TTL = leases.LEASE_TTL_MS
@@ -484,12 +485,58 @@ def test_a_session_on_a_page_the_store_does_not_know_is_off_the_map_not_on_the_l
     assert ob.status is ObligationStatus.UNVERIFIED
 
 
+@pytest.mark.parametrize(
+    "op,value", [("click", "Saved"), ("eval", ""), ("wait", "idle"), ("wait", "Loading..."), ("wait", "Different")]
+)
+def test_a_page_needs_a_matching_final_content_check(conn: sqlite3.Connection, op: str, value: str) -> None:
+    rid, ids = _run(conn, {"/a": 1.0})
+    oid = coverage.add(conn, rid, ObligationKind.IMPACTED_PAGE, "/a", "works", page_id=ids["/a"])
+    for attempt in range(leases.MAX_ATTEMPTS):
+        lid = _claim(conn, rid, 1000).lease_id
+        _did(conn, rid, lid, ids["/a"], op=op, value=value)
+        rec = leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={oid: (ObligationStatus.VERIFIED, None, None)},
+            checked="Saved appeared",
+            expected=value if value in ("idle", "Loading...") else "Saved",
+            now=1001,
+        )
+        if attempt == 0:
+            assert rec.retried[oid] and coverage.for_run(conn, rid)[0].status is ObligationStatus.OPEN
+    assert rec.downgraded[oid] and coverage.for_run(conn, rid)[0].status is ObligationStatus.UNVERIFIED
+
+
+def test_a_page_reports_the_browser_check_after_a_missing_result(conn: sqlite3.Connection) -> None:
+    rid, ids = _run(conn, {"/a": 1.0})
+    oid = coverage.add(conn, rid, ObligationKind.IMPACTED_PAGE, "/a", "works", page_id=ids["/a"])
+    lid = _claim(conn, rid, 1000).lease_id
+    rec = leases.record_page(conn, lid, outcome="done", resolutions={}, gap="need a heading", now=1001)
+    assert rec.retried == {oid: "need a heading"}
+    lid = _claim(conn, rid, 1002).lease_id
+    _did(conn, rid, lid, ids["/a"])
+    leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={oid: (ObligationStatus.VERIFIED, None, None)},
+        checked="heading",
+        expected="Saved",
+        now=1003,
+    )
+    report = view.report_md(summary.report_data(conn, rid))
+    assert "VERIFIED impacted_page" in report
+    assert "expected: Saved" in report and "observed: Saved" in report and "browser step" in report
+
+
 def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_checked(
     conn: sqlite3.Connection,
 ) -> None:
     run_id, ids, ac, lease = _verify(conn, {"/a": 2.0, "/b": 1.0})
     _did(conn, run_id, lease, ids["/a"], op="goto")
     _did(conn, run_id, lease, ids["/a"])
+    static_result(conn, "Saves and displays Saved", "/a", "Saved", ticket=None)
     checked = "the Save toast reads Saved for password=hunter2 " + "x" * 400
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
     rec = leases.record_page(
@@ -515,7 +562,7 @@ def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_che
 @pytest.mark.parametrize(
     ("ops", "checked", "why"),
     [
-        (["goto"], "the toast shows", "no interaction or assertion recorded"),
+        (["goto"], "the toast shows", "missing final browser text wait on the leased page"),
         ([], "the toast shows", "reached no page, leased /a"),
         (["goto", "click"], "", "no check recorded (--checked)"),
     ],
@@ -543,6 +590,7 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
     ac = coverage.add(
         conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids["/a"]
     )
+    static_result(conn, "Saves and displays Saved", "/a", "Saved", ticket=None)
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     claim = _claim(conn, run_id, 1_000)
     _did(conn, run_id, claim.lease_id, ids["/a"])
@@ -670,6 +718,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     ac = coverage.add(
         conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids["/a"]
     )
+    static_result(conn, "Saves and displays Saved", "/a", "Saved", ticket=None)
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     lease = _claim(conn, run_id, 1_000).lease_id
     obs = BugObservation(title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
@@ -824,8 +873,11 @@ def test_close_requeues_only_the_blocked_criterion(conn: sqlite3.Connection) -> 
     second = f"AC-{2}"
     for ref in (AC1, second):
         run_pages.add(conn, run_id, pid, PageReason.TICKET, 1, step=ref)
-        coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, ref, ref, page_id=pid)
+        coverage.add(
+            conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, ref, "Saved" if ref == AC1 else ref, page_id=pid
+        )
     first, other = coverage.for_run(conn, run_id)
+    static_result(conn, "Saved", "/a", "Saved", ticket=None)
     lease = _claim(conn, run_id, 1000).lease_id
     _did(conn, run_id, lease, pid)
     leases.record_page(
@@ -907,7 +959,7 @@ def _explored_history(conn: sqlite3.Connection, costs: list[int]) -> None:
 
 
 def _row(page_id: int, result: PrepassResult | None, *, ac: bool = False, nav: bool = True) -> PageRow:
-    return PageRow(page_id=page_id, prepass=result, open_ac=ac, navigation=nav)
+    return PageRow(page_id=page_id, prepass=result, open_check=ac, navigation=nav)
 
 
 ROWS = [
@@ -1131,13 +1183,14 @@ def test_the_brief_holds_what_the_explorer_needs(conn: sqlite3.Connection) -> No
     assert tuple(row) == ("brief", page.page_id, est_tokens(text))
 
 
-def test_a_lean_brief_names_only_the_open_acceptance_criteria(conn: sqlite3.Connection) -> None:
+def test_a_lean_brief_names_all_open_checks(conn: sqlite3.Connection) -> None:
     run, page = _rich_page(conn, B.LEAN)
     with db.write(conn):
         text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN], service_label="app")
     assert AC1 in text
     assert "Open criterion one" in text
-    for absent in (AC2, "Closed criterion two", "Impacted page check", "Anomaly number", TRACE):
+    assert "Impacted page check" in text and "Anomaly number" in text
+    for absent in (AC2, "Closed criterion two", TRACE):
         assert absent not in text
 
 
@@ -1216,7 +1269,7 @@ def test_a_criterion_steps_brief_carries_its_goal_preconditions_and_target_withi
     assert "Preconditions (as read from the text): a unit in Fault status; a unit with an open alert" in lines
     assert "Target: /devices/units/:unitId" in lines
     assert any("several steps to set up the preconditions" in x and "finish on the target page" in x for x in lines)
-    assert any(f"--found-by {AC1}=" in x and f"or --no-preconditions {AC1} when it needs no" in x for x in lines)
+    assert any(f"--found-by {AC1}=" in x and f"or --no-preconditions {AC1} only with source proof" in x for x in lines)
     assert "reach it through the app's links" in text and "Impacted page" not in text and "Works" not in text
     assert est_tokens(text) <= BRIEF_CAP[B.LEAN] and "own replies listed" not in text  # nothing seen yet
     with db.write(conn):

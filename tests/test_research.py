@@ -23,7 +23,8 @@ from argus.store import pages, research
 from redirect_server import serving
 from test_honest_verification import AC1, FAULT, OB, _claim, _last_try, _run, _step
 from twin_browser import BROWSER
-from twin_workspace import commit, git
+from twin_workspace import commit, git, static_result
+from twin_workspace import ref as snapshot_ref
 
 BASE = "https://app.example.com"
 CFG = netlayer.NetConfig(
@@ -56,7 +57,7 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     assert "Check color and fault" in leases.brief_again(conn, lease)
     _step(conn, rid, lease, pid)
     result = leases.record_page(conn, lease, outcome="done", resolutions={ac: (OB.VERIFIED, None, None)}, checked="red")
-    assert "missing live" in result.downgraded[ac]
+    assert "missing live" in result.retried[ac]
     (tmp_path / "other.ts").write_text("export const value=1")
     commit(tmp_path, "second")
     sync.sync(conn, repos, tmp_path)
@@ -429,7 +430,7 @@ def test_failed_lookup_survives_recording_and_requires_missing(conn: sqlite3.Con
                 searches={AC1: "unit list | Fault"},
             )
     rec = leases.record_page(conn, lease, outcome="done", resolutions={}, gap="list access")
-    assert rec.downgraded == {ac: "list access"}
+    assert rec.retried == {ac: "list access"}
 
 
 def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> None:
@@ -642,11 +643,18 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     first, last = events.of_type(conn, BROWSER_STEP, run_id=rid)
     assert first.page_id == last.page_id == pid and first.payload["frame"] == last.payload["frame"] == "/units/u7"
     assert "live" not in first.payload and last.payload["live"] == [research.scope("u7")]
+    assert last.payload["asserted"] and not first.payload["asserted"]
     match.is_visible = AsyncMock(return_value=True)
     await rt.recheck(lid)
+    net.research = False
+    await rt.recheck(lid)
+    rt.fails[lid] = 1
+    assert rt.reached(lid, require_complete=True) is None
+    rt.fails.clear()
     match.evaluate.return_value = [False, ["u8"], "red"]
     with pytest.raises(ValueError, match="evidence changed"):
         await rt.recheck(lid)
+    net.research = True
     match.evaluate.return_value = [False, ["u7"], "red chip"]
     with pytest.raises(session.SessionError, match="exact rendered"):
         await b.assertion("red", "row", "")
@@ -769,7 +777,7 @@ async def test_research_redirects_and_failure_accounting() -> None:
 
 def test_reject_unrelated_action_wrong_record_and_unobserved_search(conn: sqlite3.Connection) -> None:
     rid, pid, ac, _ = _run(conn)
-    lid = _last_try(conn, rid)
+    lid = _claim(conn, rid)
     with pytest.raises(ValueError, match="No search recorded"):
         leases.record_page(conn, lid, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "unit list"})
     _step(conn, rid, lid, pid)
@@ -786,8 +794,8 @@ def test_reject_unrelated_action_wrong_record_and_unobserved_search(conn: sqlite
             data={AC1: ("other-unit", "all units | Fault")},
         )
 
-    with pytest.raises(ValueError, match="final browser wait"):
-        record("red")
+    assert "final browser" in record("red").retried[ac]
+    lid = _claim(conn, rid)
     _step(conn, rid, lid, pid)
     with pytest.raises(ValueError, match="final browser wait"):
         record("Loading...")
@@ -818,7 +826,7 @@ def test_unresolved_requirements_cannot_be_bypassed(conn: sqlite3.Connection, ki
         assertions={AC1: "red"},
         no_preconditions=[AC1] if kind == "data" else [],
     )
-    assert reason in result.downgraded[ac]
+    assert reason in result.retried[ac]
 
 
 @pytest.mark.parametrize(("target", "records"), [("", ["u-fault-7"]), ("row", []), ("row", ["u9"])])
@@ -922,7 +930,7 @@ def test_each_setting_needs_a_prior_scoped_observation(
     )
     assert (not result.downgraded and not result.retried) == passes
     if not passes:
-        assert "setting" in result.downgraded[ac]
+        assert "setting" in result.retried[ac]
 
 
 def test_live_proof_is_for_this_record_and_wait(conn: sqlite3.Connection) -> None:
@@ -1459,7 +1467,7 @@ def test_wrong_record_setting_cannot_prove_result(conn: sqlite3.Connection, reco
 
 def test_failure_without_observation(conn: sqlite3.Connection) -> None:
     rid, _, ac, _ = _run(conn)
-    lid = _claim(conn, rid)
+    lid = _last_try(conn, rid)
     rec = leases.record_page(conn, lid, outcome="done", resolutions={ac: (OB.FAILED, "bug", None)})
     assert ac in rec.downgraded
 
@@ -1821,8 +1829,9 @@ async def test_exact_ticket_result_from_a_fresh_browser_can_pass(conn: sqlite3.C
             page = await ctx.new_page()
             await page.goto(server.url("/picker"))
             await page.evaluate("history.replaceState({}, '', '/units/u7')")
-            await page.set_content("<main>Ready</main>")
-            rid, _, ac, _ = _run(conn, ac_text="Screen shows Ready")
+            await page.set_content("<main><h1>Ready</h1></main>")
+            rid, _, ac, page_check = _run(conn, ac_text="Screen shows Ready")
+            static_result(conn, "Screen shows Ready", "/units/:unitId", "Ready")
             lid = _claim(conn, rid)
             driver = session.LeaseBrowser(
                 Lease(lid, ctx, net, Mock()), conn, server.origin, rid, None, "explorer", None
@@ -1847,6 +1856,31 @@ async def test_exact_ticket_result_from_a_fresh_browser_can_pass(conn: sqlite3.C
             )
             assert not rec.downgraded and rec.ac_macros
             assert next(o.status for o in coverage.for_run(conn, rid) if o.ref == AC1) == OB.VERIFIED
+
+            net.research = False
+            lid = _claim(conn, rid)
+            browser.sessions[lid] = session.Session(
+                session.LeaseBrowser(Lease(lid, ctx, net, Mock()), conn, server.origin, rid, None, "explorer", None),
+                conn,
+                Mock(),
+                base_url=server.origin,
+                run_id=rid,
+                actor="explorer",
+            )
+            scope = snapshot_ref(await browser.command(lid, "snapshot"), 'heading "Ready"')
+            await browser.command(lid, "wait", "Ready", scope=scope)
+            await browser.recheck(lid)
+            rec = leases.record_page(
+                conn,
+                lid,
+                outcome="done",
+                resolutions={page_check: (OB.VERIFIED, None, None)},
+                checked="main heading",
+                expected="Ready",
+                reached=browser.reached(lid, require_complete=True),
+            )
+            assert not rec.retried and not rec.downgraded
+            assert {o.status for o in coverage.for_run(conn, rid)} == {OB.VERIFIED}
         finally:
             await ctx.close()
 

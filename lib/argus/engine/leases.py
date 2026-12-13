@@ -51,7 +51,7 @@ from argus.engine.ports import (
     CodeFacts,
     ac_macro_name,
 )
-from argus.store import bugs, coverage, db, events, navigation, observed, pages, research, route_values, run_pages, runs
+from argus.store import bugs, db, events, navigation, observed, pages, research, route_values, run_pages, runs
 from argus.store import grafana as store_grafana
 from argus.store.db import now_ms
 
@@ -71,23 +71,20 @@ class PageRow(Struct, frozen=True):
 
     page_id: int
     prepass: PrepassResult | None
-    open_ac: bool  # an acceptance-criterion obligation on the page is still OPEN
+    open_check: bool  # the Page step still owes a check
     navigation: bool  # the page has cached locators or a macro
 
 
 def decide(budget: BudgetMode, rows: Iterable[PageRow]) -> dict[int, PageQueueStatus]:
-    """{page_id: QUEUED | CLEARED}. lean: only open-AC pages (one explorer at a time, enforced at claim);
-    standard: an open AC, a pre-pass anomaly or error, or no cached navigation; deep: every page."""
-    out: dict[int, PageQueueStatus] = {}
-    for r in rows:
-        if budget is BudgetMode.DEEP:
-            explore = True
-        elif budget is BudgetMode.LEAN:
-            explore = r.open_ac
-        else:
-            explore = r.open_ac or not r.navigation or r.prepass is not PrepassResult.CLEAN
-        out[r.page_id] = Q if explore else C
-    return out
+    """Every budget explores open checks. Standard adds suspect or unfamiliar pages, deep adds every page."""
+    return {
+        r.page_id: Q
+        if r.open_check
+        or budget is BudgetMode.DEEP
+        or (budget is BudgetMode.STANDARD and (not r.navigation or r.prepass is not PrepassResult.CLEAN))
+        else C
+        for r in rows
+    }
 
 
 def _saved_value(conn: sqlite3.Connection) -> int:
@@ -110,7 +107,7 @@ def apply(conn: sqlite3.Connection, run_id: str) -> dict[int, PageQueueStatus]:
         PageRow(
             page_id=p.page_id,
             prepass=p.prepass,
-            open_ac=any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in opened.get((p.page_id, ""), [])),
+            open_check=(p.page_id, "") in opened,
             navigation=navigation.has_navigation(conn, p.page_id),
         )
         for p in queued
@@ -167,7 +164,7 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"
         f' {page.step}=<item id or path> --found-by {page.step}="/list | value", or --no-preconditions'
-        f" {page.step} when it needs no particular data, or --no-match {page.step} when nothing matched.",
+        f" {page.step} only with source proof it needs no record, or --no-match {page.step} when nothing matched.",
     ]
 
 
@@ -247,15 +244,11 @@ def brief(
     route_params: RouteParams | None = None,
 ) -> str:
     """The explorer's brief for a claimed page: the path to open (the route with `route_params` filled in, or the
-    ':name' parts that have no value), open obligations (lean: open acceptance criteria when any exist on
-    the page, else all open obligations), known bugs on the page, answered Decisions, cached intents and macro, the
+    ':name' parts that have no value), open obligations, known bugs, answered Decisions, cached intents and macro, the
     page's trace ids with log-query arguments (standard and deep), and how to record the result. Masked, capped at
     `cap` tokens and fenced; records a 'brief' token row inside the caller's write."""
     lean = run.budget is BudgetMode.LEAN
     owed_rows = obligations.by_step(conn, page.run_id, status=ObligationStatus.OPEN).get((page.page_id, page.step), [])
-    ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in owed_rows)
-    if ac_only:
-        owed_rows = [o for o in owed_rows if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
     path, unset = route_values.resolve(
         conn, page.route, route_params or {}, run.run_id, research.binding(conn, page.run_id, page.step)
     )
@@ -286,14 +279,14 @@ def brief(
         *([] if unset else [f"If the goto fails or the page reads as not found, {start}"]),
         "Record --blocked only when that fails too, with --reason naming the step that failed.",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id;"
-        ' --verified <ids> takes --checked "<what you asserted, naming the content or interaction>"'
+        ' use browser wait "<text>" --scope <ref>, then --verified <ids> --checked "<check>" --expected "<text>"'
         + '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
         * (not page.step and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in owed_rows)),
         *(_criterion(conn, page) if page.step and not target else []),
         f"Ticket {run.ticket_key or '-'}, tenant {run.tenant or '-'}, build {run.build or '-'}",
         *([f"Pre-pass error: {last['error']}"] if last.get("error") else []),
         *([f"Pre-pass found ({last.get('hits')}):", *found] if found else []),
-        "Open acceptance criteria:" if ac_only else "Open obligations:",
+        "Open obligations:",
         *(f"- #{o.obligation_id} {o.kind.value} {o.ref}: {o.text}" for o in owed_rows),
     ]
     known = bugs.for_pages(conn, [page.page_id], statuses=_KNOWN)
@@ -348,16 +341,18 @@ def brief(
     return text
 
 
-def check_evidence(
-    conn: sqlite3.Connection, run_id: str, *, rows: tuple[Obligation, ...] | None = None
-) -> dict[int, str]:
-    """What each obligation's record-page said it checked, and for a criterion the item used and how it was found,
-    or the explorer's word that it needs none; the last record wins."""
-    if rows is None:
-        rows = tuple(coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION))
+def check_evidence(conn: sqlite3.Connection, run_id: str, *, rows: tuple[Obligation, ...]) -> dict[int, str]:
+    """Use the recorded observation, never the Explorer's description as the observed result."""
     acs = {o.ref: o.obligation_id for o in rows if o.kind is ObligationKind.ACCEPTANCE_CRITERION}
-    said: dict[int, list[str]] = {}
+    automatic = {o.obligation_id for o in rows if o.resolved_by == "prepass"}
+    said = {
+        int(i): [f"expected: {text}", f"observed: {text}", f"Pre-pass replay {e.seq}"]
+        for e in events.of_type(conn, PREPASS_PAGE, run_id=run_id)
+        for i, text in _notes(e.payload, "checks")
+        if int(i) in automatic
+    }
     for p in (e.payload for e in events.of_type(conn, RECORDED, run_id=run_id)):
+        resolved = {int(i) for i, _ in _notes(p, "resolved")} - automatic
         new = [(int(i), f"checked: {c}") for i, c in _notes(p, "checked")]
         new += [
             (acs[r], f"data: {d.get('item')}, found by {d.get('found_by')}")
@@ -366,11 +361,18 @@ def check_evidence(
         ]
         for field in ("assertions", "filters", "searches"):
             new.extend((acs[r], f"{field}: {value}") for r, value in _notes(p, field) if r in acs and value)
-        for field in ("rule", "expected", "result_cas"):
-            if p.get(field):
-                new.extend((int(i), f"{field}: {p[field]}") for i, _ in _notes(p, "checked"))
-        new += [(acs[r], "no preconditions, the explorer's word") for r, _ in _notes(p, "no_preconditions") if r in acs]
-        said |= {i: [n for j, n in new if j == i] for i, _ in new}
+        new += [
+            (i, f"{field.replace('_', ' ')}: {p[field]}")
+            for field in ("rule", "expected", "observed", "browser_step", "result_cas")
+            if p.get(field)
+            for i in resolved
+        ]
+        new += [(acs[r], "no record requested") for r, _ in _notes(p, "no_preconditions") if r in acs]
+        said |= {
+            i: [n for j, n in new if j == i]
+            for i, _ in new
+            if i in resolved or ("resolved" not in p and i not in automatic)
+        }
     return {i: mask("; ".join(n)) for i, n in said.items()}
 
 
@@ -388,8 +390,6 @@ CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", PAGE_RE
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
 
 Q, BLOCKED = PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED
-# The browser steps that check something: what a goto or a snapshot alone never does.
-CHECK_OPS = frozenset({"click", "fill", "select", "press", "wait", "eval", EXPECT_OP})
 EVIDENCE_CHARS = 300
 # where the lease's browser session is: (the stored page or None off the map, its URL path)
 Reached = tuple[int | None, str]
@@ -570,17 +570,21 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached:
         and ((steps and steps[-1].payload.get("frame")) or path) != page.step[7:].partition("#")[0]
     ):
         return "wrong requested record or path"
-    if not any(e.payload.get("op") in CHECK_OPS for e in steps):
-        return "no interaction or assertion recorded"
-    return "" if checked.strip() else "no check recorded (--checked)"
+    if not checked.strip():
+        return "no check recorded (--checked)"
+    if not steps or steps[-1].page_id != pid or steps[-1].payload.get("op") != "wait":
+        return "missing final browser text wait on the leased page"
+    if steps[-1].payload.get("session") and not (reached and steps[-1].payload.get("asserted")):
+        return "browser session did not confirm the final text"
+    return ""
 
 
 def _qualified(steps: list[Event], claim: str, goal: str, item: str) -> bool:
     source, _, value = map(str.strip, claim.partition("|"))
-    pre = " ".join(hydrator.preconditions(goal))
-    if not value or not source or MASK in claim or mask(claim) != claim:
+    pre = hydrator.preconditions(goal)
+    if not value or not source or MASK in claim or mask(claim) != claim or len(pre) > 1:
         return False
-    if pre and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", pre, re.I):
+    if pre and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", pre[0], re.I):
         return False
     record = research.scope(item)
     traits = steps[-1].payload.get("traits") if steps else None
@@ -663,8 +667,7 @@ def _need_data(
     data: Mapping[str, tuple[str, str]],
     bare: Collection[str],
 ) -> None:
-    """A criterion is not verified without the item used and how it was found, or the explorer's word that it needs
-    no particular data (`bare`), which a criterion whose text states preconditions cannot take."""
+    """Require a data choice. Source and browser evidence are checked separately."""
     for o in (o for o in mine.values() if o.kind is ObligationKind.ACCEPTANCE_CRITERION):
         pre, verified = "; ".join(hydrator.preconditions(o.text)), res.get(o.obligation_id, (None,))[0]
         if pre and o.ref in bare:
@@ -715,13 +718,11 @@ def record_page(
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
     before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
     or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
-    page (`reached`: the session's stored page, None off the map, and URL path; None with no session: the page of the
-    lease's last step), after a
-    step that checks something, with `checked` saying what was asserted; else it is recorded UNVERIFIED, with why, or,
+    page with a successful text assertion and a description. Missing evidence ends UNVERIFIED or,
     on a done step with tries left, left OPEN while the step goes back to QUEUED and its next brief gives the why.
     A criterion is verified only with the `data` used ({AC id: (item, how it was found)}), which is stored and its
-    path learned as a `discovered` route value, or when listed in `no_preconditions` (refused for one whose text
-    states preconditions); a `no_match` criterion is UNVERIFIED."""
+    path learned as a `discovered` route value, or when the source and observed inputs establish that the
+    result needs no record. A `no_match` criterion is UNVERIFIED."""
     own, via = (finding.own_change if finding is not None else None), None
     if finding is not None:
         live = run_pages.live_lease(conn, lease_id, now or now_ms())
@@ -748,7 +749,16 @@ def record_page(
         if steps and (session := steps[-1].payload.get("session")):
             steps = [e for e in steps if e.payload.get("session") == session]
         doubt, data = _doubt(conn, page, steps, reached, checked), data or {}
-        missing = {}
+        missing = {
+            i: mask(gap.strip()[:EVIDENCE_CHARS]) or "no result recorded for this check"
+            for i, o in mine.items()
+            if outcome == "done"
+            and i not in resolutions
+            and o.ref not in no_match
+            and o.status is ObligationStatus.OPEN
+            and not o.hint
+            and o.kind in (ObligationKind.IMPACTED_PAGE, ObligationKind.ACCEPTANCE_CRITERION)
+        }
         lookup = conn.execute("SELECT failure,scope FROM lookup_leases WHERE lease_id=?", (lease_id,)).fetchone()
         if (no_match or resolutions) and (
             research.issue(conn, page.run_id)
@@ -761,9 +771,27 @@ def record_page(
                 f'argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
             )
         final = steps[-1] if steps else None
+        last = final.payload if final else {}
         _acs(mine.values(), [*no_match, *data, *no_preconditions])
         for i, o in mine.items():
             if o.kind is not ObligationKind.ACCEPTANCE_CRITERION:
+                if (
+                    resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED
+                    and not doubt
+                    and not (
+                        last.get("target")
+                        and matches_assertion(expected, last.get("op"), last.get("value"))
+                        and route_values.on_screen(
+                            conn,
+                            page.route,
+                            page.run_id,
+                            o.ref,
+                            page.route if last.get("redirect") else str(last.get("frame") or ""),
+                            str(last.get("mode") or "shell"),
+                        )
+                    )
+                ):
+                    missing[i] = "missing scoped browser wait matching --expected on the leased page"
                 continue
             key = research.key(conn, page.run_id, o.ref, o.text)
             if (
@@ -784,11 +812,11 @@ def record_page(
                     f"No search recorded with a matching filter and scoped empty result. "
                     f'argus run record-page --lease {lease_id} --done --missing "complete search"'
                 )
-            if o.ref in no_match or (i not in resolutions and not gap):
+            if o.ref in no_match or i not in resolutions or o.hint:
                 continue
-            why = gap.strip()
+            why = ""
             if o.ref in no_preconditions and any(k == "data" for k, _, _ in research.facts(conn, key)):
-                why = why or "missing qualifying record and filter"
+                why = "missing qualifying record and filter"
             assertion = (assertions or {}).get(o.ref)
             if research.facts(conn, key, stale=True):
                 why = why or "source changed, trace rule again"
@@ -797,11 +825,9 @@ def record_page(
                     why = why or (
                         "missing expected result" if rule.strip() else "missing live setting and applicable rule"
                     )
-                elif not doubt and i in resolutions:
+                elif not doubt:
                     _need_data(lease_id, {i: o}, resolutions, data, no_preconditions)
-                    why = why or research.prediction(
-                        conn, key, page.route, rule, expected, final.payload.get("fields") if final else None
-                    )
+                    why = why or research.prediction(conn, key, page.route, rule, expected, last.get("fields"))
                     why = why or missing_settings(
                         research.settings(conn, key, route=page.route),
                         rule,
@@ -810,6 +836,12 @@ def record_page(
                         research.settings(conn, key, per_record=True, route=page.route),
                     )
             elif (
+                not doubt
+                and o.ref in no_preconditions
+                and research.needs_live(conn, key, expected or assertion, route=page.route)
+            ):
+                why = why or "no source proof that a qualifying record is unnecessary"
+            elif (
                 resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED
                 and assertion
                 and final
@@ -817,18 +849,13 @@ def record_page(
                 and (not ticket_result(o.text, assertion) or research.needs_live(conn, key, assertion))
             ):
                 why = why or "assertion lacks an exact ticket or source result"
-            if (
-                i in resolutions
-                and resolutions[i][0] is ObligationStatus.FAILED
-                and not o.hint
-                and not (
-                    assertion
-                    and expected
-                    and expected != assertion
-                    and not doubt
-                    and (o.ref in data or o.ref in no_preconditions)
-                    and (research.needs_live(conn, key) or ticket_result(o.text, expected))
-                )
+            if resolutions[i][0] is ObligationStatus.FAILED and not (
+                assertion
+                and expected
+                and expected != assertion
+                and not doubt
+                and (o.ref in data or o.ref in no_preconditions)
+                and (research.needs_live(conn, key) or ticket_result(o.text, expected))
             ):
                 why = why or "missing evidence of a different observed result"
             if why:
@@ -895,7 +922,9 @@ def record_page(
                         next(o.text for o in mine.values() if o.ref == ref),
                         path,
                     ):
-                        doubt = "missing qualifying record filter (--found-by /list | value)"
+                        doubt = (
+                            "qualifying record filter does not establish all prerequisites (--found-by /list | value)"
+                        )
                     elif not route_values.matches_record(conn, page.route, frame, path):
                         doubt = "wrong qualifying record on detail page"
                     else:
@@ -958,6 +987,13 @@ def record_page(
         if outcome == "blocked":
             obligations.step_blocked(conn, page, now=now)
         provenance = {**{r: h for r, (_, h) in data.items()}, **(searches or {})}
+        observed = (
+            last.get("value")
+            if last.get("op") == "wait"
+            and last.get("value") != "idle"
+            and (not last.get("session") or (reached and last.get("asserted")))
+            else None
+        )
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
             "step": page.step,
@@ -966,7 +1002,9 @@ def record_page(
             "filters": {r: mask(h.partition("|")[2].strip())[:EVIDENCE_CHARS] for r, h in provenance.items()},
             "resolved": list(said.resolved),
             "assertions": {r: mask(v[:EVIDENCE_CHARS]) for r, v in (assertions or {}).items()},
-            "expected": mask(expected[:EVIDENCE_CHARS]),
+            "expected": mask((expected or next(iter((assertions or {}).values()), "unspecified"))[:EVIDENCE_CHARS]),
+            "observed": mask(str(observed or "unconfirmed")[:EVIDENCE_CHARS]),
+            "browser_step": final.seq if final and observed else None,
             "result_cas": result_cas or evidence,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
             "unverified": {str(i): why for i, why in said.unverified.items()},

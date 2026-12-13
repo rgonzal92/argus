@@ -6,6 +6,8 @@ argument-hint: "<route or page ...> | <run id> [--budget lean|standard|deep]"
 
 Explore: $ARGUMENTS
 
+A clean Pre-pass can leave open page checks. Follow the queue through any retries. Only a matching content check verifies a page. Report each unresolved reason from the Run report.
+
 Before dispatch, check the CLI help for both commands. The `run record-page` options must include `--expected`. The `run close` options must include `--amend-waiver`. Stop on a mismatch. Resume unfinished work with its matching installation and plugin instructions. Use /argus:update after reporting and cleanup.
 
 1. **Start or resume.** A run id: resume it. Otherwise `argus run start --explore --target <route> [--target <route> ...] [--budget <mode>]`. Not sure which pages matter: `argus map impact --top 10` ranks them by risk. Note the run id.

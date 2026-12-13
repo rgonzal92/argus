@@ -26,8 +26,10 @@ import pytest
 
 from argus.codemap import outcomes, sync
 from argus.core.config import RepoConfig, WorkspaceConfig, parse_config
+from argus.core.enums import MacroOp
+from argus.core.models import MacroStep, NavMacro, ac_macro_name
 from argus.integrations.vault import Vault
-from argus.store import db, research
+from argus.store import db, navigation, research
 from conftest import ROOT
 
 TWIN_DIR = ROOT / "tests" / "synthetic_twin"
@@ -63,6 +65,38 @@ def screen_facts(conn: sqlite3.Connection, *, fault: bool = False) -> str:
             {"kind": "rule", "ac": f"AC-{i}", "note": "Check current display settings", "sources": [list(renderer)]}
         )
     return json.dumps(facts)
+
+
+def static_result(
+    conn: sqlite3.Connection, goal: str, route: str, literal: str, *, ticket: str | None = KEY, ref: str = f"AC-{1}"
+) -> None:
+    """A source check found the exact static text on this screen."""
+    conn.execute(
+        "INSERT INTO research VALUES(?,'independent','Static display','[]',?)",
+        (research.scope(research.criterion(ticket, ref, goal)), json.dumps({"static": route, "literal": literal})),
+    )
+
+
+def reusable_check(
+    conn: sqlite3.Connection,
+    run_id: str,
+    page_id: int,
+    route: str = "/dashboard",
+    ref: str = f"AC-{1}",
+    goal: str = "the badge shows a number",
+    text: str = "number",
+) -> None:
+    static_result(conn, goal, route, text, ref=ref)
+    navigation.save_macro(
+        conn,
+        NavMacro(
+            name=ac_macro_name(KEY, ref, goal),
+            target_page_id=page_id,
+            steps=(MacroStep(op=MacroOp.WAIT, value=text),),
+            assert_text=text,
+        ),
+        source_run=run_id,
+    )
 
 
 def display_rule(conn: sqlite3.Connection, ref: str, text: str, route: str, result: str) -> None:

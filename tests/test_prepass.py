@@ -25,10 +25,12 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, RunRecord
 from argus.engine import decisions as policy
-from argus.engine import fsm, prepass, unverified
+from argus.engine import fsm, prepass, summary, unverified
 from argus.engine.ports import ENV_WARNING, NET_TRACE, EnvReport, Hit, PageOutcome, PageTask, ac_macro_name
 from argus.store import bugs, coverage, db, decisions, events, navigation, run_pages, runs
 from argus.store.pages import ensure_page
+from argus.views.run import report_md
+from twin_workspace import reusable_check, static_result
 
 S, K, OB = RunStatus, ObligationKind, ObligationStatus
 KEY = "DEMO-7"
@@ -262,6 +264,8 @@ def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlit
                 ),
                 source_run=run_id,
             )
+    assert not prepass.pending(conn, run_id)[-1].ac_macros
+    static_result(conn, AC1_TEXT, "/items", "number")
     _record(conn, run_id, ids["/members"])
     tasks = prepass.pending(conn, run_id)
     assert [t.route for t in tasks] == ["/dashboard", "/items"]
@@ -289,9 +293,34 @@ def test_pending_offers_no_macro_recorded_for_a_criterion_since_rewritten(conn: 
 # ---------------------------------------------------------------- record
 
 
+def test_a_clean_load_with_navigation_still_needs_a_content_check(conn: sqlite3.Connection) -> None:
+    rid, ids = _run(conn, {"/dashboard": 1.0, "/items": 2.0})
+    with db.write(conn):
+        navigation.save_macro(
+            conn,
+            NavMacro(name="items", target_page_id=ids["/items"], steps=(MacroStep(op=MacroOp.GOTO, target="/items"),)),
+        )
+    for pid in ids.values():
+        assert _record(conn, rid, pid)
+    prepass.finish(conn, rid)
+    assert _obligations(conn, rid)[K.IMPACTED_PAGE, "/items"] is OB.OPEN
+    assert all(p.status is PageQueueStatus.QUEUED for p in run_pages.for_run(conn, rid))
+
+
+def test_replay_claim_must_match_the_saved_check_on_its_own_page(conn: sqlite3.Connection) -> None:
+    rid, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
+    reusable_check(conn, rid, ids["/dashboard"])
+    for route, text in [("/items", "number"), ("/dashboard", "unrelated")]:
+        assert _record(conn, rid, ids[route], PageOutcome(PrepassResult.CLEAN, ac_passed={AC1: text}))
+    assert set(_obligations(conn, rid).values()) == {OB.OPEN}
+
+
 def test_a_clean_page_verifies_its_page_and_passed_criteria(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
-    outcome = PageOutcome(result=PrepassResult.CLEAN, ac_passed=(AC1,), trace_ids=(TRACE, TRACE), evidence_cas=("c1",))
+    reusable_check(conn, run_id, ids["/dashboard"])
+    outcome = PageOutcome(
+        result=PrepassResult.CLEAN, ac_passed={AC1: "number"}, trace_ids=(TRACE, TRACE), evidence_cas=("c1",)
+    )
     assert _record(conn, run_id, ids["/dashboard"], outcome)
     assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
     obligations = {o.ref: o for o in coverage.for_run(conn, run_id)}
@@ -301,6 +330,8 @@ def test_a_clean_page_verifies_its_page_and_passed_criteria(conn: sqlite3.Connec
     )
     assert (obligations[AC1].status, obligations[AC1].evidence_cas) == (OB.VERIFIED, "c1")
     assert obligations["backend"].status is OB.OPEN
+    report = report_md(summary.report_data(conn, run_id))
+    assert report.count("expected: number; observed: number; Pre-pass replay") == 2
     (trace,) = events.of_type(conn, NET_TRACE, run_id=run_id)
     assert (trace.trace_id, trace.page_id, trace.actor) == (TRACE, ids["/dashboard"], "prepass")
     assert trace.payload == {"trace_id": TRACE, "page_id": ids["/dashboard"], "service": "stats", "failed": None}
@@ -381,25 +412,24 @@ def test_a_page_is_recorded_once_and_only_during_the_prepass(conn: sqlite3.Conne
 def test_a_passed_macro_does_not_verify_a_criterion_the_ticket_left_unsettled(conn: sqlite3.Connection) -> None:
     """However its macro came to be kept, nothing settled the criterion in this Run (ADR 0005)."""
     run_id, ids = _run(conn, {"/dashboard": 1.0}, build="a")
+    reusable_check(conn, run_id, ids["/dashboard"])
     hint = f"{unverified.NOT_SETTLED}{unverified.HINTED}Limit: max 200 (V)"
     with db.write(conn):
         (ac1,) = coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)
         coverage.note(conn, ac1.obligation_id, hint)  # as the plan left it
-    outcome = PageOutcome(result=PrepassResult.CLEAN, ac_passed=(AC1,), evidence_cas=("c1",))
+    outcome = PageOutcome(result=PrepassResult.CLEAN, ac_passed={AC1: "number"}, evidence_cas=("c1",))
     assert _record(conn, run_id, ids["/dashboard"], outcome)
     (ac1,) = coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)
-    assert (ac1.status, ac1.resolved_by, ac1.evidence_cas) == (OB.UNVERIFIED, ResolvedBy.PREPASS, "c1")
-    assert ac1.waiver_reason == unverified.recorded(hint, OB.VERIFIED.value)
+    assert ac1.status is OB.OPEN and ac1.hint == hint
+    assert _obligations(conn, run_id)[K.IMPACTED_PAGE, "/dashboard"] is OB.OPEN
 
 
 def test_finish_dispatches_and_advances_in_one_write(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a")
     with pytest.raises(fsm.GuardRefused, match="T6"):
         prepass.finish(conn, run_id)
-    step = MacroStep(op=MacroOp.GOTO, target="/dashboard")
-    with db.write(conn):  # cached navigation, so a clean page with no open criterion is cleared
-        navigation.save_macro(conn, NavMacro(name="to-dash", target_page_id=ids["/dashboard"], steps=(step,)))
-    _record(conn, run_id, ids["/dashboard"], PageOutcome(result=PrepassResult.CLEAN, ac_passed=(AC1,)))
+    reusable_check(conn, run_id, ids["/dashboard"])
+    _record(conn, run_id, ids["/dashboard"], PageOutcome(result=PrepassResult.CLEAN, ac_passed={AC1: "number"}))
     _record(conn, run_id, ids["/items"], PageOutcome(result=PrepassResult.ANOMALY))
     run = prepass.finish(conn, run_id)
     assert run.status is S.DISPATCHED

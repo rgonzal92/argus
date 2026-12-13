@@ -24,6 +24,7 @@ from argus.engine import build_change, fsm, leases, prepass, unverified
 from argus.engine import decisions as policy
 from argus.engine.ports import EnvReport, PageOutcome
 from argus.store import coverage, db, decisions, events, run_pages, runs
+from twin_workspace import reusable_check
 
 S, K, OB, Q = RunStatus, ObligationKind, ObligationStatus, PageQueueStatus
 KEY, AC1, AC2 = pre.KEY, pre.AC1, pre.AC2
@@ -89,7 +90,8 @@ def test_without_review_the_first_build_change_starts_over_by_itself_and_the_sec
 
 def test_with_review_a_build_change_waits_then_a_yes_starts_the_prepass_over(conn: sqlite3.Connection) -> None:
     run_id, ids = pre._run(conn, {"/dashboard": 2.0, "/items": 1.0}, build="a", review=True)
-    pre._record(conn, run_id, ids["/dashboard"])
+    reusable_check(conn, run_id, ids["/dashboard"])
+    pre._record(conn, run_id, ids["/dashboard"], PageOutcome(PrepassResult.CLEAN, ac_passed={AC1: "number"}))
     assert pre._obligations(conn, run_id)[(K.IMPACTED_PAGE, "/dashboard")] is OB.VERIFIED
     assert not _seen(conn, run_id, "b")
     assert (pre._get(conn, run_id).status, pre._get(conn, run_id).build) == (S.AWAITING_PLAN_APPROVAL, "a")

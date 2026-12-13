@@ -6,6 +6,8 @@ argument-hint: "<ticket key | run id> [--review] [--budget lean|standard|deep]"
 
 Verify: $ARGUMENTS
 
+A clean Pre-pass can leave open page checks. Follow the queue through any retries. Only a matching content check verifies a page. Report each unresolved reason from the Run report.
+
 Before dispatch, check the CLI help for both commands. The `run record-page` options must include `--expected`. The `run close` options must include `--amend-waiver`. Stop on a mismatch. Resume unfinished work with its matching installation and plugin instructions. Use /argus:update after reporting and cleanup.
 
 1. **Start or resume.** A run id: resume it. A ticket: `argus run start PROJ-123 [--review] [--budget <mode>]`; when it says `resumed <run>`, it picked up the ticket's open Run: carry on with that one. Note the run id.

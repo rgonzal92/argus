@@ -76,7 +76,7 @@ def test_a_page_check_is_awaited_with_a_task() -> None:
         PrepassResult.ANOMALY,
         (hit,),
         (),
-        (),
+        {},
         (),
         "",
     )
