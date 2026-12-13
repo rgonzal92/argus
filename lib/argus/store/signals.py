@@ -186,7 +186,7 @@ def _call(r: sqlite3.Row) -> ApiCall:
 
 
 def sensitive_calls(conn: sqlite3.Connection, page_id: int | None = None) -> list[ApiCall]:
-    """The calls probe_auth_matrix replays, for one page or all, oldest first."""
+    """The calls write probes use, for one page or all, oldest first."""
     rows = conn.execute(
         f"SELECT call_id, {_CALL_COLS} FROM api_calls WHERE sensitive = 1 AND (:page IS NULL OR page_id = :page)"
         " ORDER BY call_id",
@@ -231,5 +231,5 @@ def add_baseline(
 
 
 def has_baseline(conn: sqlite3.Connection, page_id: int) -> bool:
-    """Does the page have a stored look, at any viewport, tenant or persona, or of an older capture version?"""
+    """Does the page have a stored look, at any viewport, or tenant, or of an older capture version?"""
     return conn.execute("SELECT 1 FROM visual_baselines WHERE page_id = ? LIMIT 1", (page_id,)).fetchone() is not None

@@ -203,19 +203,18 @@ def replan(
     facts: CodeFacts,
     ticket: Ticket,
     *,
-    personas: Sequence[str],
     sweep: bool = True,
     hint: Hint = _no_hint,
 ) -> RunRecord:
     """T15 then the plan Gate (as plan does) in one write, after drift: the dossier takes the fresh ticket and its
-    ambiguities, found against `personas` as hydrate's were; an obligation whose text is unchanged keeps its
+    ambiguities; an obligation whose text is unchanged keeps its
     state, a changed one reopens, an OPEN criterion that left the ticket is deleted (and logged), the drift
     obligation is VERIFIED, and the new ticket hash is stored. Pre-pass results stay: new pages get checked. A
     reopened criterion's step is re-queued here; with --review the human re-queues it at the close Gate."""
     run = _run(conn, run_id)
     if ticket.key != run.ticket_key:
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
-    dossier = hydrator.discover(conn, run, facts, ticket, personas)
+    dossier = hydrator.discover(conn, run, facts, ticket)
     amb = dossier.ambiguities
     p = build(conn, run, dossier, facts, (), sweep, hint)
     h = cas.put(encode_json(dossier))

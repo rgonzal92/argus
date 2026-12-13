@@ -1,16 +1,15 @@
 """Staging write-Probe provisioning and Fixture lifecycle tests (spec section 8.6):
 - `core/jsondoc` pure helpers (`value_at`, `leaf_keys`, `resolve_baseline`, `restored_keys`)
 - `WriteEnv` seam (single Staging write gate, Seed vs Restore recipe provisioning, aiming, Baseline capture/restore,
-  cancellation shield, target serialization, lazy Persona Lease borrowing, leak-free unwinding)
+  cancellation shield, target serialization, leak-free unwinding)
 - `seed`, `teardown`, and `watch_creates` against fakes and the Synthetic twin."""
 
 import asyncio
 import base64
-import contextlib
 import dataclasses
 import json
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -188,15 +187,14 @@ class _FakeNet:
 def _new_run(conn: sqlite3.Connection, run_id: str, tenant: str | None = None) -> str:
     with db.write(conn):
         conn.execute(
-            "INSERT INTO runs(run_id, mode, persona, tenant, created_ms, updated_ms)"
-            " VALUES (?, 'EXPLORE', 'admin', ?, ?, ?)",
+            "INSERT INTO runs(run_id, mode, tenant, created_ms, updated_ms) VALUES (?, 'EXPLORE', ?, ?, ?)",
             (run_id, tenant, now_ms(), now_ms()),
         )
     return run_id
 
 
-def _lease(net: _FakeNet, persona: str = "admin") -> Lease:
-    return cast(Lease, SimpleNamespace(persona=persona, network=net, tenants=set[str]()))
+def _lease(net: _FakeNet) -> Lease:
+    return cast(Lease, SimpleNamespace(network=net, tenants=set[str]()))
 
 
 def _jwt(payload: dict[str, object]) -> str:
@@ -224,7 +222,7 @@ def test_the_live_tenant_check_reads_the_token_or_asks_once_and_refuses_what_it_
     )
 
     token.bearer[BASE] = _jwt({"tid": "south"})
-    assert "['south'] is not in seed.allowed_tenants" in refused(env(), _lease(token, "readonly"))
+    assert "['south'] is not in seed.allowed_tenants" in refused(env(), _lease(token))
 
     opaque = _FakeNet(200, b'{"user": {"organizationId": "north"}, "organizations": [{"id": "south"}]}')
     opaque.bearer[BASE] = "Bearer not-a-jwt"
@@ -284,7 +282,6 @@ def _create_recipe(kind: str = "item", stands_in_for: tuple[str, ...] = ("Update
         create=create,
         id_path="data.createItem.id",
         teardown=undo,
-        persona="admin",
         stands_in_for=stands_in_for,
     )
 
@@ -332,9 +329,9 @@ def test_a_create_that_may_have_landed_without_an_id_is_logged_orphaned(conn: sq
 # ---------------------------------------------------------------- WriteEnv seam (without a browser)
 
 
-def test_write_env_gate_refuses_all_modes_before_borrowing_any_lease(conn: sqlite3.Connection, tmp_path: Path) -> None:
+def test_write_gate_refuses_before_network_calls(conn: sqlite3.Connection, tmp_path: Path) -> None:
     cas, run_id = CAS(tmp_path / "cas"), _new_run(conn, "run_gate", tenant="south")
-    pid = _record_captured(
+    _record_captured(
         conn,
         cas,
         method="POST",
@@ -343,28 +340,26 @@ def test_write_env_gate_refuses_all_modes_before_borrowing_any_lease(conn: sqlit
         body={"operationName": "UpdateItem", "variables": {"id": "42", "name": "a"}},
         operation="UpdateItem",
     )
-    borrowed: list[str] = []
-
-    @contextlib.asynccontextmanager
-    async def borrow(persona: str) -> AsyncIterator[Lease]:
-        borrowed.append(persona)
-        yield _lease(_FakeNet(200, b"{}"), persona)
-
+    net = _FakeNet(200, b"{}")
+    primary = _lease(net)
     recipe = _create_recipe()
-    primary = _lease(_FakeNet(200, b"{}"), "admin")
 
     async def check_refused(env: WriteEnv, needle: str) -> None:
         with pytest.raises(WriteRefused, match=needle):
             async with env.provision(primary, "UpdateItem"):
                 pass
         with pytest.raises(WriteRefused, match=needle):
-            async with env.matrix(primary, page_id=pid):
-                pass
-        with pytest.raises(WriteRefused, match=needle):
             async with env.watch_creates(primary):
                 pass
 
-    unreviewed = WriteEnv(conn, cas, UNREVIEWED, [recipe], BASE, run_id, personas=("admin", "readonly"), borrow=borrow)
+    unreviewed = WriteEnv(
+        conn,
+        cas,
+        UNREVIEWED,
+        [recipe],
+        BASE,
+        run_id,
+    )
     wrong_tenant = WriteEnv(
         conn,
         cas,
@@ -373,22 +368,26 @@ def test_write_env_gate_refuses_all_modes_before_borrowing_any_lease(conn: sqlit
         BASE,
         run_id,
         allowed_tenants=("north",),
-        personas=("admin", "readonly"),
-        borrow=borrow,
     )
-    no_run = WriteEnv(conn, cas, REVIEWED, [recipe], BASE, None, personas=("admin", "readonly"), borrow=borrow)
+    no_run = WriteEnv(
+        conn,
+        cas,
+        REVIEWED,
+        [recipe],
+        BASE,
+        None,
+    )
     asyncio.run(check_refused(unreviewed, "not been reviewed"))
     asyncio.run(check_refused(wrong_tenant, "allowed_tenants"))
     with pytest.raises(WriteRefused, match="not been reviewed"):
         asyncio.run(unreviewed.seed(primary, recipe))
     asyncio.run(check_refused(no_run, "needs a Run"))
-    assert borrowed == []  # gate runs before any Persona Lease borrow or network call
+    assert net.sent == 0
 
 
 def test_provision_proves_the_tenant_of_the_lease_that_sends_the_writes_too(
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:
-    """The recipe's persona creates the record on a borrowed lease; the probe then writes through the caller's."""
     cas, run_id = CAS(tmp_path / "cas"), _new_run(conn, "run_two_leases", tenant="north")
     body: JsonValue = {"operationName": "UpdateItem", "variables": {"id": "42", "name": "a"}}
     _record_captured(
@@ -397,20 +396,24 @@ def test_provision_proves_the_tenant_of_the_lease_that_sends_the_writes_too(
     seeder, sender = _FakeNet(200, b'{"data": {"createItem": {"id": "105"}}}'), _FakeNet(200, b"{}")
     seeder.bearer[BASE], sender.bearer[BASE] = _jwt({"tenant_id": "north"}), _jwt({"tenant_id": "south"})
 
-    @contextlib.asynccontextmanager
-    async def borrow(persona: str) -> AsyncIterator[Lease]:
-        yield _lease(seeder, persona)
-
-    env = WriteEnv(conn, cas, REVIEWED, [_create_recipe()], BASE, run_id, allowed_tenants=("north",), borrow=borrow)
+    env = WriteEnv(
+        conn,
+        cas,
+        REVIEWED,
+        [_create_recipe()],
+        BASE,
+        run_id,
+        allowed_tenants=("north",),
+    )
 
     async def provision(lease: Lease) -> None:
         async with env.provision(lease, "UpdateItem"):
             pass
 
-    with pytest.raises(WriteRefused, match=r"readonly's session: tenant \['south'\] is not in seed.allowed_tenants"):
-        asyncio.run(provision(_lease(sender, "readonly")))
+    with pytest.raises(WriteRefused, match=r"session: tenant \['south'\] is not in seed.allowed_tenants"):
+        asyncio.run(provision(_lease(sender)))
     assert (seeder.sent, sender.sent) == (0, 0)  # refused before the record is created
-    asyncio.run(provision(_lease(seeder, "readonly")))  # both sessions in the tenant: the record is created
+    asyncio.run(provision(_lease(seeder)))  # both sessions in the tenant: the record is created
     assert seeder.sent > 0
 
 
@@ -425,7 +428,6 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
         create=SeedCall(method="POST", url="/api/members", body={"name": "f"}),
         id_path="id",
         teardown=SeedCall(method="DELETE", url="/api/members/{id}"),
-        persona="admin",
         stands_in_for=("DELETE /api/members/:memberId",),
     )
 
@@ -535,7 +537,7 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
                 "variables": {"input": {"unitId": LIVE_UNIT, "airflowLimit": 150}},
             }
             [live_fx] = fixtures.live(conn, run_id)
-            assert live_fx.teardown_args["restore"] is True and live_fx.teardown_args["persona"] == "admin"
+            assert live_fx.teardown_args["restore"] is True and "persona" not in live_fx.teardown_args
             assert fixtures.remote_spans(conn, run_id) == []  # designated record stays out of sweep terms
             assert fixtures.live_target(conn, "unit_settings", LIVE_UNIT)
         assert not fixtures.live(conn, run_id) and net.sent == 2  # 1 read + 1 restore
@@ -658,59 +660,6 @@ def test_provision_serializes_concurrent_restores_across_event_loops(conn: sqlit
         order.clear()
         asyncio.run(both(i))
         assert order == ["a in", "a out", "b in", "b out"]
-
-
-def test_matrix_borrows_lazily_and_releases_on_partial_borrow_failure(conn: sqlite3.Connection, tmp_path: Path) -> None:
-    cas, run_id = CAS(tmp_path / "cas"), _new_run(conn, "run_matrix")
-    pid = _record_captured(
-        conn,
-        cas,
-        method="POST",
-        url=BASE + "/graphql",
-        path_pattern="/graphql",
-        body={"operationName": "UpdateItem", "variables": {"id": "42"}},
-        operation="UpdateItem",
-    )
-    borrowed, released = list[str](), list[str]()
-
-    @contextlib.asynccontextmanager
-    async def borrow_fails_second(persona: str) -> AsyncIterator[Lease]:
-        if persona == "anon":
-            raise RuntimeError("no context for anon")
-        borrowed.append(persona)
-        try:
-            yield _lease(_FakeNet(200, b'{"data": {"createItem": {"id": "9"}}}'), persona)
-        finally:
-            released.append(persona)
-
-    env = WriteEnv(
-        conn,
-        cas,
-        REVIEWED,
-        [_create_recipe()],
-        BASE,
-        run_id,
-        personas=("admin", "readonly", "anon"),
-        borrow=borrow_fails_second,
-    )
-    primary = _lease(_FakeNet(200, b'{"data": {"createItem": {"id": "9"}}}'), "admin")
-
-    async def run() -> None:
-        # Uncovered page_id borrows zero Leases
-        empty_pid = pages.ensure_page(conn, "/empty")
-        with pytest.raises(WriteRefused, match="no sensitive call"):
-            async with env.matrix(primary, page_id=empty_pid):
-                pass
-        assert borrowed == []
-
-        # Partial borrow failure unwinds already-borrowed Leases cleanly
-        with pytest.raises(RuntimeError, match="no context for anon"):
-            async with env.matrix(primary, page_id=pid) as matrix:
-                async for _ in matrix:
-                    pass
-        assert borrowed == ["readonly"] and released == ["readonly"]
-
-    asyncio.run(run())
 
 
 def test_ledger_writes_wait_for_another_writer_without_blocking_the_loop(
@@ -852,7 +801,7 @@ async def test_a_captured_baseline_is_written_back_and_survives_a_crash(
         async with crashed_env.provision(admin, "UpdateUnitSettings"):
             await set_airflow(other)
         [row] = fixtures.live(twin_store.conn, crashed)
-        assert row.teardown_args["persona"] == "admin" and row.teardown_args["restore"] is True
+        assert "persona" not in row.teardown_args and row.teardown_args["restore"] is True
         done = await teardown(twin_store.conn, lambda _: admin.network, crashed)
         assert [s for _, s in done] == [FixtureStatus.TORN_DOWN] and twin.units[LIVE_UNIT]["settings"] == baseline
     finally:
@@ -918,6 +867,6 @@ async def test_the_live_tenant_check_asks_the_twin_who_the_session_is(
 
     await env("org-central").live(admin)  # a fresh lease, no page loaded
     admin.tenants.clear()
-    with pytest.raises(WriteRefused, match=r"admin's session: tenant \['org-central'\] is not in seed.allowed_tenants"):
+    with pytest.raises(WriteRefused, match=r"session: tenant \['org-central'\] is not in seed.allowed_tenants"):
         await env("org-utc").live(admin)
     assert not [c for c in admin.network.calls if c.is_write]

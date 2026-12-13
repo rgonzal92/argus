@@ -243,21 +243,24 @@ def criterion_question(key: str, ac: AcceptanceCriterion) -> str:
     return f"{key} {ac.id} {UNSETTLED}: {ac.text}"
 
 
-def ambiguities(ticket: Ticket, personas: Sequence[str]) -> list[Ambiguity]:
-    """TBD or a question mark in a criterion blocks; a vague word or a role no persona has does not, and comes
+def ambiguities(ticket: Ticket) -> list[Ambiguity]:
+    """TBD or a question mark in a criterion blocks; a vague word or a role in the Ticket does not, and comes
     with the assumption the Run makes meanwhile."""
-    k, known = ticket.key, {p.lower() for p in personas}
+    k = ticket.key
     none = Ambiguity(f"{k} states no acceptance criteria", False, f"The summary is the criterion: {ticket.summary}")
     out = [none] if ticket.acs_inferred else []
-    as_whom = f"Check as persona '{personas[0]}'" if personas else "Check as the Run's persona"
+    as_whom = "Checked with one signed-in account. Access for other accounts was not tested."
     for ac in ticket.acs:
         if _UNSETTLED.search(_URL_QUERY.sub("", ac.text)):
             out.append(Ambiguity(criterion_question(k, ac), True, None))
         elif m := _VAGUE.search(ac.text):
             q = f"{k} {ac.id} says '{m[1]}', which is vague: {ac.text}"
             out.append(Ambiguity(q, False, f"'{m[1]}' means no worse than the page behaves today"))
-        roles = sorted({r.lower() for r in _ROLE.findall(ac.text)} - known)
-        out += [Ambiguity(f"{k} {ac.id} names the role '{r}', no persona's", False, as_whom) for r in roles]
+        roles = sorted({r.lower() for r in _ROLE.findall(ac.text)})
+        out += [
+            Ambiguity(f"{k} {ac.id} names the role '{r}'. Its permissions are not confirmed", False, as_whom)
+            for r in roles
+        ]
     return out
 
 
@@ -307,9 +310,7 @@ def _impact(facts: CodeFacts, ticket: Ticket, touched: Sequence[str]) -> list[Pa
     return refs + [PageRef(page_id=h.page_id, route=h.route, score=round(h.score * scale, 4)) for h in found]
 
 
-def discover(
-    conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
-) -> Dossier:
+def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket: Ticket | None) -> Dossier:
     targets: tuple[PageRef, ...] = ()
     run_id = run.run_id
     missing = False
@@ -319,7 +320,7 @@ def discover(
         files = facts.touched_files(ticket.key)
         missing = files is None
         touched = tuple(sorted(files or ()))
-        impact, amb = tuple(_impact(facts, ticket, touched)), tuple(ambiguities(ticket, personas))
+        impact, amb = tuple(_impact(facts, ticket, touched)), tuple(ambiguities(ticket))
     else:
         targets, touched, amb, ticket = _targets(conn, run_id), (), (), None
         hits = facts.impact_of_pages([t.page_id for t in targets])
@@ -336,15 +337,13 @@ def discover(
     )
 
 
-def hydrate(
-    conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None, personas: Sequence[str]
-) -> RunRecord:
+def hydrate(conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None) -> RunRecord:
     """T2. Builds the dossier, stores it, sets dossier_cas and ticket_hash, asks the ticket's ambiguities and
     moves the Run to HYDRATED, all in one write. Raises HydrateError (nothing written) or an FsmError."""
     run = runs.get(conn, run_id)
     if run is None:
         raise HydrateError(f"no run {run_id}")
-    d = discover(conn, run, facts, ticket, personas)
+    d = discover(conn, run, facts, ticket)
     ticket, amb = d.ticket, d.ambiguities
     h = cas.put(encode_json(d))
     with db.write(conn):

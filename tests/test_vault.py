@@ -25,7 +25,7 @@ def test_roundtrip_and_private_modes(vault: Vault, tmp_path: Path) -> None:
     vault.put("admin", b"second")
     assert vault.get("admin") == b"second"
     assert stat.S_IMODE((tmp_path / "vault").stat().st_mode) == 0o700
-    assert stat.S_IMODE((tmp_path / "vault" / "admin.bin").stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp_path / "vault" / "admin.enc").stat().st_mode) == 0o600
     keyfiles = [p for p in (tmp_path / "data").iterdir() if p.is_file()]
     assert len(keyfiles) == 1 and stat.S_IMODE(keyfiles[0].stat().st_mode) == 0o600
 
@@ -49,7 +49,7 @@ def test_names_and_delete(vault: Vault) -> None:
 
 def test_tampered_ciphertext_is_refused(vault: Vault, tmp_path: Path) -> None:
     vault.put("admin", b"secret state")
-    path = tmp_path / "vault" / "admin.bin"
+    path = tmp_path / "vault" / "admin.enc"
     raw = bytearray(path.read_bytes())
     raw[-1] ^= 1
     path.write_bytes(raw)
@@ -63,7 +63,7 @@ def test_tampered_ciphertext_is_refused(vault: Vault, tmp_path: Path) -> None:
 def test_a_ciphertext_moved_to_another_name_is_refused(vault: Vault, tmp_path: Path) -> None:
     vault.put("admin", b"admin state")
     vault.put("readonly", b"readonly state")
-    (tmp_path / "vault" / "readonly.bin").write_bytes((tmp_path / "vault" / "admin.bin").read_bytes())
+    (tmp_path / "vault" / "readonly.enc").write_bytes((tmp_path / "vault" / "admin.enc").read_bytes())
     with pytest.raises(VaultError):
         vault.get("readonly")
 
@@ -102,7 +102,7 @@ def test_unsafe_names_are_rejected(vault: Vault, tmp_path: Path, name: str) -> N
     for call in (lambda: vault.put(name, b"x"), lambda: vault.get(name), lambda: vault.delete(name)):
         with pytest.raises(VaultError, match="invalid vault name"):
             call()
-    assert not any(tmp_path.glob("**/x*.bin"))
+    assert not any(tmp_path.glob("**/x*.enc"))
 
 
 _WORKER = textwrap.dedent(
@@ -163,17 +163,17 @@ def test_a_keyfile_folder_others_may_write_is_refused(tmp_path: Path) -> None:
 
 def test_a_symlinked_entry_is_refused(vault: Vault, tmp_path: Path) -> None:
     vault.put("admin", b"state")
-    entry = tmp_path / "vault" / "admin.bin"
-    (tmp_path / "copy.bin").write_bytes(entry.read_bytes())
+    entry = tmp_path / "vault" / "admin.enc"
+    (tmp_path / "copy.enc").write_bytes(entry.read_bytes())
     entry.unlink()
-    entry.symlink_to(tmp_path / "copy.bin")
+    entry.symlink_to(tmp_path / "copy.enc")
     with pytest.raises(VaultError, match="admin"):
         vault.get("admin")
 
 
 def test_a_fifo_for_an_entry_or_the_keyfile_fails_at_once(vault: Vault, tmp_path: Path) -> None:
     vault.put("admin", b"x")
-    os.mkfifo(tmp_path / "vault" / "fifo.bin")
+    os.mkfifo(tmp_path / "vault" / "fifo.enc")
     with pytest.raises(VaultError, match="fifo"):
         at_once(lambda: vault.get("fifo"))
     (tmp_path / "data2").mkdir(mode=0o700)

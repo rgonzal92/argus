@@ -187,6 +187,8 @@ def repro_plan(
     ev = latest_sighting(conn, bug_id, run_id=run_id)
     if ev is None or (run := runs.get(conn, ev.run_id)) is None or (bug := bugs.get(conn, bug_id)) is None:
         return None
+    if run.historical:
+        raise ValueError("Historical sighting. Observe this Bug in a new Run before rechecking it.")
     steps, texts, why = list[MacroStep](), list[str](), ""
     if lease_id := ev.payload.get("lease_id"):
         raw = [
@@ -212,7 +214,7 @@ def repro_plan(
         names = ", ".join(f":{n}" for n in unset)
         why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
-    return ReproPlan(ev.run_id, bug_id, run.persona, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why)
+    return ReproPlan(ev.run_id, bug_id, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why)
 
 
 def record_reverify(

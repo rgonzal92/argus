@@ -9,6 +9,8 @@ from functools import cache
 from importlib.resources import files
 from pathlib import Path
 
+from argus.store.preflight import check_idle
+
 PRAGMAS = (
     "PRAGMA busy_timeout=5000",
     "PRAGMA synchronous=NORMAL",
@@ -16,6 +18,7 @@ PRAGMAS = (
     "PRAGMA temp_store=MEMORY",
     "PRAGMA mmap_size=268435456",
 )
+
 MIN_SQLITE = (3, 38, 0)
 
 # Index i holds the SQL that takes the schema from version i to version i + 1. Only ever append.
@@ -200,6 +203,11 @@ CREATE TABLE pending_seeds(run_id TEXT NOT NULL REFERENCES runs(run_id), token T
 CREATE TABLE run_locator_counts(run_id TEXT NOT NULL, page_id INTEGER NOT NULL, hits INTEGER DEFAULT 0,
  heals INTEGER DEFAULT 0, PRIMARY KEY(run_id,page_id)) WITHOUT ROWID;
 """,
+    """
+ALTER TABLE runs DROP COLUMN persona;
+ALTER TABLE runs ADD COLUMN historical INTEGER NOT NULL DEFAULT 0;
+UPDATE runs SET historical = 1;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
@@ -269,6 +277,8 @@ def migrate(conn: sqlite3.Connection) -> int:
                 raise RuntimeError(f"store schema v{version} is newer than this argus (v{len(MIGRATIONS)})")
             if version == len(MIGRATIONS):
                 return version
+            if version == 10:
+                check_idle(conn)
             for statement in _statements(MIGRATIONS[version]):
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {version + 1}")

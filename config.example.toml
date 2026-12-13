@@ -1,4 +1,5 @@
-# argus workspace config: copy to <your workspace>/.argus/config.toml and edit.
+# /argus:setup asks for the staging URL and writes .argus/config.toml.
+# Each Workspace has one login. This file shows optional overrides.
 # Every host here is an RFC 2606 example. Replace them with your own staging hosts.
 # Unknown keys are rejected, so a typo fails `argus admin doctor` instead of being ignored.
 #
@@ -31,7 +32,7 @@ base_url = "https://app.staging.example.com"       # where routes are opened; th
 # ignore_noise = ["GET /api/health", "POST /collect/*"]
 
 # Optional. Values for the ':name' parts of a route, one path segment each. Unset, argus learns them: from a URL
-# the persona's browser was on, a link on a page it loaded (a list or the page above), or a URL or path the ticket
+# the account's browser was on, a link on a page it loaded (a list or the page above), or a URL or path the ticket
 # names; it never makes one up. Set one when the app has no link to the page. A route's own table comes before a
 # value by name, and any value set here comes before a learned one. Read on every command: no `admin setup` after a
 # change. Keep it the last thing under [app].
@@ -61,7 +62,7 @@ flag_accessors = ["useFeatureFlag"]
 guard_components = ["RequirePermission"]
 guard_hooks = ["usePermission"]
 
-# Optional. Unset, `auth login` and `auth status` count a persona as signed in on an origin when its browser
+# Optional. Unset, `auth login` and `auth status` count the account as signed in on an origin when its browser
 # loads that origin and does not land on a sign-in page. Set check_path when the app shows its sign-in form at its
 # own URL: the check is then a request on each origin, redirects not followed, that must answer 2xx only with a
 # session. Pick an authenticated GET: a current-user endpoint (/api/me), or any page or asset the edge gates
@@ -75,18 +76,10 @@ guard_hooks = ["usePermission"]
 check_method = "GET"                           # GET | POST; a GraphQL-only API takes a POST of a read-only query
 # check_body = '{"query": "query Me { me { id } }"}'  # POST only: the body sent (JSON is sent as JSON)
 # check_expect = "data.me"                     # optional: a 2xx body must hold this dotted key (JSON) or this text
-keep_warm_hours = 10                           # 1 to 24: how long the daemon keeps a persona's browser profile open
+keep_warm_hours = 10                           # 1 to 24: how long the daemon keeps the account's browser profile open
                                                # after its last sign-in or use; it stays up meanwhile
 
-[[auth.personas]]
-name = "admin"
-roles = ["admin"]
-
-[[auth.personas]]
-name = "readonly"
-roles = ["viewer"]
-
-# Optional. Read by `env check` before a pre-pass, through the Run persona's session (a single sign-on edge
+# Optional. Read by `env check` before a pre-pass, through the Run's session (a single sign-on edge
 # redirects a request without one). Neither path is requested unless set. Only an unhealthy app holds a Run: no
 # reply, a redirect to sign-in with the session, or a health path that fails (a 404 there is only a warning). A
 # version path with no Build in its JSON is a warning: the Run goes on with the Build unknown, and build tracking
@@ -141,7 +134,6 @@ http = [{ method = "POST", path = "/api/commands/*" }]
 # [[seed.restores]]
 # kind = "item-limits"
 # target_id = "1"
-# persona = "admin"
 # tenant = "north"
 # stands_in_for = ["UpdateLoanLimits"]
 # bind_var = "itemId"
@@ -152,7 +144,6 @@ http = [{ method = "POST", path = "/api/commands/*" }]
 # Optional: how write probes create and remove a record of their own (spec D16).
 [[seed.recipes]]
 kind = "item"
-persona = "admin"
 id_path = "data.createItem.id"
 created_by = ["CreateItem"]
 stands_in_for = ["UpdateItem"]

@@ -85,11 +85,15 @@ def _hydrated(
     review: bool = False,
 ) -> RunRecord:
     with db.write(conn):
-        run = runs.create(
-            conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, review=review, ts_ms=1
-        )
+        run = runs.create(conn, mode=RunMode.VERIFY, ticket_key=KEY, budget=budget, review=review, ts_ms=1)
     t = hydrator.ticket_from_paste(text, KEY)
-    return hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=t, personas=["admin"])
+    return hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=facts,
+        ticket=t,
+    )
 
 
 def _obligations(conn: sqlite3.Connection, run_id: str, kind: ObligationKind) -> dict[str, tuple[int | None, str]]:
@@ -196,10 +200,16 @@ def test_a_refused_plan_guard_writes_nothing(
 def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/items/:itemId", "/items/:itemId/detail")
     with db.write(conn):
-        run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=1)
+        run = runs.create(conn, mode=RunMode.EXPLORE, ts_ms=1)
         events.append(conn, run.run_id, "human", "run.started", {"targets": ["/items/1"]}, ts_ms=1)
     facts = FakeFacts([_hit(p["/items/:itemId/detail"], "/items/:itemId/detail", 1.0)])
-    hydrator.hydrate(conn, cas, run.run_id, facts=facts, ticket=None, personas=["admin"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        run.run_id,
+        facts=facts,
+        ticket=None,
+    )
     planner.plan(conn, cas, run.run_id, facts)
     got = {rp.route: (rp.reason, rp.priority) for rp in run_pages.for_run(conn, run.run_id)}
     assert got == {
@@ -302,7 +312,7 @@ def test_with_the_sweep_switched_off_no_sweep_is_planned_or_re_planned(conn: sql
     with db.write(conn):
         conn.execute("UPDATE runs SET status = 'AWAITING_CLOSE_DECISION' WHERE run_id = ?", (run.run_id,))
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the total", KEY)
-    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"], sweep=False)
+    planner.replan(conn, cas, run.run_id, facts, new, sweep=False)
     assert not coverage.for_run(conn, run.run_id, kind=K.BACKEND_SWEEP)
 
 
@@ -340,7 +350,13 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides when empty\nAC5: is round", KEY)
     assert hydrator.check_drift(conn, cas, run.run_id, new)
 
-    after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    after = planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
 
     assert after.status is RunStatus.PREPASS_RUNNING  # the drift is re-planned: nothing left to decide
     assert after.ticket_hash == hydrator.ticket_hash(new)
@@ -370,19 +386,31 @@ def test_replan_is_refused_outside_a_gate(conn: sqlite3.Connection, cas: CAS) ->
     run = _hydrated(conn, cas, facts, "Badge\nAC1: x")
     new = hydrator.ticket_from_paste("Badge\nAC1: y", KEY)
     with pytest.raises(PlanError, match="HYDRATED"):
-        planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+        planner.replan(
+            conn,
+            cas,
+            run.run_id,
+            facts,
+            new,
+        )
     assert runs.get(conn, run.run_id) == run
 
 
-def test_replan_asks_about_roles_against_the_same_personas_as_hydrate(conn: sqlite3.Connection, cas: CAS) -> None:
+def test_replan_warns_about_untested_roles(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
     run = _hydrated(conn, cas, facts, "Badge\nAC1: x")
     planner.plan(conn, cas, run.run_id, facts)
     conn.execute("UPDATE runs SET status = 'AWAITING_PLAN_APPROVAL' WHERE run_id = ?", (run.run_id,))
     new = hydrator.ticket_from_paste("Badge\nAC1: As an auditor, I see the count", KEY)
-    after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin", "auditor"])
-    assert not [a for a in hydrator.load(cas, after).ambiguities if "auditor" in a.question]
+    after = planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
+    assert [a for a in hydrator.load(cas, after).ambiguities if not a.blocking and "auditor" in a.question]
 
 
 def test_a_criterion_that_turns_unsettled_in_a_replan_is_unverified_and_has_no_step(
@@ -396,7 +424,13 @@ def test_a_criterion_that_turns_unsettled_in_a_replan_is_unverified_and_has_no_s
     with db.write(conn):
         conn.execute("UPDATE runs SET status = 'AWAITING_CLOSE_DECISION' WHERE run_id = ?", (run.run_id,))
     new = hydrator.ticket_from_paste("Badge\nAC1: shows the count\nAC2: hides at zero, limit TBD", KEY)
-    after = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    after = planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     assert (found[AC[2]].status, found[AC[2]].waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOT_SETTLED)
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]  # nothing to explore for AC2
@@ -417,7 +451,13 @@ def test_a_replan_plans_a_criterion_whose_question_a_human_answered_before(conn:
     with db.write(conn):
         conn.execute("UPDATE runs SET status = 'AWAITING_CLOSE_DECISION' WHERE run_id = ?", (run.run_id,))
     new = hydrator.ticket_from_paste("Badge\nAC1: the limit is TBD", KEY)
-    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
     (ac,) = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
     assert (ac.status, ac.waiver_reason) == (ObligationStatus.OPEN, None)
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[1]]
@@ -446,7 +486,16 @@ def test_drift_keeps_pages_open_through_replan_and_build_change(conn: sqlite3.Co
 
     pending = (ObligationStatus.OPEN, None)
     assert on_page() == dict.fromkeys((AC[1], AC[2], "/dashboard"), pending)
-    assert planner.replan(conn, cas, run_id, facts, new, personas=["admin"]).status is RunStatus.PREPASS_RUNNING
+    assert (
+        planner.replan(
+            conn,
+            cas,
+            run_id,
+            facts,
+            new,
+        ).status
+        is RunStatus.PREPASS_RUNNING
+    )
     assert on_page()[AC[1]] == pending
 
     assert prepass.apply_env(conn, run_id, EnvReport(build="b", healthy=True))
@@ -507,7 +556,6 @@ def test_a_replan_drops_the_step_of_a_criterion_that_left_the_ticket(conn: sqlit
         run.run_id,
         facts,
         hydrator.ticket_from_paste("X\nAC1: the inbox lists mail", KEY),
-        personas=["admin"],
     )
     assert {r.step for r in run_pages.for_run(conn, run.run_id) if r.step} == {AC[1]}
 
@@ -523,7 +571,13 @@ def test_answer_after_plan_does_not_create_step_on_replan(conn: sqlite3.Connecti
             decisions.answer(conn, d.decision_id, "50")
         conn.execute("UPDATE runs SET status='AWAITING_CLOSE_DECISION' WHERE run_id=?", (run.run_id,))
     new = hydrator.ticket_from_paste(body + "\nAC2: red", KEY)
-    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
     assert [pg.step for pg in run_pages.for_run(conn, run.run_id) if pg.step] == [AC[2]]
     ac = next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
     assert ac.status is ObligationStatus.UNVERIFIED and "plan time" in (ac.waiver_reason or "")
@@ -542,7 +596,13 @@ def test_replan_preserves_a_hinted_step_and_its_attempts(conn: sqlite3.Connectio
         conn.execute("UPDATE run_pages SET attempts=1 WHERE run_id=? AND step=?", (run.run_id, AC[1]))
     _pages(conn, "/limit")
     new = hydrator.ticket_from_paste(body + "\nAC2: red", KEY)
-    planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
     step = next(pg for pg in run_pages.for_run(conn, run.run_id) if pg.step == AC[1])
     ac = next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1])
     assert (step.page_id, step.attempts, ac.hint) == (p["/dashboard"], 1, original)
@@ -555,6 +615,12 @@ def test_replan_refreshes_search_and_retires_old_question(conn: sqlite3.Connecti
     planner.plan(conn, cas, run.run_id, facts)
     facts.hits = [_hit(ids["/two"], "/two", 1)]
     new = hydrator.ticket_from_paste("Badge\nAC1: Always ready", KEY)
-    updated = planner.replan(conn, cas, run.run_id, facts, new, personas=["admin"])
+    updated = planner.replan(
+        conn,
+        cas,
+        run.run_id,
+        facts,
+        new,
+    )
     assert hydrator.load(cas, updated).impact[0].route == "/two"
     assert not fsm.open_ambiguities(conn, updated, gate="plan")

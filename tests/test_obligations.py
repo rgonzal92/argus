@@ -25,7 +25,7 @@ BY = ResolvedBy
 
 @pytest.fixture
 def run_id(conn: sqlite3.Connection) -> str:
-    return runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key="DEMO-7", ts_ms=1).run_id
+    return runs.create(conn, mode=RunMode.VERIFY, ticket_key="DEMO-7", ts_ms=1).run_id
 
 
 def _criteria(refs: tuple[str, ...], page: int | None = None) -> list[tuple[K, str, str, int | None]]:
@@ -386,7 +386,7 @@ def test_closing_settles_what_is_still_open_on_a_page_and_leaves_the_sweep_and_d
 def test_a_human_waives_an_open_obligation_of_the_run_and_no_other(conn: sqlite3.Connection, run_id: str) -> None:
     a, b = _plan(conn, run_id, AC1, AC2)
     obligations.explored(conn, coverage.for_run(conn, run_id), {b: (O.VERIFIED, None, None)})
-    other = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key="DEMO-7", ts_ms=2).run_id
+    other = runs.create(conn, mode=RunMode.VERIFY, ticket_key="DEMO-7", ts_ms=2).run_id
     (theirs,) = _plan(conn, other, AC1)
     assert obligations.waive(conn, run_id, a, "out of scope")
     assert not obligations.waive(conn, run_id, b, "too late")  # not OPEN

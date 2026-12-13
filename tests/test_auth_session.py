@@ -1,5 +1,5 @@
 """Sign-in without a browser: the [auth] keys, how a sign-in check's reply is read, the masked summary of a sign-in
-state, the persona profile folder's mode, the guard fencing that folder, and the doctor's per-persona row."""
+state, the Workspace profile folder's mode, the guard fencing that folder, and the doctor's sign-in row."""
 
 import asyncio
 import json
@@ -20,10 +20,10 @@ from argus.core.auth import (
     SIGNED_IN,
     SIGNED_OUT,
     AuthCheck,
+    AuthStatus,
     CookieHostSummary,
     CookieReport,
     LoginResult,
-    PersonaAuthStatus,
     classify_refused,
     summarize_cookies,
 )
@@ -206,42 +206,38 @@ def test_cookies_show_only_the_apps_and_sign_in_hosts_and_skip_nonces() -> None:
     )
 
 
-def test_auth_status_passes_only_when_every_persona_is_signed_in_everywhere() -> None:
+def test_auth_status_passes_only_when_signed_in_everywhere() -> None:
     now = time.mktime((2026, 12, 10, 18, 0, 0, 0, 0, -1))
     empty = CookieReport(hosts=(CookieHostSummary(host="app.staging.example.com"),), skipped_nonces=0)
-    good = PersonaAuthStatus(
-        name="admin",
+    good = AuthStatus(
         checks=(AuthCheck(origin=APP, status=200, verdict=SIGNED_IN, detail="HTTP 200"),),
         cookies=empty,
         checked_at=now,
     )
-    text, ok = setup.auth_status([good], "/me")
-    assert ok and f"admin {APP}: signed in (HTTP 200)\nadmin: cookies: app.staging.example.com none" in text
-    failed = PersonaAuthStatus(
-        name="ops",
+    text, ok = setup.auth_status(good, "/me")
+    assert ok and f"{APP}: signed in (HTTP 200)\ncookies: app.staging.example.com none" in text
+    failed = AuthStatus(
         checks=(AuthCheck(origin=APP, status=404, verdict=CHECK_FAILED, detail="404"),),
         cookies=empty,
         warm_until=now,
         checked_at=now,
     )
-    text, ok = setup.auth_status([good, failed], "/me")
-    assert not ok and f"ops {APP}: check failed: 404" in text
+    text, ok = setup.auth_status(failed, "/me")
+    assert not ok and f"{APP}: check failed: 404" in text
     assert "; argus keeps the profile warm until 18:00" in text and "kept warm" not in text
-    assert "next: argus auth login ops," in text
-    assert setup.auth_status([], "") == ("no personas: add [[auth.personas]] to .argus/config.toml\n", True)
+    assert "next: argus auth login," in text
 
 
-def test_a_persona_with_no_checks_is_not_signed_in() -> None:
+def test_a_login_with_no_checks_is_not_signed_in() -> None:
     """Empty [auth] origins means nothing was checked: never a pass."""
-    status = PersonaAuthStatus(name="admin")
+    status = AuthStatus()
     assert not status.signed_in and not LoginResult(status=status).ok
 
 
 def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_verdict() -> None:
     now = time.mktime((2026, 12, 10, 22, 21, 0, 0, 0, -1))
     cookies = CookieReport(hosts=(CookieHostSummary(host="app.staging.example.com", has_cookies=True),))
-    good = PersonaAuthStatus(
-        name="admin",
+    good = AuthStatus(
         checks=(AuthCheck(origin=APP, status=200, verdict=SIGNED_IN, detail="HTTP 200"),),
         cookies=cookies,
         warm_until=now,
@@ -250,24 +246,23 @@ def test_the_login_reply_says_what_ran_in_the_background_and_the_checks_real_ver
     text = setup.signed_in(LoginResult(status=good), "/me")
     lines = text.splitlines()
     assert lines[0] == "window closed; visiting the app's origins in the background (no new window)"
-    assert f"admin {APP}: signed in (HTTP 200)" in lines
-    assert "argus keeps the profile warm until 22:21" in lines and lines[-1] == "next: argus auth status admin"
+    assert f"{APP}: signed in (HTTP 200)" in lines
+    assert "argus keeps the profile warm until 22:21" in lines and lines[-1] == "next: argus auth status"
     assert "headless" not in text
-    bad = PersonaAuthStatus(
-        name="admin",
+    bad = AuthStatus(
         checks=(AuthCheck(origin=APP, status=404, verdict=CHECK_FAILED, detail="404"),),
         cookies=cookies,
         checked_at=now,
     )
     text = setup.signed_in(LoginResult(status=bad, suggested_check_path="/api/me"), "/me")
-    assert f"admin {APP}: check failed: 404" in text and "signed in as" not in text
+    assert f"{APP}: check failed: 404" in text and "signed in as" not in text
     assert 'suggested: [auth] check_path = "/api/me"' in text
     assert text.splitlines()[-1].startswith("next: set [auth] check_path")
     assert "POST check" in setup.signed_in(
         LoginResult(status=bad), "/me"
     )  # nothing to suggest: how to pick one by hand
     browser = setup.signed_in(LoginResult(status=bad), "")  # no check_path: the browser's page load was the check
-    assert "landed on a sign-in page" in browser and browser.splitlines()[-1].startswith("next: argus auth login admin")
+    assert "landed on a sign-in page" in browser and browser.splitlines()[-1].startswith("next: argus auth login")
 
 
 # ---------------------------------------------------------------- the profile folder
@@ -318,7 +313,7 @@ def test_the_guard_denies_reading_a_profile(ws: test_guard.Ws) -> None:
     assert f"Read(/{data.resolve()}/**)" in rules["deny"]
 
 
-# ---------------------------------------------------------------- doctor: one row per persona
+# ---------------------------------------------------------------- doctor: one sign-in row
 
 
 def _say(replies: dict[str, tuple[str, str, int]]) -> object:
@@ -327,61 +322,53 @@ def _say(replies: dict[str, tuple[str, str, int]]) -> object:
         if req["op"] == "ping":
             return "pong\n", "", 0
         assert req["op"] == "auth status" and req["v"] == cli.version() and req["argv"][0] == "--json"
-        return replies[req["argv"][1]]
+        assert req["argv"] == ["--json"]
+        return replies["login"]
 
     return ask
 
 
-def test_doctor_checks_each_persona_live_through_the_daemon(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
-    (ctx.argus_dir / "config.toml").write_text(
-        test_admin.CONFIG.replace('{name = "admin"}', '{name = "admin"}, {name = "ops"}, {name = "qa"}')
-    )
+def test_doctor_checks_login_live_through_the_daemon(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
     call(ctx)
-    for p in ("admin", "ops"):
-        ctx.vault.put(p, b"{}")
+    ctx.vault.put("login", b"{}")
     origin = "http://127.0.0.1:8123"
-    admin_row = PersonaAuthStatus(
-        name="admin", checks=(AuthCheck(origin=origin, status=200, verdict=SIGNED_IN, detail="HTTP 200"),)
+    admin_row = AuthStatus(checks=(AuthCheck(origin=origin, status=200, verdict=SIGNED_IN, detail="HTTP 200"),))
+    ops_row = AuthStatus(
+        checks=(AuthCheck(origin=origin, status=302, verdict=SIGNED_OUT, detail="HTTP 302 to sign-in"),)
     )
-    ops_row = PersonaAuthStatus(
-        name="ops", checks=(AuthCheck(origin=origin, status=302, verdict=SIGNED_OUT, detail="HTTP 302 to sign-in"),)
-    )
-    replies = {
-        "admin": (encode_json([admin_row]).decode() + "\n", "", 0),
-        "ops": (encode_json([ops_row]).decode() + "\n", "", 1),
-    }
-    monkeypatch.setattr(cli, "ask", _say(replies))
-    r = call(ctx, doctor=True)
-    assert line(r.out, "persona admin").startswith("PASS") and "checked live" in line(r.out, "persona admin")
-    assert line(r.out, "persona ops").startswith("WARN") and "signed out (HTTP 302" in line(r.out, "persona ops")
-    assert line(r.out, "persona qa").startswith("WARN") and "not signed in" in line(r.out, "persona qa")
-    assert "every persona signed in" not in r.out
+    for row, code, label, detail in [
+        (admin_row, 0, "PASS", "checked live"),
+        (ops_row, 1, "WARN", "signed out (HTTP 302"),
+    ]:
+        monkeypatch.setattr(cli, "ask", _say({"login": (encode_json(row).decode() + "\n", "", code)}))
+        result = line(call(ctx, doctor=True).out, "sign-in")
+        assert result.startswith(label) and detail in result
 
 
 def test_doctor_without_a_daemon_says_stored_not_checked(ctx: Ctx) -> None:
     call(ctx)
-    ctx.vault.put("admin", b"{}")
+    ctx.vault.put("login", b"{}")
     r = call(ctx, doctor=True)
-    assert line(r.out, "persona admin").startswith("PASS") and "stored, not checked" in line(r.out, "persona admin")
+    assert line(r.out, "sign-in").startswith("PASS") and "stored, not checked" in line(r.out, "sign-in")
 
 
 def test_doctor_says_stored_not_checked_when_the_daemon_has_no_browser(
     ctx: Ctx, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     call(ctx)
-    ctx.vault.put("admin", b"{}")
+    ctx.vault.put("login", b"{}")
     no_chrome = ("", "argus: no system Chrome or Edge is installed\nnext: argus admin doctor\n", 3)
-    monkeypatch.setattr(cli, "ask", _say({"admin": no_chrome}))
-    detail = line(call(ctx, doctor=True).out, "persona admin")
+    monkeypatch.setattr(cli, "ask", _say({"login": no_chrome}))
+    detail = line(call(ctx, doctor=True).out, "sign-in")
     assert detail.startswith("PASS") and "stored, not checked: no system Chrome" in detail
 
 
 def test_doctor_flags_a_profile_folder_wider_than_0700(ctx: Ctx) -> None:
     call(ctx)
-    ctx.vault.put("admin", b"{}")
-    (ctx.data_dir / "profiles" / "admin").mkdir(parents=True, mode=0o755)
-    os.chmod(ctx.data_dir / "profiles" / "admin", 0o755)  # noqa: S103 (the mode under test)
-    detail = line(call(ctx, doctor=True).out, "persona admin")
+    ctx.vault.put("login", b"{}")
+    (ctx.profile).mkdir(parents=True, mode=0o755)
+    os.chmod(ctx.profile, 0o755)  # noqa: S103 (the mode under test)
+    detail = line(call(ctx, doctor=True).out, "sign-in")
     assert detail.startswith("WARN") and "0700" in detail
 
 

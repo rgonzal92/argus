@@ -125,8 +125,8 @@ class Daemon:
                 warm = False
                 if (rt := self.ctx.browser) is not None:
                     await _tend("drop dead sessions", rt.drop_dead(now_ms()))
-                    await _tend("keep personas warm", rt.keep_warm(time.monotonic()))
-                    warm = bool(rt.warm(time.monotonic()))  # a warm persona's browser keeps the daemon up
+                    await _tend("keep session warm", rt.keep_warm(time.monotonic()))
+                    warm = bool(rt.warm(time.monotonic()))  # a warm browser keeps the daemon up
                 if not self.busy and not warm and time.monotonic() - self.last > self.idle_s:
                     self.stop()
             if (rt := self.ctx.browser) is not None:  # a browser command in flight may never end on its own

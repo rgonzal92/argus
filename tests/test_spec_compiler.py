@@ -121,7 +121,10 @@ def test_golden_playwright_and_pytest(conn: sqlite3.Connection, cas: CAS) -> Non
 
 def test_a_runs_macros_are_compiled(conn: sqlite3.Connection, cas: CAS) -> None:
     with db.write(conn):
-        run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin")
+        run = runs.create(
+            conn,
+            mode=RunMode.EXPLORE,
+        )
     _seed(conn, cas, source_run=run.run_id)
     assert spec_compiler.compile(conn, cas, base_url=BASE, run_id=run.run_id).playwright == GOLDEN_TS
     with pytest.raises(LookupError):

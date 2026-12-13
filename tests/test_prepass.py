@@ -84,9 +84,7 @@ def _run(
 ) -> tuple[str, dict[str, int]]:
     """A VERIFY Run with its pages, one impacted_page obligation each, a criterion on the first route, the sweep."""
     with db.write(conn):
-        run = runs.create(
-            conn, mode=RunMode.VERIFY, persona="admin", ticket_key=KEY, budget=budget, review=review, ts_ms=1
-        )
+        run = runs.create(conn, mode=RunMode.VERIFY, ticket_key=KEY, budget=budget, review=review, ts_ms=1)
         conn.execute("UPDATE runs SET status = ?, build = ? WHERE run_id = ?", (status.value, build, run.run_id))
         ids = {}
         for route, priority in routes.items():
@@ -253,7 +251,12 @@ def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlit
     tasks = prepass.pending(conn, run_id)
     assert [t.route for t in tasks] == ["/dashboard", "/items"]
     dash, items = tasks
-    assert dash == PageTask(run_id=run_id, page_id=ids["/dashboard"], route="/dashboard", build="a", persona="admin")
+    assert dash == PageTask(
+        run_id=run_id,
+        page_id=ids["/dashboard"],
+        route="/dashboard",
+        build="a",
+    )
     assert (items.macro, items.ac_macros) == ("to-items", (ac_macro_name(KEY, AC1, AC1_TEXT),))  # it is on /items
 
 
@@ -493,9 +496,9 @@ def test_an_expired_sign_in_ends_the_page_as_error_and_waits_at_the_plan_gate(co
     assert [p.prepass for p in run_pages.for_run(conn, run_id)] == [PrepassResult.ERROR, None]
     assert bugs.run_sightings(conn, run_id) == []  # a sign-in screen's findings are not the page's
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
-    assert (asked.run_id, asked.gate) == (run_id, "plan") and "'admin'" in asked.question
+    assert (asked.run_id, asked.gate) == (run_id, "plan") and "sign-in expired" in asked.question
     assert not asked.question.startswith("[") and "sign-in 1" not in asked.question
-    assert "`argus auth login admin`" in asked.question and "answer yes" in asked.question
+    assert "`argus auth login`" in asked.question and "answer yes" in asked.question
     assert _log(conn, run_id) == [prepass.PREPASS_PAGE, "T7"]
     (page,) = events.of_type(conn, prepass.PREPASS_PAGE, run_id=run_id)
     assert (page.payload["result"], page.payload["auth_expired"]) == ("error", True)

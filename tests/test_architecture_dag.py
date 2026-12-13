@@ -166,18 +166,18 @@ def test_declared_dependencies_are_allowed() -> None:
 
 
 PERSISTENT = re.compile(r"\blaunch_persistent_context\b")
-# The persona profiles (spec 8.1; user decision 2026-12-10) are the one use of a persistent context: the pool's.
+# The Workspace profiles (spec 8.1; user decision 2026-12-10) are the one use of a persistent context: the pool's.
 PROFILE_MODULE = LIB / "integrations" / "browser_pool.py"
 BROWSER_TEXT_RULES = (
     (re.compile(r"\bsync_api\b"), "Playwright's sync API; use playwright.async_api"),
-    (PERSISTENT, "launch_persistent_context outside the pool's persona profiles (integrations/browser_pool.py)"),
+    (PERSISTENT, "launch_persistent_context outside the pool's Workspace profiles (integrations/browser_pool.py)"),
     (re.compile(r"\bplaywright\s+install\b"), "a browser download; argus only uses the system channel"),
 )
 
 
 def browser_rule_findings(source: str, *, profiles: bool = False) -> list[str]:
     """The browser hard rules (spec section 8.1, ADR 0003), by line. `profiles`: the module that may open a
-    persona profile with launch_persistent_context, on a system channel like any launch."""
+    Workspace profile with launch_persistent_context, on a system channel like any launch."""
     found = [
         f"{n}: {why}"
         for n, line in enumerate(source.splitlines(), 1)

@@ -62,7 +62,6 @@ from argus.core.config import (
     DenyPolicy,
     GuardPolicy,
     HttpDeny,
-    Persona,
     RestoreRecipe,
     SeedCall,
     SeedRecipe,
@@ -77,7 +76,7 @@ from argus.store import db
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from conftest import ROOT
-from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, PERSONAS, Twin
+from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, Twin
 from twin_workspace import built_once
 
 TWIN_DIR = ROOT / "tests" / "synthetic_twin"
@@ -139,7 +138,6 @@ def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
             create=_gql("CreateUnit", input={"organizationId": "org-central", "name": "argus fixture"}),
             id_path="data.createUnit.id",
             teardown=_gql("DeleteUnit", id="{id}"),
-            persona="admin",
             stands_in_for=("UpdateUnitSettings",),
             bind_var="unitId",
         ),
@@ -148,7 +146,6 @@ def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
             create=_gql("CreateUnitCheck", input={"unitId": LIVE_UNIT, "note": "argus fixture"}),
             id_path="data.createUnitCheck.id",
             teardown=_gql("DeleteUnitCheck", id="{id}"),
-            persona="admin",
             created_by=("CreateUnitCheck",),
         ),
         "config_transfer": SeedRecipe(
@@ -160,7 +157,6 @@ def seed_recipes(twin: Twin) -> dict[str, SeedRecipe]:
             ),
             id_path="id",
             teardown=SeedCall(method="DELETE", url=f"{config_tool}/api/config-transfers/{{id}}"),
-            persona="admin",
             warm_route="/config-tool/transfer",
             stands_in_for=("DELETE /api/config-transfers/:transferId",),
             bind_var="transferId",
@@ -179,7 +175,6 @@ RESTORE_UNIT_SETTINGS = RestoreRecipe(  # TEST-UNIT-01, probed in place: its set
         # every field the page's call sends, so a probe's replay changes nothing the restore misses
         input={"unitId": "{id}", **{f: f"{{baseline.{f}}}" for f in (*_SETTINGS, "ecoMode")}},
     ),
-    persona="admin",
     stands_in_for=("UpdateUnitSettings",),
     bind_var="unitId",
 )
@@ -189,8 +184,8 @@ def new_run(store: TwinStore) -> str:
     run_id = f"run_{secrets.token_hex(4)}"
     with db.write(store.conn):
         store.conn.execute(
-            "INSERT INTO runs(run_id, mode, ticket_key, persona, status, created_ms, updated_ms)"
-            " VALUES (?, 'VERIFY', 'DEMO-1', 'admin', 'EXPLORING', ?, ?)",
+            "INSERT INTO runs(run_id, mode, ticket_key, status, created_ms, updated_ms)"
+            " VALUES (?, 'VERIFY', 'DEMO-1', 'EXPLORING', ?, ?)",
             (run_id, now_ms(), now_ms()),
         )
     return run_id
@@ -261,7 +256,10 @@ def build_twin_ws(twin: Twin) -> WorkspaceConfig:
                 "tabId": "overview",
             },
         ),
-        auth=AuthConfig(origins=apps, check_path="/me", personas=tuple(Persona(name=p) for p in PERSONAS)),
+        auth=AuthConfig(
+            origins=apps,
+            check_path="/me",
+        ),
     )
 
 
@@ -291,7 +289,7 @@ async def leased(pool: Pool, persona: str, state: StorageState | None, store: Tw
     """A Lease for one test, its events written to `store` as actor 'prepass', released afterwards."""
     lease_id = f"test-{persona}-{secrets.token_hex(4)}"
     sink = StoreSink(store.conn, cas=store.cas, run_id=store.run_id, actor="prepass")
-    lease = await pool.lease(lease_id, state, persona=persona, sink=sink)
+    lease = await pool.lease(lease_id, state, sink=sink)
     try:
         yield lease
     finally:
@@ -336,7 +334,6 @@ class BorrowedPool(Pool):
         self._stopping = True  # as Pool.stop: no profile opens again
         for lease_id in list(self._leases):
             await self.release(lease_id)
-        for persona in list(self._warm):
-            await self.close_profile(persona)
+        await self.close_profile()
         self._browser = None
         self._pw = None

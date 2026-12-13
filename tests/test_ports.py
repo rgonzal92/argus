@@ -53,7 +53,12 @@ def test_the_code_map_fits_the_code_facts_port(conn: sqlite3.Connection) -> None
 
 
 def test_a_page_check_is_awaited_with_a_task() -> None:
-    task = PageTask(run_id="run_1", page_id=1, route="/dashboard", build="b1", persona="admin")
+    task = PageTask(
+        run_id="run_1",
+        page_id=1,
+        route="/dashboard",
+        build="b1",
+    )
     assert (task.tenant, task.macro, task.ac_macros) == (None, None, ())
     hit = MonitorHit(kind=SignalKind.BAD_TEXT, sig_key="NaN|badge", message="NaN", url="/dashboard", ts_ms=1)
 

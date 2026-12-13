@@ -13,7 +13,7 @@ from argus.core.enums import FixtureStatus
 from argus.core.models import Fixture, encode_json
 from argus.core.sanitize import fence, mask
 from argus.engine import fsm, prepass, triage
-from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, PersonaNotSignedIn, SignInWaiter
+from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, NotSignedIn, SignInWaiter
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
@@ -49,8 +49,8 @@ def _errors() -> Iterator[None]:
         yield
     except ChannelUnavailable as e:
         raise Unavailable(str(e), next_step="argus admin doctor") from None
-    except PersonaNotSignedIn as e:
-        raise Unavailable(str(e), next_step=f"argus auth login {e.persona}") from None
+    except NotSignedIn as e:
+        raise Unavailable(str(e), next_step="argus auth login") from None
     except LeaseRefused as e:
         raise Refused(e.reason, next_step=e.next_step) from None
     except AuthInProgress as e:
@@ -72,7 +72,7 @@ def build_runtime(
     pool = Pool(
         lambda: net_config(ctx.config, ctx.policy, frozenset(pages.mutation_names(conn)), ctx.vault.hosts()),
         StoreSink(conn, cas=ctx.cas),
-        profiles=ctx.data_dir / "profiles",
+        profiles=ctx.profile,
         browsers_dir=ctx.data_dir / "browsers",
         channel=lambda: ctx.config.browser.channel,
         clock=clock,
@@ -159,7 +159,7 @@ async def probe(ctx: Ctx, args: Args) -> str:
 
 
 async def env_check(ctx: Ctx, args: Args) -> Reply:
-    """`env check` on the daemon: through the session of the first signed-in [auth] persona (or anon)."""
+    """`env check` on the daemon: through the Workspace session."""
     args.finish(0, 0)
     base = checked_base(ctx)
     with _errors():
@@ -176,7 +176,7 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
         raise Refused(f"no run {run_id}", next_step="argus run status")
     rt, base = runtime_for(ctx), checked_base(ctx)
     with _errors():
-        env = await rt.env_check(base, run.persona)
+        env = await rt.env_check(base)
     note = await asyncio.to_thread(drift_note, ctx, run)  # Jira and the store's write lock, off the loop
     lead = f"{note}\n" if note else ""
     try:
@@ -241,7 +241,11 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     run_id = args.opt("--run")
     (bug_id,) = args.finish(1, 1)
     conn = ctx.db()
-    if (plan := triage.repro_plan(conn, bug_id, run_id=run_id, route_params=ctx.config.app.route_params)) is None:
+    try:
+        plan = triage.repro_plan(conn, bug_id, run_id=run_id, route_params=ctx.config.app.route_params)
+    except ValueError as e:
+        raise Refused(str(e)) from None
+    if plan is None:
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
     with _errors():
         again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
@@ -250,22 +254,19 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
 
 
 async def auth_login(ctx: Ctx, args: Args) -> Reply:
-    """`auth login <persona>`: interactive sign-in on the persona's profile, multi-origin visit and check."""
-    (persona,) = args.finish(1, 1)
+    args.finish(0, 0)
     with _errors():
-        result = await runtime_for(ctx).auth.login(persona)
+        result = await runtime_for(ctx).auth.login()
     out = setup.signed_in(result, ctx.config.auth.check_path)
     return Reply(out=out + "\n", exit=0 if result.ok else EXIT_FAILED)
 
 
 async def auth_status(ctx: Ctx, args: Args) -> Reply:
-    """`auth status [--json] [persona...]`: live origin checks, cookies per host and Warm profile deadline."""
     as_json = args.flag("--json")
-    names = args.finish()
+    args.finish(0, 0)
     with _errors():
-        rows = await runtime_for(ctx).auth.status(names)
+        row = await runtime_for(ctx).auth.status()
     if as_json:
-        ok = all(r.signed_in for r in rows)
-        return Reply(out=encode_json(rows).decode() + "\n", exit=0 if ok else EXIT_FAILED)
-    text, ok = setup.auth_status(rows, ctx.config.auth.check_path)
+        return Reply(out=encode_json(row).decode() + "\n", exit=0 if row.signed_in else EXIT_FAILED)
+    text, ok = setup.auth_status(row, ctx.config.auth.check_path)
     return Reply(out=text, exit=0 if ok else EXIT_FAILED)

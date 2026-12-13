@@ -191,7 +191,7 @@ class LeaseBrowser:
     async def collect(self, page: Page) -> Collected:
         hits = await self.monitor.collect(page) if self.monitor is not None else ()
         pid, path = page_id_of(self.conn, page), path_of(page)
-        await learn(self.conn, page, self.lease.network.cfg, persona=self.lease.persona)
+        await learn(self.conn, page, self.lease.network.cfg)
         return hits, pid, path
 
     async def open(self, page: Page, url: str) -> Response | None:

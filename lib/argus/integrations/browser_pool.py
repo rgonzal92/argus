@@ -5,11 +5,8 @@ Playwright never sees a browser cache. Before it starts, PLAYWRIGHT_SKIP_BROWSER
 PLAYWRIGHT_BROWSERS_PATH points at an empty folder argus owns; every launch names a system channel, so no downloaded
 browser is ever looked up. Each context blocks service workers, so every request passes the network layer.
 
-A persona signed in with a profile (user decision, 2026-12-10) keeps its cookies in `<profiles>/<persona>`, a 0700
-folder outside the vault. The pool opens it in a persistent context of a browser of its own, keeps it open (warm),
-and shares it among the persona's leases: each lease gets a Share of it, with its own pages, the events of those
-pages only, and its own network layer, to which the context's one route hands its pages' requests. A persona
-without a profile, and anon, get an isolated context per lease from its saved state."""
+One private browser profile per Workspace keeps cookies between Runs. Each Lease gets a Share
+with its own pages, events and network layer. Diagnostic checks can use a clean isolated context."""
 
 import asyncio
 import contextlib
@@ -35,7 +32,7 @@ from playwright.async_api import (
     async_playwright,
 )
 
-from argus.core.config import ANON, CHANNELS, SYSTEM_CLOCK, Channel, Clock, find_channel
+from argus.core.config import CHANNELS, SYSTEM_CLOCK, Channel, Clock, find_channel
 from argus.integrations.netlayer import Net, NetConfig, StoreSink, install
 from argus.integrations.recorder import Recorder
 from argus.store import fs
@@ -45,7 +42,7 @@ NetConfigSource = NetConfig | Callable[[], NetConfig]
 
 
 class ProfileError(Exception):
-    """A persona profile folder argus will not use."""
+    """A browser profile folder argus will not use."""
 
 
 class ChannelUnavailable(Exception):
@@ -66,18 +63,18 @@ def launch_args(isolate_origins: Sequence[str] = ()) -> list[str]:
     return args
 
 
-def profile_dir(root: Path, persona: str) -> Path:
-    """`<root>/<persona>`, each folder verified descriptor-safe at 0700 (never following a symlink)."""
-    if not fs.is_safe_name(persona):
-        raise ProfileError(f"{persona!r} cannot name a profile folder: use letters, digits, '.', '_' or '-'")
-    for folder in (root, root / persona):
+def profile_dir(root: Path, name: str) -> Path:
+    """`<root>/<name>`, each folder verified descriptor-safe at 0700 (never following a symlink)."""
+    if not fs.is_safe_name(name):
+        raise ProfileError(f"{name!r} cannot name a profile folder: use letters, digits, '.', '_' or '-'")
+    for folder in (root, root / name):
         try:
             fs.ensure_private_dir(folder, loose_mask=0o077)
         except fs.PathError:
             raise ProfileError(
                 f"{folder} must be a folder of yours with mode 0700 (it holds sign-in cookies)"
             ) from None
-    return root / persona
+    return root / name
 
 
 def page_of(event: object) -> Page | None:
@@ -161,7 +158,7 @@ Stored = dict[str, dict[str, str]]  # origin -> that origin's sessionStorage ite
 
 
 def split_state(saved: Mapping[str, Any] | None) -> tuple[StorageState | None, Stored, dict[str, str]]:
-    """The vault's copy of a persona as (Playwright's storage state, each origin's sessionStorage, each API origin's
+    """The vault's copy of the session as (Playwright's storage state, each origin's sessionStorage, each API origin's
     last Authorization header): a storage state holds neither of the last two."""
     if saved is None:
         return None, {}, {}
@@ -182,9 +179,8 @@ def session_storage_script(stored: Stored) -> str:
 
 @dataclass(eq=False)
 class Warm:
-    """A persona's profile open in a persistent context, shared by its leases."""
+    """The profile open in a persistent context, shared by its leases."""
 
-    persona: str
     context: BrowserContext
     shares: list[Share] = field(default_factory=list)
     keep: tuple[Share, Net] | None = None  # the keep-alive's pages and their network layer
@@ -216,8 +212,7 @@ class Lease:
     """A context lent out under a lease id: its network layer and flight recorder come with it."""
 
     lease_id: str
-    persona: str
-    context: BrowserContext  # a Share, for a persona with a profile
+    context: BrowserContext  # a Share, with a persistent profile
     network: Net  # not "net": the clean-room check would read "<name> dot net" as a host name
     recorder: Recorder
     tenants: set[str] = field(default_factory=set)  # the session's own, once a write gate has read them
@@ -237,20 +232,20 @@ class Pool:
         channel: Callable[[], Channel] | None = None,
         clock: Clock = SYSTEM_CLOCK,
     ) -> None:
-        """`profiles`: the folder of persona profiles; None: no persona has one, every lease gets its own context."""
+        """`profiles`: the private profile path. None gives each lease its own context."""
         self._net_src: Callable[[], NetConfig] | None = net_cfg if callable(net_cfg) else None
         self.net_cfg: NetConfig = net_cfg() if callable(net_cfg) else net_cfg
         self.sink, self.profiles = sink, profiles
         self._browsers_dir, self._channel_fn, self._clock = browsers_dir, channel, clock
-        self.used: dict[str, float] = {}  # persona -> clock.monotonic() of its last lease or release
+        self.used = float("-inf")
         self._pw: Playwright | None = None
         self._browser: Browser | None = None
         self._launch: tuple[Channel, list[str]] = ("chrome", [])
         self._leases: dict[str, Lease] = {}
-        self._warm: dict[str, Warm] = {}
-        self._opening: dict[str, asyncio.Lock] = {}
+        self._warm: Warm | None = None
+        self._opening = asyncio.Lock()
         self._starting = asyncio.Lock()
-        self._signing: set[str] = set()  # personas whose profile a sign-in holds open
+        self._signing = False
         self._stopping = False  # stop() runs: no profile opens again
 
     @property
@@ -315,7 +310,7 @@ class Pool:
         self.net_cfg = net_cfg
         for lease in self._leases.values():
             lease.network.cfg = self._cfg(lease.network.cfg.signing_in)
-        for warm in self._warm.values():
+        if (warm := self._warm) is not None:
             if warm.rest_net is not None:
                 warm.rest_net.cfg = self.net_cfg
             if warm.keep is not None:
@@ -324,7 +319,7 @@ class Pool:
     async def context(
         self, state: StorageState | None = None, *, signing_in: bool = False, sink: StoreSink | None = None
     ) -> tuple[BrowserContext, Net]:
-        """A new context with the persona's sign-in state (none for anon) and the network layer installed.
+        """A new context with the sign-in state (empty for a diagnostic check) and the network layer installed.
         `signing_in` lets writes reach the sign-in hosts; only sign-in uses it."""
         state, stored, _ = split_state(state)
         ctx = await self.browser.new_context(storage_state=state, service_workers="block")
@@ -337,47 +332,44 @@ class Pool:
             raise
         return ctx, net
 
-    async def launch_profile(self, persona: str, *, headless: bool = True) -> BrowserContext:
-        """The persona's profile in a persistent context of a browser of its own, launched as the pool's was (same
+    async def launch_profile(self, *, headless: bool = True) -> BrowserContext:
+        """The profile in a persistent context of a browser of its own, launched as the pool's was (same
         channel, flags and browser folder), service workers blocked. It opens with one blank page, which the caller
         keeps open (see _share); it installs the network layer before navigating."""
         if self._pw is None or self.profiles is None:
             raise RuntimeError("the browser pool is not started, or keeps no profiles")
         channel, args = self._launch
-        folder = profile_dir(self.profiles, persona)
+        folder = profile_dir(self.profiles.parent, self.profiles.name)
         return await self._pw.chromium.launch_persistent_context(
             folder, channel=channel, headless=headless, args=args, service_workers="block"
         )
 
-    def warm(self) -> list[str]:
-        """The personas whose profile is open."""
-        return list(self._warm)
+    def warm(self) -> bool:
+        return self._warm is not None
 
-    def _profiled(self, persona: str) -> bool:
-        """Whether the persona's leases share its profile: it has one, and no sign-in holds it."""
+    def _profiled(self) -> bool:
         return (
             self.profiles is not None
             and not self._stopping
-            and persona not in self._signing
-            and fs.is_safe_name(persona)
-            and (persona in self._warm or (persona != ANON and (self.profiles / persona).is_dir()))
+            and not self._signing
+            and (self.warm() or self.profiles.is_dir())
         )
 
-    async def _share(self, persona: str, state: StorageState | None) -> Warm:
-        """The persona's Warm context, opened headless on first use. A browser that closed dropped its session
+    async def _share(self, state: StorageState | None) -> Warm:
+        """The Warm context, opened headless on first use. A browser that closed dropped its session
         cookies: those of `state` (the vault's copy) the profile lacks are put back. The blank page it opens with
         stays open, owned by no lease: Chrome drops a persistent context's session cookies when its last page
         closes (measured)."""
-        async with self._opening.setdefault(persona, asyncio.Lock()):
-            if (warm := self._warm.get(persona)) is None:
-                warm = await self._open(persona, state)
+        async with self._opening:
+            if (warm := self._warm) is None:
+                warm = await self._open(state)
             await warm.restore(split_state(state)[1])
             return warm
 
-    async def _open(self, persona: str, state: StorageState | None) -> Warm:
-        ctx = await self.launch_profile(persona)
+    async def _open(self, state: StorageState | None) -> Warm:
+        ctx = await self.launch_profile()
         try:
-            warm = Warm(persona, ctx)
+            warm = Warm(ctx)
             warm.rest_net = await install(cast(BrowserContext, warm.rest), self.net_cfg, self.sink)
             await ctx.route("**/*", warm.route)
             have = {(c.get("name"), c.get("domain"), c.get("path")) for c in await ctx.cookies()}
@@ -388,17 +380,18 @@ class Pool:
             await ctx.close()
             raise
         ctx.on("close", lambda _: self._forget(warm))
-        self._warm[persona] = warm
+        self._warm = warm
         return warm
 
     def _forget(self, warm: Warm) -> None:
-        if self._warm.get(warm.persona) is warm:
-            del self._warm[warm.persona]
+        if self._warm is warm:
+            self._warm = None
 
-    async def close_profile(self, persona: str) -> None:
-        """Close the persona's Warm context, once any open of it in flight is done; its leases' pages close with it."""
-        async with self._opening.setdefault(persona, asyncio.Lock()):
-            if (warm := self._warm.pop(persona, None)) is not None:
+    async def close_profile(self) -> None:
+        """Close the Warm context, once any open of it in flight is done; its leases' pages close with it."""
+        async with self._opening:
+            if (warm := self._warm) is not None:
+                self._warm = None
                 with contextlib.suppress(Error):
                     await warm.context.close()
 
@@ -407,16 +400,16 @@ class Pool:
         lease_id: str,
         state: StorageState | None = None,
         *,
-        persona: str = ANON,
+        isolated: bool = False,
         sink: StoreSink | None = None,
         signing_in: bool = False,
     ) -> Lease:
-        """A context lent out under `lease_id`: a Share of the persona's profile when it has one, else a context of
-        its own from `state` (none for anon). `signing_in` lets writes reach the sign-in hosts (sign-in only)."""
+        """A context lent out under `lease_id`: a Share of the profile when it has one, else a context of
+        its own from `state` (empty for a diagnostic check). `signing_in` allows sign-in writes."""
         if lease_id in self._leases:
             raise ValueError(f"lease {lease_id!r} is already open")
-        if self._profiled(persona):
-            share = Share(await self._share(persona, state))
+        if not isolated and self._profiled():
+            share = Share(await self._share(state))
             share.warm.shares.append(share)
             ctx = cast(BrowserContext, share)
             try:
@@ -427,28 +420,28 @@ class Pool:
         else:
             ctx, net = await self.context(state, signing_in=signing_in, sink=sink)
         net.bearer.update(split_state(state)[2])  # an API that takes a bearer header gets the one saved at sign-in
-        lease = Lease(lease_id, persona, ctx, net, Recorder(net).attach())
+        lease = Lease(lease_id, ctx, net, Recorder(net).attach())
         self._leases[lease_id] = lease
-        self.used[persona] = self._clock.monotonic()
+        self.used = self._clock.monotonic()
         return lease
 
     @contextlib.asynccontextmanager
     async def sign_in_context(
-        self, persona: str, *, headless: bool = True, learn: bool = False
+        self, *, headless: bool = True, learn: bool = False
     ) -> AsyncIterator[tuple[BrowserContext, Net]]:
-        """Close any Warm profile for `persona`, reserve it from shared leases, open a signing-in context
+        """Close any Warm profile, reserve it from shared leases, open a signing-in context
         (persistent profile when `profiles` is set, else isolated), and guarantee cleanup on exit. `learn`: its
         network layer learns the sign-in hosts (Net._excused)."""
         if self._browser is None and self._browsers_dir is not None:
             await self.ensure_started()
         else:
             self.refresh_net_cfg()
-        self._signing.add(persona)  # first: a keep-alive that fails while the profile closes must not reopen it
+        self._signing = True  # first: a keep-alive that fails while the profile closes must not reopen it
         ctx: BrowserContext | None = None
         try:
-            await self.close_profile(persona)  # its browser holds the profile's lock
+            await self.close_profile()  # its browser holds the profile's lock
             if self.profiles is not None:
-                ctx = await self.launch_profile(persona, headless=headless)
+                ctx = await self.launch_profile(headless=headless)
                 net = await install(ctx, self._cfg(True), self.sink)
             else:
                 ctx, net = await self.context(signing_in=True)
@@ -458,7 +451,7 @@ class Pool:
             if ctx is not None:
                 with contextlib.suppress(Error):
                     await ctx.close()
-            self._signing.discard(persona)
+            self._signing = False
 
     def get(self, lease_id: str) -> Lease:
         try:
@@ -476,30 +469,30 @@ class Pool:
         if lease is not None:
             await lease.context.close()
             await lease.network.flush()
-            self.used[lease.persona] = self._clock.monotonic()
+            self.used = self._clock.monotonic()
 
     async def keep_alive(
-        self, persona: str, origins: Sequence[str], *, state: Mapping[str, Any] | None = None
+        self, origins: Sequence[str], *, state: Mapping[str, Any] | None = None
     ) -> tuple[StorageState, Net, list[tuple[str, str]]]:
-        """One keep-alive tick: reload each origin in the persona's keep-alive pages, one per origin, so a silent
+        """One keep-alive tick: reload each origin in the keep-alive pages, one per origin, so a silent
         sign-on or token refresh runs. Those pages may write to the sign-in hosts, as sign-in may (a token refresh
         posts there); a lease's pages may not. Returns the context's state, the pages' network layer and each
         origin with the URL its page ended on. Not a use:
-        the persona still cools. A profile whose browser closed under it is opened again from `state` (the vault's
+        the session still cools. A profile whose browser closed under it is opened again from `state` (the vault's
         copy) and the tick tried once more; any other error is raised, the profile left open."""
         try:
-            return await self._keep(persona, origins, state)
+            return await self._keep(origins, state)
         except Error:
-            if persona in self._warm or not self._profiled(persona):  # still open, or a sign-in or stop closed it
+            if self.warm() or not self._profiled():  # still open, or a sign-in or stop closed it
                 raise
-            return await self._keep(persona, origins, state)
+            return await self._keep(origins, state)
 
     async def _keep(
-        self, persona: str, origins: Sequence[str], state: Mapping[str, Any] | None
+        self, origins: Sequence[str], state: Mapping[str, Any] | None
     ) -> tuple[StorageState, Net, list[tuple[str, str]]]:
-        if not self._profiled(persona):
-            raise ProfileError(f"{persona}: no profile to keep alive (signing in, or none)")
-        warm = await self._share(persona, cast(StorageState | None, state))
+        if not self._profiled():
+            raise ProfileError("no profile to keep alive (signing in, or none)")
+        warm = await self._share(cast(StorageState | None, state))
         if warm.keep is None:
             share = Share(warm)
             warm.shares.append(share)
@@ -520,8 +513,7 @@ class Pool:
         self._stopping = True
         for lease_id in list(self._leases):
             await self.release(lease_id)
-        for persona in list(self._opening):  # every profile ever opened, or opening now
-            await self.close_profile(persona)
+        await self.close_profile()
         if self._browser is not None:
             await self._browser.close()
             self._browser = None

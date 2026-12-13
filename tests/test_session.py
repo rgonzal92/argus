@@ -598,7 +598,13 @@ async def test_session_adapter_records_only_safe_input_and_recovers_snapshot(
     target = Mock(count=AsyncMock(return_value=1), evaluate=AsyncMock(return_value=True))
     page.get_by_ref.return_value = target
     net = Mock(allowed_writes=0, drain_blocks=Mock(return_value=[]), idle=AsyncMock(return_value=True))
-    lease = cast(Lease, SimpleNamespace(page=AsyncMock(return_value=page), network=net, persona="admin"))
+    lease = cast(
+        Lease,
+        SimpleNamespace(
+            page=AsyncMock(return_value=page),
+            network=net,
+        ),
+    )
     session = Session(lease, conn, CAS(tmp_path / "cas"), base_url="https://app.example.com", monitor=_FakeMonitor())
     with db.write(conn):
         pid = ensure_page(conn, "/form")

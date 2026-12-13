@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 from playwright.async_api import StorageState
 
-from argus.core import config as core_config
+from argus.core import channels as core_config
 from argus.core.auth import CHECK_FAILED, SIGNED_IN, SIGNED_OUT
 from argus.core.config import AuthConfig, GuardPolicy, WorkspaceConfig, find_channel
 from argus.integrations import browser_pool
@@ -155,9 +155,12 @@ async def test_playwright_runs_on_an_empty_browser_folder(pool: Pool, twin: Twin
 
 @BROWSER
 async def test_leases_are_found_by_id_and_released(pool: Pool, personas: dict[str, StorageState]) -> None:
-    lease = await pool.lease("lease-a", personas["readonly"], persona="readonly")
+    lease = await pool.lease(
+        "lease-a",
+        personas["readonly"],
+    )
     try:
-        assert pool.get("lease-a") is lease and lease.persona == "readonly"
+        assert pool.get("lease-a") is lease
         with pytest.raises(ValueError, match="already open"):
             await pool.lease("lease-a")
         assert (await lease.page()) is (await lease.page())
@@ -174,13 +177,13 @@ async def test_sign_in_exports_a_session_per_origin_and_hands_it_over(
     pool: Pool, twin: Twin, twin_ws: WorkspaceConfig
 ) -> None:
     saved: dict[str, StorageState] = {}
-    state = await sign_in(pool, "readonly", twin_ws.auth.origins, click_sign_in("readonly"), saved.__setitem__)
+    state = await sign_in(
+        pool, twin_ws.auth.origins, click_sign_in("readonly"), lambda st: saved.__setitem__("readonly", st)
+    )
     assert saved == {"readonly": state}
     assert {"idp_sid", "app_sid", "main_sid", "config_tool_sid", "analytics_sid"} <= {
         c["name"] for c in state["cookies"]
     }
-    with pytest.raises(ValueError):
-        await sign_in(pool, "anon", twin_ws.auth.origins, click_sign_in("admin"))
 
 
 @BROWSER

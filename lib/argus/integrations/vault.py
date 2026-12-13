@@ -1,6 +1,6 @@
-"""The vault (spec section 8.1): small secrets, such as a persona's browser state, encrypted at rest.
+"""The vault (spec section 8.1): small secrets, such as an account's browser state, encrypted at rest.
 
-Each entry is `<vault dir>/<name>.bin` holding a 12-byte nonce and a ChaCha20-Poly1305 ciphertext bound to
+Each entry is `<vault dir>/<name>.enc` holding a 12-byte nonce and a ChaCha20-Poly1305 ciphertext bound to
 its name as associated data, so a file renamed to another entry fails to decrypt. The key is Scrypt of a
 random secret and salt kept in a 0600 keyfile under the data directory. No OS keyring is ever consulted.
 This module runs on the no-daemon path: it imports neither asyncio nor playwright.
@@ -43,13 +43,13 @@ class Vault:
         self._ensure_dir()
         nonce = os.urandom(_NONCE_LEN)
         blob = nonce + ChaCha20Poly1305(self._derived_key()).encrypt(nonce, data, name.encode())
-        fs.atomic_write(self._dir / f"{name}.bin", blob, create_parents=False)
+        fs.atomic_write(self._dir / f"{name}.enc", blob, create_parents=False)
 
     def get(self, name: str) -> bytes:
         _check_name(name)
         self._ensure_dir()
         try:  # an entry is a browser state: one past 64 MiB is read cut short and fails as tampered
-            blob = fs.read_regular(self._dir / f"{name}.bin", 64 << 20)
+            blob = fs.read_regular(self._dir / f"{name}.enc", 64 << 20)
         except FileNotFoundError:
             raise VaultError(f"no vault entry named {name!r}") from None
         except fs.PathError as e:
@@ -64,7 +64,7 @@ class Vault:
     def delete(self, name: str) -> None:
         _check_name(name)
         self._ensure_dir()
-        (self._dir / f"{name}.bin").unlink(missing_ok=True)
+        (self._dir / f"{name}.enc").unlink(missing_ok=True)
 
     def hosts(self) -> list[str]:
         """The sign-in hosts `auth login` learned, oldest first; none when the file is missing or not a host list."""
@@ -85,7 +85,7 @@ class Vault:
 
     def names(self) -> list[str]:
         self._ensure_dir()
-        return sorted(p.stem for p in self._dir.glob("*.bin") if fs.is_safe_name(p.stem))
+        return sorted(p.stem for p in self._dir.glob("*.enc") if fs.is_safe_name(p.stem))
 
     # ------------------------------------------------------------------ internals
 

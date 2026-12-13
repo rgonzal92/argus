@@ -15,7 +15,6 @@ from pathlib import Path
 import msgspec
 
 from argus.codemap.facts import file_key, rest_key, ver_wildcard
-from argus.core.config import Persona
 from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation
 from argus.store.pages import best_route, scale_risk
@@ -387,19 +386,6 @@ def drift(conn: sqlite3.Connection, page_id: int) -> list[str]:
     ]
 
 
-def oracles(conn: sqlite3.Connection, page_id: int, personas: Sequence[Persona]) -> dict[str, frozenset[str]]:
-    """Personas refused each operation or REST call the page reaches via `[Authorize:<roles>]` guards."""
-    known, out = [p for p in personas if p.roles], dict[str, frozenset[str]]()
-    for node_id, _, _, kind, name in dependencies(conn, page_id) if known else []:
-        if kind not in ("operation", "api_client"):
-            continue
-        guards = [d[4].partition(":") for d in dependencies(conn, None, [node_id]) if d[3] == "guard"]
-        needs = [{r.strip() for r in roles.split(",")} - {""} for head, _, roles in guards if head == AUTHORIZE]
-        if refused := frozenset(p.name for p in known for need in needs if need and not need & set(p.roles)):
-            out[name] = refused
-    return out
-
-
 def services(conn: sqlite3.Connection, page_id: int) -> list[str]:
     """Service names of the backend repos whose handlers the page reaches: the log-query selectors."""
     repos = {r[1] for r in dependencies(conn, page_id) if r[3] == "handler"}
@@ -536,9 +522,6 @@ class MapFacts:
             return ""
         rules = ", ".join(dict.fromkeys(f"{c.rule} {c.value}".strip() for c in fits))
         return f"{fits[0].field}: {rules} ({', '.join(dict.fromkeys(c.node for c in fits))})"
-
-    def oracles(self, page_id: int, personas: Sequence[Persona]) -> dict[str, frozenset[str]]:
-        return oracles(self.conn, page_id, personas)
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         """With an endpoint or a top frame, only the files they connect the bug to (_endpoint_files, _frame_files),

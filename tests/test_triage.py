@@ -83,7 +83,7 @@ NOT_OWN = Facts(placed={"web:src/shared/Badge.tsx"}, touched={"web:src/dashboard
 def _run(conn: sqlite3.Connection, mode: RunMode = RunMode.VERIFY, review: bool = False) -> RunRecord:
     with db.write(conn):
         key = KEY if mode is RunMode.VERIFY else None
-        run = runs.create(conn, mode=mode, persona="admin", ticket_key=key, review=review)
+        run = runs.create(conn, mode=mode, ticket_key=key, review=review)
         runs.set_fields(conn, run.run_id, {"build": "b1", "prepass_started_ms": 1_000})
         run_pages.add(conn, run.run_id, ensure_page(conn, "/dashboard"), PageReason.TICKET, 1.0)
         run_pages.add(conn, run.run_id, ensure_page(conn, "/items/:id"), PageReason.IMPACT, 0.5)
@@ -380,11 +380,22 @@ def test_repro_plan_replays_explorer_steps_since_last_goto_with_expect_and_match
     _step(conn, run.run_id, "lease_a", MacroOp.CLICK.value, "after the bug")
     plan = triage.repro_plan(conn, bug_id, run_id=run.run_id)
     assert plan is not None
-    assert (plan.run_id, plan.bug_id, plan.persona) == (run.run_id, bug_id, run.persona)
+    assert (plan.run_id, plan.bug_id) == (run.run_id, bug_id)
     assert [(s.op, s.target) for s in plan.steps] == [(MacroOp.GOTO, "/dashboard"), (MacroOp.CLICK, "loans badge")]
     assert plan.expect_texts == ("NaN",) and "500" in plan.match_keys
     seen = triage.latest_sighting(conn, bug_id)
     assert seen is not None and seen.run_id == run.run_id
+
+
+def test_historical_sighting_needs_a_new_observation(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug = _observe(conn, run.run_id)
+    conn.execute("UPDATE runs SET historical=1")
+    with pytest.raises(ValueError, match="new Run"):
+        triage.repro_plan(conn, bug)
+    current = _run(conn)
+    assert _observe(conn, current.run_id) == bug
+    assert triage.repro_plan(conn, bug) is not None
 
 
 def test_repro_plan_falls_back_to_sample_route_for_prepass_and_is_empty_without_goto(conn: sqlite3.Connection) -> None:

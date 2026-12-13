@@ -44,7 +44,7 @@ def _run_at(
     conn: sqlite3.Connection, status: RunStatus, *, mode: RunMode = RunMode.VERIFY, review: bool = False
 ) -> str:
     key = KEY if mode is RunMode.VERIFY else None
-    run = runs.create(conn, mode=mode, persona="admin", ticket_key=key, review=review, ts_ms=1)
+    run = runs.create(conn, mode=mode, ticket_key=key, review=review, ts_ms=1)
     conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status.value, run.run_id))
     return run.run_id
 
@@ -288,11 +288,11 @@ def test_every_guard_named_in_the_table_is_registered() -> None:
     assert {t.guard for t in TRANSITIONS.values() if t.guard} == set(fsm.GUARDS)
 
 
-def test_persona_signed_in_takes_the_callers_word(conn: sqlite3.Connection) -> None:
+def test_signed_in_takes_the_callers_word(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.CREATED)
-    assert _reasons(conn, "persona_signed_in", run_id, {"signed_in": True}) == []
+    assert _reasons(conn, "signed_in", run_id, {"signed_in": True}) == []
     for payload in ({"signed_in": False}, {}, {"signed_in": "yes"}):
-        assert _reasons(conn, "persona_signed_in", run_id, payload) == ["persona not signed in"]
+        assert _reasons(conn, "signed_in", run_id, payload) == ["not signed in"]
 
 
 @pytest.mark.parametrize(
@@ -616,7 +616,6 @@ def test_start_creates_a_run_and_logs_t1_and_its_targets(conn: sqlite3.Connectio
     run = fsm.start(
         conn,
         mode=RunMode.EXPLORE,
-        persona="admin",
         signed_in=True,
         targets=("/dashboard", "/members"),
         tenant="t1",
@@ -637,16 +636,16 @@ def test_start_creates_a_run_and_logs_t1_and_its_targets(conn: sqlite3.Connectio
     assert started.payload["targets"] == ["/dashboard", "/members"]
 
 
-def test_start_refuses_a_persona_that_is_not_signed_in(conn: sqlite3.Connection) -> None:
+def test_start_refuses_a_missing_login(conn: sqlite3.Connection) -> None:
     with pytest.raises(GuardRefused, match="T1"):
-        fsm.start(conn, mode=RunMode.VERIFY, persona="admin", signed_in=False, ticket_key=KEY, budget=BudgetMode.LEAN)
+        fsm.start(conn, mode=RunMode.VERIFY, signed_in=False, ticket_key=KEY, budget=BudgetMode.LEAN)
     assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM run_events").fetchone()[0] == 0
 
 
 def test_an_explore_run_needs_a_target(conn: sqlite3.Connection) -> None:
     with pytest.raises(ValueError, match="target"):
-        fsm.start(conn, mode=RunMode.EXPLORE, persona="admin", signed_in=True, budget=BudgetMode.STANDARD)
+        fsm.start(conn, mode=RunMode.EXPLORE, signed_in=True, budget=BudgetMode.STANDARD)
 
 
 def test_approve_passes_a_gate_held_by_review_and_waives_drift(conn: sqlite3.Connection) -> None:

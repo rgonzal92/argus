@@ -41,7 +41,6 @@ def _verify(
     return runs.create(
         conn,
         mode=RunMode.VERIFY,
-        persona="admin",
         ticket_key="DEMO-7",
         tenant=tenant,
         budget=budget,
@@ -64,10 +63,16 @@ def test_create_and_get_a_run(conn: sqlite3.Connection) -> None:
 
 def test_mode_and_ticket_key_must_agree(conn: sqlite3.Connection) -> None:
     with pytest.raises(ValueError, match="VERIFY"):
-        runs.create(conn, mode=RunMode.VERIFY, persona="admin")
+        runs.create(
+            conn,
+            mode=RunMode.VERIFY,
+        )
     with pytest.raises(ValueError, match="EXPLORE"):
-        runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ticket_key="DEMO-7")
-    explore = runs.create(conn, mode=RunMode.EXPLORE, persona="admin")
+        runs.create(conn, mode=RunMode.EXPLORE, ticket_key="DEMO-7")
+    explore = runs.create(
+        conn,
+        mode=RunMode.EXPLORE,
+    )
     assert explore.ticket_key is None and explore.mode is RunMode.EXPLORE
 
 

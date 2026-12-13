@@ -5,15 +5,14 @@ import asyncio
 import contextlib
 import contextvars
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from sqlite3 import Connection
 from typing import Protocol
 from urllib.parse import urljoin
 
-from msgspec import structs
 from playwright.async_api import Error, StorageState, ViewportSize
 
-from argus.core.config import ANON, SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, Persona, SeedRecipe, WorkspaceSettings
+from argus.core.config import SYSTEM_CLOCK, Clock, EnvConfig, GuardPolicy, SeedRecipe, WorkspaceSettings
 from argus.core.enums import FixtureStatus
 from argus.core.jsondoc import SeedError
 from argus.core.models import (
@@ -27,23 +26,22 @@ from argus.core.models import (
     ReproPlan,
     ac_macro_id,
 )
-from argus.integrations import env_seed, locators, macros, monitors, page_check, probes, watch
+from argus.integrations import env_seed, locators, macros, monitors, page_check, probes
 from argus.integrations.auth import Auth
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call
 from argus.integrations.session import Session, SessionError
-from argus.store import events, fixtures, observed, run_pages, runs
+from argus.store import events, fixtures, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
 
 BREAKER = 5  # browser commands failing in a row on one lease before its commands are refused
 COMMAND_S = 120.0  # one browser command's time limit, under the lease's 180 s TTL that its heartbeat renews
-PREPASS_PROBES = ("nav_resilience", "auth_matrix")  # run on every page; the write probe skips itself until reviewed
-States = Mapping[str, StorageState | None]
-_PREPASS_STATES: contextvars.ContextVar[tuple[tuple[str, ...], dict[str, StorageState | None]] | None] = (
-    contextvars.ContextVar("_prepass_states", default=None)
+PREPASS_PROBES = ("nav_resilience",)
+_PREPASS_STATES: contextvars.ContextVar[list[StorageState] | None] = contextvars.ContextVar(
+    "_prepass_states", default=None
 )
 
 
@@ -58,19 +56,17 @@ class LeaseRefused(Exception):
 class PageIntel(Protocol):
     """Read-only Code map facts for Probes (satisfied directly by codemap.impact.MapFacts)."""
 
-    def oracles(self, page_id: int, personas: Sequence[Persona]) -> probes.Oracles: ...
     def constraints(self, page_id: int) -> Sequence[probes.Bound]: ...
     def contract(self, method: str, path: str) -> Sequence[str]: ...
 
 
 def look_key(task: PageTask) -> str:
-    """The visual_baselines.tenant a page's look is kept under: '<tenant>|<persona>|v2'. v2: canvases masked and
-    animations stopped, so a v1 (unmasked) baseline is not compared and each page re-baselines quietly once."""
-    return f"{task.tenant or ''}|{task.persona}|v2"
+    """Do not compare new captures to a previous account's visual baseline."""
+    return f"{task.tenant or ''}|v3"
 
 
 async def env_via(lease: Lease, base: str, env: EnvConfig) -> EnvReport:
-    """`env check` through a Persona's session and network layer, redirects not followed."""
+    """`env check` through the Workspace session and network layer, redirects not followed."""
 
     async def get(path: str) -> Answer | None:
         if not path:
@@ -92,7 +88,7 @@ async def env_via(lease: Lease, base: str, env: EnvConfig) -> EnvReport:
 
 
 class BrowserRuntime:
-    """Supervises Explorer Sessions, Pre-pass checks, Bug replay, Fixtures and Persona auth on one Pool."""
+    """Supervises Explorer Sessions, Pre-pass checks, Bug replay, Fixtures and auth on one Pool."""
 
     def __init__(
         self,
@@ -108,7 +104,7 @@ class BrowserRuntime:
         breaker: int = BREAKER,
     ) -> None:
         self._pool, self.auth, self.conn, self.cas, self._settings = pool, auth, conn, cas, settings
-        self._intel = intel  # None: no code map facts, so no oracles and no constraints
+        self._intel = intel  # None: no code map facts, so no constraints
         self._clock, self.command_s, self.breaker = clock, command_s, breaker
         self.sessions: dict[str, Session] = {}
         self.fails: dict[str, int] = {}
@@ -117,7 +113,6 @@ class BrowserRuntime:
         self._run_probe = probes.dispatcher(
             probes.ProbeEnv(
                 writes=lambda s: self._writes(s.lease.network.cfg.policy, s.run_id, base_url=s.base_url),
-                oracles=self._oracles,
                 constraints=lambda pid: self._intel.constraints(pid) if self._intel is not None else (),
             )
         )
@@ -125,20 +120,10 @@ class BrowserRuntime:
     def _contract(self, method: str, path: str) -> Sequence[str]:
         return self._intel.contract(method, path) if self._intel is not None else ()
 
-    def _oracles(self, page_id: int) -> probes.Oracles:
-        """Who must be refused what on the page. A persona's roles are the configured ones plus those its own
-        session has named (store/observed): observed roles add, they never take a configured role away."""
-        personas = [
-            structs.replace(p, roles=tuple(dict.fromkeys((*p.roles, *observed.roles(self.conn, p.name)))))
-            for p in self._settings.config.auth.personas
-        ]
-        return self._intel.oracles(page_id, personas) if self._intel is not None else {}
-
     def _writes(
         self, policy: GuardPolicy, run_id: str | None, *, base_url: str | None = None, tenant: str | None = None
     ) -> env_seed.WriteEnv:
-        cfg, cached = self._settings.config, _PREPASS_STATES.get()
-        personas = cached[0] if cached is not None else self.auth.signed_personas()
+        cfg = self._settings.config
         return env_seed.WriteEnv(
             self.conn,
             self.cas,
@@ -149,8 +134,6 @@ class BrowserRuntime:
             restores=cfg.seed.restores,
             allowed_tenants=cfg.seed.allowed_tenants,
             tenant=tenant,
-            personas=personas,
-            borrow=self.fresh,
             who=cfg.auth.check_path,
         )
 
@@ -160,7 +143,7 @@ class BrowserRuntime:
         reviewed = policy.deny.reviewed_ms > 0 and policy.deny.seed_digest == seed.digest
         return seed.recipes + (seed.found if reviewed else ())
 
-    def warm(self, now: float | None = None) -> list[str]:
+    def warm(self, now: float | None = None) -> bool:
         return self.auth.warm(now)
 
     async def keep_warm(self, now: float | None = None) -> None:
@@ -171,60 +154,46 @@ class BrowserRuntime:
         return self._pool
 
     @contextlib.contextmanager
-    def cached_states(self, preset: States | None = None) -> Iterator[None]:
-        """Cache Persona Vault decryptions across a Pre-pass (or inject explicit states in tests)."""
-        shared = (
-            (tuple(self.auth.signed_personas()), dict[str, StorageState | None]())
-            if preset is None
-            else (tuple(dict.fromkeys((ANON, *preset))), dict(preset))
-        )
-        tok = _PREPASS_STATES.set(shared)
+    def cached_states(self, preset: StorageState | None = None) -> Iterator[None]:
+        """Share one vault decryption among parallel Pre-pass checks."""
+        tok = _PREPASS_STATES.set([] if preset is None else [preset])
         try:
             yield
         finally:
             _PREPASS_STATES.reset(tok)
 
     @contextlib.asynccontextmanager
-    async def fresh(self, persona: str) -> AsyncIterator[Lease]:
+    async def fresh(self) -> AsyncIterator[Lease]:
         pool, cached = await self.pool(), _PREPASS_STATES.get()
-        state = (
-            (cached[1][persona] if persona in cached[1] else cached[1].setdefault(persona, self.auth.state(persona)))
-            if cached is not None
-            else self.auth.state(persona)
-        )
-        lease = await pool.lease(f"{persona}-{secrets.token_hex(4)}", state, persona=persona)
+        if cached is not None and not cached:
+            cached.append(self.auth.state())
+        state = cached[0] if cached else self.auth.state()
+        lease = await pool.lease(secrets.token_hex(8), state)
         try:
-            # shortcut: roles are read off a JWT bearer only; an app with an opaque token keeps its configured roles.
-            named = set[str]().union(*(watch.identity(watch.claims(b))[1] for b in lease.network.bearer.values()))
-            if named - set(observed.roles(self.conn, persona)):
-                async with awrite(self.conn):
-                    observed.add_roles(self.conn, persona, named)
             yield lease
         finally:
             await pool.release(lease.lease_id)
 
-    async def env_check(self, base_url: str, persona: str | None = None) -> EnvReport:
-        if persona is None:
-            persona = next((p for p in self.auth.signed_personas() if p != ANON), ANON)
-        async with self.fresh(persona) as lease:
+    async def env_check(self, base_url: str) -> EnvReport:
+        async with self.fresh() as lease:
             report = await env_via(lease, base_url, self._settings.config.env)
-        if report.signed_out and await self._refreshed(persona):
-            async with self.fresh(persona) as lease:
+        if report.signed_out and await self._refreshed():
+            async with self.fresh() as lease:
                 report = await env_via(lease, base_url, self._settings.config.env)
         return report
 
-    async def _refreshed(self, persona: str) -> bool:
-        """One silent refresh of the persona's session; the state cached for the pre-pass is read again after it."""
-        alive = await self.auth.refresh(persona)
+    async def _refreshed(self) -> bool:
+        """One silent refresh of the session; the state cached for the pre-pass is read again after it."""
+        alive = await self.auth.refresh()
         if (cached := _PREPASS_STATES.get()) is not None:
-            cached[1].pop(persona, None)
+            cached.clear()
         return alive
 
     async def page_check(self, task: PageTask) -> PageOutcome:
         """`_page_check`, once more after one silent session refresh when the page ended on a sign-in screen. Only
         a sign-in the refresh cannot save reaches the engine as expired."""
         outcome = await self._page_check(task)
-        if outcome.auth_expired and await self._refreshed(task.persona):
+        if outcome.auth_expired and await self._refreshed():
             outcome = await self._page_check(task)
         return outcome
 
@@ -233,7 +202,7 @@ class BrowserRuntime:
         compare its visual baseline, scan, audit layout and WCAG, replay its AC macros and run PREPASS_PROBES."""
         cfg = self._settings.config
         mon: monitors.Monitor | None = None
-        async with self.fresh(task.persona) as lease:
+        async with self.fresh() as lease:
             try:
                 mon = monitors.attach(
                     lease, self.conn, self.cas, run_id=task.run_id, build=task.build, contract=self._contract
@@ -247,8 +216,6 @@ class BrowserRuntime:
                     mon,
                     task,
                     base_url=cfg.app.base_url,
-                    writes=self._writes(lease.network.cfg.policy, task.run_id, tenant=task.tenant),
-                    oracles=self._oracles(task.page_id),
                     look_key=look_key(task),
                 )
                 return await page_check.check(
@@ -260,29 +227,23 @@ class BrowserRuntime:
                         await mon.settle()
 
     async def seed(self, run_id: str, kind: str) -> Fixture:
+        if (run := runs.get(self.conn, run_id)) and run.historical:
+            raise LeaseRefused("Historical Runs cannot create fixtures. Start a new Run.")
         recipe = next((r for r in self._recipes(self._settings.policy) if r.kind == kind), None)
         if recipe is None:
             hint = "add one under [seed] in .argus/config.toml"
             raise LeaseRefused(f"no seed recipe of kind {kind!r}", next_step=hint)
-        async with self.fresh(recipe.persona) as lease:
+        async with self.fresh() as lease:
             try:
                 return await self._writes(self._settings.policy, run_id).seed(lease, recipe)
             except SeedError as e:
                 raise LeaseRefused(str(e)) from None
 
     async def teardown(self, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
-        if not (live := fixtures.live(self.conn, run_id)):
+        if not fixtures.live(self.conn, run_id):
             return []
-        seed_cfg = self._settings.config.seed
-        persona_of = {r.kind: r.persona for r in (*seed_cfg.recipes, *seed_cfg.found)}
-        persona_of |= {r.kind: r.persona for r in seed_cfg.restores}
-
-        def persona(fx: Fixture) -> str:  # a restore row names its own, so a config edit after a crash cannot lose it
-            return str(fx.teardown_args.get("persona") or persona_of.get(fx.kind, ANON))
-
-        async with contextlib.AsyncExitStack() as stack:
-            held = {p: await stack.enter_async_context(self.fresh(p)) for p in dict.fromkeys(map(persona, live))}
-            return await env_seed.teardown(self.conn, lambda fx: held[persona(fx)].network, run_id)
+        async with self.fresh() as lease:
+            return await env_seed.teardown(self.conn, lambda _: lease.network, run_id)
 
     async def session(self, lease_id: str) -> Session:
         if (s := self.sessions.get(lease_id)) is not None:
@@ -296,7 +257,7 @@ class BrowserRuntime:
         actor, base, pool = f"explorer:{lease_id}", self._settings.config.app.base_url, await self.pool()
         rid, bld = run.run_id, run.build
         sink = StoreSink(self.conn, cas=self.cas, run_id=rid, actor=actor, build=bld)
-        lease = await pool.lease(lease_id, self.auth.state(run.persona), persona=run.persona, sink=sink)
+        lease = await pool.lease(lease_id, self.auth.state(), sink=sink)
         try:
             mon = monitors.attach(lease, self.conn, self.cas, run_id=rid, build=bld, contract=self._contract)
             s = Session(
@@ -400,7 +361,7 @@ class BrowserRuntime:
                 "nothing was recorded to look for (no --expect-text, no failed call's status or endpoint)",
                 None,
             )
-        async with self.fresh(plan.persona) as lease:
+        async with self.fresh() as lease:
             mon = monitors.attach(
                 lease, self.conn, self.cas, run_id=plan.run_id, build=plan.build, contract=self._contract
             )

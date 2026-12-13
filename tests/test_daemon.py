@@ -123,7 +123,7 @@ class FakeRuntime:
 
     def __init__(self, *, broken: bool = False) -> None:
         self.calls: list[tuple[object, ...]] = []
-        self.warm_personas: list[str] = []  # a persona kept warm keeps the daemon up
+        self.warming = False  # a profile kept warm keeps the daemon up
         self.broken = broken
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
         self.closed = False
@@ -149,8 +149,8 @@ class FakeRuntime:
         if self.broken:
             raise RuntimeError("the browser is gone")
 
-    def warm(self, now: float | None = None) -> list[str]:
-        return self.warm_personas
+    def warm(self, now: float | None = None) -> bool:
+        return self.warming
 
     async def stop_sessions(self) -> None:
         self.calls.append(("stop_sessions",))
@@ -392,13 +392,13 @@ def test_a_stop_closes_the_browser_sessions_before_it_waits_for_requests_in_flig
     assert chores == [("stop_sessions",), ("shutdown",)] and rt.closed
 
 
-def test_it_stays_up_while_a_persona_is_kept_warm_then_exits_when_idle(ws: Path) -> None:
+def test_it_stays_up_while_a_profile_is_kept_warm_then_exits_when_idle(ws: Path) -> None:
     rt = FakeRuntime()
-    rt.warm_personas = ["admin"]
+    rt.warming = True
     with running(ws, idle_s=0.2, browser=rt) as (d, result):  # the watchdog ticks every idle_s / 4
         wait_for(lambda: rt.calls.count(("keep_warm",)) >= 6)  # well past idle_s: still serving
         assert not result and listening(d.path)
-        rt.warm_personas = []  # the persona cooled down
+        rt.warming = False  # the profile cooled down
         wait_for(lambda: bool(result), timeout=5)
     assert result == [0] and rt.closed
 

@@ -1,4 +1,4 @@
-"""Playwright-free Persona sign-in status structs and pure cookie/refusal classifiers (spec section 8.1)."""
+"""Playwright-free Workspace sign-in status structs and pure cookie/refusal classifiers (spec section 8.1)."""
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -7,7 +7,7 @@ from typing import Any, Literal
 from argus.core.models import Struct
 
 AuthVerdict = Literal["signed in", "signed out", "check failed"]
-PersonaState = Literal["checked", "not signed in", "in progress"]
+AuthState = Literal["checked", "not signed in", "in progress"]
 
 SIGNED_IN: Literal["signed in"] = "signed in"
 SIGNED_OUT: Literal["signed out"] = "signed out"
@@ -51,11 +51,10 @@ class RefusedSummary(Struct, frozen=True):
     background_hosts: tuple[str, ...] = ()
 
 
-class PersonaAuthStatus(Struct, frozen=True):
-    """One persona's sign-in status: rendered by views/setup.py and emitted by `auth status --json`."""
+class AuthStatus(Struct, frozen=True):
+    """The Workspace sign-in status: rendered by views/setup.py and emitted by `auth status --json`."""
 
-    name: str
-    state: PersonaState = "checked"
+    state: AuthState = "checked"
     checks: tuple[AuthCheck, ...] = ()
     cookies: CookieReport | None = None
     warm_until: float | None = None
@@ -67,7 +66,7 @@ class PersonaAuthStatus(Struct, frozen=True):
 
 
 class LoginResult(Struct, frozen=True):
-    status: PersonaAuthStatus
+    status: AuthStatus
     refused: RefusedSummary = RefusedSummary()
     suggested_check_path: str | None = None
     learned: tuple[str, ...] = ()  # sign-in hosts this login learned (app.auth_hosts unset)

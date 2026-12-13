@@ -40,7 +40,7 @@ def _run(
     status: RunStatus = S.DISPATCHED,
     review: bool = False,
 ) -> tuple[str, dict[str, int]]:
-    run = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", budget=budget, review=review, ts_ms=1)
+    run = runs.create(conn, mode=RunMode.EXPLORE, budget=budget, review=review, ts_ms=1)
     conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status.value, run.run_id))
     ids = {}
     for route, priority in routes.items():

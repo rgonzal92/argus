@@ -128,8 +128,8 @@ def test_paths_under_the_workspace_and_the_data_dir(ws: Path, tmp_path: Path, mo
     assert ctx.argus_dir == ws / ".argus" and ctx.data_dir == tmp_path / "data" / "argus"
     assert ctx.approvals_dir == ws / ".argus" / "approvals" and ctx.views_dir == ws / ".argus" / "views"
     assert ctx.cas.root == ws / ".argus" / "cas"
-    ctx.vault.put("persona-admin", b"state")
-    assert (ws / ".argus" / "vault" / "persona-admin.bin").exists()
+    ctx.vault.put("login", b"state")
+    assert (ws / ".argus" / "vault" / "login.enc").exists()
     assert (tmp_path / "data" / "argus" / "vault.key").exists()
     monkeypatch.delenv("XDG_DATA_HOME")
     assert Ctx(ws).data_dir == Path.home() / ".local" / "share" / "argus"
@@ -265,18 +265,13 @@ def test_config_toml_wins_leaf_key_by_leaf_key_and_a_changed_discovery_is_seen(w
     assert list(ctx.config.deny.graphql_operations) == ["PurgeAll", "DropTenant"] and not ctx.discovered_error
 
 
-def test_a_discovered_recipe_takes_the_first_persona_or_is_left_out_alone(ws: Path) -> None:
+def test_a_discovered_recipe_uses_the_workspace_login(ws: Path) -> None:
     _found(ws, {"seed": {"found": [RECIPE]}, "deny": {"routes": ["/found/*"]}})
     ctx = Ctx(ws)
-    assert not ctx.config.seed.found and ctx.config.deny.routes == ("/found/*",)  # no persona: only it is dropped
-    (ws / ".argus" / "config.toml").write_text(CONFIG + '[auth]\npersonas = [{name = "qa"}, {name = "admin"}]\n')
-    assert [(r.kind, r.persona) for r in ctx.config.seed.found] == [("unit", "qa")]
-    mine = (
-        '[[seed.recipes]]\nkind = "unit"\nid_path = "id"\npersona = "admin"\ncreate = {method = "POST", url = "/a"}\n'
-    )
-    (ws / ".argus" / "config.toml").write_text(
-        CONFIG + '[auth]\npersonas = [{name = "admin"}]\n' + mine + 'teardown = {method = "DELETE", url = "/a/{id}"}\n'
-    )
+    assert ctx.config.deny.routes == ("/found/*",)
+    assert [r.kind for r in ctx.config.seed.found] == ["unit"]
+    mine = '[[seed.recipes]]\nkind = "unit"\nid_path = "id"\ncreate = {method = "POST", url = "/a"}\n'
+    (ws / ".argus" / "config.toml").write_text(CONFIG + mine + 'teardown = {method = "DELETE", url = "/a/{id}"}\n')
     assert not ctx.config.seed.found and ctx.config.seed.recipes[0].create.url == "/a"  # the human's kind wins
 
 

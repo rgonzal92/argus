@@ -48,7 +48,7 @@ ARCHETYPES = ("clean_nav", "clean_no_nav", "anomaly", "error", "open_ac")
 
 
 def _run(conn: sqlite3.Connection, budget: BudgetMode, ts_ms: int = 1_000) -> RunRecord:
-    run = runs.create(conn, mode=RunMode.VERIFY, persona="admin", ticket_key="DEMO-7", budget=budget, ts_ms=ts_ms)
+    run = runs.create(conn, mode=RunMode.VERIFY, ticket_key="DEMO-7", budget=budget, ts_ms=ts_ms)
     conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (RunStatus.PREPASS_RUNNING.value, run.run_id))
     return run
 
@@ -88,7 +88,7 @@ def _saved(conn: sqlite3.Connection, run_id: str) -> list[tuple[int, int]]:
 
 def _explored_history(conn: sqlite3.Connection, costs: list[int]) -> None:
     """An earlier Run whose explored pages cost these many tokens each (brief + browser output)."""
-    old = runs.create(conn, mode=RunMode.EXPLORE, persona="admin", ts_ms=10)
+    old = runs.create(conn, mode=RunMode.EXPLORE, ts_ms=10)
     for n, cost in enumerate(costs):
         page_id = ensure_page(conn, f"/old/{n}")
         run_pages.add(conn, old.run_id, page_id, PageReason.TARGET, 1.0)

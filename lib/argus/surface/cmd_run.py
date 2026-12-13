@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 
 from argus.codemap.impact import MapFacts
-from argus.core.config import ANON
+from argus.core.config import SESSION
 from argus.core.enums import BudgetMode, ObligationStatus, RunMode, RunStatus, Severity
 from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
@@ -48,7 +48,7 @@ def _most(ctx: Ctx) -> int:
 
 def env_check(ctx: Ctx, args: Args) -> Reply:
     """GET the version and health paths on app.base_url, a guard_policy.json staging host: the Build and health. This
-    is the `--no-daemon` form, with no session; the daemon runs browser.env_check, through a persona's session."""
+    is the `--no-daemon` form, with no session; the daemon runs browser.env_check, through the saved session."""
     args.finish(0, 0)
     report = env_report(checked_base(ctx), ctx.config.env)
     return Reply(out=view.env(report), exit=0 if report.healthy else EXIT_FAILED)
@@ -129,14 +129,13 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         run = view.run_of(conn, run_id)
         ticket = None
-        names = [p.name for p in ctx.config.auth.personas]
         if run.mode is RunMode.VERIFY:
             key = run.ticket_key or ""
             raw = args.stdin().decode(errors="replace") if paste else ""
             ticket = hydrator.ticket_from_paste(raw, key) if paste else _ticket(ctx, key)
             if not paste:
                 _field_list(ctx, key)
-        run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, personas=names)
+        run = hydrator.hydrate(conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket)
         _learn(ctx, conn, ticket)
         return view.status(conn, run_id, most=_most(ctx), head=hydrator.render(hydrator.load(ctx.cas, run)))
 
@@ -144,30 +143,25 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
 def run_start(ctx: Ctx, args: Args) -> str:
     explore, review = args.flag("--explore"), args.flag("--review")
     tg = args.many("--target")
-    p = args.opt("--persona")
     budget = args.opt("--budget", ctx.config.budget)
     tn = args.opt("--tenant")
     keys = args.finish(int(not explore), int(not explore))
-    names = [n.name for n in ctx.config.auth.personas]
     keys = [ticket_key(k) for k in keys]
-    p = p or next(iter(names), ANON)
-    if p not in (*names, ANON) or budget not in tuple(BudgetMode):
-        raise Usage(f"--persona {p} is not in auth.personas, or --budget {budget} is not lean, standard or deep")
-    try:  # signed in: the vault holds the persona's browser state; anon has none
-        if p != ANON and p not in ctx.vault.names():
-            raise Refused(f"persona {p} is not signed in", next_step=f"argus auth login {p}")
+    if budget not in tuple(BudgetMode):
+        raise Usage(f"--budget {budget} is not lean, standard or deep")
+    try:
+        if SESSION not in ctx.vault.names():
+            raise Refused("not signed in", next_step="argus auth login")
     except VaultError as e:
         raise Refused(str(e)) from None
     with _engine(ctx) as conn, db.write(conn):
         mode = RunMode.EXPLORE if explore else RunMode.VERIFY
         b = BudgetMode(budget)
         key = next(iter(keys), None)
-        live = [r for r in runs.open_runs(conn) if (r.ticket_key, r.persona, r.tenant) == (key, p, tn)]
+        live = [r for r in runs.open_runs(conn) if (r.ticket_key, r.tenant) == (key, tn)]
         if key and (old := next((r for r in reversed(live) if r.status in fsm.BEFORE_CLOSED), None)):
             return view.status(conn, old.run_id, most=_most(ctx), head=f"resumed {old.run_id}: an open Run for {key}")
-        run = fsm.start(
-            conn, mode=mode, persona=p, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review
-        )
+        run = fsm.start(conn, mode=mode, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review)
         return view.status(conn, run.run_id, head=f"started {run.run_id}")
 
 
@@ -221,14 +215,12 @@ def run_plan(ctx: Ctx, args: Args) -> str:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
             ticket = _ticket(ctx, run.ticket_key or "")
-            names = [p.name for p in ctx.config.auth.personas]
             planner.replan(
                 conn,
                 ctx.cas,
                 run_id,
                 facts,
                 ticket,
-                personas=names,
                 sweep=ctx.config.grafana.sweep,
                 hint=facts.criterion_hint,
             )

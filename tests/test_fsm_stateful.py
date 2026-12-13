@@ -184,7 +184,6 @@ class RunMachine(RuleBasedStateMachine):
             run = fsm.start(
                 self.conn,
                 mode=mode,
-                persona="admin",
                 signed_in=signed_in,
                 ticket_key=KEY if mode is RunMode.VERIFY else None,
                 targets=["/dashboard"] if mode is RunMode.EXPLORE else [],
@@ -213,7 +212,13 @@ class RunMachine(RuleBasedStateMachine):
         try:
             if s is S.CREATED:
                 ticket = hydrator.ticket_from_paste(TICKET, KEY) if run.mode is RunMode.VERIFY else None
-                hydrator.hydrate(self.conn, self.cas, r, facts=self.facts, ticket=ticket, personas=["admin"])
+                hydrator.hydrate(
+                    self.conn,
+                    self.cas,
+                    r,
+                    facts=self.facts,
+                    ticket=ticket,
+                )
             elif s is S.HYDRATED:
                 planner.plan(self.conn, self.cas, r, self.facts)
             elif s is S.AWAITING_PLAN_APPROVAL:
@@ -359,7 +364,13 @@ class RunMachine(RuleBasedStateMachine):
         hydrator.check_drift(self.conn, self.cas, run.run_id, ticket)
         if run.status in planner.GATES and data.draw(st.booleans()):
             with contextlib.suppress(*REFUSED):
-                planner.replan(self.conn, self.cas, run.run_id, self.facts, ticket, personas=["admin"])
+                planner.replan(
+                    self.conn,
+                    self.cas,
+                    run.run_id,
+                    self.facts,
+                    ticket,
+                )
 
     def _fault(self, run: RunRecord, data: st.DataObject) -> None:
         targets = [to for (frm, to) in fsm.TRANSITIONS if frm is run.status]
@@ -431,9 +442,15 @@ def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_pa
     cas = CAS(tmp_path / "cas")
     with db.write(conn):
         facts = Facts({route: ensure_page(conn, route) for route in ROUTES})
-    run = fsm.start(conn, mode=RunMode.VERIFY, persona="admin", signed_in=True, ticket_key=KEY, budget=BudgetMode.LEAN)
+    run = fsm.start(conn, mode=RunMode.VERIFY, signed_in=True, ticket_key=KEY, budget=BudgetMode.LEAN)
     r = run.run_id
-    hydrator.hydrate(conn, cas, r, facts=facts, ticket=hydrator.ticket_from_paste(TICKET, KEY), personas=["admin"])
+    hydrator.hydrate(
+        conn,
+        cas,
+        r,
+        facts=facts,
+        ticket=hydrator.ticket_from_paste(TICKET, KEY),
+    )
     assert planner.plan(conn, cas, r, facts).status is S.PREPASS_RUNNING
 
     async def clean(task: PageTask) -> PageOutcome:

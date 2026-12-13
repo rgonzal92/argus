@@ -3,6 +3,7 @@ codes. A handler is `fn(ctx, args) -> Reply | str`, or a coroutine function on t
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import os
 import sqlite3
@@ -23,6 +24,7 @@ from argus.integrations.vault import Vault
 from argus.store import db, events
 from argus.store.cas import CAS
 from argus.store.fs import atomic_write
+from argus.store.preflight import Unfinished
 from argus.surface import cli
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_RELOAD = 0, 1, 2, 3, 75
@@ -146,7 +148,7 @@ class Args:
 class BrowserLifecycle(Protocol):
     """The daemon's browser runtime, attached to Ctx on first browser op so daemon.py imports no playwright."""
 
-    def warm(self, now: float | None = None) -> list[str]: ...
+    def warm(self, now: float | None = None) -> bool: ...
     async def keep_warm(self, now: float | None = None) -> None: ...
     def reached(self, lease_id: str) -> tuple[int | None, str] | None: ...
     async def finish(
@@ -165,13 +167,11 @@ def _leaves(found: Any, doc: Any) -> Any:
 
 def over(found: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
     """The config document: what was discovered, under what config.toml says (a key set there wins, leaf by leaf).
-    A discovered seed recipe names no persona: it gets the first configured one, and with none it is left out, as
-    is one whose kind config.toml already has."""
+    Keep explicit Seed and Restore recipes ahead of Discovery."""
     out: dict[str, Any] = _leaves({**found}, doc)  # a discovery that is no JSON object raises
-    seed, personas = out.get("seed", {}), out.get("auth", {}).get("personas", [])
+    seed = out.get("seed", {})
     mine = {r.get("kind") for k in ("recipes", "restores") for r in seed.get(k, [])}
-    named = [r | {"persona": p.get("name")} for r in seed.get("found", []) for p in personas[:1]]
-    return out | {"seed": seed | {"found": [r for r in named if r.get("kind") not in mine]}}
+    return out | {"seed": seed | {"found": [r for r in seed.get("found", []) if r.get("kind") not in mine]}}
 
 
 class Ctx:
@@ -185,6 +185,8 @@ class Ctx:
         self.views_dir = self.argus_dir / "views"
         xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
         self.data_dir = data_dir or Path(xdg) / "argus"
+        key = hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest()
+        self.profile = self.data_dir / "workspace-profiles" / key
         self._local = local()
         self._notices: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("notices", default=None)
         self.upgrades: list[str] = []
@@ -251,6 +253,8 @@ class Ctx:
         if conn is None:
             try:
                 conn = self._local.conn = db.connect(self.argus_dir / STORE_FILE, notice=self.upgrades.append)
+            except Unfinished as e:
+                raise Unavailable(str(e), next_step="/argus:update") from None
             except db.SchemaError as e:
                 raise Unavailable(
                     str(e),

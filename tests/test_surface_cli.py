@@ -98,7 +98,7 @@ def test_each_fact_about_a_command_is_a_flag_of_its_row() -> None:
     assert having(cli.DAEMON_ONLY) == DAEMON_ONLY and having(cli.READS_STDIN) == READS_STDIN
     assert having(cli.BODY_WORD) == BODY_WORD <= READS_STDIN
     assert having(cli.UNBOOKED) == UNBOOKED
-    assert having(cli.DAEMON_FORM) == {"env check"}  # the daemon checks through a persona's session
+    assert having(cli.DAEMON_FORM) == {"env check"}  # the daemon checks through the Workspace session
     assert not having(cli.DAEMON_FORM) & DAEMON_ONLY  # a second form is for an op that also runs without the daemon
 
 

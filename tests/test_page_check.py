@@ -11,7 +11,6 @@ from typing import Any, cast
 
 import pytest
 
-from argus.core.config import ANON
 from argus.core.enums import MacroOp, PrepassResult, Severity, SignalKind
 from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, PageOutcome, PageTask
 from argus.integrations import audits, macros, monitors, probes, reach, runtime
@@ -83,12 +82,10 @@ def cas(tmp_path: Path) -> CAS:
     return CAS(tmp_path / "cas")
 
 
-def _task(
-    conn: sqlite3.Connection, route: str, *, persona: str = "admin", macro: str | None = None, ac: tuple[str, ...] = ()
-) -> PageTask:
+def _task(conn: sqlite3.Connection, route: str, *, macro: str | None = None, ac: tuple[str, ...] = ()) -> PageTask:
     with db.write(conn):
         page_id = ensure_page(conn, route)
-    return PageTask("run_1", page_id, route, "b1", persona, macro=macro, ac_macros=ac)
+    return PageTask("run_1", page_id, route, "b1", macro=macro, ac_macros=ac)
 
 
 def _check(conn: sqlite3.Connection, cas: CAS, browser: Memory, task: PageTask, **params: str) -> PageOutcome:
@@ -148,13 +145,11 @@ def test_hits_make_an_anomaly_with_their_evidence_the_drift_image_and_the_failed
     )
 
 
-def test_a_sign_in_screen_ends_a_persona_s_check_as_expired(conn: sqlite3.Connection, cas: CAS) -> None:
+def test_a_sign_in_screen_ends_the_check_as_expired(conn: sqlite3.Connection, cas: CAS) -> None:
     browser = Memory(conn, sign_in=True, seen=[_hit("a" * 64)])
     out = _check(conn, cas, browser, _task(conn, "/orders"))
-    assert out.auth_expired and out.result is PrepassResult.ERROR and "admin's sign-in expired" in out.error
+    assert out.auth_expired and out.result is PrepassResult.ERROR and "sign-in expired" in out.error
     assert out.evidence_cas == (cas.put(SHOT),) and browser.probed == []  # nothing else ran on a sign-in screen
-    anon = _check(conn, cas, Memory(conn, sign_in=True), _task(conn, "/orders", persona=ANON))
-    assert not anon.auth_expired and anon.result is PrepassResult.CLEAN  # anon's own pages may be the sign-in
 
 
 def test_a_route_part_with_no_value_is_learned_from_the_page_above_or_is_an_error(
@@ -259,7 +254,7 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
     )
     monkeypatch.setattr(macros, "replay", lambda *a, **kw: step("replay", macros.Replay(False, 0, "x")))
     monkeypatch.setattr(reach, "not_found", lambda page, response: step("not_found", ""))
-    monkeypatch.setattr(reach, "learn", lambda *a, persona: step(f"learn {persona}", []))
+    monkeypatch.setattr(reach, "learn", lambda *a: step("learn", []))
     monkeypatch.setattr(audits, "screenshot", lambda page: step("screenshot", SHOT))
 
     def at_sign_in(policy: object, url: str) -> bool:
@@ -268,31 +263,28 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
 
     monkeypatch.setattr("argus.integrations.page_check.is_auth_call", at_sign_in)
     monkeypatch.setattr(probes, "nav_resilience", lambda *a, route, **kw: step(f"nav {route}", found))
-    monkeypatch.setattr(probes, "auth_matrix", lambda *a, **kw: step("auth_matrix", found))
     monkeypatch.setattr(monitors, "attach", lambda *a, **kw: mon)
 
     @contextlib.asynccontextmanager
-    async def fresh(persona: str) -> AsyncIterator[object]:
-        did.append(f"lease {persona}")
+    async def fresh() -> AsyncIterator[object]:
+        did.append("lease")
         yield lease
 
     rt = object.__new__(runtime.BrowserRuntime)
     rt.fresh = fresh  # type: ignore[method-assign, assignment]
     rt.conn, rt.cas = conn, cas
     rt._contract = cast(Any, None)  # type: ignore[method-assign]
-    rt._writes = lambda *a, **kw: cast(Any, None)  # type: ignore[method-assign]
-    rt._oracles = lambda page_id: {}  # type: ignore[method-assign]
     rt._settings = cast(
         Any, SimpleNamespace(config=SimpleNamespace(app=SimpleNamespace(base_url=BASE, route_params={})))
     )
     out = asyncio.run(rt.page_check(task))
     assert (out.result, out.findings, out.failed_calls) == (
         PrepassResult.ANOMALY,
-        (BUG, BUG),
+        (BUG,),
         (("t1", "GET /api/orders -> 500"),),
     )
     assert did == [
-        "lease admin",
+        "lease",
         "page",
         "viewport 1440x900",
         "replay",
@@ -300,12 +292,11 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
         f"goto {BASE}/orders",
         "idle 300",
         "not_found",
-        "learn admin",
+        "learn",
         "screenshot",
         f"sign-in? {BASE}/orders",
-        "audit |admin|v2",
+        "audit |v3",
         "nav /orders",
-        "auth_matrix",
         "collect",
         "settle",
     ]

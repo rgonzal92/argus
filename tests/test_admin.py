@@ -29,7 +29,6 @@ staging_hosts = ["app.staging.example.com", "127.0.0.1:8123"]
 auth_hosts = ["login.example.com"]
 
 [auth]
-personas = [{name = "admin"}]
 
 [deny]
 routes = ["/settings/danger/*"]
@@ -396,13 +395,13 @@ def test_doctor_checks_the_vault(ctx: Ctx) -> None:
     key.chmod(0o644)
     r = call(ctx, doctor=True)
     assert _line(r.out, "vault key").startswith("FAIL")
-    assert _line(r.out, "persona admin").startswith("WARN") and "not signed in" in _line(r.out, "persona admin")
+    assert _line(r.out, "sign-in").startswith("WARN") and "not signed in" in _line(r.out, "sign-in")
     key.chmod(0o600)
-    ctx.vault.put("admin", b"{}")  # auth login's entry: named for the persona
+    ctx.vault.put("login", b"{}")
     r = call(ctx, doctor=True)
-    assert _line(r.out, "vault key").startswith("PASS") and _line(r.out, "persona admin").startswith("PASS")
+    assert _line(r.out, "vault key").startswith("PASS") and _line(r.out, "sign-in").startswith("PASS")
     (ctx.argus_dir / "vault").chmod(0o755)
-    assert "wider than 0700" in _line(call(ctx, doctor=True).out, "persona sign-ins")
+    assert "wider than 0700" in _line(call(ctx, doctor=True).out, "sign-in")
 
 
 def test_doctor_without_a_policy_says_to_run_setup(ctx: Ctx) -> None:
@@ -697,19 +696,19 @@ def test_doctor_checks_truststore_and_resolves_symlinked_workspace_mounts(
 def test_doctor_fails_a_dangling_symlink_or_the_wrong_file_type(ctx: Ctx, tmp_path: Path) -> None:
     call(ctx)
     ctx.data_dir.mkdir(parents=True)
-    ctx.vault.put("admin", b"{}")
-    (ctx.data_dir / "profiles").mkdir(mode=0o700)
-    profile, key, sock = ctx.data_dir / "profiles" / "admin", ctx.data_dir / "vault.key", tmp_path / "run" / "argus"
+    ctx.vault.put("login", b"{}")
+    ctx.profile.parent.mkdir(mode=0o700)
+    profile, key, sock = ctx.profile, ctx.data_dir / "vault.key", tmp_path / "run" / "argus"
     profile.symlink_to(tmp_path / "gone")
     sock.parent.mkdir()
     sock.symlink_to(tmp_path / "gone")
     r = call(ctx, doctor=True)
-    assert _line(r.out, "persona admin").startswith("WARN") and "must be a folder" in _line(r.out, "persona admin")
+    assert _line(r.out, "sign-in").startswith("WARN") and "must be a folder" in _line(r.out, "sign-in")
     assert _line(r.out, "socket dir").startswith("FAIL")
     profile.unlink()
     profile.write_bytes(b"")
     profile.chmod(0o700)
-    assert "must be a folder" in _line(call(ctx, doctor=True).out, "persona admin")
+    assert "must be a folder" in _line(call(ctx, doctor=True).out, "sign-in")
     key.rename(tmp_path / "key")
     key.mkdir(mode=0o700)
     key.chmod(0o600)
@@ -724,7 +723,7 @@ def test_doctor_shows_the_mode_owner_and_type_it_checked(ctx: Ctx, tmp_path: Pat
     """The guard refuses `ls -ld`/`stat` on these paths, so doctor says what it saw."""
     call(ctx)
     ctx.data_dir.mkdir(parents=True, exist_ok=True)
-    ctx.vault.put("admin", b"{}")
+    ctx.vault.put("login", b"{}")
     key, vault, approvals = ctx.data_dir / "vault.key", ctx.argus_dir / "vault", ctx.argus_dir / "approvals"
     r = call(ctx, doctor=True).out
     assert _line(r, "vault key") == f"PASS vault key: {key}: regular file, mode 0600, yours"
@@ -765,7 +764,7 @@ def test_discovered_seed_recipes_work_only_while_the_review_was_made_with_them(c
     found = ctx.argus_dir / "discovered.json"
     found.write_text(json.dumps(FOUND))
     call(ctx)
-    assert ctx.config.seed.found[0].persona == "admin" and _recipes(ctx) == []  # kept at load, not used unreviewed
+    assert ctx.config.seed.found[0].kind == "unit" and _recipes(ctx) == []  # kept at load, not used unreviewed
     call(ctx, "--deny-reviewed")
     assert parse_policy((ctx.argus_dir / "guard_policy.json").read_text()).deny.seed_digest == ctx.config.seed.digest
     assert ctx.config.seed.digest and _recipes(ctx) == ["unit"]

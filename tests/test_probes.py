@@ -1,21 +1,15 @@
 """Probe plumbing: the values just outside each constraint, the renderer, and the `probe` command running
-the registered probes in a Session through `env_seed.WriteEnv` (borrowing a Lease of a recipe's Persona).
+the registered probes in a Session through `env_seed.WriteEnv` on the active Lease.
 Target aiming and Restore safety live on `WriteEnv`'s interface in test_env_seed.py; defects in test_defects.py."""
-
-import contextlib
-import secrets
-from collections.abc import AsyncIterator
 
 import msgspec
 import pytest
-from playwright.async_api import StorageState
 
 from argus.codemap.impact import Constraint
-from argus.core.config import GuardPolicy
 from argus.core.enums import FixtureStatus, Severity
 from argus.core.models import BugObservation, ProbeResult
 from argus.integrations import probes
-from argus.integrations.browser_pool import Lease, Pool
+from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import WriteEnv, teardown
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.session import Session, SessionError
@@ -65,7 +59,6 @@ async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin
     assert set(probes.PROBE_NAMES) >= {
         "nav_resilience",
         "network_fault",
-        "auth_matrix",
         "boundary_inputs",
         "double_submit",
     }
@@ -90,90 +83,27 @@ async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin
 
 
 @BROWSER
-async def test_auth_matrix_borrows_lazily_and_releases_every_borrowed_lease(
-    admin: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
-) -> None:
-    borrowed: list[str] = []
-
-    @contextlib.asynccontextmanager
-    async def borrow(persona: str) -> AsyncIterator[Lease]:
-        lease = await pool.lease(f"matrix-{persona}-{secrets.token_hex(4)}", personas.get(persona), persona=persona)
-        borrowed.append(lease.lease_id)
-        try:
-            yield lease
-        finally:
-            await pool.release(lease.lease_id)
-
-    recipes = tuple(seed_recipes(twin).values())
-    runner = probes.dispatcher(
-        probes.ProbeEnv(
-            writes=lambda s: WriteEnv(
-                s.conn,
-                s.cas,
-                s.lease.network.cfg.policy,
-                recipes,
-                s.base_url,
-                s.run_id,
-                personas=("readonly", "anon"),
-                borrow=borrow,
-            )
-        )
-    )
-    run_id = new_run(twin_store)
-    s = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=run_id, run_probe=runner)
-    await s.goto("/devices/units")
-    assert "the deny list has not been reviewed" in await s.probe("auth_matrix")
-    assert borrowed == []  # unreviewed deny list: zero extra Persona Leases opened
-
-    old_cfg: NetConfig = admin.network.cfg
-    reviewed_policy: GuardPolicy = msgspec.structs.replace(
-        old_cfg.policy, deny=msgspec.structs.replace(old_cfg.policy.deny, reviewed_ms=1)
-    )
-    admin.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed_policy)
-    try:
-        # Still zero Leases borrowed on a page with no captured sensitive calls
-        assert "probe auth_matrix: not run (no sensitive call" in await s.probe("auth_matrix")
-        assert borrowed == []
-
-        # Capture a covered sensitive call on the unit settings page -> extra Leases borrowed & released
-        await s.goto(SETTINGS)
-        await _save_settings(admin)
-        assert "probe auth_matrix: ran" in await s.probe("auth_matrix")
-    finally:
-        admin.network.cfg = old_cfg
-    assert len(borrowed) == 2 and not set(borrowed) & set(pool.leases())
-    await teardown(twin_store.conn, lambda _: admin.network, run_id)
-
-
-@BROWSER
-async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
-    admin: Lease, readonly: Lease, twin: Twin, twin_store: TwinStore, pool: Pool, personas: dict[str, StorageState]
-) -> None:
+async def test_boundary_inputs_uses_the_active_lease(admin: Lease, twin: Twin, twin_store: TwinStore) -> None:
     page = await admin.page()  # capture the settings form's call once, as admin
     await page.goto(app_url(twin, SETTINGS))
     await _save_settings(admin)
-    borrowed: list[Lease] = []
-
-    @contextlib.asynccontextmanager
-    async def borrow(persona: str) -> AsyncIterator[Lease]:
-        lease = await pool.lease(f"seeder-{secrets.token_hex(4)}", personas.get(persona), persona=persona)
-        borrowed.append(lease)
-        try:
-            yield lease
-        finally:
-            await pool.release(lease.lease_id)
 
     recipes = tuple(seed_recipes(twin).values())
     airflow = Constraint(node="UnitSettingsInput", field="airflowLimit", rule="max", value="200")
     env = probes.ProbeEnv(
         writes=lambda s: WriteEnv(
-            s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id, borrow=borrow
+            s.conn,
+            s.cas,
+            s.lease.network.cfg.policy,
+            recipes,
+            s.base_url,
+            s.run_id,
         ),
         constraints=lambda _pid: [airflow],
     )
     run_id = new_run(twin_store)
     s = Session(
-        readonly,
+        admin,
         twin_store.conn,
         twin_store.cas,
         base_url=twin.origin("app"),
@@ -181,14 +111,13 @@ async def test_boundary_inputs_borrows_a_lease_of_the_recipes_persona(
         run_probe=probes.dispatcher(env),
     )
     await s.goto(SETTINGS)
-    old_cfg: NetConfig = readonly.network.cfg
+    old_cfg: NetConfig = admin.network.cfg
     reviewed = msgspec.structs.replace(old_cfg.policy, deny=msgspec.structs.replace(old_cfg.policy.deny, reviewed_ms=1))
-    readonly.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed)
+    admin.network.cfg = msgspec.structs.replace(old_cfg, policy=reviewed)
     try:
         out = await s.probe("boundary_inputs", "UpdateUnitSettings")
     finally:
-        readonly.network.cfg = old_cfg
-    assert "probe boundary_inputs: ran" in out and "airflowLimit=201 refused" in out, out
-    assert [b.persona for b in borrowed] == ["admin"] and borrowed[0].lease_id not in pool.leases()
+        admin.network.cfg = old_cfg
+    assert "probe boundary_inputs: ran" in out and "airflowLimit=201 accepted" in out, out
     done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert [(f.kind, st) for f, st in done] == [("unit", FixtureStatus.TORN_DOWN)]

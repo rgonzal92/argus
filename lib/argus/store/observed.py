@@ -1,11 +1,9 @@
 """What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each,
-never a name or free text) and the roles a persona's own session named. Nothing here is made up or configured."""
+never a name or free text). Nothing here is made up or configured."""
 
 import re
 import sqlite3
 from collections.abc import Iterable
-
-import msgspec
 
 from argus.store.db import now_ms
 
@@ -34,18 +32,3 @@ def candidates(conn: sqlite3.Connection, text: str, limit: int = 3) -> list[str]
         (sum(w in f"{kind} {fields}".lower() for w in words), f"{kind} {rid} {fields}") for kind, rid, fields in rows
     ]
     return [said for score, said in sorted(scored, key=lambda s: -s[0]) if score][:limit]
-
-
-def roles(conn: sqlite3.Connection, persona: str) -> list[str]:
-    """The roles the persona's session has named so far (a token's claims, a who-am-I reply)."""
-    row = conn.execute("SELECT value FROM meta WHERE key = ?", (f"roles:{persona}",)).fetchone()
-    return msgspec.json.decode(row[0], type=list[str]) if row else []
-
-
-def add_roles(conn: sqlite3.Connection, persona: str, found: Iterable[str]) -> None:
-    """Add to the persona's observed roles, never take one away; the caller holds the write."""
-    value = msgspec.json.encode(sorted({*roles(conn, persona), *found})).decode()
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (f"roles:{persona}", value),
-    )
