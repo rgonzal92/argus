@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from argus.core.models import RouteParams, sample_path
 from argus.store import research
 from argus.store.db import now_ms
-from argus.store.pages import best_route, hosts
+from argus.store.pages import best_route, hosts, selected_path, selectors
 
 SOURCES = ("discovered", "visited", "link", "ticket", "spec", "api")  # the order a value is chosen in
 _PATH = re.compile(r"(?<![\w/.:-])/[\w\-.~%!$&'()*+,;=:@/]+")
@@ -68,6 +68,8 @@ def learn(
         if (hit := _route_of(urlsplit(url).path, patterns, strict)) is None or ":" not in hit[0]:
             continue
         route, _, serving = mapped[hit[0]]
+        if not route:
+            continue
         path = hit[1].removeprefix(serving.prefix(route)) if serving else hit[1]
         if any(v.startswith(":") for v in values(route, path).values()):
             continue
@@ -106,6 +108,7 @@ def unset(conn: sqlite3.Connection, run_id: str | None = None) -> list[str]:
 def forget(conn: sqlite3.Connection, route: str, run_id: str | None = None, path: str | None = None) -> None:
     """Drop a route's learned values (a page they opened said not found); the caller holds the write."""
     scope = research.live(conn, run_id)
+    path = urlsplit(path).path if path else path
     if path and (serving := research.serving(conn, route)):
         path = path.removeprefix(serving.prefix(route))
     conn.execute(
@@ -182,11 +185,13 @@ def resolve(
     rules = research.servings(conn)
     path, missing = sample_path(route, known(conn, configured, run_id, [route], rules=rules))
     serving = rules.get(research.scope("route:" + route))
-    if binding and (not serving or any(v not in serving.tabs.get(k, ()) for k, v in binding.items())):
-        return path, ("unconfirmed screen parameters",)
-    if not serving:
-        return path, missing
     fields = values(route, path) | (binding or {})
+    if not serving:
+        if binding:
+            return sample_path(route, {k: v for k, v in fields.items() if not v.startswith(":")})
+        return path, missing
+    if binding and any(k in serving.tabs and v not in serving.tabs[k] for k, v in binding.items()):
+        return path, ("unconfirmed screen parameters",)
     for key, allowed in serving.tabs.items():
         if fields.get(key) not in allowed and allowed:
             fields[key] = allowed[0]
@@ -199,19 +204,21 @@ def resolve(
             )
         ]
         if fields.get(key) not in ids:
+            if binding and key in binding:
+                return path, ("unconfirmed record",)
             fields[key] = ids[0] if ids else ":" + key
     path, missing = sample_path(route, {k: v for k, v in fields.items() if not v.startswith(":")})
     if (
         len(serving.entities) > 1
         and not missing
-        and not valid(conn, route, serving.prefix(route) + path, run_id, serving)
+        and not valid(conn, route, selected_path(serving.prefix(route) + path, fields), run_id, serving)
     ):
         return path, ("unconfirmed record combination",)
     if not serving.allows(fields):
         return path, ("unconfirmed screen parameters",)
     if serving.mode in ("frame", "overlay", "popup"):
         return path, (serving.mode + " via " + serving.entry,)
-    return serving.prefix(route) + path, missing
+    return selected_path(serving.prefix(route) + path, fields), missing
 
 
 def direct(
@@ -224,9 +231,9 @@ def direct(
     if not (hit := best_route(path, routes)):
         return False
     route, _, serving = routes[hit]
-    if serving and serving.mode not in ("module", "shell"):
+    if not route or (serving and serving.mode not in ("module", "shell")):
         return False
-    return valid(conn, route, path, run_id, serving, configured)
+    return valid(conn, route, url, run_id, serving, configured)
 
 
 def valid(
@@ -237,13 +244,15 @@ def valid(
     serving: research.Serving | None,
     configured: RouteParams | None = None,
 ) -> bool:
+    query = selectors(serving, path)
+    path = urlsplit(path).path
     if any(p.startswith(":") or p in (".", "..") for p in path.split("/")) or "%" in path or "\\" in path:
         return False
     hit = (serving.prefix(route) if serving else "") + route
     if not best_route(path, [hit]):
         return False
-    fields = values(hit, path)
-    if not fields:
+    fields = values(hit, path) | query
+    if not fields and not (serving and serving.tabs):
         return True
     confirmed = conn.execute(
         "SELECT 1 FROM confirmed_paths WHERE scope=? AND route=? AND path=?",
@@ -271,20 +280,46 @@ def valid(
 def on_screen(conn: sqlite3.Connection, route: str, run_id: str, ref: str, path: str, mode: str) -> bool:
     strict = bool(conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone())
     routes = hosts(conn, declared=strict)
-    if not (hit := best_route(path, routes)) or routes[hit][0] != route:
+    if not (hit := best_route(urlsplit(path).path, routes)) or routes[hit][0] != route:
         return False
     serving, params = routes[hit][2], research.binding(conn, run_id, ref)
     if not serving:
-        return mode == "shell" and not params and (not strict or valid(conn, route, path, run_id, None))
+        return (
+            mode == "shell"
+            and params.items() <= values(hit, urlsplit(path).path).items()
+            and (not strict or valid(conn, route, path, run_id, None))
+        )
     return (
         (
             mode == "overlay:" + serving.marker and bool(serving.marker)
             if serving.mode == "overlay"
-            else mode == serving.mode or (mode == "shell" and serving.mode == "module")
+            else mode == serving.mode
         )
         and valid(conn, route, path, run_id, serving)
-        and params.items() <= values(serving.prefix(route) + route, path).items()
+        and params.items() <= (values(hit, urlsplit(path).path) | selectors(serving, path)).items()
     )
+
+
+def live_keys(conn: sqlite3.Connection, url: str) -> tuple[str, ...]:
+    path = urlsplit(url).path
+    mapped = hosts(conn)
+    if not (hit := best_route(path, mapped)) or not (serving := mapped[hit][2]) or not serving.entities:
+        return ()
+    parents = {k: v for k, v in values(hit, path).items() if k in serving.entities}
+    key, item = parents.popitem()
+    return tuple(
+        research.scope(json.dumps([research.scope(item), k, v]))
+        for k, v in (parents | {"__typename": serving.entities[key].casefold()}).items()
+    )
+
+
+def matches_record(conn: sqlite3.Connection, route: str, frame: str, item: str) -> bool:
+    serving = research.serving(conn, route)
+    fields = values((serving.prefix(route) if serving else "") + route, frame)
+    ids = [v for k, v in fields.items() if not serving or k not in serving.tabs]
+    if not ids:
+        return True
+    return item == frame or item == ids[-1]
 
 
 def above(conn: sqlite3.Connection, route: str) -> str | None:

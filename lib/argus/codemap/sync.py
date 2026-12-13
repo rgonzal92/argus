@@ -76,7 +76,7 @@ LANGS = {
     ".json": "json",  # an OpenAPI document only (openapi.is_openapi)
 }
 POOL_THRESHOLD = 64
-RULES_VERSION = 9  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 10  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 

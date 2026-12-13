@@ -778,3 +778,21 @@ def test_requested_records_get_independent_checks(conn: sqlite3.Connection, cas:
     for step in run_pages.for_run(conn, run.run_id):
         if step.step.startswith("target:"):
             assert leases._doubt(conn, step, [], (pid, "/items/3"), "checked") == "wrong requested record or path"
+
+
+def test_explicit_criterion_records_stay_distinct(conn: sqlite3.Connection, cas: CAS) -> None:
+    from argus.store import research, route_values
+
+    ensure_page(conn, "/orders/:id")
+    facts = FakeFacts()
+    rid = _hydrated(conn, cas, facts, "Orders\nAC1: /orders/1 and /orders/2 show Ready").run_id
+    planner.plan(conn, cas, rid, facts, sweep=False)
+    checks = coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)
+    assert len(checks) == 2
+    for check in checks:
+        binding = research.binding(conn, rid, check.ref)
+        path, _ = route_values.resolve(conn, "/orders/:id", {}, rid, binding)
+        for order in ("1", "2"):
+            assert route_values.on_screen(conn, "/orders/:id", rid, check.ref, "/orders/" + order, "shell") == (
+                path == "/orders/" + order
+            )

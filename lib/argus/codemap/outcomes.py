@@ -42,6 +42,30 @@ def _tree(node: SgNode, names: dict[str, str], depth: int = 0) -> Any:
     raise ValueError
 
 
+def _owns(node: SgNode, start: int, component: str) -> bool:
+    return any(
+        a.kind() in ("variable_declarator", "function_declaration")
+        and (name := a.field("name"))
+        and name.text() == component
+        and a.range().start.line + 1 == start
+        for a in node.ancestors()
+    )
+
+
+def selectors(data: bytes, path: str, lines: set[int], start: int, component: str, key: str) -> set[str]:
+    return {
+        m[1]
+        for node in parse(data.decode(), path).find_all(kind="binary_expression")
+        if node.range().start.line + 1 in lines
+        and _owns(node, start, component)
+        and (
+            m := re.fullmatch(
+                r"""searchParams\.get\(['"]""" + re.escape(key) + r"""['"]\)\s*===\s*['"]([\w.-]+)['"]""", node.text()
+            )
+        )
+    }
+
+
 def rendered(data: bytes, path: str, lines: set[int], start: int, component: str, field: str) -> list[dict[str, Any]]:
     root = parse(data.decode(), path)
     results = []
@@ -49,13 +73,7 @@ def rendered(data: bytes, path: str, lines: set[int], start: int, component: str
         parent = node.parent()
         if not parent or parent.kind() != "jsx_element" or node.range().start.line + 1 not in lines:
             continue
-        if not any(
-            a.kind() in ("variable_declarator", "function_declaration")
-            and (name := a.field("name"))
-            and name.text() == component
-            and a.range().start.line + 1 == start
-            for a in node.ancestors()
-        ):
+        if not _owns(node, start, component):
             continue
         attrs = parent.children()[0].text()
         labels = re.findall(r"""(?:data-testid|aria-label|id)=["']([^"']+)["']""", attrs)

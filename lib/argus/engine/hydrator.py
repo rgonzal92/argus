@@ -278,7 +278,7 @@ def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
         raise HydrateError(f"{run_id}: no page for target(s) {', '.join(missing)}; sync the map or fix the route")
     return tuple(
         dict.fromkeys(
-            PageRef(page_id=p, route=pages.route(conn, p) or "", target=pages.target_path(t))
+            PageRef(page_id=p, route=pages.route(conn, p) or "", target=pages.target_path(conn, t))
             for t, p in ids.items()
             if p is not None
         )

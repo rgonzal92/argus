@@ -255,6 +255,9 @@ CREATE TABLE verification_basis(
  obligation_id INTEGER PRIMARY KEY REFERENCES coverage_obligations(obligation_id) ON DELETE CASCADE,
  digest TEXT NOT NULL
 ) STRICT;
+UPDATE coverage_obligations SET status='UNVERIFIED',waiver_reason='repeat check with current screen evidence'
+ WHERE kind='acceptance_criterion' AND status='VERIFIED' AND NOT archived
+ AND run_id IN (SELECT run_id FROM runs WHERE status NOT IN ('CLOSED','REPORTED','ABORTED'));
 """,
 )
 
