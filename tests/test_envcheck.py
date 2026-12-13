@@ -1,9 +1,9 @@
-"""surface/envcheck.py: how an env check's answers are judged (assess), and the cookie-less check over a local
+"""integrations/envcheck.py: how an env check's answers are judged (assess), and the cookie-less check over a local
 server: a redirect is reported, never followed. Only an unhealthy app holds a Run; an unknown Build is a warning.
 Neither path is requested unless set."""
 
 from argus.core.config import EnvConfig
-from argus.surface.envcheck import OFF, Answer, assess, env_report
+from argus.integrations.envcheck import OFF, Answer, assess, env_report
 from redirect_server import serving
 
 V, H = "https://app.staging.example.com/version", "https://app.staging.example.com/health"

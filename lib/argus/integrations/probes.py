@@ -316,34 +316,34 @@ class ProbeEnv:
 PROBE_NAMES = ("nav_resilience", "network_fault", "boundary_inputs", "double_submit")
 
 
-def dispatcher(env: ProbeEnv) -> ProbeRunner:
+def dispatcher(lease: Lease, env: ProbeEnv) -> ProbeRunner:
     """Return a `Session` probe runner bound to `env`."""
 
     async def here(s: Session) -> str:
-        return urlsplit((await s.lease.page()).url).path or "/"
+        return urlsplit((await lease.page()).url).path or "/"
 
     async def run(s: Session, name: str, form: str | None) -> str:
         match name:
             case "nav_resilience":
-                return render(await nav_resilience(s.lease, base_url=s.base_url, route=form or await here(s)))
+                return render(await nav_resilience(lease, base_url=s.base_url, route=form or await here(s)))
             case "network_fault":
                 if not form:
                     why = "name the call to fail: an operation or 'METHOD /path-glob'"
                     return render(_not_run("network_fault", why))
-                return render(await network_fault(s.lease, base_url=s.base_url, route=await here(s), match=form))
+                return render(await network_fault(lease, base_url=s.base_url, route=await here(s), match=form))
             case "boundary_inputs":
                 if not form or s.page_id is None:
                     return render(_not_run("boundary_inputs", "name the call to aim at, on a stored page"))
                 return render(
                     await boundary_inputs(
-                        env.writes(s), s.lease, target=form, page_id=s.page_id, constraints=env.constraints(s.page_id)
+                        env.writes(s), lease, target=form, page_id=s.page_id, constraints=env.constraints(s.page_id)
                     )
                 )
             case "double_submit":
                 macro = macro_for_page(s.conn, s.page_id, submission=True) if s.page_id is not None else None
                 if macro is None:
                     return render(_not_run("double_submit", "no macro leads to this page"))
-                return render(await double_submit(env.writes(s), s.lease, macro, build=s.build))
+                return render(await double_submit(env.writes(s), lease, macro, build=s.build))
             case _:
                 raise SessionError(f"unknown probe {name!r}; registered: {', '.join(sorted(PROBE_NAMES))}")
 

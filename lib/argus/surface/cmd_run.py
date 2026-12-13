@@ -28,10 +28,10 @@ from argus.engine import (
     unverified,
 )
 from argus.integrations import jira
+from argus.integrations.envcheck import env_report
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, pages, runs
-from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, ticket_key, write_file
-from argus.surface.envcheck import checked_base, env_report
+from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, checked_base, ticket_key, write_file
 from argus.views import inbox as inbox_view
 from argus.views import run as view
 

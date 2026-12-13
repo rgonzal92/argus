@@ -29,8 +29,8 @@ from argus.surface.context import (
     Reply,
     Unavailable,
     Usage,
+    checked_base,
 )
-from argus.surface.envcheck import checked_base
 from argus.views import run as view
 from argus.views import setup
 

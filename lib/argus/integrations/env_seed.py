@@ -6,7 +6,10 @@ designated record (holding a per-record lock and restoring on cancellation). The
 Page's UI creates. `seed` and `teardown` manage explicit Fixtures and crashed-Baseline restores."""
 
 import asyncio
+import base64
 import contextlib
+import json
+import re
 import sqlite3
 import weakref
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Sequence
@@ -17,7 +20,7 @@ from urllib.parse import urljoin, urlsplit
 import msgspec
 from playwright.async_api import APIResponse, Error, Response
 
-from argus.core.config import GuardPolicy, RestoreRecipe, SeedCall, SeedRecipe
+from argus.core.config import GuardPolicy, RestoreRecipe, SeedCall, SeedConfig, SeedRecipe
 from argus.core.enums import FixtureStatus, RunStatus
 from argus.core.fingerprint import normalize_route
 from argus.core.ids import new_id
@@ -32,7 +35,6 @@ from argus.core.jsondoc import (
     value_at,
 )
 from argus.core.models import ApiCall, Fixture, JsonValue, encode_json
-from argus.integrations import watch
 from argus.integrations.browser_pool import Lease
 from argus.integrations.netlayer import Blocked, Net
 from argus.store import events, fixtures, runs
@@ -40,6 +42,31 @@ from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.signals import sensitive_calls
 from argus.store.write_queue import awrite
+
+DEPTH = 8
+TENANT = re.compile(r"(tenant|org(ani[sz]ation)?)(_?id)?|tid", re.IGNORECASE)
+
+
+def claims(bearer: str) -> JsonValue:
+    """The payload of a JWT bearer header, read and never verified: the server did that. {} for an opaque token."""
+    parts = bearer.rpartition(" ")[2].split(".")
+    with contextlib.suppress(ValueError):
+        if len(parts) == 3:
+            found: JsonValue = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+            return found
+    return {}
+
+
+def tenants(doc: JsonValue, depth: int = 0) -> set[str]:
+    """A list of organizations is not proof of the session's current Tenant."""
+    found = set[str]()
+    for key, value in doc.items() if isinstance(doc, dict) and depth < DEPTH else ():
+        if isinstance(value, dict):
+            found |= tenants(value, depth + 1)
+        elif TENANT.fullmatch(key) and isinstance(value, (str, int)):
+            found.add(str(value))
+    return found
+
 
 GONE = frozenset({404, 410})  # the record is already gone: nothing left to remove
 JSON_HEADERS = {"content-type": "application/json"}
@@ -448,29 +475,33 @@ class WriteEnv:
     conn: sqlite3.Connection
     cas: CAS
     policy: GuardPolicy
-    recipes: Sequence[SeedRecipe]
+    seed: SeedConfig
     base_url: str
     run_id: str | None
-    restores: Sequence[RestoreRecipe] = ()
-    allowed_tenants: Sequence[str] = ()
     tenant: str | None = None
     restore_s: float = RESTORE_S
     who: str = ""  # [auth] check_path: the call that says who a session is
+
+    @property
+    def active_recipes(self) -> tuple[SeedRecipe, ...]:
+        deny = self.policy.deny
+        reviewed = deny.reviewed_ms > 0 and deny.seed_digest == self.seed.digest
+        return self.seed.recipes + (self.seed.found if reviewed else ())
 
     async def live(self, lease: Lease, body: JsonValue = None) -> None:
         """With seed.allowed_tenants set: refuse unless the session about to write is in the list, and the write
         names no tenant outside it. The session's tenant is read off its bearer token (a JWT's payload), else off
         one `who` call through this lease; it does not depend on a page having loaded. Unknown is refused."""
-        if not (allowed := set(self.allowed_tenants)):
+        if not (allowed := set(self.seed.allowed_tenants)):
             return
         if not lease.tenants:
-            docs = [watch.claims(b) for b in lease.network.bearer.values()]
+            docs = [claims(b) for b in lease.network.bearer.values()]
             # shortcut: the who call is a GET; an app whose only who-am-I call is a POST needs a JWT bearer.
             with contextlib.suppress(Blocked, Error):
                 if self.who:
                     docs.append(parse_json((await send(lease.network, "GET", urljoin(self.base_url, self.who)))[1]))
-            lease.tenants.update(*(watch.tenants(d) for d in docs))
-        wrong = sorted((lease.tenants | watch.tenants(body)) - allowed)
+            lease.tenants.update(*(tenants(d) for d in docs))
+        wrong = sorted((lease.tenants | tenants(body)) - allowed)
         if wrong or not lease.tenants:
             why = f"tenant {wrong} is not in seed.allowed_tenants" if wrong else _UNKNOWN_TENANT
             raise WriteRefused(f"session: {why}; no write probe runs")
@@ -484,7 +515,9 @@ class WriteEnv:
         if not fx or fx.teardown_args.get("restore") is not True:
             raise WriteRefused("no such orphaned restore")
         matches = [
-            r for r in self.restores if (r.kind, r.target_id, r.tenant or None) == (fx.kind, fx.remote_id, fx.tenant)
+            r
+            for r in self.seed.restores
+            if (r.kind, r.target_id, r.tenant or None) == (fx.kind, fx.remote_id, fx.tenant)
         ]
         if len(matches) != 1 or (fx.tenant and fx.tenant != self._tenant()):
             raise WriteRefused("need the matching restore recipe and tenant")
@@ -499,9 +532,12 @@ class WriteEnv:
                     raise WriteRefused("restore already resolved")
                 events.append(self.conn, run, "human", "fixture.restore_verified", {"fixture_id": fixture_id})
 
-    async def seed(self, lease: Lease, recipe: SeedRecipe) -> Fixture:
+    async def seed_one(self, lease: Lease, kind: str) -> Fixture:
         """`argus seed`: the same gate as a write probe, then one record of the recipe's kind."""
         run = self._gate()
+        recipe = next((r for r in self.active_recipes if r.kind == kind), None)
+        if recipe is None:
+            raise WriteRefused(f"no seed recipe of kind {kind!r}")
         await self.live(lease)
         return await seed(self.conn, lease, recipe, base_url=self.base_url, run_id=run)
 
@@ -512,8 +548,10 @@ class WriteEnv:
     def _gate(self) -> str:
         if self.policy.deny.reviewed_ms <= 0:
             raise WriteRefused("the deny list has not been reviewed (admin setup --deny-reviewed); no write probe runs")
+        if self.run_id and (run := runs.get(self.conn, self.run_id)) and run.historical:
+            raise WriteRefused("Historical Runs cannot create fixtures. Start a new Run.")
         # the Run's --tenant label; `live` then proves the session that sends the write
-        if self.allowed_tenants and self.run_id and (tenant := self._tenant()) not in self.allowed_tenants:
+        if self.seed.allowed_tenants and self.run_id and (tenant := self._tenant()) not in self.seed.allowed_tenants:
             raise WriteRefused(f"tenant {tenant or '(none)'!r} is not in seed.allowed_tenants; no write probe runs")
         if not self.run_id:
             raise WriteRefused("a write probe needs a Run to ledger its records")
@@ -528,9 +566,9 @@ class WriteEnv:
         if not (caps := _captured(self.conn, self.cas, page_id, target)):
             raise WriteRefused(f"no captured call for {target!r}")
         cap = max(caps, key=lambda item: (item[0].last_seen_ms, item[0].call_id))
-        cover: tuple[SeedRecipe | RestoreRecipe, str] | None = _covering(self.recipes, cap, creates=False) or _covering(
-            self.restores, cap
-        )
+        cover: tuple[SeedRecipe | RestoreRecipe, str] | None = _covering(
+            self.active_recipes, cap, creates=False
+        ) or _covering(self.seed.restores, cap)
         if cover is None:
             raise WriteRefused(f"no seed recipe stands in for {cap[3]}; its writes could not be undone")
         recipe, key = cover
@@ -595,7 +633,7 @@ class WriteEnv:
     async def watch_creates(self, lease: Lease) -> AsyncIterator[CreateWatch]:
         """Gate and watch UI-created records covered by `created_by` recipes."""
         run = self._gate()
-        if not (creating := [r for r in self.recipes if r.created_by]):
+        if not (creating := [r for r in self.active_recipes if r.created_by]):
             raise WriteRefused("has no recipe to undo it")
         await self.live(lease)
         async with watch_creates(self.conn, lease, creating, base_url=self.base_url, run_id=run) as watch:

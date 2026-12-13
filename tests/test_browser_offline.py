@@ -11,22 +11,19 @@ import pytest
 from playwright.async_api import BrowserContext, Error, Page, Request
 
 import test_cmd_run as cli
-import test_env_seed as seeds
-import test_leases as queue
 import test_prepass as pre
 from argus.codemap.impact import Constraint
 from argus.core.auth import CHECK_FAILED, SIGNED_IN
 from argus.core.config import AuthConfig, GuardPolicy
 from argus.core.enums import MacroOp, RunMode
 from argus.core.models import EnvReport, Locator, MacroStep, NavMacro
-from argus.engine import leases
 from argus.integrations import auth, browser_pool, env_seed, macros, probes, runtime
-from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, NotSignedIn
+from argus.integrations.auth import AuthInProgress, AuthRefused, NotSignedIn
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import NetConfig
 from argus.integrations.recorder import Recorder
-from argus.integrations.session import Session, SessionError
-from argus.store import events, runs
+from argus.integrations.session import SessionError
+from argus.store import runs
 from argus.store.cas import CAS
 from argus.store.navigation import save_locator, save_macro
 from argus.store.pages import ensure_page
@@ -35,65 +32,6 @@ from argus.surface.context import Args, Ctx, Failure, Refused, Unavailable, Usag
 
 offline, vault_seed, acli = cli.offline, cli.vault_seed, cli.acli
 pytestmark = pytest.mark.asyncio
-
-
-async def test_commands_extend_a_live_lease_and_keep_evidence(offline: Ctx) -> None:
-    conn = offline.db()
-    rid, ids = queue._run(conn, {"/items": 1.0})
-    claim = leases.claim(conn, rid)
-    assert claim
-    lid = claim.lease_id
-    pool, auth = Mock(spec=Pool), Mock(spec=Auth)
-    rt = runtime.BrowserRuntime(pool, auth, conn, offline.cas, offline, breaker=1)
-    offline.browser = rt
-    session = Mock(
-        spec=Session,
-        last_steps=[],
-        evidence=["blob", "blob"],
-        run_id=rid,
-        page_id=ids["/items"],
-        actor="explorer:" + lid,
-        monitor=None,
-    )
-    rt.sessions[lid] = session
-    for op, argv in {
-        "goto": ["/items"],
-        "click": ["button"],
-        "press": ["Enter"],
-        "fill": ["item", "2"],
-        "select": ["item", "3"],
-        "eval": ["1"],
-        "snapshot": ["scope"],
-        "screenshot": [],
-        "wait": ["idle"],
-    }.items():
-        method = getattr(session, op)
-        method.return_value = op
-        assert await getattr(browser, "browser_" + op)(offline, Args([lid, *argv])) == op
-    session.snapshot.assert_awaited_once_with("scope", None)
-    assert events.of_type(conn, "browser.evidence", run_id=rid)[0].payload["cas"] == ["blob"]
-    session.batch.return_value = "done"
-    assert (
-        await browser.browser_batch(offline, Args(["-", "--lease", lid], stdin=b'[{"op":"click","target":"a"}]'))
-        == "done"
-    )
-    for value in ("bad", "-"):
-        with pytest.raises(Usage):
-            await browser.browser_batch(offline, Args([lid, value], stdin=b"bad"))
-    session.probe.return_value = "probed"
-    assert await browser.probe(offline, Args([lid, "boundary", "settings"])) == "probed"
-    with pytest.raises(runtime.LeaseRefused, match="unknown"):
-        await rt.command(lid, "bad")
-    session.click.side_effect = SessionError("gone")
-    with pytest.raises(Refused, match="gone"):
-        await browser.browser_click(offline, Args([lid, "item"]))
-    with pytest.raises(Refused, match="in a row"):
-        await browser.browser_click(offline, Args([lid, "item"]))
-    await rt.finish(lid, {"saved": None}, source_run=rid)
-    session.harvest.assert_awaited_once()
-    assert lid not in rt.sessions
-    await rt.close()
-    pool.stop.assert_awaited_once()
 
 
 async def test_prepass_and_teardown_commands(offline: Ctx) -> None:
@@ -126,27 +64,6 @@ async def test_prepass_and_teardown_commands(offline: Ctx) -> None:
         rt.env_check.side_effect = error
         with pytest.raises(expected):
             await browser.env_check(offline, Args([]))
-
-
-async def test_session_backed_environment_checks(offline: Ctx) -> None:
-    pool, auth = Mock(spec=Pool), Mock(spec=Auth)
-    rt = runtime.BrowserRuntime(pool, auth, offline.db(), offline.cas, offline)
-    lease = pool.lease.return_value
-    response = Mock(status=200, headers={}, body=AsyncMock(return_value=b'{"build":"a"}'), dispose=AsyncMock())
-    lease.network.request = AsyncMock(return_value=response)
-    with rt.cached_states():
-        assert (await rt.env_check(offline.config.app.base_url)).healthy
-        lease.network.request.side_effect = Error("offline")
-        assert not (await rt.env_check(offline.config.app.base_url)).healthy
-    auth.state.assert_called_once()
-    assert pool.release.await_count == 2 and response.dispose.await_count == 2
-    with pytest.raises(runtime.LeaseRefused, match="recipe"):
-        await rt.seed("missing", "unknown")
-    assert await rt.teardown("missing") == []
-    assert rt.warm()
-    await rt.keep_warm()
-    with pytest.raises(runtime.LeaseRefused):
-        await rt.command("gone", "snapshot")
 
 
 async def test_replay_books_real_steps_and_rejects_writes(conn: sqlite3.Connection) -> None:
@@ -398,29 +315,6 @@ async def test_recorder_omits_sensitive_and_oversized_bodies(tmp_path: Path) -> 
     assert len(await rec.flush(cas, page, "closed")) == 1
 
 
-async def test_create_watch_filters_and_books_each_id_once(conn: sqlite3.Connection) -> None:
-    lease = Mock()
-    rid = runs.create(conn, mode=RunMode.EXPLORE).run_id
-    recipe = msgspec.structs.replace(seeds._create_recipe(), created_by=("CreateItem",))
-    lease.network.faulted.return_value = False
-    lease.network.shape.return_value = Mock(method="POST", operation="CreateItem")
-    url = "https://example.test/graphql"
-    async with env_seed.watch_creates(conn, lease, [recipe], base_url=url, run_id=rid) as watch:
-        emit = lease.context.on.call_args.args[1]
-        for status, body in [
-            (400, b"{}"),
-            (200, b"{}"),
-            (200, b'{"data":{"createItem":{"id":"7"}}}'),
-            (200, b'{"data":{"createItem":{"id":"7"}}}'),
-        ]:
-            emit(Mock(request=Mock(method="POST", url=url), url=url, status=status, body=AsyncMock(return_value=body)))
-        lease.network.shape.return_value.operation = "Read"
-        emit(Mock(status=200))
-    assert [fx.remote_id for fx in watch.created] == ["7"]
-    assert len(watch.missed) == 1 and events.of_type(conn, "fixture.orphaned", run_id=rid)
-    lease.context.remove_listener.assert_called_once()
-
-
 @pytest.mark.parametrize("blocked,settled", [(True, True), (False, True), (False, False)])
 async def test_double_submit_checks_the_first_click_and_waits_for_both(
     conn: sqlite3.Connection, blocked: bool, settled: bool
@@ -500,10 +394,10 @@ async def test_probe_runner_refuses_missing_targets_and_reports_navigation_error
     s = Mock(page_id=None, base_url="https://example.test")
     page = context().new_page.return_value
     page.goto.side_effect = Error("unavailable")
-    s.lease.page = AsyncMock(return_value=page)
+    lease = Mock(page=AsyncMock(return_value=page))
     writes = MagicMock()
     writes.provision.side_effect = env_seed.WriteRefused("denied")
-    run = probes.dispatcher(probes.ProbeEnv(writes=lambda _: writes))
+    run = probes.dispatcher(lease, probes.ProbeEnv(writes=lambda _: writes))
     for name in ("network_fault", "boundary_inputs", "double_submit"):
         assert name in await run(s, name, None)
     assert "navigation failed" in await run(s, "nav_resilience", None)

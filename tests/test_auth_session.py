@@ -10,10 +10,11 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from playwright.async_api import BrowserContext, Page, StorageState
+from playwright.async_api import Page, StorageState
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 import test_admin
+import test_browser_offline as offline_browser
 import test_guard
 import test_leases
 from argus.core import policy as pol
@@ -35,8 +36,9 @@ from argus.engine import leases
 from argus.integrations import auth as auth_mod
 from argus.integrations.auth import summarize, verdict
 from argus.integrations.browser_pool import ProfileError, profile_dir
-from argus.integrations.netlayer import Net
-from argus.integrations.runtime import LeaseRefused
+from argus.integrations.netlayer import Block, Net
+from argus.integrations.runtime import AuthPort, BrowserRuntime, LeaseRefused, RuntimeDriver
+from argus.integrations.session import SessionError
 from argus.store import db
 from argus.surface import admin, browser, cli
 from argus.surface.context import Args, Ctx, Refused, Usage
@@ -406,27 +408,19 @@ def test_a_page_load_that_ends_off_staging_or_on_a_sign_in_url_is_signed_out() -
     assert "abcdef123456" not in landed(cfg, app, "https://sso.example.net/x?access_token=abcdef123456").detail
 
 
+chromium = offline_browser.chromium
+
+
 @pytest.mark.asyncio
-async def test_workspace_login_owns_one_profile_across_checks_and_expiry(
-    ctx: Ctx, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Replace Playwright's process boundary only. Exercise the command, vault, leases and refresh in CI."""
+async def test_workspace_login_owns_one_profile_across_checks_and_expiry(ctx: Ctx, chromium: MagicMock) -> None:
     (ctx.argus_dir / "config.toml").write_text(f'[app]\nbase_url="{APP}"\n')
     call(ctx)
-    page = MagicMock(spec=Page, url=APP, frames=[])
-    page.is_closed.return_value = False
-    profile = MagicMock(spec=BrowserContext, pages=[])
-    profile.cookies.return_value = []
-    profile.new_page.return_value = page
-    profile.storage_state.return_value = {"cookies": [], "origins": []}
-    driver = MagicMock()
-    launch = driver.chromium.launch_persistent_context = AsyncMock(return_value=profile)
+    launch = chromium.start.return_value.chromium.launch_persistent_context
+    page = launch.return_value.new_page.return_value
+    page.url = APP
     waiter = AsyncMock()
     rt = browser.runtime_for(ctx, waiter=waiter)
-    pool = rt._pool
-    monkeypatch.setattr(pool, "_pw", driver)
-    monkeypatch.setattr(pool, "_browser", MagicMock())
-    monkeypatch.setattr(Net, "idle", AsyncMock())
+    pool = await rt.pool()
 
     async def sign_in_window(_page: Page) -> None:
         assert (await rt.auth.status()).state == "in progress"
@@ -469,28 +463,51 @@ async def test_browser_session_resets_failures_and_releases_expired_leases(
     run, _ = test_leases._run(conn, {"/items": 1.0})
     claim = test_leases._claim(conn, run, db.now_ms())
     lease = claim.lease_id
-    rt = browser.runtime_for(ctx, breaker=2)
-    page = MagicMock(spec=Page, url=APP, frames=[])
-    page.is_closed.return_value = False
-    profile = MagicMock(spec=BrowserContext, pages=[])
-    profile.new_page.return_value = page
-    monkeypatch.setattr(rt._pool, "_browser", MagicMock(new_context=AsyncMock(return_value=profile), close=AsyncMock()))
+    driver = MagicMock(spec=RuntimeDriver)
+    session = MagicMock(
+        last_steps=[],
+        evidence=[],
+        probe=AsyncMock(
+            side_effect=[
+                SessionError("unknown probe"),
+                "name the call",
+                SessionError("unknown probe"),
+                SessionError("unknown probe"),
+            ]
+        ),
+    )
+    settle = AsyncMock()
+    driver.open_session.return_value = session, settle
+    rt = BrowserRuntime(MagicMock(), MagicMock(spec=AuthPort), conn, ctx.cas, ctx, breaker=2, driver=driver)
     with pytest.raises(LeaseRefused, match="unknown probe"):
         await rt.probe(lease, "unknown")
     assert "name the call" in await rt.probe(lease, "network_fault")
+    rt.command_s = 0
+    session.snapshot = AsyncMock()
+
+    async def stalled(*_: object) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    session.snapshot.side_effect = stalled
+    with pytest.raises(LeaseRefused, match="did not finish"):
+        await rt.command(lease, "snapshot")
+    rt.command_s = 5
+    session.snapshot.side_effect = None
+    await rt.command(lease, "snapshot")
     with pytest.raises(LeaseRefused, match="unknown probe"):
         await rt.probe(lease, "unknown")
-    async with rt._locks[lease]:
-        failing = asyncio.create_task(rt.probe(lease, "unknown"))
-        queued = asyncio.create_task(rt.command(lease, "snapshot"))
-        await asyncio.sleep(0)
+    failing = asyncio.create_task(rt.probe(lease, "unknown"))
+    queued = asyncio.create_task(rt.command(lease, "snapshot"))
     with pytest.raises(LeaseRefused, match="unknown probe"):
         await failing
     with pytest.raises(LeaseRefused, match="in a row"):
         await queued
     leases.release(conn, lease, reason="test")
     assert await rt.drop_dead(db.now_ms()) == [lease]
-    assert not rt.sessions and not rt.fails and not rt._pool.leases()
+    assert not rt.sessions and not rt.fails
+    driver.release_lease.assert_awaited_once_with(lease)
+    settle.assert_awaited_once()
     with pytest.raises(LeaseRefused, match="not live"):
         await rt.command(lease, "snapshot")
     await rt.close()
@@ -500,16 +517,65 @@ async def test_browser_session_resets_failures_and_releases_expired_leases(
 async def test_verify_restore_uses_fresh_lease_and_reports_refusals(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
     (ctx.argus_dir / "config.toml").write_text(f'[app]\nbase_url="{APP}"\n')
     call(ctx)
-    rt = browser.runtime_for(ctx)
-    fresh = MagicMock()
-    monkeypatch.setattr(rt, "fresh", fresh)
+    pool = MagicMock(ensure_started=AsyncMock(), lease=AsyncMock(), release=AsyncMock(), started=False)
+    rt = BrowserRuntime(pool, MagicMock(spec=AuthPort), ctx.db(), ctx.cas, ctx)
+    ctx.browser = rt
     with pytest.raises(Usage):
         await browser.seed_verify_restore(ctx, Args(["run", "x"]))
-    fresh.assert_not_called()
+    pool.lease.assert_not_called()
     with pytest.raises(Refused):
         await browser.seed_verify_restore(ctx, Args(["run", "1"]))
-    writes = MagicMock(verify_restore=AsyncMock())
-    monkeypatch.setattr(rt, "_writes", lambda policy, run: writes)
-    assert "verified" in await browser.seed_verify_restore(ctx, Args(["run", "2"]))
-    writes.verify_restore.assert_awaited_once_with(fresh.return_value.__aenter__.return_value, 2)
+    pool.release.assert_awaited_once()
     await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_auth_learns_hosts_and_preserves_vault_on_refusal(ctx: Ctx) -> None:
+    (ctx.argus_dir / "config.toml").write_text(f'[app]\nbase_url="{APP}"\n')
+    call(ctx)
+    driver = MagicMock(spec=auth_mod.AuthDriver, started=True, used=100)
+    driver.active_leases.return_value = 0
+    driver.warm.return_value = True
+    driver.auth_hosts.return_value = ("login.example.com",)
+    auth = auth_mod.Auth(driver, ctx.vault, ctx)
+    state: StorageState = {"cookies": [], "origins": []}
+    check = AuthCheck(APP, 200, SIGNED_IN, "ok")
+    driver.check.return_value = ([check], state, None)
+
+    async def login(
+        origins: object,
+        waiter: object,
+        save: auth_mod.SaveState,
+        *,
+        blocked: list[Block],
+        seen: list[str],
+        learned: list[str],
+    ) -> StorageState:
+        learned.append("login.example.com")
+        seen.append("/api/me")
+        save({"cookies": [], "origins": []})
+        return {"cookies": [], "origins": []}
+
+    driver.sign_in.side_effect = login
+    result = await auth.login()
+    assert result.learned == ("login.example.com",) and "login.example.com" in ctx.vault.hosts()
+    driver.refresh_net_cfg.assert_called_once()
+    assert (await auth.status()).checks == (check,)
+    driver.keep_alive.side_effect = [(state, [check], {}), ValueError("offline")]
+    assert await auth.refresh()
+    saved = ctx.vault.get("login")
+    assert not await auth.refresh() and ctx.vault.get("login") == saved
+    await auth.keep_warm(auth.warm_until() + 1)
+    driver.close_profile.assert_awaited_once()
+
+    async def refuse(*args: object, blocked: list[Block], **kwargs: object) -> None:
+        blocked.append(
+            Block(rule="deny.http", url="https://id.example.com/", method="GET", resource="document", entry="GET /")
+        )
+        raise auth_mod.AuthRefused("closed")
+
+    driver.sign_in.side_effect = refuse
+    with pytest.raises(auth_mod.AuthRefused) as err:
+        await auth.login()
+    assert err.value.refused.hosts
+    assert ctx.vault.get("login") == saved

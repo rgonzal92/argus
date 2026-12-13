@@ -2,20 +2,20 @@
 reached, when it is not found, when the sign-in expired, and what the result, findings and evidence are."""
 
 import asyncio
-import contextlib
 import sqlite3
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
+import msgspec
 import pytest
 
 from argus.core.enums import MacroOp, PrepassResult, Severity, SignalKind
-from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, PageOutcome, PageTask
+from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, PageOutcome, PageTask, ReproPlan
 from argus.integrations import audits, macros, monitors, probes, reach, runtime
 from argus.integrations.netlayer import CallRecord
-from argus.integrations.page_check import check
+from argus.integrations.page_check import LeaseRepro, check
 from argus.store import db, navigation, route_values
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
@@ -270,18 +270,12 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
     monkeypatch.setattr(probes, "nav_resilience", lambda *a, route, **kw: step(f"nav {route}", found))
     monkeypatch.setattr(monitors, "attach", lambda *a, **kw: mon)
 
-    @contextlib.asynccontextmanager
-    async def fresh() -> AsyncIterator[object]:
-        did.append("lease")
-        yield lease
-
-    rt = object.__new__(runtime.BrowserRuntime)
-    rt.fresh = fresh  # type: ignore[method-assign, assignment]
-    rt.conn, rt.cas = conn, cas
-    rt._contract = cast(Any, None)  # type: ignore[method-assign]
-    rt._settings = cast(
-        Any, SimpleNamespace(config=SimpleNamespace(app=SimpleNamespace(base_url=BASE, route_params={})))
-    )
+    pool = Mock(ensure_started=AsyncMock(), release=AsyncMock(), lease=lambda *a: step("lease", lease))
+    lease.lease_id = "prepass"
+    settings = Mock()
+    settings.config.app.base_url = BASE
+    settings.config.app.route_params = {}
+    rt = runtime.BrowserRuntime(pool, Mock(), conn, cas, settings)
     out = asyncio.run(rt.page_check(task))
     assert (out.result, out.findings, out.failed_calls) == (
         PrepassResult.ANOMALY,
@@ -346,3 +340,32 @@ def test_redirect_skips_audit(conn: sqlite3.Connection, cas: CAS) -> None:
     result = _check(conn, cas, browser, _task(conn, "/orders"))
     assert result.result is PrepassResult.ERROR and result.evidence_cas == (cas.put(SHOT),)
     assert not browser.probed
+
+
+@pytest.mark.asyncio
+async def test_lease_repro_runs_and_collects_then_releases(conn: sqlite3.Connection, cas: CAS) -> None:
+    pool, auth, settings = Mock(), Mock(), Mock()
+    settings.config.app.base_url = BASE
+    page = Mock(goto=AsyncMock(), frames=[], url=BASE)
+    lease = Mock(page=AsyncMock(return_value=page), lease_id="one")
+    lease.network.sink = None
+    lease.network.idle = AsyncMock()
+    pool.ensure_started = AsyncMock()
+    pool.lease = AsyncMock(return_value=lease)
+    pool.release = AsyncMock()
+    rt = runtime.BrowserRuntime(pool, auth, conn, cas, settings)
+    plan = ReproPlan(run_id="r", bug_id="b", page_id=1, build=None, skip_reason="no steps")
+    assert await rt.reproduce(plan) == (None, "no steps", None)
+    pool.lease.assert_not_called()
+    plan = msgspec.structs.replace(plan, steps=(MacroStep(op=MacroOp.GOTO, target="/items"),), match_keys=("oops",))
+    page.goto.side_effect = TimeoutError("offline")
+    assert "offline" in (await rt.reproduce(plan))[1]
+    pool.release.assert_awaited_once()
+    page.goto.side_effect = None
+    frame = Mock()
+    page.frames = [frame]
+    frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    adapter = LeaseRepro(conn, lease, Mock(collect=AsyncMock(return_value=[_hit("proof")])), BASE, plan)
+    await adapter.run_step(plan.steps[0])
+    assert await adapter.wait_texts(["ready"])
+    assert await adapter.hits()

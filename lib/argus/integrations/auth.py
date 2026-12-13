@@ -332,12 +332,108 @@ async def _session_storage(page: Page) -> Stored:
     return out
 
 
+class AuthDriver(Protocol):
+    @property
+    def started(self) -> bool: ...
+    @property
+    def used(self) -> float: ...
+    def warm(self) -> bool: ...
+    def active_leases(self) -> int: ...
+    def auth_hosts(self) -> tuple[str, ...]: ...
+    def refresh_net_cfg(self) -> None: ...
+    async def close_profile(self) -> None: ...
+    async def sign_in(
+        self,
+        origins: Sequence[str],
+        waiter: SignInWaiter,
+        save: SaveState,
+        *,
+        blocked: list[Block],
+        seen: list[str],
+        learned: list[str] | None,
+    ) -> StorageState: ...
+    async def check(
+        self, state: StorageState, auth: AuthConfig, *, suggest_from: Sequence[str] | None = None
+    ) -> tuple[list[AuthCheck], StorageState, str | None]: ...
+    async def keep_alive(
+        self, origins: Sequence[str], auth: AuthConfig, saved: StorageState
+    ) -> tuple[StorageState, list[AuthCheck], dict[str, str]]: ...
+
+
+class PoolAuthDriver:
+    def __init__(self, pool: Pool) -> None:
+        self.pool = pool
+
+    @property
+    def started(self) -> bool:
+        return self.pool.started
+
+    @property
+    def used(self) -> float:
+        return self.pool.used
+
+    def warm(self) -> bool:
+        return self.pool.warm()
+
+    def active_leases(self) -> int:
+        return len(self.pool.leases())
+
+    def auth_hosts(self) -> tuple[str, ...]:
+        return self.pool.net_cfg.policy.auth_hosts
+
+    def refresh_net_cfg(self) -> None:
+        self.pool.refresh_net_cfg()
+
+    async def close_profile(self) -> None:
+        await self.pool.close_profile()
+
+    async def sign_in(
+        self,
+        origins: Sequence[str],
+        waiter: SignInWaiter,
+        save: SaveState,
+        *,
+        blocked: list[Block],
+        seen: list[str],
+        learned: list[str] | None,
+    ) -> StorageState:
+        await self.pool.ensure_started()
+        return await sign_in(self.pool, origins, waiter, save, blocked=blocked, seen=seen, learned=learned)
+
+    async def check(
+        self, state: StorageState, auth: AuthConfig, *, suggest_from: Sequence[str] | None = None
+    ) -> tuple[list[AuthCheck], StorageState, str | None]:
+        await self.pool.ensure_started()
+        lease = await self.pool.lease(f"auth-{secrets.token_hex(4)}", state)
+        suggested = None
+        try:
+            checks = await check_sign_in(lease, auth)
+            if suggest_from is None:
+                state = await lease.context.storage_state(indexed_db=True)
+            elif auth.check_path and not all(c.verdict == SIGNED_IN for c in checks):
+                bare = await self.pool.lease("diagnose-" + secrets.token_hex(4), isolated=True)
+                try:
+                    suggested = await suggest_check(lease, bare, suggest_from)
+                finally:
+                    await self.pool.release(bare.lease_id)
+            return checks, state, suggested
+        finally:
+            await self.pool.release(lease.lease_id)
+
+    async def keep_alive(
+        self, origins: Sequence[str], auth: AuthConfig, saved: StorageState
+    ) -> tuple[StorageState, list[AuthCheck], dict[str, str]]:
+        state, net, urls = await self.pool.keep_alive(origins, state=saved)
+        checks = await _checks(net, auth) if auth.check_path else [landed(net.cfg, *ou) for ou in urls]
+        return state, checks, net.bearer
+
+
 class Auth:
     """Owns Workspace vault state, interactive sign-in, live status checks and Warm profile cool-down/keep-alive."""
 
     def __init__(
         self,
-        pool: Pool,
+        pool: Pool | AuthDriver,
         vault: Vault,
         settings: WorkspaceSettings,
         *,
@@ -346,7 +442,8 @@ class Auth:
         keep_alive_s: float = KEEP_ALIVE_S,
         log: Log | None = None,
     ) -> None:
-        self._pool, self._vault, self._settings = pool, vault, settings
+        self._driver: AuthDriver = PoolAuthDriver(pool) if isinstance(pool, Pool) else pool
+        self._vault, self._settings = vault, settings
         self._waiter: SignInWaiter = waiter or WindowSignIn()
         self._clock, self._keep_alive_s, self._log = clock, keep_alive_s, log
         self._signing_in = False
@@ -364,24 +461,24 @@ class Auth:
             raise NotSignedIn("not signed in") from None
 
     def warm_until(self) -> float:
-        return self._pool.used + self._settings.config.auth.keep_warm_hours * 3600
+        return self._driver.used + self._settings.config.auth.keep_warm_hours * 3600
 
     def _wall_of(self, monotonic_ts: float) -> float:
         return self._clock.wall() + monotonic_ts - self._clock.monotonic()
 
     def warm(self, now: float | None = None) -> bool:
         t = self._clock.monotonic() if now is None else now
-        return self._pool.warm() and (bool(self._pool.leases()) or t < self.warm_until())
+        return self._driver.warm() and (self._driver.active_leases() > 0 or t < self.warm_until())
 
     async def keep_warm(self, now: float | None = None) -> None:
-        if not self._pool.started:
+        if not self._driver.started:
             return
-        self._pool.refresh_net_cfg()
+        self._driver.refresh_net_cfg()
         t = self._clock.monotonic() if now is None else now
-        if not self._pool.warm():
+        if not self._driver.warm():
             return
         if not self.warm(t):
-            await self._pool.close_profile()
+            await self._driver.close_profile()
             self._emit("argusd: session cooled down")
         elif t - self._kept >= self._keep_alive_s:
             self._kept = t
@@ -396,17 +493,16 @@ class Auth:
         auth = self._settings.config.auth
         try:
             saved = json.loads(self._vault.get(SESSION))
-            state, net, urls = await self._pool.keep_alive(auth.origins, state=saved)
-            checks = await _checks(net, auth) if auth.check_path else [landed(net.cfg, *ou) for ou in urls]
+            state, checks, fresh = await self._driver.keep_alive(auth.origins, auth, saved)
         except (Error, ProfileError, VaultError, ValueError) as e:
             self._emit(f"argusd: session: keep-alive failed ({first_line(e)}); the next tick tries again")
             return False
         if any(c.verdict == SIGNED_OUT for c in checks):
-            await self._pool.close_profile()
+            await self._driver.close_profile()
             self._emit("argusd: session: the server ended its session; run `argus auth login`")
             return False
         _, stored, bearer = split_state(saved)
-        kept = {**state, "sessionStorage": stored, "bearer": {**bearer, **net.bearer}}
+        kept = {**state, "sessionStorage": stored, "bearer": {**bearer, **fresh}}
         self._vault.put(SESSION, json.dumps(kept).encode())
         self._emit(f"argusd: session: kept alive; {session_text(summarize(state), self._clock.wall())}")
         return True
@@ -424,7 +520,7 @@ class Auth:
 
     def _status_row(self, checks: Sequence[AuthCheck], state: StorageState, warm_ts: float | None) -> AuthStatus:
         cfg = self._settings.config
-        urls = [*cfg.auth.origins, cfg.app.base_url, *(f"//{h}" for h in self._pool.net_cfg.policy.auth_hosts)]
+        urls = [*cfg.auth.origins, cfg.app.base_url, *(f"//{h}" for h in self._driver.auth_hosts())]
         hosts = [h for h in (urlsplit(u).hostname for u in urls) if h]
         jar = [(str(c.get("domain", "")), float(c.get("expires", -1))) for c in state.get("cookies", [])]
         now = self._clock.wall()
@@ -436,10 +532,6 @@ class Auth:
             checked_at=now,
         )
 
-    async def _borrow(self) -> Lease:
-        await self._pool.ensure_started()
-        return await self._pool.lease(f"auth-{secrets.token_hex(4)}", self.state())
-
     async def login(self) -> LoginResult:
         if self._signing_in:
             raise AuthInProgress("auth login: a sign-in is already in progress")
@@ -448,10 +540,8 @@ class Auth:
         seen: list[str] = []
         learned: list[str] | None = [] if self._settings.config.app.auth_hosts is None else None  # set: exact
         try:
-            await self._pool.ensure_started()
             self._emit("argusd: session: sign-in window open")
-            state = await sign_in(
-                self._pool,
+            state = await self._driver.sign_in(
                 self._settings.config.auth.origins,
                 self._waiter,
                 lambda st: self._vault.put(SESSION, json.dumps(st).encode()),
@@ -468,21 +558,10 @@ class Auth:
             self._signing_in = False
         if learned:  # before the checks below, whose pages may write there as a token refresh does
             self._vault.learn_hosts(learned)
-            self._pool.refresh_net_cfg()
+            self._driver.refresh_net_cfg()
         self._kept = self._clock.monotonic()
         self._emit(f"argusd: session: signed in; {session_text(summarize(state), self._clock.wall())}")
-        suggested: str | None = None
-        lease = await self._borrow()
-        try:
-            checks = await check_sign_in(lease, self._settings.config.auth)
-            if self._settings.config.auth.check_path and not all(c.verdict == SIGNED_IN for c in checks):
-                bare = await self._pool.lease("diagnose-" + secrets.token_hex(4), isolated=True)
-                try:
-                    suggested = await suggest_check(lease, bare, seen)
-                finally:
-                    await self._pool.release(bare.lease_id)
-        finally:
-            await self._pool.release(lease.lease_id)
+        checks, _, suggested = await self._driver.check(self.state(), self._settings.config.auth, suggest_from=seen)
         row = self._status_row(checks, state, self._wall_of(self.warm_until()))
         refused = self._classify_blocks(blocked)
         return LoginResult(status=row, refused=refused, suggested_check_path=suggested, learned=tuple(learned or ()))
@@ -492,12 +571,7 @@ class Auth:
             return AuthStatus(state="in progress")
         if SESSION not in self._vault.names():
             return AuthStatus(state="not signed in")
-        lease = await self._borrow()
-        try:
-            checks = await check_sign_in(lease, self._settings.config.auth)
-            state = await lease.context.storage_state(indexed_db=True)
-        finally:
-            await self._pool.release(lease.lease_id)
+        checks, state, _ = await self._driver.check(self.state(), self._settings.config.auth)
         self._emit(f"argusd: session: checked; {session_text(summarize(state), self._clock.wall())}")
-        warm_ts = self._wall_of(self.warm_until()) if self._pool.warm() else None
+        warm_ts = self._wall_of(self.warm_until()) if self._driver.warm() else None
         return self._status_row(checks, state, warm_ts)

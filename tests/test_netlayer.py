@@ -27,7 +27,7 @@ from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import MASK
 from argus.integrations import netlayer
 from argus.integrations.browser_pool import Lease, Pool
-from argus.integrations.monitors import Monitor
+from argus.integrations.monitors import Monitor, attach
 from argus.integrations.netlayer import (
     Block,
     Blocked,
@@ -1147,19 +1147,17 @@ async def test_handler_aborts_unverified_reads(error: Exception, rule: str) -> N
 async def test_new_page_visible_to_network_and_monitor(conn: sqlite3.Connection, tmp_path: Path) -> None:
     sink = StoreSink(conn)
     net = Net(cast(BrowserContext, None), CFG, sink)
-    mon = Monitor(cast(Lease, SimpleNamespace(network=net)), conn, CAS(tmp_path / "cas"))
+    mon = Monitor(conn, CAS(tmp_path / "cas"), sink=sink, is_staging=net.is_staging)
     url = f"{APP}/fresh/1"
     shape = classify(CFG, "GET", f"{API}/api/items", None)
     call = netlayer._Pending(0, shape, None, False, url, None)
     netlayer._record_call(sink, call, 200)
-    assert mon._route(url)[1] is None
+    assert sink.page_id(url) is None
     with db.write(conn):
         pid = ensure_page(conn, "/fresh/:id")
     netlayer._record_call(sink, call, 200)
-    fresh, route = mon._claim(url, SignalKind.JS_ERROR, "new")
-    assert fresh and mon._route(url)[1] == pid
-    mon._record(route, SignalKind.JS_ERROR, "new", None)
-    await sink.flush()
+    mon.observe_error(url, SignalKind.JS_ERROR, "new", "failed")
+    assert len(await mon.collect()) == 1
     for table in ("api_calls", "signals"):
         assert conn.execute(f"SELECT page_id FROM {table}").fetchone()[0] == pid
 
@@ -1225,7 +1223,8 @@ async def test_monitor_reports_real_failures_only(
     net = await install(ctx, CFG, StoreSink(conn))
     recorder = Mock(spec=Recorder)
     recorder.flush.return_value = ()
-    monitor = Monitor(Lease("test", ctx, net, recorder), conn, CAS(tmp_path / "cas"))
+    monitor = attach(Lease("test", ctx, net, recorder), conn, CAS(tmp_path / "cas"))
+    listeners = dict(c.args for c in ctx.on.call_args_list)
     with db.write(conn):
         ensure_page(conn, "/items")
     req = Mock(
@@ -1244,15 +1243,15 @@ async def test_monitor_reports_real_failures_only(
     else:
         route.fetch.side_effect = PlaywrightError("connection lost")
     net._on_request(req)
-    monitor._on_request(req)
+    listeners["request"](req)
     await net._route(route, req)
     if fault == 429:
         assert route.fulfill.await_args.kwargs["status"] == 429
         net._on_response(Mock(request=req, url=req.url, status=429, headers={}))
-        monitor._on_finished(req)
+        listeners["requestfinished"](req)
     else:
         route.abort.assert_awaited_once_with("timedout" if fault else "failed")
-        monitor._on_failed(req)
+        listeners["requestfailed"](req)
     net._on_done(req)
     hits = await monitor.collect()
     assert [hit.kind for hit in hits] == ([] if fault else [SignalKind.HTTP_ERROR])
