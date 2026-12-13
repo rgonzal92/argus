@@ -1,6 +1,7 @@
 """What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each,
 never a name or free text). Nothing here is made up or configured."""
 
+import heapq
 import re
 import sqlite3
 from collections.abc import Iterable
@@ -28,7 +29,13 @@ def candidates(conn: sqlite3.Connection, text: str, limit: int = 3) -> list[str]
     start, never proof: the explorer checks the item before it relies on it."""
     words = {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", text.lower())}
     rows = conn.execute("SELECT kind, remote_id, fields FROM observed_entities ORDER BY seen_ms DESC, remote_id")
-    scored = [
-        (sum(w in f"{kind} {fields}".lower() for w in words), f"{kind} {rid} {fields}") for kind, rid, fields in rows
-    ]
-    return [said for score, said in sorted(scored, key=lambda s: -s[0]) if score][:limit]
+    if not words:
+        return []
+
+    def scored() -> Iterable[tuple[int, str]]:
+        for kind, rid, fields in rows:
+            text = f"{kind} {fields}".lower()
+            if score := sum(word in text for word in words):
+                yield score, f"{kind} {rid} {fields}"
+
+    return [said for _, said in heapq.nlargest(limit, scored(), key=lambda item: item[0])]

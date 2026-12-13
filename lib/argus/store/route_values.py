@@ -19,20 +19,36 @@ _PATH = re.compile(r"(?<![\w/.:-])/[\w\-.~%!$&'()*+,;=:@/]+")
 _URL = re.compile(r"https?://[^\s<>\"'\]]+")
 
 
-def _patterns(conn: sqlite3.Connection) -> list[str]:
-    return [str(r[0]) for r in conn.execute("SELECT route_pattern FROM pages WHERE host_route IS NULL")]
+_Patterns = dict[tuple[int, str], list[str]]
 
 
-def _route_of(path: str, patterns: list[str]) -> tuple[str, str] | None:
-    """The route a path is on, and the part of the path on it: the whole path, else the tail with the fewest
-    ':name' parts (a module app's URL under a prefix: '/modules/members/members/7' is '/members/7'; its list,
-    '/modules/members/members', is the literal '/members', not a member called 'members')."""
+def _patterns(conn: sqlite3.Connection) -> _Patterns:
+    groups: _Patterns = {}
+    for (pattern,) in conn.execute("SELECT route_pattern FROM pages WHERE host_route IS NULL"):
+        parts = [p for p in pattern.split("/") if p]
+        if not parts:
+            continue
+        first = "" if parts[0].startswith(":") else parts[0]
+        groups.setdefault((len(parts), first), []).append(pattern)
+    return groups
+
+
+def _route_of(path: str, patterns: _Patterns) -> tuple[str, str] | None:
+    """Prefer the full path, then the suffix with fewest parameters, longest on ties."""
     segs = [s for s in path.split("/") if s]
-    tails = ["/" + "/".join(segs[i:]) for i in range(len(segs))]
-    hits = [(r, t) for t in tails if (r := best_route(t, patterns))]
-    if not hits or hits[0][1] == tails[0]:
-        return hits[0] if hits else None
-    return min(hits, key=lambda h: h[0].count(":"))
+    best = None
+    for i, first in enumerate(segs):
+        size = len(segs) - i
+        candidates = patterns.get((size, first), []) + patterns.get((size, ""), [])
+        if not candidates:
+            continue
+        tail = "/" + "/".join(segs[i:])
+        if route := best_route(tail, candidates):
+            if i == 0:
+                return route, tail
+            if best is None or route.count(":") < best[0].count(":"):
+                best = (route, tail)
+    return best
 
 
 def values(route: str, path: str) -> dict[str, str]:
@@ -45,19 +61,22 @@ def learn(conn: sqlite3.Connection, urls: Iterable[str], source: str, *, detail:
     """Keep each URL or path that lands on a route with ':name' parts, newest per route and source; the caller holds
     the write. A path whose value is itself a ':name' (an unfilled pattern) is no value. Returns how many."""
     patterns, n = _patterns(conn), 0
+    latest: dict[str, str] = {}
     for url in urls:
         if (hit := _route_of(urlsplit(url).path, patterns)) is None or ":" not in hit[0]:
             continue
         route, path = hit
         if any(v.startswith(":") for v in values(route, path).values()):
             continue
+        latest[route] = path
+        n += 1
+    for route, path in latest.items():
         conn.execute(
             "INSERT INTO route_values(route_pattern, source, path, detail, seen_ms) VALUES (?,?,?,?,?)"
             " ON CONFLICT(route_pattern, source) DO UPDATE SET path = excluded.path, detail = excluded.detail,"
             " seen_ms = excluded.seen_ms",
             (route, source, path, detail[:200], now or now_ms()),
         )
-        n += 1
     return n
 
 
