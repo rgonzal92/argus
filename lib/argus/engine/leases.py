@@ -140,7 +140,6 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
         f"Goal: {goal}",
         "Try ticket examples first. Follow source filters, related records, pagination and virtual rows."
         " Wait within the matching record.",
-        *research.notes(conn, key),
         *(f"Setting: {k}" for k in sorted(research.settings(conn, key))),
         *(
             [
@@ -167,7 +166,7 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
         f'Finish with a scoped wait and --assert-text {page.step}="<exact visible result>".',
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"
-        f' {page.step}=<item id or path> --found-by {page.step}="<list or filter used>", or --no-preconditions'
+        f' {page.step}=<item id or path> --found-by {page.step}="/list | value", or --no-preconditions'
         f" {page.step} when it needs no particular data, or --no-match {page.step} when nothing matched.",
     ]
 
@@ -327,6 +326,12 @@ def brief(
         ),
         ("the macro", [f"Macro to reach the page: {macro.name}"] if macro else []),
         ("failed calls", [] if lean else _trace_lines(conn, run, page, service_label, grafana)),
+        (
+            "research",
+            research.notes(conn, research.key(conn, page.run_id, page.step, owed_rows[0].text))
+            if page.step and not target and owed_rows
+            else [],
+        ),
         ("cached intents", ["Cached intents: " + "; ".join(intents)] if intents else []),
     ]
     parts = [(name, body) for name, body in more if body]
@@ -360,12 +365,12 @@ def check_evidence(
         ]
         for field in ("assertions", "filters", "searches"):
             new.extend((acs[r], f"{field}: {value}") for r, value in _notes(p, field) if r in acs and value)
-        for field in ("rule", "expected"):
+        for field in ("rule", "expected", "result_cas"):
             if p.get(field):
                 new.extend((int(i), f"{field}: {p[field]}") for i, _ in _notes(p, "checked"))
         new += [(acs[r], "no preconditions, the explorer's word") for r, _ in _notes(p, "no_preconditions") if r in acs]
         said |= {i: [n for j, n in new if j == i] for i, _ in new}
-    return {i: "; ".join(n) for i, n in said.items()}
+    return {i: mask("; ".join(n)) for i, n in said.items()}
 
 
 def _notes(payload: Mapping[str, JsonValue], key: str = "unverified") -> list[tuple[str, JsonValue]]:
@@ -569,6 +574,24 @@ def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached:
     return "" if checked.strip() else "no check recorded (--checked)"
 
 
+def _qualified(steps: list[Event], claim: str, goal: str, record: str) -> bool:
+    source, _, value = map(str.strip, claim.partition("|"))
+    pre = " ".join(hydrator.preconditions(goal))
+    if not value or not source or MASK in claim or mask(claim) != claim:
+        return False
+    if pre and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", pre, re.I):
+        return False
+    for step in reversed(steps):
+        p = step.payload
+        if not p.get("target") or p.get("frame") != source:
+            continue
+        if p.get("op") in ("select", "fill"):
+            return p.get("value") == value
+        if p.get("op") == "wait" and p.get("records") == [record]:
+            return str(p.get("value")).split(": ")[-1] == value
+    return False
+
+
 def _empty_search(steps: list[Event], search: str, goal: str) -> bool:
     """Require a filter on the named list and an explicit empty result after it."""
     source, _, value = map(str.strip, search.partition("|"))
@@ -646,7 +669,7 @@ def _need_data(
         if verified is ObligationStatus.VERIFIED and o.ref not in bare and not all(data.get(o.ref, ("", ""))):
             raise ValueError(
                 f"{o.ref}{f' has preconditions ({pre})' if pre else ''}: give --data {o.ref}=<item id or path> and"
-                f' --found-by {o.ref}="<list or filter used>"'
+                f' --found-by {o.ref}="/list | value"'
                 + f", or --no-preconditions {o.ref} when it needs no particular data" * (not pre)
                 + f", or --no-match {o.ref} when nothing matched"
                 + corrected(lease, o.ref, str(o.obligation_id))
@@ -860,10 +883,22 @@ def record_page(
                         doubt = "scoped assertion does not identify the qualifying record"
                     elif len(set(map(str, records))) != 1:
                         doubt = "conflicting qualifying record identities"
+                    elif not _qualified(
+                        steps[:-1],
+                        data[ref][1],
+                        next(o.text for o in mine.values() if o.ref == ref),
+                        research.scope(path),
+                    ):
+                        doubt = "missing qualifying record filter (--found-by /list | value)"
                     elif (
-                        path.startswith("/")
+                        (path.startswith("/") and (path == frame or ":" not in page.route))
                         or item in frame.split("/")
-                        or ((serving := research.serving(conn, page.route)) and serving.tabs)
+                        or (
+                            (serving := research.serving(conn, page.route))
+                            and serving.tabs
+                            and not serving.entities
+                            and all(not p.startswith(":") or p[1:] in serving.tabs for p in page.route.split("/"))
+                        )
                     ):
                         confirmed[ref] = path if path.startswith("/") else frame
                     elif ":" in page.route:
@@ -945,7 +980,11 @@ def record_page(
             "rule": mask(rule[:EVIDENCE_CHARS]),
             "searches": {r: mask(h[:EVIDENCE_CHARS]) for r, h in (searches or {}).items()},
             "no_preconditions": sorted(no_preconditions),
-            "checked": {str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS] for i in said.verified},
+            "checked": {
+                str(i): mask(checked[:EVIDENCE_CHARS])[:EVIDENCE_CHARS]
+                for i in said.resolved
+                if i in resolutions and i not in said.unverified
+            },
         }
         events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
         fsm.advance(conn, page.run_id)

@@ -265,7 +265,7 @@ def test_document_selection_and_responses() -> None:
 
 @pytest.mark.asyncio
 async def test_subscription_protocol() -> None:
-    query = "subscription Watch($agencyId:ID!){rows(agencyId:$agencyId){id}}"
+    query = "subscription Watch($agencyId:ID!){rows(agencyId:$agencyId){id agencyId}}"
     ws = Mock(url="wss://app.example.com/graphql", close=AsyncMock())
     ws.connect_to_server.return_value.close = AsyncMock()
     net = Net(Mock(), CFG)
@@ -287,13 +287,16 @@ async def test_subscription_protocol() -> None:
     receive = ws.connect_to_server.return_value.on_message.call_args.args[0]
     receive('{"type":"next","id":"1","payload":{"data":{"rows":[]}}}')
     assert not net.lookup.live((research.scope("u7"),))
-    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7"}]}}}')
+    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7","agencyId":"north"}]}}}')
     assert net.lookup.live((research.scope("u7"),))
+    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7","agencyId":"south"}]}}}')
+    assert not net.lookup.live((research.scope("u7"),))
+    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7","agencyId":"north"}]}}}')
     net.lookup.used.add(research.scope("u7"))
     assert not net.lookup.live((research.scope("u7"),), fresh=True)
     net.lookup.invalidate_records()
     assert not net.lookup.live((research.scope("u7"),))
-    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7"}]}}}')
+    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7","agencyId":"north"}]}}}')
     assert net.lookup.live((research.scope("u7"),))
     assert net.lookup.live((research.scope("u7"),), fresh=True)
     assert not net.lookup.live((research.scope("u9"),))
@@ -430,8 +433,9 @@ def test_failed_lookup_survives_recording_and_requires_missing(conn: sqlite3.Con
 
 def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> None:
     text = "x" * 500
-    rid, pid, ac, _ = _run(conn, ac_text="a unit with status Fault shows red " + text)
+    rid, pid, ac, _ = _run(conn, ac_text="shows red " + text)
     lease = _claim(conn, rid)
+    _step(conn, rid, lease, pid, "select", value="status " + text, frame="/units" + text)
     _step(conn, rid, lease, pid, value="red " + text)
     rec = leases.record_page(
         conn,
@@ -442,7 +446,7 @@ def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> 
         rule="rule " + text,
         expected="red " + text,
         checked="checked " + text,
-        data={AC1: ("u-fault-7", "units " + text + " | status " + text)},
+        data={AC1: ("u-fault-7", "/units" + text + " | status " + text)},
     )
     assert not rec.downgraded and not rec.retried
     body = json.loads(
@@ -451,7 +455,7 @@ def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> 
     for field, value in (
         ("rule", "rule"),
         ("expected", "red"),
-        ("sources", "units"),
+        ("sources", "/units"),
         ("filters", "status"),
         ("checked", "checked"),
     ):
@@ -530,8 +534,8 @@ def test_research_payloads_and_graphql_proof() -> None:
         key="agency", storage=("localStorage",), path="/graphql", field="agencyId", operation="Me"
     )
     state.expected = "north"
-    doc = {"query": "query Me($agencyId:ID!){me(agencyId:$agencyId){id}}", "variables": {"agencyId": "north"}}
-    reply = b'{"data":{"me":{"id":1}}}'
+    doc = {"query": "query Me($agencyId:ID!){me(agencyId:$agencyId){id agencyId}}", "variables": {"agencyId": "north"}}
+    reply = b'{"data":{"me":{"id":1,"agencyId":"north"}}}'
     state.observe("POST", url, json.dumps(doc | {"query": "query Me{me{id}}"}).encode(), 200, reply, {})
     assert not state.proven
     wrong = doc | {"query": "query Me($agencyId:ID!){unrelated(agencyId:$agencyId){id}}"}
@@ -539,6 +543,8 @@ def test_research_payloads_and_graphql_proof() -> None:
     assert not state.proven
     state.observe("GET", url + "?" + urlencode(doc | {"variables": json.dumps(doc["variables"])}), None, 200, reply, {})
     assert state.proven
+    state.observe("POST", url, json.dumps(doc).encode(), 200, b'{"data":{"me":{"id":1}}}', {})
+    assert not state.proven
     state.observe("POST", url, json.dumps(doc | {"variables": {"agencyId": "south"}}).encode(), 200, reply, {})
     assert state.failures["conflicting agency"]
     state.observe("POST", url, None, 403, b"", {})
@@ -559,7 +565,7 @@ async def test_subscription_loss_and_malformed_replies() -> None:
     await net.socket(ws)
     ws.connect_to_server.assert_called_once()
     net.research = True
-    doc = "subscription Watch($agencyId:ID!){rows(agencyId:$agencyId){id}}"
+    doc = "subscription Watch($agencyId:ID!){rows(agencyId:$agencyId){id agencyId}}"
     net.lookup.agency = research.Agency(
         key="agency", storage=("localStorage",), path="/graphql", field="agencyId", subscription=doc
     )
@@ -821,7 +827,7 @@ def test_url_and_unrelated_text_cannot_identify_the_record(
         outcome="done",
         resolutions={ac: (OB.VERIFIED, None, None)},
         checked="badge",
-        data={AC1: ("u-fault-7", "units | Fault")},
+        data={AC1: ("u-fault-7", "/units | Fault")},
         assertions={AC1: "red"},
     )
     assert "qualifying record" in result.downgraded[ac]
@@ -839,7 +845,7 @@ def test_expected_must_match_final_wait(conn: sqlite3.Connection) -> None:
             resolutions={ac: (OB.VERIFIED, None, None)},
             checked="badge",
             expected="green",
-            data={AC1: ("u-fault-7", "units | Fault")},
+            data={AC1: ("u-fault-7", "/units | Fault")},
             assertions={AC1: "red"},
         )
 
@@ -880,6 +886,7 @@ def test_each_setting_needs_a_prior_scoped_observation(
         ),
     )
     lid = _claim(conn, rid)
+    _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
     for value in observations:
         _step(conn, rid, lid, pid, value=value, frame="/settings")
     _step(conn, rid, lid, pid)
@@ -891,7 +898,7 @@ def test_each_setting_needs_a_prior_scoped_observation(
         checked="badge",
         rule=rule,
         expected="red",
-        data={AC1: ("u-fault-7", "units | Fault")},
+        data={AC1: ("u-fault-7", "/units | Fault")},
         assertions={AC1: "red"},
     )
     assert (not result.downgraded and not result.retried) == passes
@@ -910,10 +917,11 @@ def test_live_proof_is_for_this_record_and_wait(conn: sqlite3.Connection) -> Non
             outcome="done",
             resolutions={ac: (OB.VERIFIED, None, None)},
             checked="badge",
-            data={AC1: ("u-fault-7", "units | Fault")},
+            data={AC1: ("u-fault-7", "/units | Fault")},
             assertions={AC1: "red"},
         )
 
+    _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
     for update in (True, [research.scope("u9")]):
         _step(conn, rid, lid, pid, live=update)
         with pytest.raises(ValueError, match="No live update"):
@@ -973,6 +981,7 @@ def test_final_wait_rechecks_screen_parameters_after_ui_navigation(
     )
     conn.execute("INSERT INTO screens VALUES(?,?,?,'',?)", (rid, AC1, AC1, json.dumps({"unitId": "settings"})))
     lid = _last_try(conn, rid)
+    _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
     _step(conn, rid, lid, pid, frame="/units/" + tab, mode=mode)
     result = leases.record_page(
         conn,
@@ -980,7 +989,7 @@ def test_final_wait_rechecks_screen_parameters_after_ui_navigation(
         outcome="done",
         resolutions={ac: (OB.VERIFIED, None, None)},
         checked="badge",
-        data={AC1: ("u-fault-7", "units | Fault")},
+        data={AC1: ("u-fault-7", "/units | Fault")},
         assertions={AC1: "red"},
     )
     assert (not result.downgraded) == ok
@@ -1189,7 +1198,7 @@ def test_recording_reads_browser_steps_once(conn: sqlite3.Connection) -> None:
             outcome="done",
             resolutions={ac: (OB.VERIFIED, None, None)},
             checked="badge",
-            data={AC1: ("u-fault-7", "units | Fault")},
+            data={AC1: ("u-fault-7", "/units | Fault")},
             assertions={AC1: "red"},
         )
     finally:
@@ -1394,7 +1403,7 @@ def test_ticket_does_not_support_arbitrary_text(conn: sqlite3.Connection) -> Non
         outcome="done",
         resolutions={ac: (OB.VERIFIED, None, None)},
         checked="chip",
-        data={AC1: ("u-fault-7", "units | Fault")},
+        data={AC1: ("u-fault-7", "/units | Fault")},
         assertions={AC1: "green"},
     )
     assert ac in rec.downgraded
@@ -1417,7 +1426,7 @@ def test_wrong_record_setting_cannot_prove_result(conn: sqlite3.Connection, reco
         outcome="done",
         resolutions={ac: (OB.VERIFIED, None, None)},
         checked="chip",
-        data={AC1: ("u-fault-7", "units | Fault")},
+        data={AC1: ("u-fault-7", "/units | Fault")},
         rule="Color=On",
         expected="red",
         assertions={AC1: "red"},
@@ -1627,6 +1636,7 @@ def test_rule_predicts_result_and_expires_without_sync(
     from argus.store import route_values
 
     route_values.learn(conn, ["/units/u-fault-7"], "link", run_id=rid)
+    _step(conn, rid, lease, pid, "select", value="Fault", frame="/units")
     for value in ("enabled: true", "status: Fault"):
         _step(conn, rid, lease, pid, value=value)
     _step(conn, rid, lease, pid, fields=fields)
@@ -1636,7 +1646,7 @@ def test_rule_predicts_result_and_expires_without_sync(
         outcome="done",
         resolutions={ac: (OB.VERIFIED, None, None)},
         checked="badge",
-        data={AC1: ("u-fault-7", "units | Fault")},
+        data={AC1: ("u-fault-7", "/units | Fault")},
         rule=claims,
         expected="red",
         assertions={AC1: "red"},
