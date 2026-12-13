@@ -20,3 +20,7 @@ Rules:
 ## Retry a failed draft
 
 Check Jira for the original write first. Stop if it is present or delivery is unclear. For a missing comment, use `argus run report <run> --restage-comment`. For a missing bug, use `argus bug update <bug> --stage`. Use `--confirmed-absent` only after verifying absence. Preview the new draft and get fresh human approval.
+
+## Recover an interrupted publish
+
+If a draft is claimed, have the human check Jira for the exact ticket or comment. Stop if the outcome is uncertain. Only with the human's confirmation, record the result using `argus bug reconcile <draft> --published <key>` or `argus bug reconcile <draft> --confirmed-absent`. This only updates local records. For a missing write follow the retry steps above.

@@ -169,6 +169,8 @@ def preview(draft: Draft) -> str:
     head = f"draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})"
     sha = drafts.payload_sha256(draft.payload)  # of what is shown, never the stored column: the store is no secret
     nxt = f"next: show this to the human; only on their go: argus bug publish --mint {draft.draft_id} --sha {sha}"
+    if draft.status == "STAGED" and draft.published_ms is not None:
+        nxt = f"next: check Jira before argus bug reconcile {draft.draft_id} --published <key> | --confirmed-absent"
     return "\n".join([head, f"payload sha256 {sha}", fence(body), nxt])
 
 

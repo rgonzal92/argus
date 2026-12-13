@@ -19,6 +19,7 @@ ALLOWED_IMPORTS = {"binascii", "socket", "struct", "json", "os", "pwd", "sys", "
 BROWSER_VERBS = ("goto", "snapshot", "click", "fill", "select", "press", "wait", "eval", "screenshot")
 DAEMON_ONLY = {
     "seed setup",
+    "seed verify-restore",
     "seed teardown",
     "run prepass",
     "run abort",
@@ -59,6 +60,7 @@ EVERY_OP = DAEMON_ONLY | {
     "bug attach-logs",
     "bug update",
     "bug publish",
+    "bug reconcile",
     "ci triage",
     "nav stats",
     "feedback analyze",

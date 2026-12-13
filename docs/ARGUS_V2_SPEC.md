@@ -793,6 +793,7 @@ Writes follow one path. There are two kinds: `create_bug` and `comment`. `create
 Rules:
 
 - A token is used at most once and for exactly the payload the human saw. A failed publish needs a fresh approval. Local preparation happens before consumption. Repeating `run report` regenerates the file with the existing draft. Use `run report <run> --restage-comment` for a failed comment. For uncertain delivery, verify the write is missing in Jira before adding `--confirmed-absent` to the restaging command. An existing pending bug draft is reused.
+- If publication stops after claiming a draft, a human checks Jira for the exact write. Use `argus bug reconcile <draft> --published <key>` for a confirmed write or `--confirmed-absent` for a confirmed absence. Stop if uncertain. Recovery requires exclusive access while publishers share a workspace lock. It changes local records only. A missing write needs a fresh draft and approval.
 - **D15 (default).** A raw `acli` write verb and any write tool of a Jira MCP server are denied outright, for every agent, with or without a token. `bug publish` is the only write path. The roadmap allows a token to cover a direct MCP write; argus does not, because the guard cannot hash a payload it did not build.
 - Explorers and mappers are denied the mint and publish commands, as every command outside their lists (11.2).
 - Attachments and status transitions are not automated; `run report` prints what to do by hand.
@@ -893,8 +894,10 @@ Rules for a probe that can write:
 5. A create that may have landed without argus learning its id (no response, a 2xx without one, or a double click still in flight after 10 s) is logged as a `fixture.orphaned` event, and the probe reports not run.
 
 6. A restore recipe (`[[seed.restores]]`) names a designated record that cannot be created (`target_id`), a read that returns it, where its baseline sits in the answer, and a restore call whose body, a JSON object, writes each field back as its own `{baseline.<path>}` (keeping its JSON type; a whole-object `{baseline}` is refused, since a probe must know which fields the restore undoes; only `{id}` may appear in a URL). A seed recipe that covers the same call wins. The probe reads the baseline and enters the restore call in `fixtures_ledger` as `LIVE` before its first change, runs only when every field the call sends is one the restore body writes back (or its bound id and scope, one id only), aims only where the record's id sat in a bound position, and writes the baseline back in a `finally` (one retry; up to 30 s, finished even when the probe is cancelled) before marking the row `TORN_DOWN`. A restore that fails stays `ORPHANED` with a `fixture.orphaned` event; one that never ran stays `LIVE` for `seed teardown` and `run close --abort`. One probe at a time holds a designated record in a daemon, and no baseline is read while any Run has a `LIVE` restore row for that record, nor while one is `ORPHANED`, so a crashed Run's or a failed restore's change is never taken for a baseline. A `404` or `410` counts as success only when deleting a temporary record. For a restore, retry once and mark the Fixture `ORPHANED` if that fails.
+   After manual repair, `argus seed verify-restore <run> <fixture-id>` reads the designated record through the matching recipe and session. Only an exact match with the saved restore values releases the orphaned record. The command never sends the restore call.
 7. `probe_double_submit` gives the second click 1.5 s: a control that is disabled or gone after the first click is a pass (`second click blocked`), as is one too slow to render in time.
-8. `probe_boundary_inputs` reads `min`, `max` (integers and decimals), `min_length`, `max_length`, `enum`, `regex`, `required` (`""`, and `null` unless the field is `nullable`) and `type` (`email`, `uuid`, `date`, `date-time`, `uri`, `url`, `credit_card`) constraints, never changes the record's id, its kind's id key or the call's scope variables.
+   Only writing macros with a click qualify. Each kind and record ID counts once per probe.
+8. `probe_boundary_inputs` uses the latest matching request on the active page. A restore must cover each changed field at its exact JSON path. Ambiguous names are refused. Generated strings are capped at 65,536 characters. The probe reads `min`, `max` (integers and decimals), `min_length`, `max_length`, `enum`, `regex`, `required` (`""`, and `null` unless the field is `nullable`) and `type` (`email`, `uuid`, `date`, `date-time`, `uri`, `url`, `credit_card`) constraints, never changes the record's id, its kind's id key or the call's scope variables.
 9. A `CLOSED` Run that still has `LIVE` fixtures gets `argus seed teardown <run>` as its next step.
 
 Seed and restore recipes (the operation that creates a record, where its id is in the response, the operation that removes it; or the read and restore of a designated record) are app-specific and live in untracked configuration.
@@ -1141,11 +1144,11 @@ All values below are fictional.
 
 | Family | Commands |
 |---|---|
-| Environment | `env check`, `seed setup`, `seed teardown` |
+| Environment | `env check`, `seed setup`, `seed teardown`, `seed verify-restore` |
 | Runs | `plan hydrate`, `run start`, `run plan`, `run prepass`, `run claim-page`, `run brief`, `run record-page`, `run close`, `run status`, `run report`, `run compile-spec`, `inbox` |
 | Browser (new) | `browser goto`, `browser snapshot`, `browser click`, `browser fill`, `browser select`, `browser press`, `browser wait`, `browser eval`, `browser screenshot`, `browser batch`, `probe` |
 | Code map | `map sync`, `map impact`, `map dossier`, `map explain` |
-| Bugs and Jira | `bug search`, `bug show`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
+| Bugs and Jira | `bug reconcile`, `bug search`, `bug show`, `bug attach-logs`, `bug reverify`, `bug update`, `bug publish` |
 | CI and navigation | `ci triage`, `nav stats` |
 | Sign-in | `auth login`, `auth status` |
 | Admin | `feedback analyze`, `admin setup`, `admin clean-diag`, `admin quota`, `admin gc`, `admin doctor`, `admin daemon-stop` |

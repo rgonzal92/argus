@@ -452,7 +452,7 @@ class Call:
                 )
             )
         ):
-            out = [h for h in out if h and h[1] not in ("jira.subagent", "policy.setup")]
+            out = [h for h in out if h and h[1] not in ("jira.subagent", "jira.reconcile", "policy.setup")]
             out.append(("deny", "agent.scope", "run one listed argus command directly"))
         progs = {w for c in self.cmds for w in c if re.search("python|pypy", os.path.basename(w))}
         code = set(self.text.replace(".argus", "").replace("-m argus", "").split()) - progs  # -m argus...: the CLI
@@ -505,8 +505,16 @@ class Call:
                 re.search(r"publish|--mint|--approve-", self.text),
             )
             publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2]) or (len(nf) < 2 and told)
-            if ("admin", "setup") in ops:
-                return "deny" if self.agent else "ask", "policy.setup", "`argus admin setup` rewrites the guard policy"
+            if (reconcile := ("bug", "reconcile") in ops) or ("admin", "setup") in ops:
+                return (
+                    "deny" if self.agent else "ask",
+                    "jira.reconcile" if reconcile else "policy.setup",
+                    (
+                        "confirm the result you checked in Jira"
+                        if reconcile
+                        else "`argus admin setup` rewrites the guard policy"
+                    ),
+                )
             seen = ("bug", "publish") in ops and not any(set(w) & set("$`{*?[") for w in a)  # a shell word may hide one
             if not publish or (seen and "--preview" in a and "--mint" not in a and token is None):
                 continue

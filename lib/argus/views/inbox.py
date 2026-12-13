@@ -59,7 +59,15 @@ def inbox(
         "None."
     ]
     lines += ["", "## Staged drafts", ""]
-    lines += [f"- {d.draft_id} {d.action} on {d.target_key}: argus bug publish --preview {d.draft_id}" for d in waiting]
+    lines += [
+        f"- {d.draft_id} {d.action} on {d.target_key}: "
+        + (
+            f"check Jira before argus bug reconcile {d.draft_id}"
+            if d.published_ms is not None
+            else f"argus bug publish --preview {d.draft_id}"
+        )
+        for d in waiting
+    ]
     lines += [] if waiting else ["None."]
     lines += ["", "## Open blocking questions", ""]
     rows = [f"- {d.question} -> argus run plan {r} --answer {i} <answer>" for i, (d, r) in asked.items()]

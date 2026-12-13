@@ -4,12 +4,14 @@ Reads are automatic. A write happens only in `publish`, after an approval token 
 is consumed. This module runs on the no-daemon path: it imports neither asyncio nor playwright.
 """
 
+import fcntl
 import os
 import re
 import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,7 @@ from argus.core.config import FIELD_ID, JiraConfig
 from argus.core.enums import DraftAction, DraftStatus
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue, RawTicket, TicketSummary
-from argus.store import approvals, db, drafts
+from argus.store import approvals, db, drafts, fs
 
 TIMEOUT_S = 60.0
 KEY_BATCH = 50  # FILED keys per `key in (...)` search: one failing batch spares the rest
@@ -193,6 +195,42 @@ def lookup_keys(
 # ---------------------------------------------------------------- the one write path
 
 
+@contextmanager
+def _publication_lock(directory: Path, *, recover: bool = False) -> Iterator[None]:
+    """Publishers share the workspace lock. Recovery must exclude even a standalone publisher."""
+    try:
+        fs.ensure_private_dir(directory, tighten=True)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (fs.PathError, OSError) as exc:
+        raise approvals.ApprovalError(str(exc)) from exc
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if recover else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise JiraError(f"cannot lock approvals while publishing or reconciling: {exc}") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def reconcile(conn: sqlite3.Connection, directory: Path, draft_id: str, published: str | None) -> str:
+    """Record a human's confirmation after an interrupted publish. No Jira call."""
+    with _publication_lock(directory, recover=True), db.write(conn):
+        draft = drafts.get(conn, draft_id)
+        if not draft or draft.status is not DraftStatus.STAGED or draft.published_ms is None:
+            raise JiraError("only a claimed STAGED draft can be reconciled")
+        create = draft.action is DraftAction.CREATE_BUG
+        if published is not None:
+            _check_keys([published])
+            if (published.split("-")[0] if create else published) != draft.target_key:
+                raise JiraError("ticket does not match the draft target")
+            drafts.mark_published(conn, draft_id, published)
+            return f"recorded {draft_id} as published on {published}"
+        drafts.mark_failed(conn, draft_id, uncertain=True)
+        retry = f"bug update {draft.bug_id} --stage" if create else f"run report {draft.run_id} --restage-comment"
+        return f"marked {draft_id} FAILED. A retry needs fresh approval.\nnext: argus {retry} --confirmed-absent"
+
+
 def publish(
     conn: sqlite3.Connection, approvals_dir: Path, draft_id: str, token_id: str, *, timeout_s: float = TIMEOUT_S
 ) -> str:
@@ -202,6 +240,11 @@ def publish(
     matches it, and JiraError, the token untouched too, when the Draft's target is not a key of its kind. Once the
     token is consumed, any acli failure marks the Draft FAILED and raises JiraError.
     """
+    with _publication_lock(approvals_dir):
+        return _publish(conn, approvals_dir, draft_id, token_id, timeout_s)
+
+
+def _publish(conn: sqlite3.Connection, approvals_dir: Path, draft_id: str, token_id: str, timeout_s: float) -> str:
     draft = drafts.get(conn, draft_id)
     if draft is None:
         raise JiraError(f"no such draft: {draft_id}")
@@ -226,7 +269,10 @@ def publish(
             raise approvals.ApprovalError("bug is no longer eligible or already being filed")
         claimed = drafts.claim(conn, draft_id)
     if not claimed:
-        raise approvals.ApprovalError(f"draft {draft_id} is being published, or a publish of it was cut short")
+        raise approvals.ApprovalError(
+            f"draft {draft_id} is being published, or a publish of it was cut short. "
+            f"Check Jira before argus bug reconcile {draft_id}"
+        )
     # a key of the draft's project only: never UTF-8, RFC-9110 or SHA-256 from acli's output
     key_re = re.compile(rf"\b{re.escape(draft.target_key.split('-')[0])}-[1-9][0-9]*\b")
     payload_file = None
@@ -285,7 +331,10 @@ def publish(
         with db.write(conn):
             drafts.mark_published(conn, draft_id, key)
     except (sqlite3.Error, ValueError) as e:
-        raise JiraError(f"{key} was written in Jira but draft {draft_id} could not be marked PUBLISHED: {e}") from e
+        raise JiraError(
+            f"{key} was written in Jira but draft {draft_id} could not be marked PUBLISHED: {e}. "
+            f"Check Jira before argus bug reconcile {draft_id} --published {key}"
+        ) from e
     return key
 
 
