@@ -46,7 +46,7 @@ def operation(doc: Any, mutations: frozenset[str], kind: str = "query", field: s
             n for n in defs if isinstance(n, OperationDefinitionNode) and (n.name.value if n.name else "") == selected
         )
         if field not in {v.variable.name.value for v in node.variable_definitions or ()} or not any(
-            isinstance(arg.value, VariableNode) and arg.value.name.value == field
+            arg.name.value == field and isinstance(arg.value, VariableNode) and arg.value.name.value == field
             for root in node.selection_set.selections
             if isinstance(root, FieldNode)
             for arg in root.arguments or ()
@@ -116,8 +116,7 @@ class Lookup:
         if not 200 <= status < 300 or status == 206:
             self.fail("permission denied" if status in (401, 403) else f"incomplete read HTTP {status}")
             return
-        a = self.agency
-        path = urlsplit(url).path
+        a, path = self.agency, urlsplit(url).path
         try:
             if path.rstrip("/").lower().endswith("/graphql"):
                 reply = json.loads(response)
@@ -148,7 +147,8 @@ class Lookup:
                     if a.header
                     else (doc["variables"] if a.operation else unique(parse_qsl(urlsplit(url).query))).get(a.field)
                 )
-                if str(value) != self.expected or value is None:
+                if type(value) not in (int, str) or str(value) != self.expected:
+                    self.proven = False
                     self.fail("conflicting agency")
                 else:
                     self.proven = True

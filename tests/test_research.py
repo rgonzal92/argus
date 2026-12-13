@@ -421,9 +421,9 @@ def test_failed_lookup_survives_recording_and_requires_missing(conn: sqlite3.Con
 
 
 def test_long_evidence_fields_have_separate_limits(conn: sqlite3.Connection) -> None:
-    rid, pid, ac, _ = _run(conn)
-    lease = _claim(conn, rid)
     text = "x" * 500
+    rid, pid, ac, _ = _run(conn, ac_text=FAULT + " red " + text)
+    lease = _claim(conn, rid)
     _step(conn, rid, lease, pid, value="red " + text)
     rec = leases.record_page(
         conn,
@@ -581,10 +581,12 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     frame = Mock(url=BASE + "/units/u7")
     shell.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=0)
     frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    frame.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(side_effect=["heading", "red"])
     page = Mock(url=shell.url, frames=[shell, frame])
     row = Mock(inner_text=AsyncMock(return_value="u7 red"), get_attribute=AsyncMock(side_effect=["u7", "/units/u7"]))
     match = row.get_by_text.return_value.or_.return_value.filter.return_value.first
     match.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
+    match.inner_text = AsyncMock(return_value="red")
     match.wait_for = AsyncMock()
     match.evaluate = AsyncMock(return_value=[False, ["u7"]])
     monkeypatch.setattr(session.LeaseBrowser, "resolve", AsyncMock(return_value=(row, None, None)))
@@ -887,6 +889,7 @@ async def test_replay_requires_current_screen_agency_and_complete_reads(conn: sq
     page = Mock(url=url, goto=AsyncMock())
     page.frames = [page]
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    page.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="red")
     net = Net(Mock(), CFG)
     net.research = True
     net.idle = AsyncMock(return_value=problem != "idle")  # type: ignore[method-assign]
@@ -1190,6 +1193,11 @@ async def test_chromium_scopes_proof_to_the_visible_record_and_detects_a_later_s
             monkeypatch.setattr(
                 session.LeaseBrowser, "resolve", AsyncMock(return_value=(page.locator("aside"), None, None))
             )
+            await page.locator("aside").evaluate("""el => el.innerHTML = "related <span hidden>red</span>" """)
+            driver.timeout_ms = 1200
+            with pytest.raises(session.SessionError):
+                await driver.assertion("related red", "row", "")
+            await page.locator("aside").evaluate("""el => el.innerHTML = "related u7 <b>red</b>" """)
             await driver.assertion("red", "row", "")
             assert driver.records == (research.scope("u9"),)
             assert research.scope("u7") not in driver.records
@@ -1220,6 +1228,7 @@ async def test_saved_checks_require_a_visible_result_in_the_right_frame_after_a_
     page = Mock(url=BASE + "/units/u7", goto=AsyncMock())
     page.frames = [page]
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    page.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="red")
     net = Net(Mock(), CFG)
     net.research = True
     monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
@@ -1290,3 +1299,33 @@ async def test_only_the_recorded_response_error_can_reproduce_the_bug(
     )
     assert (await page_check.reproduce(adapter, plan))[0] is expected
     assert net.incomplete
+
+
+def test_unrelated_graphql_argument_cannot_prove_agency() -> None:
+    from argus.integrations.lookup import operation
+
+    doc = {"query": "query Me($agencyId:ID!){me(other:$agencyId){id}}"}
+    assert operation(doc, frozenset(), field="agencyId") is None
+
+
+def test_static_result_must_be_rendered(conn: sqlite3.Connection, declared_screens: dict[str, Any]) -> None:
+    route = declared_screens
+    claim = route | {"kind": "independent", "sources": [*route["sources"], ["web", "App.tsx", 1]]}
+    with pytest.raises(ValueError, match="static renderer"):
+        mapper.save(conn, json.dumps([claim]), {AC1: "show ReadySoon"}, "DEMO-7")
+
+
+def test_ticket_does_not_support_arbitrary_text(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn)
+    lid = _last_try(conn, rid)
+    _step(conn, rid, lid, pid, value="green")
+    rec = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="chip",
+        data={AC1: ("u-fault-7", "units | Fault")},
+        assertions={AC1: "green"},
+    )
+    assert ac in rec.downgraded

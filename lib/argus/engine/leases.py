@@ -36,6 +36,7 @@ from argus.core.models import (
     encode_json,
     matches_assertion,
     missing_settings,
+    ticket_result,
 )
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import MASK, est_tokens, fence, for_model, mask
@@ -737,6 +738,7 @@ def record_page(
             why = gap.strip()
             if o.ref in no_preconditions and any(k == "data" for k, _, _ in research.facts(conn, key)):
                 why = why or "missing qualifying record and filter"
+            assertion = (assertions or {}).get(o.ref)
             if research.facts(conn, key, stale=True):
                 why = why or "source changed, trace rule again"
             elif research.needs_live(conn, key):
@@ -747,6 +749,13 @@ def record_page(
                 elif not doubt and resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED:
                     _need_data(lease_id, {i: o}, resolutions, data, no_preconditions)
                     why = why or missing_settings(research.settings(conn, key), rule, steps[:-1])
+            elif (
+                assertion
+                and final
+                and final.payload.get("value") == assertion
+                and (not ticket_result(o.text, assertion) or research.needs_live(conn, key, assertion))
+            ):
+                why = why or "assertion lacks an exact ticket or source result"
             if why:
                 missing[i] = mask(why[:EVIDENCE_CHARS])
         if missing:

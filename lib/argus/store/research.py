@@ -143,13 +143,14 @@ def requires_updates(conn: sqlite3.Connection, text: str) -> bool:
     )
 
 
-def needs_live(conn: sqlite3.Connection, text: str) -> bool:
+def needs_live(conn: sqlite3.Connection, text: str, assertion: str | None = None) -> bool:
     kinds = {k for k, _, _ in facts(conn, text)}
     static = {
         r[0]
         for r in conn.execute(
-            f"""SELECT details->>'static' FROM research WHERE scope=? AND kind='independent' AND NOT {STALE}""",
-            (scope(text),),
+            f"""SELECT details->>'static' FROM research WHERE scope=? AND kind='independent'
+            AND details->>'literal' IS NOT NULL AND (? IS NULL OR details->>'literal'=?) AND NOT {STALE}""",
+            (scope(text), assertion, assertion),
         )
     }
     return (

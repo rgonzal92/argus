@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Error, Page
+from playwright.async_api import Error, Frame, Page
 from playwright.async_api import Locator as Target
 
 from argus.core.enums import MacroOp
@@ -74,16 +74,20 @@ async def wait_for_text(
     *,
     exact: bool = False,
     accepts: Callable[[str], bool] | None = None,
-) -> None:
+) -> Frame:
     """Wait until visible text appears in any frame of the page. Raises TimeoutError."""
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
         for frame in page.frames:
             with contextlib.suppress(Error):  # a frame detached meanwhile
-                if (not accepts or accepts(frame.url)) and await frame.get_by_text(text, exact=exact).filter(
-                    visible=True
-                ).count():
-                    return
+                if (
+                    (not accepts or accepts(frame.url))
+                    and await (matches := frame.get_by_text(text, exact=exact).filter(visible=True)).count()
+                    and (
+                        not exact or " ".join((await matches.first.inner_text(timeout=timeout_ms or 1)).split()) == text
+                    )
+                ):
+                    return frame
         if time.monotonic() >= deadline:
             raise TimeoutError(f"text {text!r} did not appear within {timeout_ms:.0f} ms")
         await asyncio.sleep(_POLL_S)
