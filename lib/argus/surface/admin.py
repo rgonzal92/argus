@@ -315,6 +315,12 @@ def _sign_ins(ctx: Ctx, daemon: bool) -> list[DoctorCheck]:
     return [chk(K.SIGN_IN, ok, detail)]
 
 
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate hook field")
+    return dict(pairs)
+
+
 def _guard(ctx: Ctx) -> list[DoctorCheck]:
     """Run hooks/gate.sh on a synthetic explorer PreToolUse event: it must deny under agent.scope."""
     root = Path(os.environ.get("CLAUDE_PLUGIN_ROOT") or CHECKOUT).resolve()
@@ -322,7 +328,16 @@ def _guard(ctx: Ctx) -> list[DoctorCheck]:
     py = shutil.which("python3")
     try:
         for name in workspace.HOOKS:
-            (root / "hooks" / name).read_bytes()
+            contents = (root / "hooks" / name).read_bytes()
+            if name == "hooks.json":
+                groups = json.loads(contents, object_pairs_hook=_unique)["hooks"]["PreToolUse"]
+                commands = [
+                    h["command"] for g in groups if g["matcher"] == "*" for h in g["hooks"] if h["type"] == "command"
+                ]
+                if commands != ['sh "${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh"']:
+                    raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return [chk(K.GUARD_SELF_TEST, False, "malformed hooks.json")]
     except OSError as exc:
         kind = K.GUARD_SCRIPT if name == "guard.py" and isinstance(exc, FileNotFoundError) else K.GUARD_SELF_TEST
         return [chk(kind, False, str(exc))]
@@ -343,7 +358,7 @@ def _guard(ctx: Ctx) -> list[DoctorCheck]:
             elif not r.stdout.strip():
                 said = "silent approval"
             else:
-                out = json.loads(r.stdout)["hookSpecificOutput"]
+                out = json.loads(r.stdout, object_pairs_hook=_unique)["hookSpecificOutput"]
                 said = (
                     _DENIED
                     if (

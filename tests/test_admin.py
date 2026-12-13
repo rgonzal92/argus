@@ -822,6 +822,7 @@ def test_packaged_doctor(ctx: Ctx, home: Path, monkeypatch: pytest.MonkeyPatch, 
         ("exit 1", "shell failure"),
         ("exit 0", "silent approval"),
         ("echo '{}{}'", "malformed"),
+        ("""echo '{"hookSpecificOutput":{},"hookSpecificOutput":{}}'""", "malformed"),
         ("""echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'""", "incorrect"),
     ]:
         (root / "hooks/gate.sh").write_text(shell)
