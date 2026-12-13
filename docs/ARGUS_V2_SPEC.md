@@ -980,6 +980,8 @@ Edges point from the dependent node to what it depends on; impact walks them bac
 
 ### 9.4 The mapper
 
+`codemap/sync.py` owns the queue of unresolved edges, the status report and the saved Mapper pairs. It checks missing imports again when generated files appear, even if no indexed file changed.
+
 Before a row reaches the mapper, `sync.resolve_all` tries two more places for a typed client's hard `served_by rest:` ref that no action has (2026-12-11): the OpenAPI operation whose `operationId` is the client method's name, then the one action with the same method and the same path but for one leading segment either side lacks (a gateway's `/device/api/units` for a service's `/api/units`). Two such actions resolve nothing.
 
 The unresolved share is `unresolved_edges` over all edges, resolved and unresolved. At most 5% is healthy. Above 5% the rule catalog is likely wrong for this codebase, and the lasting fix is a rule, found through `clean-diag`, not an LLM. `map sync` and `map sync --status` print the count, the share against that healthy 5%, and a table of unresolved edges by repo and edge kind (the 10 largest pairs first, with how many pairs there are in all).

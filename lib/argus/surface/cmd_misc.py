@@ -8,9 +8,8 @@ from contextlib import contextmanager, suppress
 import msgspec
 
 from argus.codemap import explain, sync
-from argus.codemap import status as codemap_status
 from argus.codemap.impact import MapFacts
-from argus.codemap.status import ResolvePair, resolve_pairs, unresolved_by_repo_kind
+from argus.codemap.sync import ResolvePair, resolve_pairs, unresolved_by_repo_kind
 from argus.core.enums import BugStatus, DraftStatus, TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.sanitize import clean, est_tokens, mask_json
@@ -69,7 +68,7 @@ def map_sync(ctx: Ctx, args: Args) -> str:
     conn = ctx.db()
     if status:
         cfg = ctx.config
-        snap = codemap_status.map_status(
+        snap = sync.map_status(
             conn, cfg.source_repos, ctx.workspace, cfg.codemap.names, kind=kind, repo=repo, after=after
         )
         return tables.map_status(snap)

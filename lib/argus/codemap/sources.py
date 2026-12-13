@@ -9,7 +9,7 @@ SPEC_SUFFIXES = (".spec.ts", ".test.ts")
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
 
 
-def _git(root: Path, *args: str) -> str | None:
+def git(root: Path, *args: str) -> str | None:
     try:
         return subprocess.run(
             ["git", "-C", str(root), *args], capture_output=True, text=True, check=True, timeout=30
@@ -18,29 +18,27 @@ def _git(root: Path, *args: str) -> str | None:
         return None
 
 
-def _regular(root: Path, rel: str) -> bool:
+def regular(root: Path, rel: str) -> bool:
     """A regular file, or a link to one inside the repo. Dangling and escaping links are skipped."""
     real = os.path.realpath(root / rel)
     return real.startswith(os.path.realpath(root) + os.sep) and os.path.isfile(real)  # a root may be a link
 
 
-def _listed(root: Path, *paths: str) -> set[str] | None:
+def listed(root: Path, *paths: str) -> set[str] | None:
     """Those of `paths` that git tracks or would track (not ignored); None outside git."""
-    out = _git(
-        root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths
-    )
+    out = git(root, "--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths)
     return None if out is None else set(out.split("\0"))
 
 
 def files_in(root: Path, wanted: Callable[[str], bool]) -> set[str]:
     """Every file to index: what git tracks or would track, or the whole tree outside git."""
-    paths = _listed(root, ".")
+    paths = listed(root, ".")
     if paths is None:
         paths = set()
         for d, dirs, files in os.walk(root):
             dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
             paths |= {os.path.relpath(os.path.join(d, f), root) for f in files}
-    return {p for p in paths if wanted(p) and _regular(root, p)}
+    return {p for p in paths if wanted(p) and regular(root, p)}
 
 
 ROLES = (  # on a tie the earlier role wins: a front end with as many unit specs as components is a front end

@@ -18,7 +18,7 @@ import msgspec
 import pytest
 
 import twin_workspace as tw
-from argus.codemap import csharp, graphql, impact, status, sync, typescript
+from argus.codemap import csharp, graphql, impact, sync, typescript
 from argus.core.config import RepoConfig, parse_config
 from argus.core.enums import Severity
 from argus.core.models import BugObservation
@@ -138,13 +138,13 @@ def test_only_the_planted_import_is_unresolved(twin: sqlite3.Connection) -> None
 
 
 def test_unresolved_rows_name_their_source_for_the_mapper(twin: sqlite3.Connection) -> None:
-    (row,) = status.unresolved_rows(twin)
+    (row,) = sync.unresolved_rows(twin)
     src = twin.execute(
         "SELECT n.repo_id, n.rel_path, n.line FROM unresolved_edges u JOIN code_nodes n ON n.node_id = u.src"
     ).fetchone()
     want = (f"{src[0]}:{src[1]}:{src[2] or 0}", "imports", "@atlas/legacy/RetiredThermostatWidget", "unknown_alias")
     assert row[1:] == want
-    assert status.unresolved_rows(twin, limit=0) == []
+    assert sync.unresolved_rows(twin, limit=0) == []
 
 
 def test_a_backend_validator_change_reaches_the_settings_page(twin: sqlite3.Connection) -> None:
@@ -711,7 +711,13 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     conn = db.connect(tmp_path / "s.db")
     sync.sync(conn, cfg, tmp_path, NAMES)
     assert _unresolved(conn) == {("@gen/graphql", "unknown_alias"), ("./gone", "missing_file")}
-    assert status.generated_imports(conn, cfg, tmp_path, NAMES) == (("web", 1),)  # the ignored one, not ./gone
+    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == (("web", 1),)  # the ignored one, not ./gone
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO unresolved_edges(src,kind,target_text,reason) "
+            "SELECT src,kind,target_text,reason FROM unresolved_edges WHERE target_text='@gen/graphql'"
+        )
+    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == (("web", 2),)
     calls: list[int] = []
     real = sync.resolve_all
 
@@ -727,7 +733,10 @@ def test_a_generated_file_that_appears_resolves_its_imports_without_a_full_sync(
     (repo / "src/__generated__/graphql.ts").write_text("export const Thing = 1;\n")  # codegen ran
     assert sync.sync(conn, cfg, tmp_path, NAMES).parsed == 0
     assert calls == [1] and _unresolved(conn) == {("./gone", "missing_file")}
-    assert status.generated_imports(conn, cfg, tmp_path, NAMES) == ()
+    # Only ./gone remains. git check-ignore exits 1 when no candidate is ignored.
+    assert sync.generated_imports(conn, cfg, tmp_path, NAMES) == ()
+    assert sync.map_status(conn, cfg, tmp_path, NAMES).total == 1
+    assert sync.unresolved_by_repo_kind(conn) == [("web", "imports", 1)]
     sync.sync(conn, cfg, tmp_path, NAMES)
     assert calls == [1]  # ./gone still finds nothing: no rebuild
 
@@ -1565,12 +1574,12 @@ def test_resolve_pairs_turn_unresolved_rows_into_edges(twin: sqlite3.Connection,
     (row,) = conn.execute("SELECT id, src, kind FROM unresolved_edges").fetchall()
     target = _file_of(conn, "FleetStore")
     pairs = [
-        status.ResolvePair(id=row["id"], file=target, name="FleetStore"),
-        status.ResolvePair(id=row["id"], file=target, name="FleetStore"),  # already resolved
-        status.ResolvePair(id=999, file=target),  # no such row
+        sync.ResolvePair(id=row["id"], file=target, name="FleetStore"),
+        sync.ResolvePair(id=row["id"], file=target, name="FleetStore"),  # already resolved
+        sync.ResolvePair(id=999, file=target),  # no such row
     ]
     with db.write(conn):
-        assert status.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
+        assert sync.resolve_pairs(conn, pairs) == (1, [row["id"], 999])
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 0
     dst = conn.execute("SELECT node_id FROM code_nodes WHERE name = 'FleetStore'").fetchone()[0]
     edge = conn.execute(
@@ -1585,17 +1594,17 @@ def test_a_pair_naming_no_node_leaves_the_row(twin: sqlite3.Connection, tmp_path
     (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
     target = _file_of(conn, "FleetStore")
     bad = [
-        status.ResolvePair(id=uid, file=target, name="NoSuchNode"),
-        status.ResolvePair(id=uid, file="web:src/nowhere.ts"),
-        status.ResolvePair(id=uid, file="no-colon"),
+        sync.ResolvePair(id=uid, file=target, name="NoSuchNode"),
+        sync.ResolvePair(id=uid, file="web:src/nowhere.ts"),
+        sync.ResolvePair(id=uid, file="no-colon"),
     ]
     with db.write(conn):
-        assert status.resolve_pairs(conn, bad) == (0, [uid, uid, uid])
+        assert sync.resolve_pairs(conn, bad) == (0, [uid, uid, uid])
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1
     repo, _, rel = target.partition(":")
     n = conn.execute("SELECT count(*) FROM code_nodes WHERE repo_id = ? AND rel_path = ?", (repo, rel)).fetchone()[0]
     with db.write(conn):  # no name: every node the file declares
-        assert status.resolve_pairs(conn, [status.ResolvePair(id=uid, file=target)]) == (n, [])
+        assert sync.resolve_pairs(conn, [sync.ResolvePair(id=uid, file=target)]) == (n, [])
     conn.close()
 
 
@@ -1611,7 +1620,7 @@ def _resolve_the_retired_widget(conn: sqlite3.Connection) -> int:
     """The twin's one unresolved row (UnitOverviewTab.tsx imports a retired alias), paired with FleetStore."""
     (uid,) = conn.execute("SELECT id FROM unresolved_edges").fetchone()
     with db.write(conn):
-        added, refused = status.resolve_pairs(conn, [status.ResolvePair(id=uid, file=_file_of(conn, "FleetStore"))])
+        added, refused = sync.resolve_pairs(conn, [sync.ResolvePair(id=uid, file=_file_of(conn, "FleetStore"))])
     assert (added, refused) == (1, [])
     return int(added)
 
@@ -1641,7 +1650,7 @@ def test_a_mapper_pair_is_dropped_when_its_source_file_changes(tmp_path: Path) -
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
     assert conn.execute("SELECT count(*) FROM unresolved_edges").fetchone()[0] == 1  # back for the mapper
-    assert conn.execute("SELECT value FROM meta WHERE key = ?", (status.PAIRS_KEY,)).fetchone()[0] == "[]"
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (sync.PAIRS_KEY,)).fetchone()[0] == "[]"
     conn.close()
 
 
@@ -1651,7 +1660,7 @@ def test_a_mapper_pair_is_dropped_when_its_target_goes(tmp_path: Path) -> None:
     (web / "apps/main/src/stores/FleetStore.ts").unlink()
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)
-    assert conn.execute("SELECT value FROM meta WHERE key = ?", (status.PAIRS_KEY,)).fetchone()[0] == "[]"
+    assert conn.execute("SELECT value FROM meta WHERE key = ?", (sync.PAIRS_KEY,)).fetchone()[0] == "[]"
     (web / "apps/main/src/stores/FleetStore.ts").write_text("export class FleetStore {}\n")  # back: the pair stays gone
     sync.sync(conn, REPOS, tmp_path, NAMES)
     assert not _mapper_edge(conn)

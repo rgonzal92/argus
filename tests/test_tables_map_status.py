@@ -3,7 +3,7 @@
 import sqlite3
 
 import test_triage as triage
-from argus.codemap.status import MapperRow, MapStatus
+from argus.codemap.sync import MapperRow, MapStatus
 from argus.store import bugs
 from argus.views import tables
 
