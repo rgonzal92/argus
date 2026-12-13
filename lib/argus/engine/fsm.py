@@ -13,11 +13,12 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
 from argus.core.models import Decision, JsonValue, Obligation, RunPage, RunRecord, Struct
+from argus.core.sanitize import clean, mask
 from argus.engine import decisions, obligations
 from argus.engine.decisions import CLOSE_GATE, PLAN_GATE, Gate, Pause
 from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
 from argus.engine.ports import TRANSITION_EVENT as TRANSITION_EVENT
-from argus.store import bugs, coverage, db, events, fixtures, run_pages, runs
+from argus.store import bugs, coverage, db, events, fixtures, research, run_pages, runs
 from argus.store.db import now_ms
 
 Conn = sqlite3.Connection
@@ -268,7 +269,12 @@ def _result(conn: Conn, run: RunRecord) -> tuple[QAStatus | None, list[str]]:
     missing = sorted(own - linked)
     if own & linked:
         return QAStatus.FAILED, missing
-    if missing or any(o.status is not O.VERIFIED for o in owed):
+    satisfied = obligations.alternatives(conn, run.run_id)
+    if missing or any(
+        o.status is not O.VERIFIED
+        and not (o.kind is K.ACCEPTANCE_CRITERION and o.status is O.UNVERIFIED and o.ref in satisfied)
+        for o in owed
+    ):
         return QAStatus.BLOCKED, missing
     return QAStatus.PASSED, []
 
@@ -400,6 +406,19 @@ def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) 
         return advance(conn, run_id)
 
 
+def amend(conn: Conn, run_id: str, oid: int, reason: str) -> None:
+    with db.write(conn):
+        run = require(conn, run_id)
+        old = next(
+            (o.waiver_reason for o in coverage.for_run(conn, run_id, status=O.WAIVED) if o.obligation_id == oid), None
+        )
+        reason = mask(clean(reason)).strip()
+        if run.status in TERMINAL or old is None or not reason:
+            raise FsmError("Only a human can correct an existing waiver before reporting. Supply a reason.")
+        obligations.amend(conn, oid, reason, now_ms())
+        events.append(conn, run_id, HUMAN, "waiver.amended", {"obligation_id": oid, "old": old, "new": reason})
+
+
 def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
     """T12: the pages of the OPEN obligations go back to QUEUED with their attempts reset."""
     with db.write(conn):
@@ -475,6 +494,13 @@ def next_step(
     s, opened = run.status, _open(conn, run_id, rows=rows)
     if s in TERMINAL:
         return f"nothing: {r} is {s}"
+    if why := research.issue(conn, r):
+        return f"{why} Check authentication and agency facts, then argus run prepass {r}"
+    if (
+        s in (S.HYDRATED, S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION)
+        and conn.execute("SELECT 1 FROM investigation WHERE run_id=? AND pending NOT LIKE 'done:%'", (r,)).fetchone()
+    ):
+        return f"argus run plan {r} --research @<private-file>"
     closing = s is S.AWAITING_CLOSE_DECISION
     asks = _asks(conn, run, CLOSE_GATE if closing else PLAN_GATE, rows)
     if (closing or s is S.AWAITING_PLAN_APPROVAL) and asks:

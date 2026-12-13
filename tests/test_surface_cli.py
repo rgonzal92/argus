@@ -31,7 +31,16 @@ DAEMON_ONLY = {
     "admin daemon-stop",
     "browser batch",
 }
-READS_STDIN = {"plan hydrate", "run close", "map sync", "bug attach-logs", "ci triage", "admin setup", "browser batch"}
+READS_STDIN = {
+    "plan hydrate",
+    "run plan",
+    "run close",
+    "map sync",
+    "bug attach-logs",
+    "ci triage",
+    "admin setup",
+    "browser batch",
+}
 BODY_WORD = {"browser batch", "bug attach-logs"}
 UNBOOKED = {  # no store work, the browser's own booking, or a booking of its own
     *(f"browser {v}" for v in BROWSER_VERBS),

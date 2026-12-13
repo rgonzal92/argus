@@ -206,6 +206,9 @@ class Daemon:
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         sys.exit("usage: python -m argus.surface.daemon <workspace>")
+    if problem := cli.runtime_problem(argv[0]):
+        print(problem, file=sys.stderr)
+        return 3
     try:
         return asyncio.run(Daemon(Path(argv[0])).serve())
     except PermissionError:

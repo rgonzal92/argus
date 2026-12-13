@@ -39,7 +39,7 @@ from argus.views import setup
 from argus.views.setup import CheckKind as K
 from argus.views.setup import doctor_check as chk
 
-WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore")
+WHEELS = ("msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore", "graphql")
 LOCAL_SETTINGS = Path(".claude", "settings.json").with_suffix(".local.json")  # spelled so as not to read as a host
 CHECKOUT = Path(cli.PKG).parents[1]  # this checkout: its hooks/ are the plugin's when it is installed from here
 _PROBE = "argus run plan --answer 999999 probe"  # a coordinator-only command; the guard denies it to an explorer
@@ -150,6 +150,7 @@ def apply_workspace(plan: workspace.Plan, cli: Path) -> None:
             settings_rules(cfg, ctx.argus_dir, ctx.data_dir),
         )
         sandbox_settings(merged.get("sandbox"))
+    workspace.inspect_store(ctx.argus_dir / "argus.db")
     if plan.original:
         subprocess.run([cli, "admin", "daemon-stop"], cwd=root, check=True)
     folder = ctx.argus_dir

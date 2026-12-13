@@ -127,7 +127,15 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
     res = {o.obligation_id: verdict for o in mine}
     bare = [o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
     leases.record_page(
-        conn, claim.lease_id, outcome="done", resolutions=res, checked="the badge shows a number", no_preconditions=bare
+        conn,
+        claim.lease_id,
+        outcome="done",
+        resolutions=res,
+        checked="the badge shows a number",
+        no_preconditions=bare,
+        rule="Drift is numeric",
+        expected="number",
+        assertions={} if bug else dict.fromkeys(bare, "Drift"),
     )
 
 

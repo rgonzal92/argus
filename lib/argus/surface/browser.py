@@ -18,7 +18,7 @@ from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
 from argus.integrations.session import batch_steps
-from argus.store import pages, runs
+from argus.store import pages, research, runs
 from argus.surface.context import (
     EXIT_FAILED,
     Args,
@@ -108,7 +108,7 @@ def _verb(op: str, argc: int) -> AsyncHandler:
         lookup = op == "goto" and args.flag("--lookup")
         scoped = op in ("snapshot", "screenshot")
         lease = args.opt("--lease")
-        scope = args.opt("--scope") if scoped or op == "eval" else None
+        scope = args.opt("--scope") if scoped or op in ("eval", "wait") else None
         depth = args.int_opt("--depth", 0) if op == "snapshot" else 0
         least = argc + (lease is None)
         rest = args.finish(least, least + (scoped and scope is None))
@@ -191,8 +191,20 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
             n = cfg.browser.max_explorers
             with _errors(), rt.cached_states():
                 facts = MapFacts(conn)
+                if research.issue(conn, run_id) and run.status in ("EXPLORING", "DISPATCHED"):
+                    if not cfg.app.qa_tenant_id:
+                        raise Refused("Restore the configured QA agency before resuming")
+                    await rt.confirm_run(run_id)
+                    return view.status(summary.status(conn, run_id, max_explorers=n))
                 run = await prepass.run(
-                    conn, run_id, env, rt.page_check, facts=facts, concurrency=n, history_loader=facts.history_loader
+                    conn,
+                    run_id,
+                    env,
+                    rt.page_check,
+                    facts=facts,
+                    concurrency=n,
+                    history_loader=facts.history_loader,
+                    prepare=(lambda: rt.confirm_run(run_id)) if cfg.app.qa_tenant_id else None,
                 )
     except TimeoutError:
         return lead + view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))

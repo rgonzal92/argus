@@ -1173,3 +1173,20 @@ def test_concurrent_starts_resume_the_same_run(tmp_path: Path) -> None:
     with ThreadPoolExecutor(2) as pool:
         a, b = [future.result() for future in [pool.submit(worker), pool.submit(worker)]]
     assert a[0] == b[0] and a[1] != b[1]
+
+
+def test_correct_a_waiver_after_auto_close(conn: sqlite3.Connection) -> None:
+    rid = _run_at(conn, S.AWAITING_CLOSE_DECISION)
+    oid = _ob(conn, rid)
+    closed = fsm.waive(conn, rid, oid, "incorrect reason", "human")
+    fsm.amend(conn, rid, oid, "no matching export")
+    assert fsm.require(conn, rid) == closed
+    (ob,) = coverage.for_run(conn, rid)
+    assert (ob.status, ob.waiver_reason) == (OB.WAIVED, "no matching export")
+    (audit,) = events.of_type(conn, "waiver.amended", run_id=rid)
+    assert audit.payload == {"obligation_id": oid, "old": "incorrect reason", "new": "no matching export"}
+    assert audit.actor == fsm.HUMAN and audit.ts_ms
+    conn.execute("UPDATE runs SET status='REPORTED' WHERE run_id=?", (rid,))
+    with pytest.raises(fsm.FsmError):
+        fsm.amend(conn, rid, oid, "too late")
+    assert coverage.for_run(conn, rid) == [ob]

@@ -2145,7 +2145,8 @@ def test_mapper_nested_ownership_and_export_lookup(tmp_path: Path) -> None:
             "ui/index.tsx": "export {default as Icon} from './Icon'; export * from './Loop'",
             "ui/Loop.ts": "export * from './index'",
             "ui/Icon.js": "export default class Icon extends React.PureComponent { render(){return <i/>} }",
-            "ui/Empty.ts": "export const useItem = () => useContext(Item)",
+            "ui/Empty.ts": "export const item = 42",
+            "ui/Helpers.ts": "export const useItem = () => useContext(Item)",
             "ui/A.tsx": "export const Same=()=> <i/>",
             "ui/B.tsx": "export const Same=()=> <b/>",
             "ui/all.ts": "export * from './A'; export * from './B'",
@@ -2155,6 +2156,7 @@ def test_mapper_nested_ownership_and_export_lookup(tmp_path: Path) -> None:
     for repos in ([parent, child], [child, parent]):
         report = sync.sync(conn, repos, tmp_path, full=repos[0] == child)
         assert report.unresolved == 2 and _edge(conn, "App", "Icon", "renders")
+        assert conn.execute("SELECT 1 FROM code_nodes WHERE repo_id='ui' AND name='useItem'").fetchone()
         assert not conn.execute("SELECT 1 FROM indexed_files WHERE repo_id='r' AND rel_path LIKE 'ui/%'").fetchone()
         assert any("ui:file.js" in n for n in sync.map_status(conn, repos, tmp_path).notes)
     uid = next(r[0] for r in sync.unresolved_rows(conn) if r[1].startswith("r:"))

@@ -1292,7 +1292,7 @@ A test pins the two halves together: every route, GraphQL operation and REST end
 Each is answered on the work laptop with no LLM. Reply with the card number and a letter. Answers are stored in the Brain through its own CLI, not in this repo. Each card was checked against the Brain's restricted topics: none asks for a name, key, host or identifier.
 
 **Card 1 — Can the laptop install the wheels?**
-Check: `uv venv /tmp/t && cd /tmp/t && uv pip install --native-tls msgspec blake3 zstandard ast-grep-py playwright pillow cryptography truststore`
+Check: `uv venv /tmp/t && cd /tmp/t && uv pip install --native-tls msgspec blake3 zstandard ast-grep-py playwright pillow cryptography truststore graphql-core`
 - A. All eight installed.
 - B. Some failed (reply with the public package names).
 - C. The package index is unreachable or blocked.

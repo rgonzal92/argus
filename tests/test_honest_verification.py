@@ -62,8 +62,14 @@ def _run(conn: sqlite3.Connection, *, ac_text: str = FAULT) -> tuple[str, int, i
     return run.run_id, page, ac, own
 
 
-def _step(conn: sqlite3.Connection, run_id: str, lease: str, page_id: int, op: str = "click") -> None:
-    step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Row", "value": ""}
+def _step(conn: sqlite3.Connection, run_id: str, lease: str, page_id: int, op: str = "wait") -> None:
+    step: dict[str, JsonValue] = {
+        "lease_id": lease,
+        "op": op,
+        "target": "Row",
+        "value": "red",
+        "frame": "/units/u-fault-7",
+    }
     with db.write(conn):
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
 
@@ -99,7 +105,9 @@ def test_a_criterion_with_preconditions_is_not_verified_without_its_data(conn: s
     with pytest.raises(ValueError, match=rf"{AC1} has preconditions \(a unit with status Fault\): give --data"):
         leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red")
     data = {AC1: ("u-fault-7", "status filter Fault")}
-    rec = leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data)
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data, assertions={AC1: "red"}
+    )
     assert rec.downgraded == {} and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.VERIFIED
     assert route_values.learned(conn)[UNIT] == ("/units/u-fault-7", "discovered", f"{AC1}: status filter Fault")
 
@@ -115,7 +123,13 @@ def test_a_criterion_the_regex_reads_no_preconditions_in_still_needs_data_or_the
     with pytest.raises(ValueError, match=rf"give --data {AC1}=.* or --no-preconditions {AC1} when it needs no"):
         leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red")
     rec = leases.record_page(
-        conn, lease, outcome="done", resolutions=verified, checked="the chip is red", no_preconditions=[AC1]
+        conn,
+        lease,
+        outcome="done",
+        resolutions=verified,
+        checked="the chip is red",
+        no_preconditions=[AC1],
+        assertions={AC1: "red"},
     )
     assert rec.downgraded == {} and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.VERIFIED
     (ev,) = events.of_type(conn, leases.RECORDED, run_id=run_id)
@@ -168,13 +182,15 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
     _step(conn, run_id, lease, page)
     data = {AC1: ("u-fault-7", "status filter Fault")}
     verified = {ac: (OB.VERIFIED, None, None)}
-    leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data)
+    leases.record_page(
+        conn, lease, outcome="done", resolutions=verified, checked="the chip is red", data=data, assertions={AC1: "red"}
+    )
     run = runs.get(conn, run_id)
     assert run is not None
     report = view.report_md(summary.report_data(conn, run.run_id))
     assert (
         f"- #{ac} VERIFIED acceptance_criterion {AC1}: {FAULT}"
-        " (checked: the chip is red; data: u-fault-7, found by status filter Fault)" in report
+        " (checked: the chip is red; data: u-fault-7, found by status filter Fault; assertions: red)" in report
     )
     assert f"- #{own} OPEN impacted_page {UNIT}: works\n" in report  # nothing verified: no evidence
     with db.write(conn):  # the explorer's word that a criterion needs no particular data

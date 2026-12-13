@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 from argus.core.fingerprint import normalize_route
+from argus.store import research
 
 
 def scale_risk(conn: sqlite3.Connection) -> None:
@@ -70,6 +71,10 @@ def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
         str(pat): int(pid)
         for pid, pat in conn.execute("SELECT page_id, route_pattern FROM pages WHERE host_route IS NULL")
     }
+    if conn.execute("SELECT 1 FROM research WHERE kind='serving' LIMIT 1").fetchone():
+        for pattern, pid in list(hosts.items()):
+            if (serving := research.serving(conn, pattern)) and serving.mount:
+                hosts[serving.mount + pattern] = pid
     if (matched := best_route(clean, hosts)) is not None:
         return hosts[matched]
     row = conn.execute("SELECT page_id FROM pages WHERE route_pattern = ?", (normalize_route(path),)).fetchone()

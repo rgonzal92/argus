@@ -53,6 +53,11 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path in ("/sse", "/unfinished"):
             self._stream()
             return
+        elif self.path == "/picker":
+            extra = {"content-type": "text/html"}
+            payload = b"""<button>Menu</button><script>
+            fetch('/current?agencyId='+sessionStorage.getItem('activeAgency:7'))
+            </script>"""
         elif self.path.startswith("/html?fetch="):  # a page that calls the given URL as soon as it loads
             extra, payload = {"content-type": "text/html"}, f"<script>fetch({self.path[12:]!r})</script>".encode()
         self.send_response(status)

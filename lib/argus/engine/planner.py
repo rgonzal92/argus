@@ -42,6 +42,7 @@ class Plan(NamedTuple):
     # why, by criterion, for each one with an open question and no --review: one with a hint gets a step whose
     # result leases.record_page caps at UNVERIFIED; the rest are recorded UNVERIFIED at plan time
     unsettled: Mapping[str, str] = {}
+    screens: tuple[tuple[str, str, str], ...] = ()
 
 
 class _Page(NamedTuple):
@@ -64,20 +65,29 @@ def _page_table(conn: sqlite3.Connection) -> dict[int, _Page]:
 def _ac_page(
     conn: sqlite3.Connection, ac: AcceptanceCriterion, table: dict[int, _Page], ranked: Sequence[int]
 ) -> int | None:
-    """A route in the criterion's text; else the page sharing most words with it (planned pages first on a tie);
-    else the top impact hit."""
-    traced = {pages.page_id(conn, n) for k, n, _ in research.facts(conn, ac.text) if k == "route"}
-    if len(traced) == 1 and (target := traced.pop()) in table:
-        return target
-    for path in _PATH.findall(ac.text):
-        if (found := pages.resolve_page(conn, path.rstrip(".-"))) is not None:
-            return found
+    """A declared path in the criterion. Only use text hints without frontend source."""
+    paths = {pages.resolve_page(conn, path.rstrip(".-")) for path in _PATH.findall(ac.text)}
+    if conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
+        if len(paths) != 1:
+            return None
+        target = paths.pop()
+        return (
+            target
+            if conn.execute(
+                """SELECT 1 FROM page_nodes JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
+            WHERE page_id=? AND kind='route' AND role='frontend' AND head_sha IS NOT NULL""",
+                (target,),
+            ).fetchone()
+            else None
+        )
+    if len(paths) == 1 and None not in paths:
+        return paths.pop()
     words = _words(ac.text)
     rank = {p: i for i, p in enumerate(ranked)}
     best = max(table, key=lambda p: (len(words & table[p].words), -rank.get(p, len(rank)), -p), default=None)
     if best is not None and words & table[best].words:
         return best
-    return ranked[0] if ranked else None
+    return ranked[0] if len(ranked) == 1 else None
 
 
 def build(
@@ -117,10 +127,32 @@ def build(
     }
     prior = {(o.ref, o.text): o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION, active=True)}
     existing = {(p.step, p.page_id) for p in run_pages.for_run(conn, run.run_id) if p.step}
+    screens = []
     for ac in acs:
+        key = research.criterion(run.ticket_key, ac.id, ac.text)
+        routes = {n for k, n, _ in research.facts(conn, key) if k == "route"}
+        if routes:
+            hint = unsettled.pop(ac.id, "")
+            for route in sorted(routes):
+                target = pages.page_id(conn, route)
+                ref = f"{ac.id}@{target}" if len(routes) > 1 else ac.id
+                group = conn.execute(
+                    "SELECT details->>'alternative' FROM research WHERE scope=? AND kind='route' AND note=?",
+                    (research.scope(key), route),
+                ).fetchone()[0]
+                screens.append((ref, ac.id, group))
+                obligations.append((K.ACCEPTANCE_CRITERION, ref, ac.text, target))
+                if target is None or hint:
+                    unsettled[ref] = hint or "missing screen declaration"
+                else:
+                    named.setdefault(target, PageReason.TICKET)
+                    steps.append((ref, target))
+            continue
         old = prior.get((ac.id, ac.text))
         page_id = old.page_id if old else _ac_page(conn, ac, table, ranked or list(named))
         obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
+        if page_id is None:
+            unsettled.setdefault(ac.id, "missing source-backed screen assignment")
         if page_id is not None:
             named.setdefault(page_id, PageReason.TICKET)
         if old:
@@ -152,11 +184,14 @@ def build(
             for kind, names in sorted(facts.dark_features(p).items()):
                 obligations += [(K.DARK_FEATURE, f"{route} {kind}:{n}", f"{kind} '{n}' on {route}", p) for n in names]
     obligations += [(K.BACKEND_SWEEP, BACKEND_REF, "No backend errors on the Run's traces", None)] * sweep
-    return Plan(pages=plan_pages, obligations=obligations, steps=steps, unsettled=unsettled)
+    return Plan(pages=plan_pages, obligations=obligations, steps=steps, unsettled=unsettled, screens=tuple(screens))
 
 
 def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = False) -> list[str]:
     """The plan's pages, steps and obligations; on a re-plan, the refs of the criteria that left the ticket."""
+    conn.execute("DELETE FROM screens WHERE run_id=?", (run_id,))
+    conn.executemany("INSERT INTO screens VALUES(?,?,?,?)", [(run_id, *row) for row in plan.screens])
+    conn.execute("UPDATE investigation SET pending=NULL WHERE run_id=?", (run_id,))
     for page_id, (reason, priority) in plan.pages.items():
         run_pages.add(conn, run_id, page_id, reason, priority)
     for ref, page_id in plan.steps:  # each criterion its own step, at its page's (the ticket's) priority
@@ -214,7 +249,7 @@ def replan(
     p = build(conn, run, dossier, facts, (), sweep)
     h = cas.put(encode_json(dossier))
     with db.write(conn):
-        hydrator.learn_routes(conn, ticket, base_url)
+        hydrator.learn_routes(conn, ticket, base_url, run_id)
         if (now := _run(conn, run_id).status) not in GATES:  # HYDRATED -> PLANNED is T3, not a re-plan
             raise PlanError(f"{run_id} is {now}; re-plan from a Gate")
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})

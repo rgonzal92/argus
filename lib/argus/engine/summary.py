@@ -11,7 +11,7 @@ from argus.engine import fsm, leases, sweeps, triage
 from argus.engine.leases import Claim as Claim
 from argus.engine.ports import ENV_WARNING, PREPASS_PAGE, TRANSITION_EVENT
 from argus.engine.unverified import NO_LOG_CHECK
-from argus.store import bugs, coverage, db, drafts, events, route_values, run_pages, signals
+from argus.store import bugs, coverage, db, drafts, events, pages, route_values, run_pages, signals
 
 Conn = sqlite3.Connection
 EVENTS = 30
@@ -31,6 +31,7 @@ class RunVerdict(Struct, frozen=True):
     sweep_partial: str
     sweep_left_out: int
     has_sweep_obligation: bool
+    screens: tuple[str, ...] = ()
 
     @property
     def doubts(self) -> dict[int, str]:
@@ -71,6 +72,7 @@ def _verdict(conn: Conn, run: RunRecord, rows: list[Obligation]) -> RunVerdict:
     )
     partial, left = sweeps.outcome_note(conn, run.run_id)
     return RunVerdict(
+        screens=screen_results(conn, run.run_id, rows),
         run=run,
         unlinked=tuple(fsm.unlinked_reason(conn, run)),
         obligations=tuple(rows),
@@ -79,6 +81,31 @@ def _verdict(conn: Conn, run: RunRecord, rows: list[Obligation]) -> RunVerdict:
         sweep_left_out=left,
         has_sweep_obligation=any(o.kind is K.BACKEND_SWEEP for o in rows),
     )
+
+
+def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, ...]:
+    groups: dict[str, dict[str, set[str]]] = {}
+    lines = []
+    checks_by_ref = {o.ref: o for o in rows if o.kind is K.ACCEPTANCE_CRITERION}
+    for ac, group, ref in conn.execute(
+        "SELECT criterion,alternative,ref FROM screens WHERE run_id=? ORDER BY criterion,ref", (rid,)
+    ):
+        if not (o := checks_by_ref.get(ref)):
+            continue
+        route = pages.route(conn, o.page_id) if o.page_id else "unknown"
+        status = o.status.value
+        groups.setdefault(ac, {}).setdefault(group or ref, set()).add(status)
+        lines.append(f"{ac} {route} {status}" + (f" (alternative {group})" if group else ""))
+    for ac, checks in groups.items():
+        status = (
+            "FAILED"
+            if any("FAILED" in v and "VERIFIED" not in v for v in checks.values())
+            else "VERIFIED"
+            if all("VERIFIED" in v for v in checks.values())
+            else "UNVERIFIED"
+        )
+        lines.append(f"{ac} overall {status}")
+    return tuple(lines)
 
 
 def env_warning(conn: sqlite3.Connection, run_id: str) -> str:
@@ -111,7 +138,7 @@ def status(
             if e.page_id is not None
         },
         blocked_reasons={k: leases.blocked_reason(results.get(k)) for k in blocked},
-        learned_routes=route_values.learned(conn, [p.route for p in pages if ":" in p.route]),
+        learned_routes=route_values.learned(conn, [p.route for p in pages if ":" in p.route], run_id),
         events=tuple(events.recent(conn, run_id, EVENTS)) if with_events else (),
         next_step=fsm.next_step(conn, run_id, max_explorers=max_explorers, rows=rows),
     )
@@ -146,6 +173,7 @@ def comment(conn: Conn, run: RunRecord) -> str:
         f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})",
         *v.unlinked,
         "Coverage:",
+        *v.screens,
     ]
     lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in v.obligations]
     lines += [NO_LOG_CHECK] * (not v.has_sweep_obligation)

@@ -534,10 +534,13 @@ class MapFacts:
         """Pages reached from the `limit` best nodes the text names. A page scores the sum, over those nodes, of its
         impact score times the node's, so a page that many matching nodes reach ranks first."""
         found: dict[int, ImpactHit] = {}
-        for node, weight in search_nodes(self.conn, text, limit=limit):
+        # Small page searches can otherwise spend their entire allowance on helpers without callers.
+        for i, (node, weight) in enumerate(search_nodes(self.conn, text, limit=max(limit, 10)), 1):
             for h in impact(self.conn, [node]):
                 old = found.get(h.page_id, msgspec.structs.replace(h, score=0.0))
                 found[h.page_id] = ImpactHit(h.page_id, h.route, old.score + h.score * weight, min(h.depth, old.depth))
+            if i >= limit and len(found) >= limit:
+                break
         hits = [msgspec.structs.replace(h, score=round(h.score, 4)) for h in found.values()]
         return sorted(hits, key=lambda h: (-h.score, h.route))[:limit]
 

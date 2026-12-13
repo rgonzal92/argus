@@ -102,6 +102,15 @@ def twin_store(tmp_path_factory: pytest.TempPathFactory, _twin_db_template: Path
     root = tmp_path_factory.mktemp("twin-store")
     shutil.copy(_twin_db_template, root / "argus.db")
     c = db.connect(root / "argus.db")
+    from argus.store import route_values
+    from synthetic_twin.app.server import LIVE_UNIT
+
+    route_values.learn(
+        c,
+        [f"/devices/units/{u}/{tab}" for u in (LIVE_UNIT, "unit-02", "unit-03") for tab in ("settings", "overview")],
+        "link",
+        run_id=RUN_ID,
+    )
     yield TwinStore(c, CAS(root / "cas"), RUN_ID)
     c.close()
 

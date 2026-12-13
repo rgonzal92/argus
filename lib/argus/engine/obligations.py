@@ -124,6 +124,20 @@ def explored(
     return Explored(tuple(resolved), tuple(verified), reasons, retry)
 
 
+def alternatives(conn: Conn, run_id: str) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute(
+            """
+        SELECT s.ref FROM screens s JOIN screens winner USING(run_id,criterion,alternative)
+        JOIN coverage_obligations o ON o.run_id=winner.run_id AND o.ref=winner.ref
+        WHERE s.run_id=? AND s.alternative<>'' AND o.kind='acceptance_criterion'
+            AND o.status='VERIFIED' AND o.archived=0 AND winner.ref<>s.ref""",
+            (run_id,),
+        )
+    }
+
+
 def prepass_checked(
     conn: Conn,
     run_id: str,
@@ -229,3 +243,23 @@ def waive(conn: Conn, run_id: str, obligation_id: int, reason: str) -> bool:
     """A human waives one of the Run's OPEN obligations, with a reason. False when it is not one."""
     mine = any(o.obligation_id == obligation_id for o in coverage.for_run(conn, run_id, status=O.OPEN))
     return mine and coverage.resolve(conn, obligation_id, O.WAIVED, ResolvedBy.HUMAN, waiver_reason=reason)
+
+
+def satisfy_alternatives(conn: Conn, page: RunPage) -> None:
+    for ref in alternatives(conn, page.run_id):
+        conn.execute(
+            """UPDATE run_pages SET status='CLEARED' WHERE run_id=? AND step=? AND status='QUEUED'""",
+            (page.run_id, ref),
+        )
+        conn.execute(
+            """UPDATE coverage_obligations SET status='UNVERIFIED',waiver_reason='alternative verified'
+            WHERE run_id=? AND ref=? AND kind='acceptance_criterion' AND status='OPEN'
+            AND NOT EXISTS(SELECT 1 FROM run_pages WHERE run_id=? AND step=? AND status='CLAIMED')""",
+            (page.run_id, ref, page.run_id, ref),
+        )
+
+
+def amend(conn: Conn, oid: int, reason: str, now: int) -> None:
+    conn.execute(
+        "UPDATE coverage_obligations SET waiver_reason=?,updated_ms=? WHERE obligation_id=?", (reason, now, oid)
+    )

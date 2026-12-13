@@ -12,6 +12,7 @@ call went out since, are kept for `harvest`; goto never replays a macro that wri
 Probes are run through the `run_probe` callback passed to `Session`; with none given, `probe` says so."""
 
 import json
+import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -38,9 +39,10 @@ from argus.integrations.macros import (
     replay,
     wait_for_text,
 )
-from argus.integrations.netlayer import Block, origin_of
+from argus.integrations.netlayer import Block, is_staging, origin_of
 from argus.integrations.reach import arrival, checked_missing, declared, learn
 from argus.integrations.snapshot import diff, render, snapshot
+from argus.store import research
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.navigation import macro_for_page, save_locator
@@ -88,6 +90,8 @@ def batch_steps(raw: bytes) -> list[tuple[str, str, str]]:
         if op not in BATCH_OPS:
             raise ValueError(f"browser batch: step {i}: op is one of {', '.join(BATCH_OPS)}")
         fields = [f for f, takes in zip(("target", "value"), BATCH_OPS[op], strict=True) if takes]
+        if op == "wait" and "target" in item:
+            fields.append("target")
         blank_ok = {"value"} if op == "fill" else set()  # a fill may clear its field
         if set(item) != {"op", *fields} or not all(
             isinstance(item[f], str) and (item[f] or f in blank_ok) for f in fields
@@ -150,6 +154,8 @@ class LeaseBrowser:
     monitor: PageMonitor | None
     timeout_ms: int = ACTION_TIMEOUT_MS
     _response: Response | None = None
+    frame_url: str = ""
+    records: tuple[str, ...] = ()
     requested: str = ""
     _settled_page: Page | None = None
 
@@ -201,11 +207,14 @@ class LeaseBrowser:
         with _errors():
             page = await self.lease.page()
             target, found, offered = await self.resolve(page, element, refs, True)
+            if isinstance(self.lease, Lease):
+                frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame()
+                self.frame_url = frame.url if frame else page.url
             safe, secret = await self._perform(target, op, element, value)
         if found is None:
             return ActResult(value=safe, secret=secret, offered=offered)
         async with awrite(self.conn):
-            save_locator(self.conn, found.stored, self.build)
+            save_locator(self.conn, found.stored, self.build, run_id=self.run_id)
         return ActResult(
             value=safe,
             secret=secret,
@@ -247,14 +256,27 @@ class LeaseBrowser:
             page = await self.lease.page()
             hits = await self.monitor.collect(page) if self.monitor is not None else ()
             pid, path = page_id_of(self.conn, page), path_of(page)
-            pid = arrival(self.conn, self.lease.network.cfg, self.base_url, self.requested, page.url, pid)
-            await learn(self.conn, page, self.lease.network.cfg)
+            leased = self.conn.execute(
+                "SELECT page_id FROM run_pages WHERE lease_id=?", (str(self.lease.lease_id),)
+            ).fetchone()
+            if isinstance(self.lease, Lease) and self.lease.tenant_matches and not await self.lease.tenant_matches():
+                raise SessionError("QA agency unconfirmed")
+            pid = arrival(
+                self.conn,
+                self.lease.network.cfg,
+                self.base_url,
+                self.requested,
+                page.url,
+                pid,
+                leased[0] if leased else None,
+            )
+            await learn(self.conn, page, self.lease.network.cfg, self.run_id)
             return hits, pid, path
 
     async def open(self, url: str) -> None:
         self._response = None
         self.requested = ""
-        if not declared(self.conn, url):
+        if not declared(self.conn, url, self.run_id, self.lease.network.cfg.route_params):
             raise SessionError("No current route declaration. Follow a link from the app.")
         with _errors():
             self._response = await (await self.lease.page()).goto(url, timeout=self.timeout_ms)
@@ -282,6 +304,42 @@ class LeaseBrowser:
     async def wait_text(self, what: str) -> None:
         with _errors():
             await wait_for_text(await self.lease.page(), what, self.timeout_ms)
+
+    async def assertion(self, what: str, scope: str | None, refs: str) -> None:
+        page = await self.lease.page()
+        with _errors():
+            target = (await self.resolve(page, scope, refs, False))[0] if scope else None
+            if not await self.lease.network.idle(timeout_ms=self.timeout_ms):
+                self.lease.network.lookup.fail("incomplete read")
+                raise SessionError("Reads are still pending")
+            if target:
+                await (
+                    target.get_by_text(what, exact=True)
+                    .or_(target.filter(has_text=re.compile("^" + re.escape(what) + "$")))
+                    .filter(visible=True)
+                    .first.wait_for(timeout=self.timeout_ms)
+                )
+            else:
+                await wait_for_text(page, what, self.timeout_ms, exact=True)
+            for frame in page.frames:
+                if target:
+                    frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame() or frame
+                elif not await frame.get_by_text(what, exact=True).filter(visible=True).count():
+                    continue
+                if not is_staging(self.lease.network.cfg, frame.url):
+                    raise SessionError("Unconfirmed assertion origin")
+                self.frame_url = frame.url
+                if target:
+                    text = await target.inner_text()
+                    rid = await target.get_attribute("data-id")
+                    href = urlsplit(await target.get_attribute("href") or "").path
+                    self.records = tuple(
+                        research.scope(v)
+                        for v in [text.strip(), *re.findall(r"[\w.-]+", text)[:100], rid or "", href, *href.split("/")]
+                        if v
+                    )
+                return
+            raise SessionError("Wait for the exact expected text on the required screen")
 
     async def eval(self, expression: str, scope: str | None = None, *, refs: str = "") -> object:
         with _errors("eval: "):
@@ -326,6 +384,7 @@ class Session:
         self.run_id, self.build, self.actor = run_id, build, actor
         self.run_probe, self.timeout_ms = run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
+        self.locations: list[tuple[int | None, str, str, tuple[str, ...]]] = []
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
         self._settled = False
@@ -397,16 +456,20 @@ class Session:
         self.last_steps = [step]
         return await self._changes(before, [])
 
-    async def wait(self, what: str) -> str:
+    async def wait(self, what: str, scope: str | None = None) -> str:
         """Wait for visible text in any frame, or for the network to settle ('idle'); then a snapshot."""
         self.last_steps = []
         started, notes = now_ms(), []
         if what == "idle":
             if not await self.browser.settle(quiet_ms=None):
+                if isinstance(self.browser, LeaseBrowser) and self.browser.lease.network.research:
+                    self.browser.lease.network.lookup.fail("incomplete read")
                 notes.append(f"the network did not settle within {self.timeout_ms} ms")
+        elif isinstance(self.browser, LeaseBrowser) and (scope or self.browser.lease.network.research):
+            await self.browser.assertion(what, scope, self._refs())
         else:
             await self.browser.wait_text(what)
-        step = MacroStep(op=MacroOp.WAIT, value=mask(what))
+        step = MacroStep(op=MacroOp.WAIT, value=mask(what), target=scope or "")
         self.steps.append(Taken(step, started, secret=step.value != what))
         self.last_steps = [step]
         return await self._output(await self._snap(), notes)
@@ -422,6 +485,8 @@ class Session:
                 self._settled = False
                 args = [a for a, takes in zip((target, value), BATCH_OPS[op], strict=True) if takes]
                 try:
+                    if op == "wait" and target:
+                        args.append(target)
                     await getattr(self, op)(*args)  # goto, click, fill, select, press or wait
                 except SessionError as e:
                     notes.append(f"batch stopped at step {done + 1} of {len(steps)} ({op}): {first_line(e)}")
@@ -483,7 +548,9 @@ class Session:
         """The page's verified macro that never writes, when it opens this very route (or the route is the page's
         pattern)."""
         page_id = resolve_page(self.conn, route)
-        macro = macro_for_page(self.conn, page_id, verified_only=True) if page_id is not None else None
+        macro = (
+            macro_for_page(self.conn, page_id, verified_only=True, run_id=self.run_id) if page_id is not None else None
+        )
         if macro is None or macro.writes or not macro.steps:
             return None
         first = macro.steps[0]
@@ -522,7 +589,7 @@ class Session:
         elif result.offered is not None:
             async with awrite(self.conn):
                 offered = claim(self.conn, result.offered)
-                save_locator(self.conn, offered, self.build)
+                save_locator(self.conn, offered, self.build, run_id=self.run_id)
             intent = offered.intent
             notes.append(f'intent "{intent}" saved from ref {element}')
         else:
@@ -542,10 +609,28 @@ class Session:
         return await self._output(diff(before, await self._full()), notes, CHANGE_TOKENS)
 
     async def _output(self, body: str, notes: list[str], max_tokens: int | None = None, cut_note: bool = True) -> str:
+        if (
+            isinstance(driver := self.browser, LeaseBrowser)
+            and self.last_steps
+            and (self._quiet is not None or not self.locations)
+        ):
+            page = await driver.lease.page()
+            path = path_of(page)
+            frame = urlsplit(driver.frame_url).path if driver.frame_url else path
+            pid = resolve_page(self.conn, frame) if frame != path else page_id_of(self.conn, page)
+            self.locations.append((pid, path, frame, driver.records))
+            driver.frame_url, driver.records = "", ()
+            if driver.lease.tenant_matches and not await driver.lease.tenant_matches():
+                driver.lease.network.lookup.fail("unconfirmed agency")
+                raise SessionError("QA agency unconfirmed")
         if self._quiet is not None:  # in a batch: the notes wait for its one output
             self._quiet += notes
             return ""
         hits, self.page_id, self.path = await self.browser.collect()
+        if self.locations and self.last_steps and self.last_steps[-1].op == MacroOp.WAIT:
+            frame_pid, path, frame, _ = self.locations[-1]
+            if frame != path:
+                self.page_id = frame_pid
         self.evidence += [c for h in hits for c in h.evidence_cas]
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         for b in self.browser.drain_blocks():  # a deny rule's block every time; a host that is no staging

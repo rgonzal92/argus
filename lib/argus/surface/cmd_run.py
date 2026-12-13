@@ -32,6 +32,7 @@ from argus.integrations import jira
 from argus.integrations.envcheck import env_report
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, pages, runs
+from argus.store import research as cached
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, checked_base, ticket_key, write_file
 from argus.views import inbox as inbox_view
 from argus.views import run as view
@@ -96,6 +97,34 @@ def _field_list(ctx: Ctx, key: str) -> None:
         ctx.notices.append("Jira field discovery failed. Check the field mapping.")
 
 
+def request_research(ctx: Ctx, rid: str, ticket: hydrator.Ticket | None) -> bool:
+    if not ctx.config.source_repos:
+        return False
+    conn = ctx.db()
+    digest = hydrator.ticket_hash(ticket) if ticket else "explore"
+    missing = [
+        a.id
+        for a in (ticket.acs if ticket else ())
+        if not {"route"}
+        <= (
+            kinds := {
+                k for k, _, _ in cached.facts(conn, cached.criterion(ticket.key if ticket else None, a.id, a.text))
+            }
+        )
+        or not kinds.intersection({"rule", "independent"})
+    ]
+    if ctx.config.app.qa_tenant_id and not cached.agency(conn):
+        missing.append("agency")
+    if not missing:
+        return False
+    conn.execute(
+        """INSERT INTO investigation(run_id,pending) VALUES(?,?)
+        ON CONFLICT(run_id) DO UPDATE SET pending=excluded.pending WHERE pending IS NOT ?""",
+        (rid, digest, "done:" + digest),
+    )
+    return bool(conn.execute("SELECT pending FROM investigation WHERE run_id=?", (rid,)).fetchone()[0] == digest)
+
+
 def plan_hydrate(ctx: Ctx, args: Args) -> str:
     paste = args.opt("--paste")
     (run_id,) = args.finish(1, 1)
@@ -114,6 +143,7 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
         run = hydrator.hydrate(
             conn, ctx.cas, run_id, facts=MapFacts(conn), ticket=ticket, base_url=ctx.config.app.base_url
         )
+        request_research(ctx, run_id, ticket)
         return view.status(
             summary.status(conn, run_id, max_explorers=_most(ctx)),
             head=(
@@ -141,6 +171,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
             raise Refused("not signed in", next_step="argus auth login")
     except VaultError as e:
         raise Refused(str(e)) from None
+    ctx.agent("mapper")
     ctx.agent("explorer")  # repair a broken definition before opening a Run would block updates
     with _engine(ctx) as conn:
         mode = RunMode.EXPLORE if explore else RunMode.VERIFY
@@ -203,11 +234,30 @@ def run_plan(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         facts, run = MapFacts(conn), fsm.require(conn, run_id)
         if trace is not None:
-            if run.status != "HYDRATED" or approve or replan or answer or extra:
+            if (
+                run.status not in ("HYDRATED", *planner.GATES, "PREPASS_RUNNING", "EXPLORING", "DISPATCHED")
+                or approve
+                or replan
+                or answer
+                or extra
+            ):
                 raise Usage("Submit research separately before planning")
-            dossier = hydrator.load(ctx.cas, run)
-            research.save(conn, trace, {a.id: a.text for a in dossier.ticket.acs} if dossier.ticket else {})
-            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
+            ticket = (
+                ctx.ticket(run.ticket_key or "") if run.status in planner.GATES else hydrator.load(ctx.cas, run).ticket
+            )
+            research.refresh(conn, ctx.config, ctx.workspace)
+            errors = research.save(
+                conn,
+                args.stdin().decode() if trace == "-" else trace,
+                {a.id: a.text for a in ticket.acs} if ticket else {},
+                run.ticket_key or "",
+            )
+            if not errors:
+                conn.execute(
+                    "UPDATE investigation SET pending=? WHERE run_id=?",
+                    ("done:" + (hydrator.ticket_hash(ticket) if ticket else "explore"), run_id),
+                )
+            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)), head="\n".join(errors[:5]))
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif approve:
@@ -215,6 +265,11 @@ def run_plan(ctx: Ctx, args: Args) -> str:
         elif replan:
             research.refresh(conn, ctx.config, ctx.workspace)
             ticket = ctx.ticket(run.ticket_key or "")
+            if request_research(ctx, run_id, ticket):
+                return view.status(
+                    summary.status(conn, run_id, max_explorers=_most(ctx)),
+                    head="\n".join(f"{a.id} {a.text}" for a in ticket.acs),
+                )
             planner.replan(
                 conn,
                 ctx.cas,
@@ -270,6 +325,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     status, endpoint, frame, err = (args.opt(f"--{o}") for o in ("http-status", "endpoint", "top-frame", "error-class"))
     trace, reason, checked = (args.opt("--trace-id") or "").lower(), args.opt("--reason") or "", args.opt("--checked")
     rule, gap = args.opt("--rule"), args.opt("--missing")
+    expected = args.opt("--expected")
     assertions: dict[str, str] = {}
     for pair in args.values("--assert-text"):
         ref, _, value = pair.partition("=")
@@ -287,7 +343,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     ):
         raise Usage(
             'each --data <AC>=<item id or path> needs its --found-by <AC>="<list or filter used>"; give each criterion'
-            " one of --data, --no-preconditions or --no-match"
+            " one of --data, --no-preconditions or --no-match" + leases.corrected(lease or "<lease>", "<AC>", "<id>")
         )
     if not lease or len(outcome) != 1 or (severity or "LOW").upper() not in tuple(Severity):
         raise Usage("name the lease and one of --done, --blocked, --release; --severity is LOW to CRITICAL")
@@ -295,13 +351,20 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         raise Usage("--failed and a failed call's details need --bug <title> and --symptom <what the page shows>")
     if status is not None and not (status.isascii() and status.isdigit() and 100 <= int(status) <= 599):
         raise Usage(f"--http-status takes an HTTP status from 100 to 599, not {status!r}")
-    if no_match and (checked is not None or verified) and not pairs[0] and not bare:
+    if (no_match and any(not pairs[1].get(r, "").strip() for r in no_match)) or (
+        no_match and (checked is not None or verified) and not pairs[0] and not bare
+    ):
         raise Usage(
             f"no matching item: argus run record-page --lease {lease} --done --no-match {no_match[0]}"
-            "\nOmit --verified and --checked"
+            f' --found-by {no_match[0]}="<source and filter>"\nOmit --verified and --checked'
         )
+    if gap is not None and (not gap.strip() or outcome != ["done"] or verified or failed or no_match):
+        raise Usage(f'argus run record-page --lease {lease} --done --missing "<exact piece>"')
     if bool(verified) != bool(checked and checked.strip()):
-        raise Usage('--verified needs --checked "<what you asserted, naming the content or interaction>", and only it')
+        raise Usage(
+            f"--verified needs --checked. argus run record-page --lease {lease} --done --verified <ids> "
+            '--checked "<what you asserted, naming the content or interaction>"'
+        )
     if reason and outcome != ["blocked"]:
         raise Usage("--reason says which step failed: it goes with --blocked only")
     if trace and not re.fullmatch(r"[0-9a-f]{32}", trace):
@@ -342,11 +405,14 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             reason=reason,
             checked=checked or "",
             rule=rule or "",
+            expected=expected or "",
             gap=gap or "",
-            reached=ctx.browser.reached(lease) if ctx.browser is not None else None,
+            reached=ctx.browser.reached(lease, require_complete=bool(verified or no_match))
+            if ctx.browser is not None
+            else None,
             data={ref: (item, pairs[1][ref]) for ref, item in pairs[0].items()},
             no_match=no_match,
-            searches=pairs[1],
+            searches={ref: pairs[1][ref] for ref in no_match},
             no_preconditions=bare,
             assertions=assertions,
         )
@@ -360,15 +426,16 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
 
 def run_close(ctx: Ctx, args: Args) -> str:
     sweep, requeue = args.flag("--sweep"), args.flag("--requeue")
+    amend = args.opt("--amend-waiver")
     waive, results, listed = args.opt("--waive"), args.opt("--results"), args.opt("--grafana")
     plan_id = args.opt("--plan-id")
     if plan_id is not None and not results:
         raise Usage("--plan-id requires --results")
     run_id, *reason = args.finish(1)
     one_body = results in (None, "-") and listed in (None, "-") and not (results and listed)
-    if not one_body or ((results or listed) and not sweep) or sweep + requeue + bool(waive) > 1:
-        raise Usage("give one of --sweep [--results - | --grafana -], --requeue, or --waive <id> <reason>")
-    if bool(reason) != bool(waive):
+    if not one_body or ((results or listed) and not sweep) or sweep + requeue + bool(waive) + bool(amend) > 1:
+        raise Usage("give one of --sweep, --requeue, --waive or --amend-waiver <id> <reason>")
+    if bool(reason) != bool(waive or amend):
         raise Usage("--waive <id> needs a reason, and nothing else takes one")
     try:
         lines = sweeps.parse_loki_results(args.stdin()) if results else None
@@ -376,6 +443,9 @@ def run_close(ctx: Ctx, args: Args) -> str:
     except ValueError as e:
         raise Usage(f"--grafana: {e}" if listed else str(e)) from None
     with _engine(ctx, run_id) as conn:
+        if amend:
+            fsm.amend(conn, run_id, int(amend.lstrip("#")), " ".join(reason))
+            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
         g, facts = ctx.config.grafana, MapFacts(conn)
         run = fsm.require(conn, run_id)
         kind, error = hydrator.check_drift_for(conn, ctx.cas, run, ctx.ticket)

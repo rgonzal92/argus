@@ -128,7 +128,7 @@ class FakeRuntime:
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
         self.closed = False
 
-    def reached(self, lease_id: str) -> tuple[int | None, str] | None:
+    def reached(self, lease_id: str, *, require_complete: bool = False) -> tuple[int | None, str] | None:
         return None
 
     async def finish(self, lease_id: str, ac_macros: dict[str, str | None], *, source_run: str) -> None:
@@ -330,12 +330,13 @@ def test_it_exits_when_idle(ws: Path) -> None:
     assert not os.path.exists(d.path)
 
 
-def test_a_new_version_drains_then_restarts(
+def test_a_stop_drains_an_old_version_without_restarting(
     ws: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The in-process daemon is 'old'. The client's request gets 75; the old daemon stops accepting, finishes the
-    request in flight and exits; the client starts a current daemon and retries, here with daemon-stop."""
+    request in flight and exits. A stop should leave it down."""
     monkeypatch.chdir(ws)
+    monkeypatch.setattr(os, "posix_spawn", lambda *a, **kw: pytest.fail("stop must not launch a new daemon"))
     in_flight: list[dict[str, object] | None] = []
     with running(ws) as (old, result):
         t = threading.Thread(target=lambda: in_flight.append(ask(old.path, request("test slow"))))

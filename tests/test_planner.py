@@ -633,3 +633,36 @@ def test_replan_refreshes_search_and_retires_old_question(conn: sqlite3.Connecti
     )
     assert hydrator.load(cas, updated).impact[0].route == "/two"
     assert not fsm.open_ambiguities(conn, updated, gate="plan")
+
+
+def test_required_screens_and_explicit_alternatives(conn: sqlite3.Connection, cas: CAS) -> None:
+    from argus.engine import obligations, summary
+    from argus.store import research
+
+    routes = _pages(conn, "/orders", "/list", "/report")
+    facts = FakeFacts()
+    run = _hydrated(conn, cas, facts, "Orders\nAC1: show all orders")
+    rid = run.run_id
+    scope = research.scope(research.criterion(KEY, AC[1], "show all orders"))
+    for route in routes:
+        detail = research.Serving(alternative="summary" if route != "/orders" else "")
+        conn.execute("INSERT INTO research VALUES(?,'route',?,'[]',?)", (scope, route, encode_json(detail).decode()))
+    planner.plan(conn, cas, rid, facts)
+    checks = coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)
+    assert {o.page_id for o in checks} == set(routes.values())
+    assert all(o.ref.startswith(AC[1] + "@") for o in checks)
+    for route in ("/report", "/orders"):
+        ob = next(o for o in checks if o.page_id == routes[route])
+        coverage.resolve(conn, ob.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.EXPLORER)
+        step = next(p for p in run_pages.for_run(conn, rid) if p.step == ob.ref)
+        obligations.satisfy_alternatives(conn, step)
+        screens = summary.status(conn, rid).verdict.screens
+        assert len(screens) == 4
+        assert screens[-1] == AC[1] + (" overall VERIFIED" if route == "/orders" else " overall UNVERIFIED")
+    assert obligations.alternatives(conn, rid) == {f"{AC[1]}@{routes['/list']}"}
+    conn.execute(
+        "UPDATE coverage_obligations SET status='FAILED' WHERE run_id=? AND ref=?", (rid, f"{AC[1]}@{routes['/list']}")
+    )
+    results = summary.status(conn, rid).verdict.screens
+    assert any("/list FAILED" in line for line in results)
+    assert results[-1] == AC[1] + " overall VERIFIED"

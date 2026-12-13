@@ -329,8 +329,17 @@ class _File:
                         comp.refs.append(("renders", target[0], ""))
                 elif body.kind() == "call_expression" and (f := body.field("function")) and f.text() == "gql":
                     self._gql(body, [name, "default"] if name in defaults else [name])
-                elif not name[:1].isupper():
+                elif name.lower().endswith("store") and body.kind() != "new_expression":
+                    self.facts.node("store", name, self.line(body))
                     self._function_body(name, body)
+                elif not name[:1].isupper():
+                    if (
+                        not self._function_body(name, body)
+                        and (parent := node.parent())
+                        and parent.kind() == "export_statement"
+                        and body.kind() in ("arrow_function", "function_declaration", "function_expression")
+                    ):
+                        self.facts.node("service", name, self.line(body), helper=True)
                     self._wrapper(name, body)
 
     def _named(self, node: SgNode) -> list[tuple[str, SgNode]]:
@@ -402,7 +411,11 @@ class _File:
         makeObservable or makeAutoObservable) is a `store` node that calls the REST paths they send to."""
         name = node.field("name")
         init = any((f := c.field("function")) and f.text() in STORE_INIT for c in node.find_all(kind="call_expression"))
-        store = self.facts.node("store", name.text(), self.line(node)) if name is not None and init else None
+        store = (
+            self.facts.node("store", name.text(), self.line(node))
+            if name is not None and (init or name.text().endswith("Store"))
+            else None
+        )
         self.facts.tally("store-mobx", n=store is not None)
         for key in self._function_body(None, node):
             if store is not None:

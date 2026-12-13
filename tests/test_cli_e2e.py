@@ -205,7 +205,11 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     out = ws.out("run", "start", KEY)
     run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
     assert next_step(out) == f"argus plan hydrate {run_id}"
-    assert next_step(ws.out("plan", "hydrate", run_id)) == f"argus run plan {run_id}"
+    assert next_step(ws.out("plan", "hydrate", run_id)) == f"argus run plan {run_id} --research @<private-file>"
+    facts = ws.root.parent / "research.json"
+    facts.write_text("[]")
+    facts.chmod(0o600)
+    assert next_step(ws.out("run", "plan", run_id, "--research", "@" + str(facts))) == f"argus run plan {run_id}"
     assert next_step(ws.out("run", "plan", run_id)) == f"argus run prepass {run_id}"
     out = ws.out("run", "prepass", run_id)
     assert f"run {run_id} DISPATCHED" in out and "/zone-reports QUEUED prepass anomaly" in out, out
@@ -226,19 +230,31 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
         if route == "/zone-reports":
             assert re.search(r": Sensor drift\n\s*- paragraph \[ref=\w+\]: NaN\n", snap), snap
             ws.out("browser", "click", tw.ref(snap, r'heading "Zone reports"'), "--lease", lease)
-            fail = ["--failed", ids, "--bug", "Drift badge shows NaN", "--severity", "high"]
+            fail = [
+                "--failed",
+                ids,
+                "--rule",
+                "Drift is numeric",
+                "--expected",
+                "number",
+                "--bug",
+                "Drift badge shows NaN",
+                "--severity",
+                "high",
+            ]
             fail += ["--symptom", "The sensor drift badge shows NaN, expected a number", "--expect-text", "NaN"]
             out = ws.out("run", "record-page", "--lease", lease, "--done", *fail)
             bug_id = re.search(r"bug (\S+) SUSPECTED", out)[1]  # type: ignore[index]
         else:
             if route == "/devices/units":
                 ws.out("browser", "click", tw.ref(snap, r'searchbox "Search units"'), "--lease", lease)
-            ws.out("browser", "eval", "document.title.length > 0", "--lease", lease, "--scope", frame)  # the check
+            if "criterion step" not in out:
+                ws.out("browser", "eval", "document.title.length > 0", "--lease", lease, "--scope", frame)
             said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
             said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
             if route == "/devices/units" and f"AC-{2}" in acs:
                 ws.out("browser", "wait", "Units", "--lease", lease)
-                said += ["--assert-text", f"AC-{2}=Units"]
+                said += ["--assert-text", f"AC-{2}=Units", "--rule", "Units list has heading", "--expected", "Units"]
             out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
 
@@ -288,7 +304,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     ws.out("run", "prepass", second)
     with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:
         (reused,) = [o for o in coverage.for_run(conn, second) if o.ref == ac2.ref]
-        assert reused.status == "VERIFIED" and reused.resolved_by == "prepass"
+        # A recorded check lacks fresh rule and agency proof on this Run.
+        assert reused.status == "OPEN" and reused.resolved_by is None
 
     for command, text in ws.outputs:
         if command.startswith(RUN_OPS) or command.startswith("bug reverify"):
@@ -330,10 +347,13 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
         path = re.search(r"Open it: argus browser goto (\S+) --lease", out)[1]  # type: ignore[index]
         opened.append(path)
         ws.out("browser", "goto", path, "--lease", lease)
-        ws.out("browser", "eval", "document.title.length > 0", "--lease", lease)  # the check
+        if "criterion step" not in out:
+            ws.out("browser", "eval", "document.title.length > 0", "--lease", lease)
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
         said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
         said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
+        if acs:
+            said = ["--missing", "group details not asserted"]
         out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
     assert any(re.fullmatch(r"/devices/groups/[^/:]+/[^/:]+", p) for p in opened), opened

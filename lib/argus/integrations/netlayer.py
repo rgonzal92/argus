@@ -11,7 +11,8 @@ checked, and Chromium checks redirected streams before each hop when read rules 
 none (an existing one is never replaced), records the trace id with the response's correlation headers, classifies
 each call and upserts its shape into `api_calls`, keeps the last bearer header per origin in memory only, and can
 fail an armed call with a 500, a 429 or a timeout, marking it `faulted` so monitors do not take it for the app's
-error. Nothing else rewrites a request or a response. WebSocket traffic is not covered. In the `auth login` window,
+error. Nothing else rewrites a request or a response. Research WebSockets use a separate message guard.
+In the `auth login` window,
 when argus learns the sign-in hosts (`app.auth_hosts` unset), a write refused only for leaving the staging hosts
 goes out when it is the page's own navigation (a form the human submits) or goes to the host the page is on; its
 host is kept, to learn (`_excused`)."""
@@ -30,14 +31,15 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, unquote_plus, urljoin, urlsplit
 
 import msgspec
-from playwright.async_api import APIResponse, BrowserContext, Error, Page, Request, Response, Route
+from playwright.async_api import APIResponse, BrowserContext, Error, Page, Request, Response, Route, WebSocketRoute
 from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core import traceparent
 from argus.core.config import GuardPolicy, Redirect, WorkspaceConfig, ambiguous_url, host_allowed
 from argus.core.fingerprint import normalize_route
-from argus.core.models import ApiCall, encode_json
+from argus.core.models import ApiCall, RouteParams, encode_json
 from argus.core.sanitize import mask, mask_json
+from argus.integrations import lookup
 from argus.store import db, events
 from argus.store.cas import CAS
 from argus.store.pages import page_for_path
@@ -90,6 +92,7 @@ class Blocked(Exception):
 class NetConfig(msgspec.Struct, frozen=True, kw_only=True):
     policy: GuardPolicy
     redirects: tuple[Redirect, ...] = ()
+    route_params: RouteParams = {}
     api_origins: frozenset[str] | None = frozenset()  # normalized with origin_of; None: every staging host's origin
     mutations: frozenset[str] = frozenset()  # GraphQL mutation names from the code map (store.pages.mutation_names)
     signing_in: bool = False
@@ -107,6 +110,7 @@ def net_config(
     return NetConfig(
         policy=policy,
         redirects=ws.app.expected_redirects,
+        route_params=ws.app.route_params,
         api_origins=origins,
         mutations=mutations,
         ignore_noise=ws.app.ignore_noise,
@@ -383,29 +387,8 @@ class _Pending:
 
 
 def read_only(cfg: NetConfig, method: str, url: str, body: bytes | None) -> bool:
-    ops = graphql_ops(urlsplit(url).path, body, urlsplit(url).query)
-    if any(m or name in cfg.mutations for name, m in ops):
-        return False
-    if method in READ_METHODS:
-        return True
-    if (
-        method != "POST"
-        or not ops
-        or not first_party(cfg, url)
-        or not urlsplit(url).path.rstrip("/").endswith("/graphql")
-    ):
-        return False
-    try:
-        doc = msgspec.json.decode(body or b"")
-    except msgspec.DecodeError:
-        return False
-    if not isinstance(doc, dict) or set(doc) - {"query", "operationName", "variables", "extensions"}:
-        return False
-    query = doc.get("query")
-    return bool(
-        isinstance(query, str)
-        and re.match(r"\s*query\b", query)
-        and not re.search(r"\b(mutation|subscription)\b", query)
+    return not check(cfg.policy, method, url, body, signing_in=False) and lookup.allowed(
+        method, url, body, first_party(cfg, url), cfg.mutations
     )
 
 
@@ -414,6 +397,7 @@ class Net:
 
     def __init__(self, ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = None) -> None:
         self.research = False
+        self.lookup = lookup.Lookup()
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
         # Hosts a write was refused to for not being a staging host (a page's telemetry, its feature flags), lower
@@ -468,9 +452,7 @@ class Net:
                 request = event["request"]
                 with contextlib.suppress(Error):  # page closed during interception
                     if "redirectedRequestId" in event and request["method"] in READ_METHODS:
-                        block = check(
-                            self.cfg.policy, request["method"], request["url"], None, signing_in=self.cfg.signing_in
-                        )
+                        block = self._check(request["method"], request["url"], None)
                         if block:
                             resource = event["resourceType"].lower()
                             # Chromium reports EventSource as XHR at the request pause.
@@ -483,7 +465,7 @@ class Net:
 
             session.on("Fetch.requestPaused", paused)
             session.on("close", lambda _: self._protected.discard(page))
-            patterns = [{"resourceType": kind} for kind in ("EventSource", "Fetch", "XHR")]
+            patterns = [{"resourceType": kind} for kind in ("EventSource", "Fetch", "XHR", "Document")]
             await session.send("Fetch.enable", {"patterns": patterns})
         except Error:
             return  # keep the bounded route.fetch check
@@ -509,12 +491,35 @@ class Net:
 
     def _check(self, method: str, url: str, body: bytes | None) -> Block | None:
         block = check(self.cfg.policy, method, url, body, signing_in=self.cfg.signing_in)
-        if not block and self.research and not read_only(self.cfg, method.upper(), url, body):
+        if self.research and not block and is_noise(self.cfg, method, url) and method != "HEAD":
+            return Block(rule="research", entry="background", method=method, url="[masked]")
+        if (
+            not block
+            and self.research
+            and not lookup.allowed(method.upper(), url, body, first_party(self.cfg, url), self.cfg.mutations)
+        ):
             return Block(rule="research", entry="read only", method=method, url="[masked]")
         return block
 
+    async def socket(self, ws: WebSocketRoute) -> None:
+        if not self.research:
+            ws.connect_to_server()
+            return
+        url = "http" + ws.url[2:]
+        await self.lookup.socket(
+            ws,
+            self.cfg.mutations,
+            lambda data: (
+                not first_party(self.cfg, url)
+                or check(self.cfg.policy, "GET", url, data, signing_in=False)
+                or check(self.cfg.policy, "POST", url, data, signing_in=False)
+            ),
+        )
+
     async def _handle(self, route: Route, request: Request) -> None:
         method, url, body = request.method.upper(), request.url, request.post_data_buffer
+        if self.lookup.agency and request.resource_type == "document":
+            self.lookup.proven = False
         block = self._check(method, url, body)
         if block is not None and not self._excused(block, request):
             self._record_block(block, request)
@@ -562,7 +567,9 @@ class Net:
             if own is None and tp is not None:
                 headers = {**request.headers, "traceparent": tp.header()}
         deny = self.cfg.policy.deny
-        read_deny = bool(deny.routes or deny.graphql_operations or any(h.method in ("*", method) for h in deny.http))
+        read_deny = self.research or bool(
+            deny.routes or deny.graphql_operations or any(h.method in ("*", method) for h in deny.http)
+        )
         stream = method in READ_METHODS and "text/event-stream" in request.headers.get("accept", "").lower()
         if read_deny and request.resource_type == "document":
             with contextlib.suppress(Error):
@@ -583,7 +590,14 @@ class Net:
         # hop unchecked, and the last answer goes to the browser as the first URL's (`url` moves along the hops).
         for _ in range(_MAX_HOPS):
             try:  # a stream's body never ends: wait for a redirect only so long
-                resp = await route.fetch(url=url, headers=headers, max_redirects=0, timeout=2_000 if stream else 0)
+                resp = await route.fetch(
+                    url=url,
+                    method=method,
+                    headers=headers,
+                    post_data=body,
+                    max_redirects=0,
+                    timeout=2_000 if stream else 0,
+                )
             except FetchTimeout:
                 self._record_block(
                     Block(rule="redirect.timeout", entry="unverified destination", method=method, url=mask(url)),
@@ -607,17 +621,35 @@ class Net:
                         )
                         await route.abort("blockedbyclient")
                         return
-                    if stream or how not in READ_METHODS:
-                        url, headers = nxt, next_headers
+                    if self.research and request.resource_type == "document" and not self._protected_stream(request):
+                        self.lookup.fail("unprotected redirect")
+                        await route.abort()
+                        return
+                    if stream or how not in READ_METHODS or (self.research and request.resource_type != "document"):
+                        url, headers, method, body = nxt, next_headers, how, data
                         continue
                     await route.fulfill(response=resp, headers={**resp.headers, "location": nxt})
                     return
+                if (
+                    (self.research or self.lookup.agency)
+                    and first_party(self.cfg, url)
+                    and request.resource_type in API_RESOURCE_TYPES
+                    and method not in ("OPTIONS", "HEAD")
+                    and not is_noise(self.cfg, method, url)
+                ):
+                    await self.observe(method, url, body, resp, headers or request.headers)
                 await route.fulfill(response=resp)
                 return
             finally:  # the browser holds the body until it is disposed
                 with contextlib.suppress(Error):
                     await resp.dispose()
         raise ValueError(f"a request redirected more than {_MAX_HOPS} times")  # aborted and recorded by _route
+
+    async def observe(
+        self, method: str, url: str, body: bytes | None, resp: APIResponse, headers: dict[str, str]
+    ) -> None:
+        raw = await resp.body() if urlsplit(url).path.rstrip("/").lower().endswith("/graphql") else b""
+        self.lookup.observe(method, url, body, resp.status, raw, headers)
 
     def _excused(self, block: Block, request: Request) -> bool:
         """In the `auth login` window only (cfg.learn), a write refused for nothing but leaving the staging hosts goes
@@ -642,6 +674,14 @@ class Net:
             block = msgspec.structs.replace(block, resource=_resource(request))
         if block.rule == "staging_hosts":
             self.refused_hosts.add(block.entry.lower().removesuffix(":443").removesuffix(":80"))
+        if self.research and (
+            request is None
+            or (first_party(self.cfg, request.url) and not is_noise(self.cfg, request.method, request.url))
+        ):
+            write = block.method not in READ_METHODS
+            if request and write:
+                write = not lookup.allowed(request.method, request.url, request.post_data_buffer, True, frozenset())
+            self.lookup.fail("blocked write" if write else "blocked read")
         self.blocks.append(block)
         if self.sink is not None:
             sink = self.sink
@@ -673,6 +713,8 @@ class Net:
             self._last_activity = time.monotonic()
         pending = self._pending.pop(request, None)
         if pending is not None and request.failure is not None:
+            if self.research:
+                self.lookup.fail("read failed")
             self._finish(pending, request.url, None, {}, request.failure)
 
     def _on_response(self, response: Response) -> None:
@@ -744,6 +786,10 @@ class Net:
     def allowed_writes(self) -> int:
         """Monotonic count of allowed, non-noise write requests issued in this Lease's context."""
         return self._allowed_writes
+
+    @property
+    def pending_reads(self) -> bool:
+        return bool(self._inflight)
 
     def drain_blocks(self) -> list[Block]:
         out = list(self.blocks)
@@ -832,6 +878,8 @@ class Net:
             _, target, _, next_hdrs = nxt
             hdrs = next_hdrs if next_hdrs is not None else hdrs
             await resp.dispose()
+        if self.research and first_party(self.cfg, target):
+            await self.observe(shape.method, target, body, resp, hdrs)
         corr = {h: resp.headers[h] for h in CORRELATION_HEADERS if h in resp.headers}
         trace = tp or own
         self._append_call(shape, url, resp.status, start, trace.trace_id if trace else None, tp is not None, corr)
@@ -888,5 +936,6 @@ async def install(ctx: BrowserContext, cfg: NetConfig, sink: StoreSink | None = 
     ctx.on("response", net._on_response)
     ctx.on("requestfinished", net._on_done)
     ctx.on("requestfailed", net._on_done)
+    await ctx.route_web_socket("**/*", net.socket)
     await ctx.route("**/*", net._route)
     return net

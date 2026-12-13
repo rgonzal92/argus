@@ -291,7 +291,7 @@ async def test_boundary_inputs_never_aims_at_a_call_that_creates(
         twin.patch("unitChecks", rid, None)
 
 
-def _check_macro(store: TwinStore, name: str) -> NavMacro:
+def _check_macro(store: TwinStore, run_id: str, name: str) -> NavMacro:
     """Schedule a check of TEST-UNIT-01 through its confirm dialog: a macro that writes, its locators saved."""
     pid = _page_id(store, UNIT_TAB)
     with db.write(store.conn):
@@ -300,7 +300,10 @@ def _check_macro(store: TwinStore, name: str) -> NavMacro:
             ("confirm check button", "ConfirmCheckDialog-confirm-button"),
         ):
             save_locator(
-                store.conn, Locator(page_id=pid, intent=intent, frame_chain="#module-main", test_id=test_id), "a"
+                store.conn,
+                Locator(page_id=pid, intent=intent, frame_chain="#module-main", test_id=test_id),
+                "a",
+                run_id=run_id,
             )
     steps = (
         MacroStep(op=MacroOp.GOTO, target=OVERVIEW),
@@ -309,7 +312,7 @@ def _check_macro(store: TwinStore, name: str) -> NavMacro:
     )
     macro = NavMacro(name=name, target_page_id=pid, steps=steps, writes=True)
     with db.write(store.conn):
-        save_macro(store.conn, macro)
+        save_macro(store.conn, macro, source_run=run_id)
     return macro
 
 
@@ -325,7 +328,7 @@ async def test_double_submit_doubles_only_a_click_seen_to_create_what_a_recipe_u
     run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
     w = _writes(twin_store, reviewed, list(recipes.values()), base, run_id)
     before = set(twin.unit_checks)
-    check = _check_macro(twin_store, "schedule a check for double submit")
+    check = _check_macro(twin_store, run_id, "schedule a check for double submit")
 
     reads = await probes.double_submit(w, admin, msgspec.structs.replace(check, writes=False))
     assert not reads.ran and "does not write" in reads.reason and set(twin.unit_checks) == before
@@ -338,6 +341,7 @@ async def test_double_submit_doubles_only_a_click_seen_to_create_what_a_recipe_u
                 page_id=settings, intent="edit button", frame_chain="#module-main", aria_role="button", aria_name="Edit"
             ),
             "a",
+            run_id=run_id,
         )
     edit = NavMacro(
         name="start editing the settings",
@@ -364,7 +368,7 @@ async def test_double_submit_is_not_judged_while_the_second_click_is_in_flight(
 ) -> None:
     run_id, recipes, base = new_run(twin_store), seed_recipes(twin), twin.origin("app")
     w = _writes(twin_store, reviewed, list(recipes.values()), base, run_id)
-    check = _check_macro(twin_store, "schedule a check, the second click slow")
+    check = _check_macro(twin_store, run_id, "schedule a check, the second click slow")
     before, creates = set(twin.unit_checks), [0]
 
     async def slow_second_click(route: Route) -> None:
@@ -390,7 +394,7 @@ async def test_double_submit_passes_a_control_that_disables_itself(
     admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
 ) -> None:
     run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
-    check = _check_macro(twin_store, "schedule a check, the confirm button guarded")
+    check = _check_macro(twin_store, run_id, "schedule a check, the confirm button guarded")
     await admin.context.add_init_script(  # every frame: the confirm button disables itself once clicked
         "addEventListener('click', e => { const b = e.target.closest"
         "('[data-testid=\"ConfirmCheckDialog-confirm-button\"]'); if (b) setTimeout(() => { b.disabled = true; }); },"
@@ -606,7 +610,7 @@ async def test_double_submit_passes_a_server_that_refuses_the_duplicate_with_a_g
     admin: Lease, twin: Twin, twin_store: TwinStore, reviewed: GuardPolicy
 ) -> None:
     run_id, recipes, base = new_run(twin_store), list(seed_recipes(twin).values()), twin.origin("app")
-    check, creates = _check_macro(twin_store, "schedule a check, the duplicate refused"), [0]
+    check, creates = _check_macro(twin_store, run_id, "schedule a check, the duplicate refused"), [0]
     duplicate = '{"data": {"createUnitCheck": null}, "errors": [{"message": "duplicate"}]}'
 
     async def refuse_the_second_click(route: Route) -> None:

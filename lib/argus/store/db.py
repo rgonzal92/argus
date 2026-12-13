@@ -212,6 +212,34 @@ UPDATE runs SET historical = 1;
 CREATE TABLE research(scope TEXT, kind TEXT, note TEXT, sources TEXT CHECK(json_valid(sources)),
  PRIMARY KEY(scope,kind,note)) STRICT, WITHOUT ROWID;
 """,
+    """
+CREATE TABLE investigation(run_id TEXT PRIMARY KEY REFERENCES runs(run_id), pending TEXT, blocked TEXT,
+ agency TEXT) STRICT;
+CREATE TABLE lookup_pages(run_id TEXT,page_id INTEGER,step TEXT,PRIMARY KEY(run_id,page_id,step)) STRICT;
+CREATE TABLE lookup_leases(lease_id TEXT PRIMARY KEY, failure TEXT, scope TEXT) STRICT;
+CREATE TABLE screens(run_id TEXT, ref TEXT, criterion TEXT, alternative TEXT, PRIMARY KEY(run_id,ref)) STRICT;
+ALTER TABLE route_values RENAME TO prior_route_values;
+CREATE TABLE route_values (
+  route_pattern TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('discovered','visited','link','ticket','spec','api')),
+  path TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', seen_ms INTEGER NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'legacy', PRIMARY KEY(route_pattern,source,scope)
+);
+INSERT INTO route_values SELECT *, 'legacy' FROM prior_route_values;
+DROP TABLE prior_route_values;
+CREATE TABLE confirmed_paths(scope TEXT,route TEXT,path TEXT,PRIMARY KEY(scope,route,path)) WITHOUT ROWID;
+ALTER TABLE observed_entities RENAME TO prior_entities;
+CREATE TABLE observed_entities(
+  kind TEXT NOT NULL, remote_id TEXT NOT NULL, fields TEXT NOT NULL, seen_ms INTEGER NOT NULL,
+  scope TEXT NOT NULL, PRIMARY KEY(kind,remote_id,scope)
+) STRICT, WITHOUT ROWID;
+INSERT INTO observed_entities SELECT *, 'legacy' FROM prior_entities;
+DROP TABLE prior_entities;
+ALTER TABLE nav_macros ADD COLUMN scope TEXT;
+ALTER TABLE locator_cache ADD COLUMN scope TEXT;
+ALTER TABLE research ADD COLUMN details TEXT NOT NULL DEFAULT '{}';
+UPDATE research SET scope='legacy:'||scope;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

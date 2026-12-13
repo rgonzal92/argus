@@ -177,6 +177,7 @@ def report_md(data: ReportSummary) -> str:
     lines += [f"- {NO_LOG_CHECK}"] * (not v.has_sweep_obligation)
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})")
+    lines.extend(v.screens)
     rows, why, saw = [], v.doubts, data.check_evidence
     for o in v.obligations:
         waived = o.status == "WAIVED" and o.waiver_reason

@@ -41,6 +41,7 @@ from argus.store import (
 )
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
+from argus.store.pages import route as page_route
 from argus.views import run as view
 
 S, P = RunStatus, PageQueueStatus
@@ -74,9 +75,17 @@ def _types(conn: sqlite3.Connection, run_id: str) -> list[str]:
     return [e.event_type for e in events.for_run(conn, run_id)]
 
 
-def _did(conn: sqlite3.Connection, run_id: str, lease: str, page_id: int | None, op: str = "click") -> None:
+def _did(
+    conn: sqlite3.Connection, run_id: str, lease: str, page_id: int | None, op: str = "wait", frame: str = ""
+) -> None:
     """A browser step the lease took, ending on `page_id`, as the daemon's runtime logs it."""
-    step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
+    step: dict[str, JsonValue] = {
+        "lease_id": lease,
+        "op": op,
+        "target": "Save",
+        "value": "Saved",
+        "frame": frame or (page_route(conn, page_id) if page_id else ""),
+    }
     with db.write(conn):
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id, ts_ms=999)
 
@@ -474,6 +483,7 @@ def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_che
         outcome="done",
         resolutions=verified,
         reached=(ids["/a"], "/a/"),
+        assertions={AC1: "Saved"},
         checked=checked,
         no_preconditions=[AC1],
         now=1_001,
@@ -525,6 +535,7 @@ def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: s
         outcome="done",
         resolutions={ac: (ObligationStatus.VERIFIED, None, "cas1"), odd: (ObligationStatus.FAILED, "bug_1", None)},
         result_cas="cas_result",
+        assertions={AC1: "Saved"},
         checked="the form saves",
         no_preconditions=[AC1],
         now=2_000,
@@ -650,6 +661,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
         finding=finding,
         checked="the badge",
         data={AC1: ("/a", "the badge list")},
+        assertions={AC1: "Saved"},
         now=1_001,
     )
     assert rec.bug_id is not None and rec.ac_macros == {ac_macro_name("DEMO-7", AC1, "Saves"): None}
@@ -794,6 +806,7 @@ def test_close_requeues_only_the_blocked_criterion(conn: sqlite3.Connection) -> 
         outcome="done",
         resolutions={first.obligation_id: (ObligationStatus.VERIFIED, None, None)},
         checked="shows result",
+        assertions={AC1: "Saved"},
         no_preconditions=[AC1],
         now=1001,
     )
@@ -979,7 +992,9 @@ def _rich_page(conn: sqlite3.Connection, budget: BudgetMode, *, huge: int = 1) -
         coverage.add(
             conn, run.run_id, ObligationKind.ANOMALY, f"odd-{n}", f"Anomaly number {n}{filler}", page_id=page_id
         )
-        navigation.save_locator(conn, Locator(page_id=page_id, intent=f"intent {n}{filler}", test_id=f"t{n}"), "b1")
+        navigation.save_locator(
+            conn, Locator(page_id=page_id, intent=f"intent {n}{filler}", test_id=f"t{n}"), "b1", run_id=run.run_id
+        )
     obs = BugObservation(route_pattern="/items/:itemId", title="Known broken badge", symptom="x", severity=Severity.LOW)
     bugs.insert_bug(conn, obs, fingerprint="fp1", ts_ms=5)
     decision = decisions.ask(conn, "Which tenant owns the badge?", page_id=page_id)
@@ -1012,7 +1027,13 @@ def test_the_brief_gives_the_path_to_open_or_names_the_parts_without_a_value(con
     )
     assert "\nRecord --blocked only when that fails too, with --reason naming the step that failed.\n" in bare
     with db.write(conn):
-        route_values.learn(conn, ["https://app.staging.example.com/items/7?tab=1"], "visited", detail="seen by admin")
+        route_values.learn(
+            conn,
+            ["https://app.staging.example.com/items/7?tab=1"],
+            "visited",
+            detail="seen by admin",
+            run_id=run.run_id,
+        )
         learned = leases.brief(conn, run, page, cap=1200)
     assert (
         f"\nOpen it: argus browser goto /items/7 --lease {page.lease_id}\n" in learned
@@ -1044,7 +1065,9 @@ def test_a_brief_over_its_cap_says_which_sections_it_left_out(conn: sqlite3.Conn
     run, page = _rich_page(conn, B.STANDARD)
     with db.write(conn):
         for n in range(60):  # more cached intents than fit
-            navigation.save_locator(conn, Locator(page_id=page.page_id, intent=f"open the row {n} menu" * 4), "b1")
+            navigation.save_locator(
+                conn, Locator(page_id=page.page_id, intent=f"open the row {n} menu" * 4), "b1", run_id=run.run_id
+            )
         for n in range(calls):  # and more failed calls
             failed: dict[str, JsonValue] = {"service": "lending", "failed": "GET /api/items/:id -> 500"}
             events.append(conn, run.run_id, "prepass", NET_TRACE, failed, page_id=page.page_id, trace_id=f"{n:032x}")
@@ -1170,7 +1193,7 @@ def test_a_criterion_steps_brief_carries_its_goal_preconditions_and_target_withi
     assert est_tokens(text) <= BRIEF_CAP[B.LEAN] and "own replies listed" not in text  # nothing seen yet
     with db.write(conn):
         rows = [("units", f"u{n}", '{"status":"Fault"}') for n in range(9)]
-        observed.record(conn, [*rows, ("zones", "z1", '{"kind":"Indoor"}')])
+        observed.record(conn, [*rows, ("zones", "z1", '{"kind":"Indoor"}')], run.run_id)
         seen = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
     (line,) = [x for x in seen.splitlines() if "own replies listed" in x]
     assert 'units u0 {"status":"Fault"}' in line and "zones" not in line and "check one before you rely" in line

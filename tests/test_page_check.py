@@ -251,7 +251,7 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
         cfg=SimpleNamespace(policy=None, redirects=()),
         calls=[_call("t1", 500)],
     )
-    lease = SimpleNamespace(network=network, page=lambda: step("page", page))
+    lease = SimpleNamespace(network=network, tenant_matches=None, page=lambda: step("page", page))
     found = SimpleNamespace(findings=(BUG,))
     look = audits.DiffResult(ratio=0.0, drifted=False, baseline_created=False, image_cas="i" * 64)
     mon = SimpleNamespace(
@@ -272,7 +272,7 @@ def test_the_runtime_checks_a_page_through_the_playwright_adapter(
     monkeypatch.setattr(probes, "nav_resilience", lambda *a, route, **kw: step(f"nav {route}", found))
     monkeypatch.setattr(monitors, "attach", lambda *a, **kw: mon)
 
-    pool = Mock(ensure_started=AsyncMock(), release=AsyncMock(), lease=lambda *a: step("lease", lease))
+    pool = Mock(ensure_started=AsyncMock(), release=AsyncMock(), lease=lambda *a, **kw: step("lease", lease))
     lease.lease_id = "prepass"
     settings = Mock()
     settings.config.app.qa_tenant_id = None
@@ -315,7 +315,9 @@ async def test_failed_replay_does_not_restart_page_deadline(
     assert prepass.PAGE_CHECK_S == 60
     monkeypatch.setattr(prepass, "PAGE_CHECK_S", 0.2)
     run_id, ids = pre._run(conn, {"/orders": 1.0}, build="a")
-    _macro(conn, "to-orders", ids["/orders"])
+    navigation.save_macro(
+        conn, NavMacro("to-orders", ids["/orders"], (MacroStep(op=MacroOp.GOTO, target="/orders"),)), source_run=run_id
+    )
 
     class Late(Memory):
         async def replay(self, macro: NavMacro, *, settle: bool) -> tuple[bool, str]:
@@ -349,6 +351,7 @@ def test_redirect_skips_audit(conn: sqlite3.Connection, cas: CAS) -> None:
 async def test_lease_repro_runs_and_collects_then_releases(conn: sqlite3.Connection, cas: CAS) -> None:
     pool, auth, settings = Mock(), Mock(), Mock()
     settings.config.app.base_url = BASE
+    settings.config.app.qa_tenant_id = None
     page = Mock(goto=AsyncMock(), frames=[], url=BASE)
     lease = Mock(page=AsyncMock(return_value=page), lease_id="one")
     lease.network.sink = None

@@ -340,7 +340,11 @@ def dispatcher(lease: Lease, env: ProbeEnv) -> ProbeRunner:
                     )
                 )
             case "double_submit":
-                macro = macro_for_page(s.conn, s.page_id, submission=True) if s.page_id is not None else None
+                macro = (
+                    macro_for_page(s.conn, s.page_id, submission=True, run_id=s.run_id)
+                    if s.page_id is not None
+                    else None
+                )
                 if macro is None:
                     return render(_not_run("double_submit", "no macro leads to this page"))
                 return render(await double_submit(env.writes(s), lease, macro, build=s.build))

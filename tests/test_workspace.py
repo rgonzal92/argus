@@ -319,3 +319,35 @@ effort="low"
     with pytest.raises(ValueError, match="conflict"):
         preview(root)
     assert explorer.read_text() == "user file"
+
+
+def test_matching_installation_is_required_to_resume(root: Path) -> None:
+    content = workspace.runtime_files(ROOT)
+    runtime = workspace.fingerprint(content)
+    base = Path.home() / ".local/lib/argus" / runtime
+    for key, raw in content.items():
+        (base / key).parent.mkdir(parents=True, exist_ok=True)
+        (base / key).write_bytes(raw)
+    (base / ".runtime-id").write_text(runtime)
+    cli = base / ".venv/bin/argus"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o700)
+    folder = root / ".argus"
+    folder.mkdir()
+    (folder / "setup.json").write_text(json.dumps({"runtime": runtime, "verification": 2}))
+    assert not workspace.mismatch(str(root), runtime)
+    assert str(cli) in workspace.mismatch(str(root), "other")
+    path = folder / "argus.db"
+    with sqlite3.connect(path) as con:
+        con.execute("CREATE TABLE runs(run_id,status)")
+        con.execute("INSERT INTO runs VALUES('run_old','CLOSED')")
+    assert "run status run_old" in workspace.mismatch(str(root), "other", stopping=True)
+    with pytest.raises(Unfinished, match="run status run_old"):
+        workspace.inspect_store(path)
+    (base / "uv.lock").write_text("modified")
+    assert "Restore matching installation" in workspace.mismatch(str(root), runtime)
+    with pytest.raises(Unfinished, match="Restore the matching"):
+        workspace.inspect_store(path)
+    with sqlite3.connect(path) as con:
+        assert con.execute("SELECT status FROM runs").fetchone() == ("CLOSED",)
