@@ -21,7 +21,7 @@ from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.netlayer import Net
 from argus.store import pages, research
 from redirect_server import serving
-from test_honest_verification import AC1, FAULT, OB, _claim, _run, _step
+from test_honest_verification import AC1, FAULT, OB, _claim, _last_try, _run, _step
 from twin_browser import BROWSER
 from twin_workspace import commit, git
 
@@ -494,3 +494,263 @@ def test_multiword_search_and_each_repository_dependency(conn: sqlite3.Connectio
     mapper.refresh(conn, config, tmp_path)
     assert not research.facts(conn, scope)
     assert not research.facts(conn, research.criterion("DEMO-7", AC1, FAULT + " changed"))
+
+
+def test_research_payloads_and_graphql_proof() -> None:
+    from argus.integrations import lookup
+
+    url = BASE + "/graphql"
+    for raw in (
+        b'{"query":"{a}", "query":"{b}"}',
+        b'{"query":"query Q{a} query Q{b}"}',
+        b'{"query":"{a} query B{b}"}',
+        b"{",
+    ):
+        assert not netlayer.read_only(CFG, "POST", url, raw)
+    state = lookup.Lookup()
+    state.agency = research.Agency(
+        key="agency", storage=("localStorage",), path="/graphql", field="agencyId", operation="Me"
+    )
+    state.expected = "north"
+    doc = {"query": "query Me($agencyId:ID!){me(agencyId:$agencyId){id}}", "variables": {"agencyId": "north"}}
+    reply = b'{"data":{"me":{"id":1}}}'
+    state.observe("POST", url, json.dumps(doc | {"query": "query Me{me{id}}"}).encode(), 200, reply, {})
+    assert not state.proven
+    state.observe("GET", url + "?" + urlencode(doc | {"variables": json.dumps(doc["variables"])}), None, 200, reply, {})
+    assert state.proven
+    state.observe("POST", url, json.dumps(doc | {"variables": {"agencyId": "south"}}).encode(), 200, reply, {})
+    assert state.failures["conflicting agency"]
+    state.observe("POST", url, None, 403, b"", {})
+    assert not state.proven
+    state.observe("POST", url, None, 200, b"[", {})
+    assert state.failures["incomplete response"]
+
+
+@pytest.mark.asyncio
+async def test_subscription_loss_and_malformed_replies() -> None:
+    net = Net(Mock(), CFG)
+    ws = Mock(url="wss://app.example.com/graphql", close=AsyncMock())
+    await net.socket(ws)
+    ws.connect_to_server.assert_called_once()
+    net.research = True
+    doc = "subscription Watch($agencyId:ID!){rows(agencyId:$agencyId){id}}"
+    net.lookup.agency = research.Agency(
+        key="agency", storage=("localStorage",), path="/graphql", field="agencyId", subscription=doc
+    )
+    net.lookup.expected = "north"
+    other = Mock(url="wss://other.example.com/graphql", close=AsyncMock())
+    await net.socket(other)
+    other.connect_to_server.assert_not_called()
+    await net.socket(ws)
+    server = ws.connect_to_server.return_value
+    send, receive = ws.on_message.call_args.args[0], server.on_message.call_args.args[0]
+    for i in ("1", "2", "3"):
+        await send(
+            json.dumps({"type": "subscribe", "id": i, "payload": {"query": doc, "variables": {"agencyId": "north"}}})
+        )
+    await send('{"type":"complete","id":"1"}')
+    receive('{"type":"complete","id":"2"}')
+    receive('{"type":"next","id":"1","payload":{"data":{}}}')
+    receive('{"type":"error","id":"3"}')
+    receive("malformed")
+    await server.on_close.call_args.args[0](1000, "closed")
+    assert not net.lookup.received
+    assert net.lookup.failures == {"live updates unavailable": 2, "subscription error": 1, "unknown live response": 2}
+
+
+@pytest.mark.asyncio
+async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    from argus.engine.ports import BROWSER_STEP
+    from argus.integrations import session
+    from argus.store import events
+
+    rid, pid, _, _ = _run(conn)
+    lid = _claim(conn, rid)
+    shell = Mock(url=BASE + "/dashboard")
+    frame = Mock(url=BASE + "/units/u7")
+    shell.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=0)
+    frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    page = Mock(url=shell.url, frames=[shell, frame])
+    row = Mock(inner_text=AsyncMock(return_value="u7 red"), get_attribute=AsyncMock(side_effect=["u7", "/units/u7"]))
+    row.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
+    row.get_by_text.return_value.or_.return_value.filter.return_value.first.wait_for = AsyncMock()
+    monkeypatch.setattr(session.LeaseBrowser, "resolve", AsyncMock(return_value=(row, None, None)))
+    monkeypatch.setattr(session, "snapshot", AsyncMock(return_value="units"))
+    monkeypatch.setattr(session, "learn", AsyncMock())
+    net = Net(Mock(), CFG)
+    net.research = True
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
+    lease = Lease(lid, Mock(pages=[page]), net, Mock())
+    b = session.LeaseBrowser(lease, conn, BASE, rid, None, "explorer", None)
+    s = session.Session(b, conn, Mock(), base_url=BASE, run_id=rid, actor=f"explorer:{lid}")
+    rt = runtime.BrowserRuntime(Mock(), Mock(), conn, Mock(), Mock(), driver=Mock(spec=runtime.RuntimeDriver))
+    rt.sessions[lid] = s
+    with pytest.raises(runtime.LeaseRefused, match="read-only"):
+        await rt.command(lid, "eval", "true")
+    net.lookup.blocked_sockets = 1
+    batch = session.batch_steps(b'[{"op":"wait","value":"heading"},{"op":"wait","target":"row","value":"red"}]')
+    assert "Static results only" in await rt.batch(lid, batch)
+    assert rt.reached(lid, require_complete=True) == (pid, "/dashboard")
+    first, last = events.of_type(conn, BROWSER_STEP, run_id=rid)
+    assert first.page_id == last.page_id == pid and first.payload["frame"] == last.payload["frame"] == "/units/u7"
+    records = last.payload["records"]
+    assert isinstance(records, list) and research.scope("u7") in records
+    frame.url = "https://other.example.com/units/u7"
+    with pytest.raises(session.SessionError, match="origin"):
+        await b.assertion("red", None, "")
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=False))
+    with pytest.raises(session.SessionError, match="pending"):
+        await b.assertion("red", None, "")
+    net.lookup.received = True
+    assert "Incomplete lookup" in await rt.command(lid, "wait", "idle")
+    assert events.of_type(conn, BROWSER_STEP, run_id=rid)[-1].payload["live"] is True
+    with pytest.raises(ValueError, match="--missing"):
+        rt.reached(lid, require_complete=True)
+    lease.tenant_matches = AsyncMock(return_value=False)
+    with pytest.raises(session.SessionError, match="agency"):
+        await b.collect()
+    with pytest.raises(session.SessionError, match="agency"):
+        await s.wait("idle")
+
+
+@pytest.mark.asyncio
+async def test_preparation_refresh_and_missing_source(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = agency_fact(conn, tmp_path, BASE, "<button/>")
+    rid = _run(conn)[0]
+    net = Net(Mock(), CFG)
+    monkeypatch.setattr(net, "idle", AsyncMock(return_value=True))
+
+    async def load(url: str) -> None:
+        net.lookup.observe("GET", url + "/current?agencyId=north", None, 200, b"{}", {})
+
+    page = Mock(url=BASE, goto=load)
+    lease = Lease("L", Mock(pages=[page]), net, Mock())
+    pool = Mock(ensure_started=AsyncMock(), lease=AsyncMock(return_value=lease), release=AsyncMock())
+
+    def state(user: str) -> Any:
+        return {"origins": [{"origin": BASE, "localStorage": [{"name": "user", "value": user}]}]}
+
+    auth = Mock(state=Mock(return_value=state("7")))
+    rt = runtime.BrowserRuntime(pool, auth, conn, Mock(), Mock(config=config))
+    await rt.confirm_run(rid)
+    driver = rt.driver
+    assert isinstance(driver, runtime.PoolDriver)
+    initial = driver.prepare(rid, state("7"))
+    assert initial is pool.lease.call_args.args[1]
+    conn.execute("UPDATE runs SET build='two' WHERE run_id=?", (rid,))
+    assert driver.prepare(rid, state("7")) is not initial
+    auth.state.return_value = state("9")
+    await rt.confirm_run(rid)
+    refreshed: Any = pool.lease.call_args.args[1]
+    assert refreshed["sessionStorage"][BASE] == {"activeAgency:9": "north"}
+    conn.execute("UPDATE repos SET head_sha=NULL")
+    with pytest.raises(runtime.LeaseRefused, match="missing source"):
+        await rt.confirm_run(rid)
+    with pytest.raises(runtime.LeaseRefused, match="missing source"):
+        await driver.tenant(lease, rid)
+    with pytest.raises(runtime.LeaseRefused, match="preparation"):
+        await driver.tenant(lease, rid, prepare=True)
+    outsider = runtime.BrowserRuntime(
+        pool, auth, conn, Mock(), Mock(config=config), driver=Mock(spec=runtime.RuntimeDriver)
+    )
+    with pytest.raises(runtime.LeaseRefused, match="isolated"):
+        await outsider.confirm_run(rid)
+
+
+@pytest.mark.asyncio
+async def test_research_redirects_and_failure_accounting() -> None:
+    ctx = Mock(new_cdp_session=AsyncMock(side_effect=Error("no session")))
+    net = Net(ctx, CFG)
+    net.research = True
+    net.lookup.agency = research.Agency(key="agency", storage=("localStorage",), path="/current", field="agencyId")
+    net.lookup.expected = "north"
+    proof = Mock(status=200, headers={}, dispose=AsyncMock())
+    ctx.request.fetch = AsyncMock(return_value=proof)
+    await net.request("GET", BASE + "/current?agencyId=north")
+    assert net.lookup.proven
+    redirect = Mock(status=302, headers={"location": "/dashboard"}, dispose=AsyncMock())
+    route = Mock(fetch=AsyncMock(return_value=redirect), abort=AsyncMock(), fulfill=AsyncMock())
+    page = Mock(url=BASE)
+    doc = Mock(
+        method="GET", resource_type="document", url=BASE, headers={}, post_data_buffer=None, frame=Mock(page=page)
+    )
+    await net._handle(route, doc)
+    assert not net.lookup.proven and net.lookup.failures["unprotected redirect"] == 1
+    route.abort.assert_awaited_once()
+    route.fulfill.assert_not_awaited()
+    for path in ("/v1/traces", "/change"):
+        request = Mock(method="POST", resource_type="fetch", url=BASE + path, headers={}, post_data_buffer=b"{}")
+        await net._handle(route, request)
+    assert net.lookup.failures["blocked write"] == 1
+    errors = Mock(status=200, headers={}, body=AsyncMock(return_value=b'{"errors":[{}]}'), dispose=AsyncMock())
+    redirect.headers = {"location": "/graphql?query=%7Bitems%7D"}
+    route.fetch = AsyncMock(side_effect=[redirect, errors])
+    request = Mock(
+        method="GET",
+        resource_type="fetch",
+        url=BASE + "/list",
+        headers={},
+        post_data_buffer=None,
+        frame=Mock(page=page),
+    )
+    await net._handle(route, request)
+    assert route.fetch.await_count == 2 and net.lookup.failures["GraphQL errors or incomplete data"] == 1
+    request.failure = "connection lost"
+    net._on_done(request)
+    assert net.lookup.failures["read failed"] == 1
+
+
+def test_reject_unrelated_action_wrong_record_and_unobserved_search(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn)
+    lid = _last_try(conn, rid)
+    with pytest.raises(ValueError, match="No search recorded"):
+        leases.record_page(conn, lid, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "unit list"})
+    _step(conn, rid, lid, pid)
+    _step(conn, rid, lid, pid, "click")
+
+    def record(text: str) -> leases.Recorded:
+        return leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            assertions={AC1: text},
+            data={AC1: ("other-unit", "all units | Fault")},
+        )
+
+    with pytest.raises(ValueError, match="final browser wait"):
+        record("red")
+    _step(conn, rid, lid, pid)
+    with pytest.raises(ValueError, match="final browser wait"):
+        record("Loading...")
+    rec = record("red")
+    assert "qualifying record" in rec.downgraded[ac]
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"), [("data", "qualifying record"), ("rule", "expected result"), ("stale", "source changed")]
+)
+def test_unresolved_requirements_cannot_be_bypassed(conn: sqlite3.Connection, kind: str, reason: str) -> None:
+    goal = "Show the status badge"
+    rid, pid, ac, _ = _run(conn, ac_text=goal)
+    key = research.scope(research.criterion("DEMO-7", AC1, goal))
+    src = '[["web","removed.ts",1,"expected","digest"]]' if kind == "stale" else "[]"
+    conn.execute(
+        "INSERT INTO research VALUES(?,?,?,?,'{}')", (key, "rule" if kind == "stale" else kind, "Check list", src)
+    )
+    lid = _claim(conn, rid)
+    _step(conn, rid, lid, pid)
+    result = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="badge",
+        rule="color on",
+        assertions={AC1: "red"},
+        no_preconditions=[AC1] if kind == "data" else [],
+    )
+    assert reason in result.downgraded[ac]

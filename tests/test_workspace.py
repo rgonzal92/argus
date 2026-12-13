@@ -14,6 +14,7 @@ from argus.core.config import parse_config
 from argus.store import db, runs
 from argus.store.preflight import Unfinished
 from argus.surface import admin, workspace
+from argus.surface import cli as command
 from argus.surface.context import Args, Ctx
 from conftest import ROOT
 
@@ -335,6 +336,9 @@ def test_matching_installation_is_required_to_resume(root: Path) -> None:
     cli.chmod(0o700)
     folder = root / ".argus"
     folder.mkdir()
+    (folder / "setup.json").write_text(json.dumps({"runtime": runtime}))
+    assert "matching plugin" in workspace.mismatch(str(root), runtime)
+    assert not workspace.mismatch(str(root), "other", stopping=True)
     (folder / "setup.json").write_text(json.dumps({"runtime": runtime, "verification": 2}))
     assert not workspace.mismatch(str(root), runtime)
     assert str(cli) in workspace.mismatch(str(root), "other")
@@ -351,3 +355,14 @@ def test_matching_installation_is_required_to_resume(root: Path) -> None:
         workspace.inspect_store(path)
     with sqlite3.connect(path) as con:
         assert con.execute("SELECT status FROM runs").fetchone() == ("CLOSED",)
+
+
+def test_invalid_marker_stops_before_daemon(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = root / ".argus"
+    folder.mkdir()
+    (folder / "setup.json").write_text("{")
+    monkeypatch.chdir(root)
+    assert command.main(["run", "status"]) == 3
+    assert "Restore setup.json" in capsys.readouterr().err
