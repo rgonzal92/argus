@@ -588,7 +588,8 @@ async def test_scoped_wait_and_batched_frame_proof(conn: sqlite3.Connection, mon
     match.element_handle = AsyncMock(return_value=Mock(owner_frame=AsyncMock(return_value=frame)))
     match.inner_text = AsyncMock(return_value="red")
     match.wait_for = AsyncMock()
-    match.evaluate = AsyncMock(return_value=[False, ["u7"]])
+    match.evaluate = AsyncMock(return_value=[False, ["u7"], "red"])
+    frame.get_by_text.return_value.filter.return_value.first.evaluate = AsyncMock(return_value=[False, [], "heading"])
     monkeypatch.setattr(session.LeaseBrowser, "resolve", AsyncMock(return_value=(row, None, None)))
     monkeypatch.setattr(session, "snapshot", AsyncMock(return_value="units"))
     monkeypatch.setattr(session, "learn", AsyncMock())
@@ -1208,6 +1209,10 @@ async def test_chromium_scopes_proof_to_the_visible_record_and_detects_a_later_s
             browser.sessions[lid] = s
             await browser.command(lid, "wait", "red")
             assert browser.reached(lid, require_complete=True) == (pid, "/units/u7")
+            await browser.recheck(lid)
+            await page.locator("aside b").evaluate("el => el.textContent = 'green'")
+            with pytest.raises(ValueError, match="evidence"):
+                await browser.recheck(lid)
             await page.evaluate("history.replaceState({}, '', '/dashboard')")
             with pytest.raises(ValueError, match="evidence changed"):
                 browser.reached(lid, require_complete=True)
@@ -1329,3 +1334,40 @@ def test_ticket_does_not_support_arbitrary_text(conn: sqlite3.Connection) -> Non
         assertions={AC1: "green"},
     )
     assert ac in rec.downgraded
+
+
+def test_wrong_record_setting_cannot_prove_result(conn: sqlite3.Connection) -> None:
+    rid, pid, ac, _ = _run(conn)
+    key = research.scope(research.criterion("DEMO-7", AC1, FAULT))
+    conn.execute("INSERT INTO research VALUES(?,'rule','color','[]',?)", (key, json.dumps({"settings": ["Color"]})))
+    lid = _last_try(conn, rid)
+    _step(conn, rid, lid, pid, value="Color: On", records=[research.scope("other")])
+    _step(conn, rid, lid, pid)
+    rec = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={ac: (OB.VERIFIED, None, None)},
+        checked="chip",
+        data={AC1: ("u-fault-7", "units | Fault")},
+        rule="Color=On",
+        expected="red",
+        assertions={AC1: "red"},
+    )
+    assert ac in rec.downgraded
+
+
+def test_failure_without_observation(conn: sqlite3.Connection) -> None:
+    rid, _, ac, _ = _run(conn)
+    lid = _claim(conn, rid)
+    rec = leases.record_page(conn, lid, outcome="done", resolutions={ac: (OB.FAILED, "bug", None)})
+    assert ac in rec.downgraded
+
+
+def test_incomplete_pagination(conn: sqlite3.Connection) -> None:
+    rid, pid, _, _ = _run(conn)
+    lid = _claim(conn, rid)
+    for op, value in [("select", "Fault"), ("wait", "1 of 5"), ("wait", "No results")]:
+        _step(conn, rid, lid, pid, op, value=value, frame="/units")
+    with pytest.raises(ValueError, match="--missing"):
+        leases.record_page(conn, lid, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "/units | Fault"})

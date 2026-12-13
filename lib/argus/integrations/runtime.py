@@ -33,7 +33,7 @@ from argus.integrations import env_seed, macros, monitors, page_check, probes
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call, origin_of
-from argus.integrations.session import LeaseBrowser, Session, SessionError
+from argus.integrations.session import RENDERED, LeaseBrowser, Session, SessionError
 from argus.store import events, fixtures, research, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
@@ -247,8 +247,7 @@ class PoolDriver:
                 raise LeaseRefused(why)
             net = lease.network
             proof = net.lookup
-            proof.agency = research.agency(self.conn)
-            proof.expected = app.qa_tenant_id
+            proof.agency, proof.expected = research.agency(self.conn), app.qa_tenant_id
             if not proof.agency or run_id not in self._prepared:
                 raise self.block(run_id, "QA agency missing source-confirmed preparation")
             page = await lease.page()
@@ -482,8 +481,7 @@ class BrowserRuntime:
         if page is None or (run := runs.get(self.conn, page.run_id)) is None:
             raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
         s, settle = await self.driver.open_session(lease_id, run)
-        self._settle[lease_id] = settle
-        self.sessions[lease_id] = s
+        self._settle[lease_id], self.sessions[lease_id] = settle, s
         return s
 
     async def _heartbeat(self, lease_id: str) -> bool:
@@ -492,7 +490,7 @@ class BrowserRuntime:
             return run_pages.heartbeat(self.conn, lease_id, now=now, ttl_ms=run_pages.LEASE_TTL_MS)
 
     async def _exec(self, lease_id: str, op: str, call: Callable[[Session], Awaitable[str]]) -> str:
-        async with self._locks.setdefault(lease_id, asyncio.Lock()):
+        async with self.record_lock(lease_id):
             if self.fails.get(lease_id, 0) >= self.breaker:
                 why = f"{self.breaker} browser commands in a row failed on lease {lease_id}"
                 raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
@@ -561,6 +559,7 @@ class BrowserRuntime:
                                 body["live"] = live
                             body.update(
                                 {
+                                    "session": s.session_id,
                                     "path": mask(path),
                                     "frame": mask(frame),
                                     "records": list(records),
@@ -620,6 +619,22 @@ class BrowserRuntime:
     async def probe(self, lease_id: str, name: str, form: str | None = None) -> str:
         return await self._exec(lease_id, "probe", lambda s: s.probe(name, form))
 
+    def record_lock(self, lease_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(lease_id, asyncio.Lock())
+
+    async def recheck(self, lease_id: str) -> None:
+        if (s := self.sessions.get(lease_id)) and isinstance(b := s.browser, LeaseBrowser) and b.lease.network.research:
+            with contextlib.suppress(Error):
+                if (
+                    b.proof
+                    and (not b.lease.tenant_matches or await b.lease.tenant_matches())
+                    and await b.proof[4].evaluate(RENDERED, timeout=1000) == b.proof[5]
+                    and await b.proof[4].is_visible()
+                    and self.reached(lease_id, require_complete=True)
+                ):
+                    return
+            raise ValueError("Browser evidence changed. Repeat the final wait or use --missing.")
+
     def reached(self, lease_id: str, *, require_complete: bool = False) -> tuple[int | None, str] | None:
         """Where the lease's browser is now: (the stored page, None on a page the store lacks; its URL path). None
         with no session."""
@@ -632,7 +647,7 @@ class BrowserRuntime:
         ):
             net = adapter.lease.network
             if adapter.proof:
-                page, frame, top, url = adapter.proof
+                page, frame, top, url, *_ = adapter.proof
                 if (
                     not adapter.lease.context.pages
                     or page is not adapter.lease.context.pages[-1]
@@ -651,16 +666,15 @@ class BrowserRuntime:
         return (s.page_id, s.path) if s is not None else None
 
     async def finish(self, lease_id: str, ac_macros: dict[str, str | None], *, source_run: str) -> None:
-        async with self._locks.setdefault(lease_id, asyncio.Lock()):
+        async with self.record_lock(lease_id):
             if (s := self.sessions.get(lease_id)) is not None:
                 for name, text in ac_macros.items():
                     await s.harvest(name, source_run=source_run, assert_text=text)
             await self.drop(lease_id)
 
     async def drop(self, lease_id: str) -> None:
-        self.sessions.pop(lease_id, None)
-        self._locks.pop(lease_id, None)
-        self.fails.pop(lease_id, None)
+        for cache in (self.sessions, self._locks, self.fails):
+            cache.pop(lease_id, None)
         if settle := self._settle.pop(lease_id, None):
             with contextlib.suppress(Exception):
                 await settle()

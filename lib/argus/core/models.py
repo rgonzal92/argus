@@ -355,7 +355,7 @@ def matches_assertion(text: str | None, op: object, value: object, expected: str
     )
 
 
-def missing_settings(settings: set[str], rule: str, prior: list[Event]) -> str:
+def missing_settings(settings: set[str], rule: str, prior: list[Event], record: str = "") -> str:
     """Bind each named input to a scoped, exact wait before the result. The latest observation wins."""
     seen = {}
     for step in prior:
@@ -367,7 +367,8 @@ def missing_settings(settings: set[str], rule: str, prior: list[Event]) -> str:
             and matches_assertion(value, p.get("op"), value)
             and (m := re.fullmatch(r"([^:=|]+?)\s*[:=]\s*(.+)", value))
         ):
-            seen[m[1]] = m[2]
+            records = p.get("records")
+            seen[m[1]] = m[2] if not records or (isinstance(records, list) and record in records) else ""
     claimed = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
     missing = sorted(k for k in settings | claimed.keys() if not claimed.get(k) or seen.get(k) != claimed[k])
     return "missing scoped setting wait for " + (", ".join(missing) or "name=value") if missing or not claimed else ""
