@@ -327,38 +327,33 @@ class LeaseBrowser:
                     .first
                 )
                 await target.wait_for(timeout=self.timeout_ms)
+                frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame()
+                if not frame or " ".join((await target.inner_text()).split()) != what:
+                    raise SessionError("Wait for the exact rendered text")
             else:
-                await wait_for_text(page, what, self.timeout_ms, exact=True)
-            for frame in page.frames:
-                if target:
-                    frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame() or frame
-                elif not await frame.get_by_text(what, exact=True).filter(visible=True).count():
-                    continue
-                if not is_staging(self.lease.network.cfg, frame.url):
-                    raise SessionError("Unconfirmed assertion origin")
-                self.proof = (page, frame, page.url, frame.url)
-                self.frame_url = frame.url
-                self.mode = (
-                    "frame"
-                    if frame is not page.main_frame
-                    else "popup"
-                    if page is not self.lease.context.pages[0]
-                    else "shell"
-                )
-                if target:
-                    # Bind proof to the matched element's nearest record, never surrounding text.
-                    overlay, identity = await target.evaluate("""el => {
-                        const row = el.closest('[data-id],[data-itemid],a[href]');
-                        const overlay=!!el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
-                        if (!row) return [overlay,[]];
-                        const id = row.dataset.id || row.dataset.itemid;
-                        return [overlay,[id, row.origin === location.origin && row.pathname].filter(Boolean)];
-                    }""")
-                    self.mode = "overlay" if overlay else self.mode
-                    self.records = tuple(research.scope(v) for v in identity)
-                self.live = tuple(self.lease.network.lookup.live(self.records))
-                return
-            raise SessionError("Wait for the exact expected text on the required screen")
+                frame = await wait_for_text(page, what, self.timeout_ms, exact=True)
+            if not is_staging(self.lease.network.cfg, frame.url):
+                raise SessionError("Unconfirmed assertion origin")
+            self.proof, self.frame_url = (page, frame, page.url, frame.url), frame.url
+            self.mode = (
+                "frame"
+                if frame is not page.main_frame
+                else "popup"
+                if page is not self.lease.context.pages[0]
+                else "shell"
+            )
+            if target:
+                # Bind proof to the matched element's nearest record, never surrounding text.
+                overlay, identity = await target.evaluate("""el => {
+                    const row = el.closest('[data-id],[data-itemid],a[href]');
+                    const overlay=!!el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
+                    if (!row) return [overlay,[]];
+                    const id = row.dataset.id || row.dataset.itemid;
+                    return [overlay,[id, row.origin === location.origin && row.pathname].filter(Boolean)];
+                }""")
+                self.mode = "overlay" if overlay else self.mode
+                self.records = tuple(research.scope(v) for v in identity)
+            self.live = tuple(self.lease.network.lookup.live(self.records))
 
     async def eval(self, expression: str, scope: str | None = None, *, refs: str = "") -> object:
         with _errors("eval: "):

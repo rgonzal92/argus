@@ -47,7 +47,7 @@ RENDERERS = """SELECT p.route_pattern,r.repo_id,r.rel_path,r.line,c.repo_id,c.re
     JOIN code_nodes c ON c.node_id=e.dst AND c.kind='component' WHERE r.kind='route'"""
 
 
-def static_screen(conn: sqlite3.Connection, f: Fact, goal: str, lines: list[str]) -> str:
+def static_screen(conn: sqlite3.Connection, f: Fact, goal: str, lines: list[str]) -> dict[str, str]:
     """Only a complete static render of the literal under test can waive setting reads."""
     cited = dict(zip(sorted(set(f.sources)), lines, strict=True))
     for route, repo, path, line, ui, file, start, name in conn.execute(RENDERERS):
@@ -63,9 +63,9 @@ def static_screen(conn: sqlite3.Connection, f: Fact, goal: str, lines: list[str]
                 )
             )
             and m[2].strip()
-            and m[2].strip() in goal
+            and re.search(r"(?<!\w)" + re.escape(m[2].strip()) + r"(?!\w)", goal)
         ):
-            return str(route)
+            return {"static": str(route), "literal": m[2].strip()}
     raise ValueError("Cite the route and its static renderer. Otherwise supply a rule and current values.")
 
 
@@ -133,7 +133,7 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
     settings = sorted(set(f.settings).union(re.findall(r"\bsettings\??\.(\w+)", evidence)))
     detail = encode_json({"settings": settings} if f.kind == "rule" else route).decode()
     if f.kind == "independent":
-        detail = encode_json({"static": static_screen(conn, f, criteria[f.ac], lines)}).decode()
+        detail = encode_json(static_screen(conn, f, criteria[f.ac], lines)).decode()
     rows: list[tuple[str, ...]] = [
         (
             research.scope(research.criterion(ticket, f.ac, criteria[f.ac])),

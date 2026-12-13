@@ -253,7 +253,14 @@ def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlit
         for ac in (AC1, AC2):  # the second has a macro but no obligation in this Run
             name = ac_macro_name(KEY, ac, AC1_TEXT)
             navigation.save_macro(
-                conn, NavMacro(name=name, target_page_id=ids["/items"], steps=(step,)), source_run=run_id
+                conn,
+                NavMacro(
+                    name=name,
+                    target_page_id=ids["/items"],
+                    steps=(step, MacroStep(op=MacroOp.WAIT, value="number")),
+                    assert_text="number",
+                ),
+                source_run=run_id,
             )
     _record(conn, run_id, ids["/members"])
     tasks = prepass.pending(conn, run_id)

@@ -336,6 +336,10 @@ NET_TRACE = "net.trace"  # a trace id the pre-pass saw on a page; the backend sw
 ENV_WARNING = "env.warning"  # the pre-pass went on despite an env check warning (an unknown Build, say)
 
 
+def ticket_result(goal: str, text: str | None) -> bool:
+    return bool(text and re.search(r"(?<!\w)" + re.escape(text) + r"(?!\w)", goal))
+
+
 def matches_assertion(text: str | None, op: object, value: object, expected: str = "") -> bool:
     """A reusable check ends with the same visible, safe text at recording and replay."""
     return bool(

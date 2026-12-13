@@ -373,7 +373,9 @@ def _verify(
     a doubted VERIFIED is recorded UNVERIFIED): (run, page ids, obligation, lease)."""
     run_id, ids = _run(conn, routes)
     top = max(routes, key=lambda r: routes[r])
-    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids[top])
+    ac = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids[top]
+    )
     for _ in range(tries - 1):
         leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_000)
     claim = _claim(conn, run_id, 1_000)
@@ -538,7 +540,9 @@ def test_a_verify_without_an_interaction_or_a_check_is_unverified(
 
 def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
-    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    ac = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids["/a"]
+    )
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     claim = _claim(conn, run_id, 1_000)
     _did(conn, run_id, claim.lease_id, ids["/a"])
@@ -663,7 +667,9 @@ def test_record_page_blocked_marks_the_page_blocked(conn: sqlite3.Connection) ->
 def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     conn.execute("UPDATE runs SET mode = 'VERIFY', ticket_key = 'DEMO-7' WHERE run_id = ?", (run_id,))
-    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    ac = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids["/a"]
+    )
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     lease = _claim(conn, run_id, 1_000).lease_id
     obs = BugObservation(title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
@@ -681,7 +687,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
         assertions={AC1: "Saved"},
         now=1_001,
     )
-    assert rec.bug_id is not None and rec.ac_macros == {ac_macro_name("DEMO-7", AC1, "Saves"): None}
+    assert rec.bug_id is not None and rec.ac_macros == {ac_macro_name("DEMO-7", AC1, "Saves and displays Saved"): None}
     assert {o.obligation_id: o.bug_id for o in coverage.for_run(conn, run_id)} == {ac: None, odd: rec.bug_id}
     (_, step) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
     assert (
@@ -720,7 +726,9 @@ def test_a_refused_record_files_no_finding(conn: sqlite3.Connection) -> None:
 
 def test_a_stale_lease_cannot_record(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
-    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    ac = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids["/a"]
+    )
     old = _claim(conn, run_id, 1_000)
     with pytest.raises(StaleLease):  # expired, though no claim has re-queued it yet
         leases.record_page(conn, old.lease_id, outcome="done", resolutions={}, now=1_000 + TTL)
@@ -754,7 +762,9 @@ def test_record_page_refuses_an_obligation_of_another_run_and_rolls_back(conn: s
 
 def test_record_page_refuses_a_run_wide_obligation_and_the_run_does_not_close(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
-    ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
+    ac = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids["/a"]
+    )
     drift = coverage.add(conn, run_id, ObligationKind.DRIFT, "ticket", "Changed since planned")
     sweep = coverage.add(conn, run_id, ObligationKind.BACKEND_SWEEP, "backend", "No backend errors")
     claim = _claim(conn, run_id, 1_000)

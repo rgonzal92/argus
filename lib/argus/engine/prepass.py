@@ -20,7 +20,7 @@ from types import EllipsisType
 import msgspec
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
-from argus.core.models import JsonValue, RunRecord
+from argus.core.models import JsonValue, RunRecord, ticket_result
 from argus.engine import build_change, decisions, fsm, hydrator, leases, obligations, triage
 from argus.engine.ports import (
     ENV_WARNING,
@@ -114,10 +114,12 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
         key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
         names = (
             [
-                ac_macro_name(key, o.ref, o.text)
+                name
                 for o in mine
+                for name in [ac_macro_name(key, o.ref, o.text)]
+                if (saved := navigation.macro_by_name(conn, name, run_id)) and ticket_result(o.text, saved.assert_text)
                 if not research.binding(conn, run_id, o.ref)
-                and not research.needs_live(conn, research.key(conn, run_id, o.ref, o.text))
+                and not research.needs_live(conn, research.key(conn, run_id, o.ref, o.text), saved.assert_text)
                 and not research.requires_updates(conn, research.key(conn, run_id, o.ref, o.text))
                 and not hydrator.preconditions(o.text)
                 and not any(k == "data" for k, _, _ in research.facts(conn, research.key(conn, run_id, o.ref, o.text)))
@@ -125,7 +127,7 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
             if key
             else []
         )
-        acs = tuple(n for n in names if navigation.macro_by_name(conn, n, run_id))
+        acs = tuple(names)
         task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build)
         tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))
     return tasks
