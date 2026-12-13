@@ -75,7 +75,8 @@ def main() -> None:
     parser.add_argument("--sources", help="JSON list of {id, root, role} objects, or [] to skip")
     parser.add_argument("--settings", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--apply", metavar="PREVIEW_ID")
-    args = parser.parse_args()
+    # The installed interpreter receives the choices as data on stdin. Validate them and the preview again.
+    args = parser.parse_args(json.load(sys.stdin) if sys.argv[1:] == ["--apply", "-"] else None)
     if (args.action == "setup") != (args.url is not None):
         parser.error("setup requires --url. update uses the existing URL.")
     root = Path.cwd()
@@ -123,7 +124,10 @@ def main() -> None:
         return
     if Path(sys.prefix) != dest / ".venv":
         python = dest / ".venv/bin/python"
-        os.execv(python, [str(python), "-IB", str(__file__), *sys.argv[1:]])  # noqa: S606 - installed interpreter
+        result = subprocess.run(
+            [python, "-IB", str(__file__), "--apply", "-"], input=json.dumps(sys.argv[1:]).encode(), check=False
+        )
+        sys.exit(result.returncode)
     from argus.surface import admin, context
 
     try:
