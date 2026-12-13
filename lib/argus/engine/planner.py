@@ -102,6 +102,7 @@ def build(
     `sweep` False ([grafana] sweep = false): no backend sweep obligation. `facts.criterion_hint`
     gives what the code says about an unsettled criterion: it is added to the criterion's reason, nothing else."""
     table = _page_table(conn)
+    page_ids = {row.route: pid for pid, row in table.items()}
     named: dict[int, PageReason] = {}
     for route in extra:
         if (page_id := pages.resolve_page(conn, route)) is None:
@@ -135,9 +136,18 @@ def build(
     for ac in acs:
         key = research.criterion(run.ticket_key, ac.id, ac.text)
         assignments = research.screens(conn, key)
+        unsupported = (
+            pending
+            and pending[0]
+            and (
+                not assignments
+                or research.facts(conn, key, stale=True)
+                or (research.needs_live(conn, key) and not any(k == "rule" for k, _, _ in research.facts(conn, key)))
+            )
+        )
         problem = unsettled.pop(ac.id, "")
         for route, group, params in assignments or [("", "", "{}")]:
-            page_id = pages.page_id(conn, route) if route else _ac_page(conn, ac, table, ranked or list(named))
+            page_id = page_ids.get(route) if route else _ac_page(conn, ac, table, ranked or list(named))
             ref = f"{ac.id}@{page_id}" if len(assignments) > 1 or params != "{}" else ac.id
             if params != "{}":
                 ref += "-" + research.scope(params)[:12]
@@ -153,17 +163,7 @@ def build(
             named.setdefault(page_id, PageReason.TICKET)
             if not group:
                 required.add(page_id)
-            if (
-                pending
-                and pending[0]
-                and (
-                    not route
-                    or research.facts(conn, key, stale=True)
-                    or (
-                        research.needs_live(conn, key) and not any(k == "rule" for k, _, _ in research.facts(conn, key))
-                    )
-                )
-            ):
+            if unsupported:
                 unsettled[ref] = problem or "missing source-backed rule or screen"
             elif old and old.page_id == page_id:
                 # Later decisions apply on the next Run.

@@ -107,7 +107,7 @@ async def check(
             why = f"no value for {names}: no URL visited, {where} and no URL in the ticket names one"
             return PageOutcome(PrepassResult.ERROR, error=f"{why}; set it under [app.route_params]")
         if missing := await browser.open(urljoin(base_url, path)):
-            return await _not_found(conn, cas, browser, task, f"{path} was not found ({missing})", up, base_url)
+            return await _not_found(conn, cas, browser, task, path, f"{path} was not found ({missing})", up, base_url)
     await browser.learn()
     shot = await browser.screenshot()
     if browser.at_sign_in():
@@ -149,14 +149,21 @@ async def check(
 
 
 async def _not_found(
-    conn: sqlite3.Connection, cas: CAS, browser: Browser, task: PageTask, why: str, up: str | None, base_url: str
+    conn: sqlite3.Connection,
+    cas: CAS,
+    browser: Browser,
+    task: PageTask,
+    path: str,
+    why: str,
+    up: str | None,
+    base_url: str,
 ) -> PageOutcome:
     """A planned URL the app says is not found: an error with the reason, never clean (its obligation stays open),
     the route's learned values forgotten, and the page reached through a link on the page above when one leads
     there, said in the error so the explorer starts from there."""
     shot = (cas.put(await browser.screenshot()),)
     async with awrite(conn):
-        route_values.forget(conn, task.route, task.run_id)
+        route_values.forget(conn, task.route, task.run_id, path)
     if up is None:
         return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no page above to reach it from")
     await browser.open(urljoin(base_url, up))

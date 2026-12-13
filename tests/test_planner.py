@@ -665,7 +665,7 @@ def test_required_screens_and_explicit_alternatives(conn: sqlite3.Connection, ca
     )
     results = summary.status(conn, rid).verdict.screens
     assert any("/list FAILED" in line for line in results)
-    assert results[-1] == AC[1] + " overall VERIFIED"
+    assert results[-1] == AC[1] + " overall FAILED"
 
 
 def test_tabs_on_one_route_keep_distinct_steps_and_results(conn: sqlite3.Connection, cas: CAS) -> None:
@@ -732,3 +732,25 @@ def test_source_routed_unsettled_criterion_keeps_its_hint_and_cap(conn: sqlite3.
     assert ob.hint and "max 200" in ob.hint and ob.status is ObligationStatus.OPEN
     obligations.prepass_checked(conn, rid, pid, clean=True, passed=[ob.ref])
     assert coverage.for_run(conn, rid, kind=K.ACCEPTANCE_CRITERION)[0].status is ObligationStatus.UNVERIFIED
+
+
+def test_hundred_tabs_share_lookup_and_report_queries(conn: sqlite3.Connection, cas: CAS) -> None:
+    from argus.engine import summary
+    from argus.store import research
+
+    pattern = "/orders/:tab"
+    _pages(conn, pattern)
+    facts = FakeFacts()
+    rid = _hydrated(conn, cas, facts, "Orders\nAC1: Check all views").run_id
+    key = research.scope(research.criterion(KEY, AC[1], "Check all views"))
+    detail = research.Serving(tabs={"tab": tuple(map(str, range(100)))})
+    conn.execute("INSERT INTO research VALUES(?,'route',?,'[]',?)", (key, pattern, encode_json(detail).decode()))
+    queries: list[str] = []
+    conn.set_trace_callback(queries.append)
+    planner.plan(conn, cas, rid, facts, sweep=False)
+    assert sum("FROM research " in q or "SELECT page_id FROM pages WHERE" in q for q in queries) < 10
+    rows = coverage.for_run(conn, rid)
+    queries.clear()
+    assert len(summary.screen_results(conn, rid, rows)) == 101
+    assert len(queries) == 2
+    conn.set_trace_callback(None)

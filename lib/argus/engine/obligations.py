@@ -126,6 +126,11 @@ def explored(
 
 def alternatives(conn: Conn, run_id: str, rows: list[Obligation] | None = None) -> set[str]:
     checks = rows if rows is not None else coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION, active=True)
+    unresolved = {
+        o.ref
+        for o in checks
+        if not o.archived and o.kind is K.ACCEPTANCE_CRITERION and o.status in (O.OPEN, O.UNVERIFIED)
+    }
     verified = {o.ref for o in checks if not o.archived and o.kind is K.ACCEPTANCE_CRITERION and o.status is O.VERIFIED}
     return {
         ref
@@ -135,7 +140,7 @@ def alternatives(conn: Conn, run_id: str, rows: list[Obligation] | None = None) 
         WHERE s.run_id=? AND s.alternative<>'' AND winner.ref<>s.ref""",
             (run_id,),
         )
-        if winner in verified
+        if winner in verified and ref in unresolved
     }
 
 

@@ -95,3 +95,14 @@ def test_many_links_keep_last_valid_value_with_one_write(conn: sqlite3.Connectio
     assert _learn(conn, [f"/members/{i}" for i in range(500)] + ["/members/:memberId"]) == 500
     assert conn.total_changes == before + 1
     assert route_values.learned(conn)["/members/:memberId"][0] == "/members/499"
+
+
+def test_failed_concrete_candidate_keeps_other_links(conn: sqlite3.Connection) -> None:
+    from argus.store import pages
+
+    route = "/members/:memberId"
+    route_values.learn(conn, ["/members/7", "/members/8"], "link", run_id="run")
+    route_values.forget(conn, route, "run", "/members/8")
+    assert route_values.learned(conn, run_id="run")[route][0] == "/members/7"
+    assert pages.resolve_page(conn, "/members/7#unknown") is None
+    assert not route_values.on_screen(conn, route, "run", "ac", "/members/7", "frame")
