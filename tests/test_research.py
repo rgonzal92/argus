@@ -167,3 +167,43 @@ def test_research_network() -> None:
     assert network._check("GET", BASE, None) is None
     assert network._check("POST", BASE, b"{}") is not None
     assert not netlayer.read_only(CFG, "POST", BASE + "/graphql", b'{"query":"query List {items}","extra":true}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("custom", "Cannot verify"),
+        ("timeout", "Cannot confirm"),
+        ("write", "attempted a write"),
+        ("volatile", "did not persist"),
+    ],
+)
+async def test_unsafe_agency_selection_blocks(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, failure: str, reason: str
+) -> None:
+    monkeypatch.setattr(research, "facts", lambda *_: [("tenant", "picker", "source")])
+    app = AppConfig(staging_hosts=("app.example.com",), qa_tenant_id="north", base_url=BASE)
+    driver = runtime.PoolDriver(Mock(), Mock(), conn, Mock(), Mock(config=WorkspaceConfig(app=app)))
+    page = Mock(url=BASE, reload=AsyncMock())
+    network = Net(Mock(), CFG)
+    lease = Lease("L", Mock(pages=[page]), network, Mock())
+    control = page.get_by_test_id.return_value
+    control.wait_for = AsyncMock(side_effect=Error("unavailable") if failure == "timeout" else None)
+    control.evaluate = AsyncMock(return_value=failure != "custom")
+    control.input_value = AsyncMock(return_value="other")
+
+    async def switch(**kwargs: object) -> None:
+        if failure == "write":
+            block = network._check("POST", BASE, b"{}")
+            assert block and block.rule == "research"
+            network.blocks.append(block)
+
+    control.select_option = AsyncMock(side_effect=switch)
+    with pytest.raises(runtime.LeaseRefused, match=reason):
+        await driver.tenant(lease, _run(conn)[0], prepare=True)
+    assert not network.research
+    if failure in ("custom", "timeout"):
+        control.select_option.assert_not_awaited()
+    if failure == "write":
+        page.reload.assert_not_awaited()
