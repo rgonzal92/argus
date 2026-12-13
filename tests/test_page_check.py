@@ -393,7 +393,7 @@ async def test_lease_repro_runs_and_collects_then_releases(conn: sqlite3.Connect
     frame = Mock(url=page.url)
     page.frames = [frame]
     frame.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
-    frame.get_by_text.return_value.filter.return_value.evaluate_all = AsyncMock(return_value=[0])
+    frame.get_by_text.return_value.filter.return_value.first.evaluate = AsyncMock(return_value=True)
     frame.get_by_text.return_value.filter.return_value.first.inner_text = AsyncMock(return_value="ready")
     adapter = LeaseRepro(conn, lease, Mock(collect=AsyncMock(return_value=[_hit("proof")])), BASE, plan)
     await adapter.run_step(plan.steps[0])

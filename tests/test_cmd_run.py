@@ -174,6 +174,15 @@ def planned(ctx: Ctx) -> str:
     ok(ctx, cmd_run.run_plan, run_id, "--research", tw.screen_facts(ctx.db(), fault=f"AC-{3}:" in hydrated))
     ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     assert last(ok(ctx, cmd_run.run_plan, run_id)) == f"next: argus run prepass {run_id}"
+    conn = ctx.db()
+    for o in coverage.for_run(conn, run_id, kind=ObligationKind.ACCEPTANCE_CRITERION):
+        conn.execute(
+            "DELETE FROM research WHERE kind='rule' AND scope=?",
+            (research.scope(research.criterion(KEY, o.ref, o.text)),),
+        )
+        tw.display_rule(
+            conn, o.ref, o.text, pages.route(conn, o.page_id or 0) or "", "red" if o.ref == f"AC-{3}" else "12 minutes"
+        )
     return run_id
 
 
@@ -779,7 +788,7 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
         "--rule",
         "Mode=enabled | Drift is numeric",
         "--expected",
-        "a number",
+        "12 minutes",
         "--symptom",
         "The badge renders NaN",
         "--expect-text",

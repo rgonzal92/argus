@@ -311,7 +311,7 @@ def test_resolve_page_finds_sections_by_pattern_and_instance_path(
     fees = ensure_page(conn, "/items/:itemId#fees")
     assert resolve_page(conn, "/members#invite") == routes["section"]
     assert resolve_page(conn, "/items/42#fees") == fees
-    assert resolve_page(conn, "/items/42#unknown") == routes["/items/:itemId"]
+    assert resolve_page(conn, "/items/42#unknown") is None
 
 
 def test_mutation_names(conn: sqlite3.Connection) -> None:

@@ -8,7 +8,7 @@ from typing import Literal
 
 import msgspec
 
-from argus.codemap import impact, sync
+from argus.codemap import impact, outcomes, sync
 from argus.codemap.facts import file_key
 from argus.codemap.sources import git, regular
 from argus.core.config import WorkspaceConfig
@@ -39,6 +39,8 @@ class Fact(Struct, frozen=True):
     agency: research.Agency | None = None
     serving: research.Serving | None = None
     settings: tuple[str, ...] = ()
+    screen: str = ""
+    field: str = ""
 
 
 RENDERERS = """SELECT p.route_pattern,r.repo_id,r.rel_path,r.line,c.repo_id,c.rel_path,c.line,c.name
@@ -101,6 +103,7 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             raise ValueError("Cite an overlay rendered by this route")
     sources: list[tuple[str, str, int, str, str]] = []
     lines = []
+    files: dict[tuple[str, str], bytes] = {}
     for repo, path, line in sorted(set(f.sources)):
         row = conn.execute(
             """SELECT root,head_sha,blake3_hash FROM indexed_files JOIN repos USING(repo_id)
@@ -117,7 +120,11 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             or (git(root, "rev-parse", "HEAD") or "").strip() != sha
         ):
             raise ValueError("Stale source reference. Refresh the map.")
-        lines.append(data.splitlines()[line - 1].decode(errors="replace"))
+        files[repo, path] = data
+        text = data.splitlines()[line - 1].decode(errors="replace")
+        if text.lstrip().startswith(("//", "/*", "*", "<!--")):
+            raise ValueError("Cite executable source, not a comment")
+        lines.append(text)
         sources.append((repo, path, line, sha, digest))
     src = encode_json(sources).decode()
     evidence = "".join(
@@ -155,10 +162,24 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             raise ValueError("Cite one literal overlay heading")
         route = msgspec.structs.replace(route, marker=research.scope(markers[0]))
     settings = sorted(set(f.settings).union(re.findall(r"\bsettings\??\.(\w+)", evidence)))
-    record_settings = sorted(set(re.findall(r"\b(?:row|item|record)\??\.settings\??\.(\w+)", evidence)))
+    record_settings = sorted(set(re.findall(r"\b\w+\??\.settings\??\.(\w+)", evidence)))
     detail = encode_json(
         {"settings": settings, "record_settings": record_settings} if f.kind == "rule" else route
     ).decode()
+    if f.kind == "rule":
+        matches: list[dict[str, object]] = []
+        for pattern, _, _, _, ui, file, start, name in conn.execute(RENDERERS):
+            if (f.screen and f.screen != pattern) or (ui, file) not in files:
+                continue
+            cited = {n for r, p, n in f.sources if (r, p) == (ui, file)}
+            matches.extend(
+                row | {"screen": pattern}
+                for row in outcomes.rendered(files[ui, file], file, cited, start, name, f.field)
+            )
+        if len(matches) == 1:
+            detail = encode_json(matches[0]).decode()
+        elif f.screen or f.field or not re.search(r"\b(?:settings\??\.|return\s|const\s+\w+\s*=)", evidence):
+            raise ValueError("Cite one rule on its rendering screen and field")
     if f.kind == "independent":
         detail = encode_json(static_screen(conn, f, criteria[f.ac], lines)).decode()
     rows: list[tuple[str, ...]] = [
@@ -242,6 +263,11 @@ def validate_agency(a: research.Agency, evidence: str) -> None:
 
 
 def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: str = "") -> list[str]:
+    with db.write(conn):
+        return _save(conn, raw, criteria, ticket)
+
+
+def _save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: str) -> list[str]:
     rows = []
     errors = []
     known = research.servings(conn)
@@ -257,16 +283,21 @@ def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: s
             errors.append(f"#{i} " + (str(e) if type(e) is ValueError else "invalid fact or unavailable file"))
     if errors and not rows:
         raise ValueError("; ".join(errors[:5]))
-    with db.write(conn):
-        # A correction may contain only the rejected entries. Preserve the other current dependencies.
-        conn.executemany(
-            "DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, *_ in rows if k == "tenant"]
-        )
-        conn.executemany(
-            f"DELETE FROM research WHERE scope=? AND kind=? AND note=? AND details=? AND {research.STALE}",
-            [(s, k, n, d) for s, k, n, _, d in rows],
-        )
-        conn.executemany("INSERT OR REPLACE INTO research VALUES (?,?,?,?,?)", rows)
+    for key, kind, _, _, detail in rows:
+        if kind == "rule" and '"screen"' in detail:
+            conn.execute(
+                """DELETE FROM research WHERE scope=? AND kind='rule'
+                AND details->>'screen' = json_extract(?, '$.screen')
+                AND details->>'field' = json_extract(?, '$.field')""",
+                (key, detail, detail),
+            )
+    # A correction may contain only the rejected entries. Preserve the other current dependencies.
+    conn.executemany("DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, *_ in rows if k == "tenant"])
+    conn.executemany(
+        f"DELETE FROM research WHERE scope=? AND kind=? AND note=? AND details=? AND {research.STALE}",
+        [(s, k, n, d) for s, k, n, _, d in rows],
+    )
+    conn.executemany("INSERT OR REPLACE INTO research VALUES (?,?,?,?,?)", rows)
     return errors
 
 

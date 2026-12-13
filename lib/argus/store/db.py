@@ -250,6 +250,12 @@ INSERT INTO research SELECT * FROM prior_research;
 DROP TABLE prior_research;
 UPDATE research SET kind='unresolved' WHERE kind='independent';
 """,
+    """
+CREATE TABLE verification_basis(
+ obligation_id INTEGER PRIMARY KEY REFERENCES coverage_obligations(obligation_id) ON DELETE CASCADE,
+ digest TEXT NOT NULL
+) STRICT;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

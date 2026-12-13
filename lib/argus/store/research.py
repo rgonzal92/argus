@@ -4,12 +4,14 @@ import json
 import re
 import sqlite3
 from itertools import product
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal, cast
 
 import msgspec
 
 from argus.core.fingerprint import content_hash
-from argus.core.models import Struct, mount_prefix
+from argus.core.models import Obligation, Struct, mount_prefix
+from argus.store.fs import git, regular
 
 
 class Agency(Struct, frozen=True):
@@ -95,9 +97,7 @@ def serving(conn: sqlite3.Connection, route: str) -> Serving | None:
 
 
 def screens(conn: sqlite3.Connection, text: str) -> list[tuple[str, str, str]]:
-    rows = conn.execute(
-        f"""SELECT note,details FROM research WHERE scope=? AND kind='route' AND NOT {STALE}""", (scope(text),)
-    )
+    rows = conn.execute("""SELECT note,details FROM research WHERE scope=? AND kind='route'""", (scope(text),))
     groups: dict[tuple[str, str], set[str]] = {}
     for route, detail in rows:
         serving = msgspec.json.decode(detail, type=Serving)
@@ -171,3 +171,82 @@ def needs_live(conn: sqlite3.Connection, text: str, assertion: str | None = None
             and ("route" not in kinds or any(route not in static for route, _, _ in screens(conn, text)))
         )
     )
+
+
+def _evaluate(tree: list[Any], values: dict[str, str]) -> str | bool:
+    op, *args = tree
+    if op == "literal":
+        return cast(str | bool, args[0])
+    if op == "read":
+        return values[args[0]]
+    if op == "map":
+        return _evaluate(args[0][_evaluate(args[1], values)], values)
+    left = _evaluate(args[0], values)
+    if op in ("===", "!=="):
+        right = _evaluate(args[1], values)
+        if type(right) is bool and left in ("true", "false"):
+            left = left == "true"
+        return (left == right) == bool(op == "===")
+    if left not in (True, False, "true", "false"):
+        raise ValueError
+    flag = left in (True, "true")
+    if op == "?":
+        return _evaluate(args[1 if flag else 2], values)
+    if op == "!":
+        return not flag
+    if op in ("&&", "||"):
+        right = _evaluate(args[1], values)
+        if right not in (True, False, "true", "false"):
+            raise ValueError
+        return all((flag, right in (True, "true"))) if op == "&&" else any((flag, right in (True, "true")))
+    raise ValueError
+
+
+def prediction(conn: sqlite3.Connection, text: str, route: str, rule: str, expected: str, fields: object) -> str:
+    rows = [
+        json.loads(r[0])
+        for r in conn.execute(
+            f"""SELECT details FROM research WHERE kind='rule' AND scope=? AND NOT {STALE}
+        AND coalesce(details->>'screen',?)=?""",
+            (scope(text), route, route),
+        )
+    ]
+    values = {k.strip(): v.strip() for part in rule.split("|") for k, sep, v in [part.partition("=")] if sep}
+    if len(rows) != 1 or not (expr := rows[0].get("expr")):
+        return "unsupported setting rule or missing renderer"
+    if (field := rows[0].get("field")) and (not isinstance(fields, list) or scope(field) not in fields):
+        return "missing intended field"
+    try:
+        if set(values) == set(rows[0]["settings"]) and _evaluate(expr, values) == expected:
+            return ""
+    except (KeyError, ValueError, TypeError, IndexError):
+        pass
+    return "expected result does not follow from the source setting rule"
+
+
+def basis(conn: sqlite3.Connection, o: Obligation, cache: dict[tuple[str, str], str]) -> str | None:
+    """Hash current dependencies, checking each cited file and commit once per decision."""
+    text = key(conn, o.run_id, o.ref, o.text)
+    route = conn.execute("SELECT route_pattern FROM pages WHERE page_id=?", (o.page_id,)).fetchone()
+    scopes = (scope(text), scope(""), scope("route:" + route[0]) if route else "")
+    rows = []
+    for kind, note, sources, details, stale in conn.execute(
+        f"SELECT kind,note,sources,details,{STALE} FROM research WHERE scope IN (?,?,?) "
+        "ORDER BY scope,kind,note,details",
+        scopes,
+    ):
+        if stale:
+            return None
+        rows.append((kind, note, sources, details))
+        for repo, path, _, sha, digest in json.loads(sources):
+            try:
+                if (repo, path) not in cache:
+                    root = Path(conn.execute("SELECT root FROM repos WHERE repo_id=?", (repo,)).fetchone()[0])
+                    if (repo, "") not in cache:
+                        cache[repo, ""] = (git(root, "rev-parse", "HEAD") or "").strip()
+                    cache[repo, path] = content_hash((root / path).read_bytes()) if regular(root, path) else ""
+                if cache[repo, ""] != sha or cache[repo, path] != digest:
+                    return None
+            except OSError:
+                return None
+    return scope(json.dumps([rows, binding(conn, o.run_id, o.ref), live(conn, o.run_id)]))

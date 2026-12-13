@@ -140,6 +140,9 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
     verdict = (ObligationStatus.FAILED, bug, None) if bug else (ObligationStatus.VERIFIED, None, None)
     res = {o.obligation_id: verdict for o in mine}
     bare = [o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
+    for o in mine:
+        if o.ref in bare:
+            tw.display_rule(conn, o.ref, o.text, claim.route, "number" if broken else "Drift")
     leases.record_page(
         conn,
         claim.lease_id,

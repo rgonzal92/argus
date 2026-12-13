@@ -1,27 +1,14 @@
 """Source repository detection shared by discovery and the read-only setup preview."""
 
 import os
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+from argus.store.fs import git as git
+from argus.store.fs import regular as regular
+
 SPEC_SUFFIXES = (".spec.ts", ".test.ts")
 SKIP_DIRS = {"node_modules", "bin", "obj", "dist", "build", ".git", ".nx", "coverage", ".next", "out"}
-
-
-def git(root: Path, *args: str) -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True, check=True, timeout=30
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def regular(root: Path, rel: str) -> bool:
-    """A regular file, or a link to one inside the repo. Dangling and escaping links are skipped."""
-    real = os.path.realpath(root / rel)
-    return real.startswith(os.path.realpath(root) + os.sep) and os.path.isfile(real)  # a root may be a link
 
 
 def listed(root: Path, *paths: str) -> set[str] | None:

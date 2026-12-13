@@ -91,9 +91,9 @@ def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, .
     checks_by_ref = {o.ref: o for o in rows if o.kind is K.ACCEPTANCE_CRITERION}
     for ac, group, ref, params, route in conn.execute(
         """SELECT s.criterion,s.alternative,s.ref,s.params,coalesce(p.route_pattern,'unknown') FROM screens s
-        JOIN coverage_obligations o USING(run_id,ref) LEFT JOIN pages p USING(page_id)
-        WHERE s.run_id=? AND o.kind='acceptance_criterion' AND NOT o.archived ORDER BY s.criterion,s.ref""",
-        (rid,),
+        JOIN json_each(?) o ON o.key=s.ref LEFT JOIN pages p ON p.page_id=o.value
+        WHERE s.run_id=? ORDER BY s.criterion,s.ref""",
+        (json.dumps({ref: o.page_id for ref, o in checks_by_ref.items() if not o.archived}), rid),
     ):
         if not (o := checks_by_ref.get(ref)):
             continue

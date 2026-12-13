@@ -8,6 +8,7 @@ import contextlib
 import os
 import re
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -126,3 +127,18 @@ def describe_path(path: Path) -> str:
     kind = "folder" if stat.S_ISDIR(st.st_mode) else "regular file" if stat.S_ISREG(st.st_mode) else "special file"
     owner = "yours" if st.st_uid == os.getuid() else f"owned by uid {st.st_uid}"
     return f"{path}: {kind}, mode {stat.S_IMODE(st.st_mode):04o}, {owner}"
+
+
+def git(root: Path, *args: str) -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args], capture_output=True, text=True, check=True, timeout=30
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def regular(root: Path, rel: str) -> bool:
+    """A regular file, or a link to one inside the repo. Dangling and escaping links are skipped."""
+    real = os.path.realpath(root / rel)
+    return real.startswith(os.path.realpath(root) + os.sep) and os.path.isfile(real)  # a root may be a link

@@ -292,6 +292,7 @@ def unlinked_reason(conn: Conn, run: RunRecord) -> list[str]:
 
 
 def _close(conn: Conn, run: RunRecord, actor: str) -> RunRecord:
+    obligations.invalidate_changed(conn, run.run_id)
     status, missing = _result(conn, run)
     if status is not None:
         runs.set_fields(conn, run.run_id, {"qa_status": status.value})
