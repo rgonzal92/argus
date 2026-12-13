@@ -16,3 +16,6 @@ coverage.xml
 
 # the synthetic twin's npm workspace (tests/synthetic_twin)
 node_modules/
+
+# VS Code workspace settings
+.vscode/
