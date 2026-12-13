@@ -8,7 +8,6 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 
@@ -16,7 +15,7 @@ import test_daemon
 from argus.core import observability, sandbox
 from argus.core import policy as pol
 from argus.core.config import parse_policy
-from argus.integrations.runtime import BrowserRuntime
+from argus.integrations.env_seed import WriteEnv
 from argus.store import grafana
 from argus.surface import admin, cli
 from argus.surface.context import Ctx, Reply, invoke
@@ -760,8 +759,8 @@ FOUND = {
 
 
 def _recipes(ctx: Ctx) -> list[str]:
-    rt = BrowserRuntime(cast(Any, None), cast(Any, None), cast(Any, None), cast(Any, None), ctx)
-    return [r.kind for r in rt._recipes(ctx.policy)]
+    env = WriteEnv(ctx.db(), ctx.cas, ctx.policy, ctx.config.seed, ctx.config.app.base_url, None)
+    return [r.kind for r in env.active_recipes]
 
 
 def test_discovered_seed_recipes_work_only_while_the_review_was_made_with_them(ctx: Ctx) -> None:

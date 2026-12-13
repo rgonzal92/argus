@@ -9,13 +9,14 @@ import pytest
 from playwright.async_api import Page
 
 from argus.codemap.impact import Constraint
+from argus.core.config import SeedConfig
 from argus.core.enums import FixtureStatus, Severity
 from argus.core.models import BugObservation, ProbeResult
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import WriteEnv, teardown
 from argus.integrations.netlayer import NetConfig
-from argus.integrations.session import Session, SessionError
+from argus.integrations.session import LeaseBrowser, Session, SessionError
 from synthetic_twin.app.server import LIVE_UNIT, Twin
 from twin_browser import BROWSER, TwinStore, app_url, main_frame, new_run, seed_recipes
 
@@ -80,12 +81,20 @@ async def test_the_probe_command_runs_dispatched_probes(admin: Lease, twin: Twin
     }
     recipes = tuple(seed_recipes(twin).values())
     runner = probes.dispatcher(
+        admin,
         probes.ProbeEnv(
-            writes=lambda s: WriteEnv(s.conn, s.cas, s.lease.network.cfg.policy, recipes, s.base_url, s.run_id)
-        )
+            writes=lambda s: WriteEnv(
+                s.conn, s.cas, admin.network.cfg.policy, SeedConfig(recipes=tuple(recipes)), s.base_url, s.run_id
+            )
+        ),
     )
     s = Session(
-        admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id, run_probe=runner
+        LeaseBrowser(admin, twin_store.conn, twin.origin("app"), twin_store.run_id, None, "explorer", None),
+        twin_store.conn,
+        twin_store.cas,
+        base_url=twin.origin("app"),
+        run_id=twin_store.run_id,
+        run_probe=runner,
     )
     await s.goto("/devices/units")
     assert "probe nav_resilience: ran (back, forward and reload held)" in await s.probe("nav_resilience")
@@ -108,23 +117,18 @@ async def test_boundary_inputs_uses_the_active_lease(admin: Lease, twin: Twin, t
     airflow = Constraint(node="UnitSettingsInput", field="airflowLimit", rule="max", value="200")
     env = probes.ProbeEnv(
         writes=lambda s: WriteEnv(
-            s.conn,
-            s.cas,
-            s.lease.network.cfg.policy,
-            recipes,
-            s.base_url,
-            s.run_id,
+            s.conn, s.cas, admin.network.cfg.policy, SeedConfig(recipes=tuple(recipes)), s.base_url, s.run_id
         ),
         constraints=lambda _pid: [airflow],
     )
     run_id = new_run(twin_store)
     s = Session(
-        admin,
+        LeaseBrowser(admin, twin_store.conn, twin.origin("app"), run_id, None, "explorer", None),
         twin_store.conn,
         twin_store.cas,
         base_url=twin.origin("app"),
         run_id=run_id,
-        run_probe=probes.dispatcher(env),
+        run_probe=probes.dispatcher(admin, env),
     )
     await s.goto(SETTINGS)
     old_cfg: NetConfig = admin.network.cfg
@@ -166,8 +170,8 @@ async def test_network_probe_distinguishes_unmatched_handled_and_broken(hits: in
     lease.page.return_value = page
     lease.network.idle = AsyncMock()
     lease.network.arm_fault.return_value.hits = hits
-    session = Mock(spec=Session, lease=lease, base_url=page.url)
-    run = probes.dispatcher(probes.ProbeEnv(writes=Mock()))
+    session = Mock(spec=Session, base_url=page.url)
+    run = probes.dispatcher(lease, probes.ProbeEnv(writes=Mock()))
     text = await run(session, "network_fault", "GET /items")
     assert ("no call matched" if not hits else "unhandled: NaN" if broken else "handled: GET /items") in text
     assert ("finding:" in text) == broken

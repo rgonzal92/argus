@@ -3,7 +3,7 @@ twin: browser verbs on a live lease log their steps (a secret fill masked), a le
 five failures in a row trip the lease's breaker, `run prepass` takes a planned Run to DISPATCHED and resumes after
 --max-s, `bug reverify` confirms a bug whose expected text recurs, `run abort` tears down a seeded fixture, the
 watchdog's drop_dead closes sessions of dead leases, and `auth login` signs in through a callback, never a person.
-`env_report` (surface/envcheck.py) is checked without a browser.
+`env_report` (integrations/envcheck.py) is checked without a browser.
 
 The workspace holds the twin's config and policy, a copy of the e2e module's code map over git copies of the twin's
 sources, and one login in the vault. Skips without Chrome or Edge, like twin_browser, and fails instead
@@ -56,8 +56,9 @@ from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask, ac_macro_name
 from argus.integrations import audits, env_seed, jira, monitors, probes, reach, runtime
-from argus.integrations.auth import KEEP_ALIVE_S
+from argus.integrations.auth import KEEP_ALIVE_S, Auth
 from argus.integrations.browser_pool import Pool
+from argus.integrations.envcheck import env_report
 from argus.store import (
     bugs,
     coverage,
@@ -75,7 +76,6 @@ from argus.store.db import now_ms
 from argus.store.signals import get_baseline
 from argus.surface import browser, cli, cmd_run
 from argus.surface.context import EXIT_FAILED, EXIT_USAGE, AsyncHandler, Ctx, Reply, ainvoke, invoke
-from argus.surface.envcheck import env_report
 from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, Twin
 from twin_browser import (
     BROWSER,
@@ -98,7 +98,7 @@ async def _frame_snapshot(ctx: Ctx, lease: str, within: str = "") -> str:
     """A snapshot scoped to the module iframe, or to the element `within` names inside it: the admin shell's top and
     side nav alone fill a capped full snapshot of a main-module page, so the frame is reached by its ref. It waits for
     the module's page title first: the shell and its module paint after the load event."""
-    page = await browser.runtime_for(ctx).sessions[lease].lease.page()
+    page = await (await browser.runtime_for(ctx).pool()).get(lease).page()
     await page.frame_locator("#module-main").get_by_test_id("PageTitle-title-display").wait_for()
     for depth in ("3", "4"):  # 4 once a top-level element added beside the shell wraps it
         if re.search(
@@ -580,7 +580,7 @@ async def test_the_probe_command_aims_boundary_inputs_at_the_pages_constraints(
     lease = claims[UNITS].lease_id
     before = twin.units[LIVE_UNIT]["settings"]["airflowLimit"]
     await _ok(browser.browser_goto, ctx, lease, f"/devices/units/{LIVE_UNIT}/settings")
-    frame = (await browser.runtime_for(ctx).sessions[lease].lease.page()).frame_locator("#module-main")
+    frame = (await (await browser.runtime_for(ctx).pool()).get(lease).page()).frame_locator("#module-main")
     await frame.get_by_test_id("UnitSettings-edit-button").click()
     await frame.get_by_test_id("UnitSettings-save-button").click()  # captures the UpdateUnitSettings call
     await frame.get_by_test_id("Toast-message-display").filter(has_text="Settings saved").wait_for()
@@ -829,6 +829,7 @@ async def test_a_session_the_server_ended_cools_the_profile_and_keeps_the_vault(
     others = set(twin.sessions), set(twin.idp_sessions)  # the shared twin's other sign-ins stay valid
     await _ok(browser.auth_login, ctx)
     pool, lines, now = await rt.pool(), list[str](), time.monotonic()
+    assert isinstance(rt.auth, Auth)
     rt.auth._log = lines.append
     used = pool.used
     before = ctx.vault.get("login")

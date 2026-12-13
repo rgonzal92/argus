@@ -19,14 +19,14 @@ from playwright.async_api import Page, Route
 
 from argus.codemap import impact
 from argus.core import observability
-from argus.core.config import GuardPolicy, SeedRecipe
+from argus.core.config import GuardPolicy, SeedConfig, SeedRecipe
 from argus.core.enums import MacroOp, SignalKind
 from argus.core.models import Locator, MacroStep, NavMacro
 from argus.integrations import probes
 from argus.integrations.browser_pool import Lease
 from argus.integrations.env_seed import WriteEnv, send, teardown, watch_creates
 from argus.integrations.monitors import attach
-from argus.integrations.session import Session
+from argus.integrations.session import LeaseBrowser, Session
 from argus.store import db, events, fixtures
 from argus.store.db import now_ms
 from argus.store.navigation import save_locator, save_macro
@@ -54,7 +54,13 @@ def reviewed(twin_policy: GuardPolicy) -> GuardPolicy:
 
 
 def _session(lease: Lease, twin: Twin, store: TwinStore, run_id: str) -> Session:
-    return Session(lease, store.conn, store.cas, base_url=twin.origin("app"), run_id=run_id)
+    return Session(
+        LeaseBrowser(lease, store.conn, twin.origin("app"), run_id, None, "explorer", None),
+        store.conn,
+        store.cas,
+        base_url=twin.origin("app"),
+        run_id=run_id,
+    )
 
 
 def _writes(
@@ -64,14 +70,7 @@ def _writes(
     base: str,
     run_id: str,
 ) -> WriteEnv:
-    return WriteEnv(
-        store.conn,
-        store.cas,
-        policy,
-        recipes,
-        base,
-        run_id,
-    )
+    return WriteEnv(store.conn, store.cas, policy, SeedConfig(recipes=tuple(recipes)), base, run_id)
 
 
 def _ref(text: str, pattern: str) -> str:
@@ -129,12 +128,11 @@ async def test_an_explorers_session_reports_the_nan_badge_and_a_broken_image_wit
 ) -> None:
     mon = attach(admin, twin_store.conn, twin_store.cas, run_id=twin_store.run_id)
     s = Session(
-        admin,
+        LeaseBrowser(admin, twin_store.conn, twin.origin("app"), twin_store.run_id, None, "explorer", mon),
         twin_store.conn,
         twin_store.cas,
         base_url=twin.origin("app"),
         run_id=twin_store.run_id,
-        monitor=mon,
     )  # as BrowserRuntime.session wires it
     seen = await s.goto("/zone-reports")
     page = await admin.page()
@@ -429,11 +427,13 @@ async def test_boundary_inputs_probes_a_designated_record_in_place_and_restores_
         for r in ("required", "nullable")
     ]
     other_tenant = msgspec.structs.replace(RESTORE_UNIT_SETTINGS, tenant="org-utc")
-    w = WriteEnv(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[other_tenant])
+    w = WriteEnv(
+        twin_store.conn, twin_store.cas, reviewed, SeedConfig(restores=(other_tenant,), recipes=()), base, run_id
+    )
     refused = await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=settings)
     assert not refused.ran and "tenant 'org-utc'" in refused.reason and not _ledger(twin_store, run_id)
 
-    w = dataclasses.replace(w, restores=[RESTORE_UNIT_SETTINGS])
+    w = dataclasses.replace(w, seed=msgspec.structs.replace(w.seed, restores=(RESTORE_UNIT_SETTINGS,)))
     result = await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=[*settings, *nullable])
     assert result.ran and result.created_ids == (), result.reason  # nothing created: the record was changed in place
     assert "AirflowLimit = 201 (max 200)" in {f.symptom.split(" was accepted")[0] for f in result.findings}
@@ -448,7 +448,7 @@ async def test_boundary_inputs_probes_a_designated_record_in_place_and_restores_
         kind="unit_airflow",
         restore=_gql("UpdateUnitSettings", input={"unitId": "{id}", "airflowLimit": "{baseline.airflowLimit}"}),
     )
-    w = dataclasses.replace(w, restores=[partial])
+    w = dataclasses.replace(w, seed=msgspec.structs.replace(w.seed, restores=(partial,)))
     result = await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=settings)
     assert not result.ran and "also writes ['alias', 'commissionedat', " in result.reason, result.reason
     assert _ledger(twin_store, run_id) == [("unit_settings", "TORN_DOWN")]  # nothing read, nothing changed
@@ -473,7 +473,14 @@ async def test_boundary_inputs_restores_the_record_when_the_probe_dies_midway(
 
     monkeypatch.setattr(probes, "send", dies_after_landing)  # the probe's sends only: the restore's stay real
     airflow = impact.Constraint(node="UnitSettingsInput", field="airflowLimit", rule="max", value="200")
-    w = WriteEnv(twin_store.conn, twin_store.cas, reviewed, [], base, run_id, restores=[RESTORE_UNIT_SETTINGS])
+    w = WriteEnv(
+        twin_store.conn,
+        twin_store.cas,
+        reviewed,
+        SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()),
+        base,
+        run_id,
+    )
     with pytest.raises(RuntimeError, match="died midway"):
         await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=[airflow])
     assert _settings(twin) == baseline and _ledger(twin_store, run_id) == [("unit_settings", "TORN_DOWN")]
@@ -487,7 +494,14 @@ async def test_a_seed_recipe_wins_over_a_restore_recipe(
     await _save_settings(admin, twin)
     baseline = _settings(twin)
     airflow = impact.Constraint(node="UnitSettingsInput", field="airflowLimit", rule="max", value="200")
-    w = WriteEnv(twin_store.conn, twin_store.cas, reviewed, recipes, base, run_id, restores=[RESTORE_UNIT_SETTINGS])
+    w = WriteEnv(
+        twin_store.conn,
+        twin_store.cas,
+        reviewed,
+        SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=tuple(recipes)),
+        base,
+        run_id,
+    )
     result = await probes.boundary_inputs(w, admin, target="UpdateUnitSettings", constraints=[airflow])
     assert result.ran and len(result.created_ids) == 1 and result.findings, result.reason
     assert _ledger(twin_store, run_id) == [("unit", "LIVE")] and _settings(twin) == baseline
@@ -563,7 +577,15 @@ async def test_write_probes_fail_closed_outside_the_allowed_tenants(
         with db.write(twin_store.conn):
             twin_store.conn.execute("UPDATE runs SET tenant = ? WHERE run_id = ?", (run_tenant, run_id))
         w = _writes(twin_store, reviewed, recipes, base, run_id)
-        return dataclasses.replace(w, restores=[RESTORE_UNIT_SETTINGS], allowed_tenants=("org-central",), tenant=tenant)
+        return dataclasses.replace(
+            w,
+            seed=msgspec.structs.replace(
+                w.seed,
+                restores=(msgspec.structs.replace(RESTORE_UNIT_SETTINGS, tenant="org-central"),),
+                allowed_tenants=("org-central",),
+            ),
+            tenant=tenant,
+        )
 
     # the Writes' own tenant wins
     for run_tenant, tenant in ((None, None), ("org-utc", None), ("org-central", "org-utc")):

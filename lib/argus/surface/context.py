@@ -12,10 +12,11 @@ from functools import cached_property
 from pathlib import Path
 from threading import local
 from typing import Any, Protocol, cast
+from urllib.parse import urlsplit
 
 import msgspec
 
-from argus.core.config import GuardPolicy, WorkspaceConfig, parse_config, parse_policy
+from argus.core.config import GuardPolicy, WorkspaceConfig, host_allowed, parse_config, parse_policy
 from argus.core.enums import TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue
@@ -361,3 +362,11 @@ async def ainvoke(
         return _noted(ctx, _failed(e))
     finally:
         ctx._notices.reset(token)
+
+
+def checked_base(ctx: Ctx) -> str:
+    """app.base_url, refused unless a guard_policy.json staging host admits it."""
+    base = ctx.config.app.base_url
+    if not base or not any(host_allowed(h, urlsplit(base).netloc) for h in ctx.policy.staging_hosts):
+        raise Refused(f"app.base_url {base!r} is not in guard_policy.json staging_hosts", next_step="argus admin setup")
+    return base

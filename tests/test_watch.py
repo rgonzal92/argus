@@ -1,27 +1,36 @@
-"""integrations/watch.py: what a lease learns from first-party JSON, on plain values."""
+"""Monitor: what a lease learns from first-party JSON, on plain values."""
 
 import asyncio
-import contextlib
 import json
 import sqlite3
-from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from playwright.async_api import StorageState
+from playwright.async_api import Error
 
+import test_cmd_run as cli
+import test_env_seed as seeds
+import test_leases as queue
+from argus.core.config import SeedConfig
 from argus.core.enums import PrepassResult, SignalKind
 from argus.core.models import EnvReport, PageOutcome, PageTask
+from argus.engine import leases
 from argus.integrations import monitors, runtime
 from argus.integrations.auth import Auth
-from argus.integrations.monitors import Monitor
+from argus.integrations.browser_pool import Pool
+from argus.integrations.env_seed import claims, tenants
+from argus.integrations.monitors import Monitor, Watch, attach, paths, records, traits
 from argus.integrations.netlayer import Shape
 from argus.integrations.runtime import BrowserRuntime
-from argus.integrations.watch import Watch, claims, paths, records, tenants, traits
-from argus.store import db, route_values
+from argus.integrations.session import Session, SessionError
+from argus.store import db, events, route_values
+from argus.store.cas import CAS
 from argus.store.pages import ensure_page
+from argus.surface import browser
+from argus.surface.context import Args, Ctx, Refused, Usage
 
 RULES = [
     {"id": "r1", "name": "High drift", "threshold": 5, "enabled": True, "notify": ["ops"]},
@@ -110,33 +119,16 @@ def test_a_page_on_a_sign_in_screen_is_checked_once_more_only_after_a_refresh_th
         build="a",
     )
 
-    def run(alive: bool, *outcomes: PageOutcome) -> tuple[PageOutcome, list[str], list[StorageState] | None]:
-        rt, left, asked = object.__new__(BrowserRuntime), list(outcomes), list[str]()
-
-        async def check(_task: PageTask) -> PageOutcome:
-            return left.pop(0)
-
-        async def refresh() -> bool:
-            asked.append("admin")
-            return alive
-
-        rt._page_check = check  # type: ignore[method-assign, assignment]
-        rt.auth = cast(Auth, SimpleNamespace(refresh=refresh))
-
-        async def go() -> tuple[PageOutcome, list[StorageState] | None]:
-            with rt.cached_states({"cookies": [], "origins": []}):
-                return await rt.page_check(task), runtime._PREPASS_STATES.get()
-
-        outcome, cached = asyncio.run(go())
-        assert not left
-        return outcome, asked, cached
-
     clean = PageOutcome(PrepassResult.CLEAN)
-    assert run(True, clean)[:2] == (clean, [])  # a signed-in page asks for nothing
-    outcome, asked, cached = run(True, expired, clean)
-    assert outcome == clean and asked == ["admin"] and cached == []  # the stale state is read again
-    assert run(True, expired, expired)[:2] == (expired, ["admin"])  # one refresh, one more check, never a loop
-    assert run(False, expired)[:2] == (expired, ["admin"])  # the refresh failed: the engine holds
+    for alive, outcomes in [(True, [clean]), (True, [expired, clean]), (True, [expired, expired]), (False, [expired])]:
+        driver = Mock(spec=runtime.RuntimeDriver)
+        driver.page_check.side_effect = outcomes
+        auth = Mock(spec=runtime.AuthPort)
+        auth.refresh.return_value = alive
+        rt = BrowserRuntime(Mock(), auth, Mock(), Mock(), Mock(), driver=driver)
+        assert asyncio.run(rt.page_check(task)) == outcomes[-1]
+        assert driver.page_check.await_count == len(outcomes)
+        assert auth.refresh.await_count == driver.invalidate.call_count == int(outcomes[0].auth_expired)
 
 
 def test_paths_fill_a_single_name_route_from_a_named_field_or_the_records_of_the_segment_before_it() -> None:
@@ -175,22 +167,13 @@ def test_only_booleans_and_short_one_word_values_are_kept_of_a_record_and_never_
 # ---------------------------------------------------------------- the Monitor's feed, on fakes (CI has no browser)
 
 
-def _fake_monitor(conn: sqlite3.Connection, shape: Shape) -> tuple[Monitor, list[tuple[SignalKind, str]], list[Any]]:
-    mon, hits, queued = object.__new__(Monitor), list[tuple[SignalKind, str]](), list[Any]()
-    mon.watch, mon._unset, mon._tasks = Watch(), route_values.unset(conn), set()
-    mon.writes = cast(Any, SimpleNamespace(put=queued.append))
-    net = SimpleNamespace(faulted=lambda _r: False, shape=lambda _r: shape)
-    mon.lease = cast(Any, SimpleNamespace(network=net))
-    mon._hit = lambda _page, kind, key, _message, frame_url="": hits.append((kind, key))  # type: ignore[method-assign, assignment]
-    return mon, hits, queued
-
-
 def _response(body: bytes, sent: object = None, ctype: str = "application/json", status: int = 200) -> Any:
     async def read() -> bytes:
         return body
 
     request = SimpleNamespace(
         url="https://app.example.com/graphql",
+        frame=Mock(page=Mock(url="https://app.example.com/")),
         resource_type="fetch",
         post_data="x" if sent is not None else None,
         post_data_json=sent,
@@ -218,77 +201,66 @@ def test_the_monitor_feeds_each_json_reply_once_and_queues_what_it_learns(tmp_pa
     read, save = _shape("AdminAlertRules", False), _shape("SaveAdminAlertRules", True)
     listed = json.dumps({"data": {"adminAlertRules": RULES}}).encode()
 
-    async def go() -> tuple[list[tuple[SignalKind, str]], list[Any]]:
-        mon, hits, queued = _fake_monitor(conn, read)
-        await mon._learn_rest(_response(listed), read)
-        await mon._learn_rest(_response(b'{"data": {"saveAdminAlertRules": {"ok": true}}}', _sent(9)), save)
-        await mon._check_graphql(_response(listed), read, True)  # the GraphQL path hands its body on
-        await mon._learn_rest(_response(b"x" * (monitors.JSON_CAP + 1)), read)  # over the cap: not parsed
-        await mon._learn_rest(_response(b"<html>"), read)  # no JSON after all
-        mon._on_response(_response(b"[]"))  # GraphQL: checked, then learned from
-        mon.lease.network.shape = lambda _r: _shape("", False, "/api/units")  # type: ignore[method-assign, assignment]
-        mon._on_response(_response(b'[{"id": "u1", "mode": "Auto"}]'))  # a plain REST reply
-        await asyncio.gather(*mon._tasks)
-        return hits, queued
+    async def go() -> None:
+        mon = Monitor(conn, CAS(tmp_path / "cas"))
 
-    hits, queued = asyncio.run(go())
-    assert hits == [(SignalKind.SILENT_WRITE, "POST /graphql SaveAdminAlertRules: threshold")]
-    with db.write(conn):
-        for write in queued:
-            write(conn)
+        def feed(shape: Shape, body: bytes, sent: Any = None) -> None:
+            mon.observe_http(
+                "https://app.example.com/",
+                method=shape.method,
+                status=200,
+                resource_type="fetch",
+                shape=shape,
+                request_path=shape.path_pattern,
+                content_type="application/json",
+                response_body=body,
+                request_body=sent,
+            )
+
+        feed(read, listed)
+        feed(save, b'{"data":{"saveAdminAlertRules":{"ok":true}}}', _sent(9))
+        feed(read, listed)
+        rest = _shape("", False, "/api/units")
+        feed(rest, b"x" * (monitors.JSON_CAP + 1))
+        feed(rest, b"<html>")
+        feed(read, b"[]")
+        feed(rest, b'[{"id":"u1","mode":"Auto"}]')
+        hits = await mon.collect()
+        assert [(h.kind, h.sig_key) for h in hits] == [
+            (SignalKind.SILENT_WRITE, "POST /graphql SaveAdminAlertRules: threshold")
+        ]
+
+    asyncio.run(go())
     assert route_values.learned(conn)["/admin/alert-rules/:ruleId"][:2] == ("/admin/alert-rules/r1", "api")
     kinds = [tuple(r) for r in conn.execute("SELECT kind, remote_id FROM observed_entities ORDER BY 1, 2")]
     assert kinds == [("adminAlertRules", "r1"), ("adminAlertRules", "r2"), ("units", "u1")]
     conn.close()
 
 
-def test_an_env_check_sent_to_sign_in_is_asked_again_after_a_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    out = EnvReport(
-        build=None, healthy=False, detail="https://app.staging.example.com/health: HTTP 302", signed_out=True
-    )
-    fine, reports, leased = EnvReport(build="b1", healthy=True), list[EnvReport](), list[str]()
-
-    async def env_via(*_a: object) -> EnvReport:
-        return reports.pop(0)
-
-    @contextlib.asynccontextmanager
-    async def fresh() -> AsyncIterator[None]:
-        leased.append("admin")
-        yield None
-
-    async def refresh() -> bool:
-        return True
-
-    monkeypatch.setattr(runtime, "env_via", env_via)
-    rt = object.__new__(BrowserRuntime)
-    rt.fresh = fresh  # type: ignore[method-assign, assignment]
-    rt.auth = cast(Auth, SimpleNamespace(refresh=refresh))
-    rt._settings = cast(Any, SimpleNamespace(config=SimpleNamespace(env=None)))
-    reports[:] = [out, fine]
-    assert asyncio.run(rt.env_check("https://app.staging.example.com")) == fine and leased == ["admin", "admin"]
-    reports[:] = [fine]
-    assert asyncio.run(rt.env_check("https://app.staging.example.com")) == fine and leased[2:] == ["admin"]
-
-
-def test_a_refresh_is_one_keep_alive_tick_and_says_whether_the_session_lives() -> None:
-    auth, ticked = object.__new__(Auth), list[str]()
-
-    async def tick() -> bool:
-        ticked.append("tick")
-        return len(ticked) == 1
-
-    auth._refreshing, auth._keep_alive = asyncio.Lock(), tick  # type: ignore[method-assign]
-
-    async def go() -> list[bool]:
-        return [await auth.refresh(), await auth.refresh()]
-
-    assert asyncio.run(go()) == [True, False] and ticked == ["tick", "tick"]
+def test_an_env_check_sent_to_sign_in_is_asked_again_after_a_refresh() -> None:
+    out = EnvReport(build=None, healthy=False, signed_out=True)
+    fine = EnvReport(build="b1", healthy=True)
+    driver = Mock(spec=runtime.RuntimeDriver)
+    driver.env_check.side_effect = [out, fine, fine]
+    auth = Mock(spec=runtime.AuthPort)
+    auth.refresh.return_value = True
+    rt = BrowserRuntime(Mock(), auth, Mock(), Mock(), Mock(), driver=driver)
+    for _ in range(2):
+        assert asyncio.run(rt.env_check("https://example.test")) == fine
+    auth.refresh.assert_awaited_once()
+    assert driver.env_check.await_count == 3
 
 
 @pytest.mark.asyncio
-async def test_response_work_is_bounded(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_response_work_is_bounded(
+    tmp_path: Path, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     shape = _shape("List", False)
-    mon, _, _ = _fake_monitor(conn, shape)
+    lease = Mock()
+    lease.network.shape.return_value = shape
+    lease.network.faulted.return_value = False
+    mon = attach(lease, conn, CAS(tmp_path / "cas"))
+    emit = dict(c.args for c in lease.context.on.call_args_list)["response"]
     loads = json.loads
     calls = []
 
@@ -298,7 +270,9 @@ async def test_response_work_is_bounded(conn: sqlite3.Connection, monkeypatch: p
 
     monkeypatch.setattr(json, "loads", decode)
     body = b'{"data": {"items":[]}}'
-    await mon._check_graphql(_response(body), shape, True)
+    emit(_response(body))
+    await mon.settle()
+    lease.network.shape.return_value = _shape("", False, "/api/items")
     assert calls == [body]
     response = _response(body)
     response.headers["content-length"] = str(monitors.JSON_CAP + 1)
@@ -308,8 +282,150 @@ async def test_response_work_is_bounded(conn: sqlite3.Connection, monkeypatch: p
         raise AssertionError("oversized response read")
 
     response.body = forbidden
-    await mon._learn_rest(response, shape)
+    emit(response)
+    await mon.settle()
     response.headers["content-encoding"] = "gzip"
     response.body = read
-    await mon._learn_rest(response, shape)
+    emit(response)
+    await mon.settle()
     assert calls == [body, body]
+
+
+offline, vault_seed, acli = cli.offline, cli.vault_seed, cli.acli
+
+
+@pytest.mark.asyncio
+async def test_commands_extend_a_live_lease_and_keep_evidence(offline: Ctx) -> None:
+    conn = offline.db()
+    rid, ids = queue._run(conn, {"/items": 1.0})
+    claim = leases.claim(conn, rid)
+    assert claim
+    lid = claim.lease_id
+    pool, auth = Mock(spec=Pool), Mock(spec=Auth)
+    rt = runtime.BrowserRuntime(pool, auth, conn, offline.cas, offline, breaker=1)
+    offline.browser = rt
+    session = Mock(
+        spec=Session,
+        last_steps=[],
+        evidence=["blob", "blob"],
+        run_id=rid,
+        page_id=ids["/items"],
+        actor="explorer:" + lid,
+        monitor=None,
+    )
+    rt.sessions[lid] = session
+    for op, argv in {
+        "goto": ["/items"],
+        "click": ["button"],
+        "press": ["Enter"],
+        "fill": ["item", "2"],
+        "select": ["item", "3"],
+        "eval": ["1"],
+        "snapshot": ["scope"],
+        "screenshot": [],
+        "wait": ["idle"],
+    }.items():
+        method = getattr(session, op)
+        method.return_value = op
+        assert await getattr(browser, "browser_" + op)(offline, Args([lid, *argv])) == op
+    session.snapshot.assert_awaited_once_with("scope", None)
+    assert events.of_type(conn, "browser.evidence", run_id=rid)[0].payload["cas"] == ["blob"]
+    session.batch.return_value = "done"
+    assert (
+        await browser.browser_batch(offline, Args(["-", "--lease", lid], stdin=b'[{"op":"click","target":"a"}]'))
+        == "done"
+    )
+    for value in ("bad", "-"):
+        with pytest.raises(Usage):
+            await browser.browser_batch(offline, Args([lid, value], stdin=b"bad"))
+    session.probe.return_value = "probed"
+    assert await browser.probe(offline, Args([lid, "boundary", "settings"])) == "probed"
+    with pytest.raises(runtime.LeaseRefused, match="unknown"):
+        await rt.command(lid, "bad")
+    session.click.side_effect = SessionError("gone")
+    with pytest.raises(Refused, match="gone"):
+        await browser.browser_click(offline, Args([lid, "item"]))
+    with pytest.raises(Refused, match="in a row"):
+        await browser.browser_click(offline, Args([lid, "item"]))
+    await rt.finish(lid, {"saved": None}, source_run=rid)
+    session.harvest.assert_awaited_once()
+    assert lid not in rt.sessions
+    await rt.close()
+    pool.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_session_backed_environment_checks(offline: Ctx) -> None:
+    pool, auth = Mock(spec=Pool), Mock(spec=Auth)
+    rt = runtime.BrowserRuntime(pool, auth, offline.db(), offline.cas, offline)
+    lease = pool.lease.return_value
+    response = Mock(status=200, headers={}, body=AsyncMock(return_value=b'{"build":"a"}'), dispose=AsyncMock())
+    lease.network.request = AsyncMock(return_value=response)
+    with rt.cached_states():
+        assert (await rt.env_check(offline.config.app.base_url)).healthy
+        lease.network.request.side_effect = Error("offline")
+        assert not (await rt.env_check(offline.config.app.base_url)).healthy
+    auth.state.assert_called_once()
+    assert pool.release.await_count == 2 and response.dispose.await_count == 2
+    with pytest.raises(runtime.LeaseRefused, match="recipe"):
+        await rt.seed("missing", "unknown")
+    assert await rt.teardown("missing") == []
+    assert rt.warm()
+    await rt.keep_warm()
+    with pytest.raises(runtime.LeaseRefused):
+        await rt.command("gone", "snapshot")
+
+
+@pytest.mark.asyncio
+async def test_runtime_cache_is_per_driver_and_reloaded_after_refresh(offline: Ctx) -> None:
+    pool, auth = Mock(spec=Pool), Mock(spec=runtime.AuthPort)
+    first, other = [BrowserRuntime(pool, auth, offline.db(), offline.cas, offline) for _ in range(2)]
+    auth.state.side_effect = [{"cookies": []}, {"origins": []}]
+    with first.cached_states():
+        with pytest.raises(runtime.LeaseRefused):
+            await first.verify_restore("run", 1)
+        with pytest.raises(runtime.LeaseRefused):
+            await other.verify_restore("run", 1)
+        auth.state.assert_called()
+        assert auth.state.call_count == 2
+        first.driver.invalidate()
+        auth.state.side_effect = None
+        with pytest.raises(runtime.LeaseRefused):
+            await first.verify_restore("run", 1)
+        assert auth.state.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_session_setup_failure_releases_lease_and_shutdown_drains(offline: Ctx) -> None:
+    conn = offline.db()
+    rid, _ = queue._run(conn, {"/items": 1.0})
+    claim = leases.claim(conn, rid)
+    assert claim
+    lid = claim.lease_id
+    pool, auth = Mock(spec=Pool), Mock(spec=Auth)
+    rt = BrowserRuntime(pool, auth, conn, offline.cas, offline)
+    lease = Mock(lease_id=lid)
+    pool.lease.return_value = lease
+    lease.network.sink = None
+    lease.context.on.side_effect = RuntimeError("closed")
+    with pytest.raises(RuntimeError, match="closed"):
+        await rt.session(lid)
+    pool.release.assert_awaited_once_with(lid)
+    lease.context.on.side_effect = None
+    session = await rt.session(lid)
+    assert await rt.session(lid) is session
+    await rt.stop_sessions()
+    assert pool.release.await_count == 2
+    with pytest.raises(runtime.LeaseRefused, match="stopping"):
+        await rt.session(lid)
+
+
+@pytest.mark.asyncio
+async def test_seed_refusal_releases_the_lease(offline: Ctx) -> None:
+    pool, settings = Mock(spec=Pool), Mock()
+    settings.policy = seeds.UNREVIEWED
+    settings.config.seed = SeedConfig(recipes=(seeds._create_recipe(),))
+    rt = BrowserRuntime(pool, Mock(spec=runtime.AuthPort), offline.db(), offline.cas, settings)
+    with pytest.raises(runtime.LeaseRefused, match="review"):
+        await rt.seed("run", "item")
+    pool.release.assert_awaited_once()

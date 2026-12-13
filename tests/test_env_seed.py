@@ -13,14 +13,15 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Response
 
-from argus.core.config import DenyPolicy, GuardPolicy, SeedCall, SeedRecipe
-from argus.core.enums import FixtureStatus
+from argus.core.config import DenyPolicy, GuardPolicy, SeedCall, SeedConfig, SeedRecipe
+from argus.core.enums import FixtureStatus, RunMode
 from argus.core.jsondoc import MISSING, SeedError, leaf_keys, raw_at, resolve_baseline, restored_keys, value_at
 from argus.core.models import ApiCall, Fixture, JsonValue, encode_json
 from argus.integrations.browser_pool import Lease
@@ -36,7 +37,7 @@ from argus.integrations.env_seed import (
     watch_creates,
 )
 from argus.integrations.netlayer import Block, Blocked, Net
-from argus.store import db, events, fixtures, pages, signals
+from argus.store import db, events, fixtures, pages, runs, signals
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from synthetic_twin.app.server import LIVE_UNIT, Twin
@@ -206,7 +207,15 @@ def test_the_live_tenant_check_reads_the_token_or_asks_once_and_refuses_what_it_
     conn: sqlite3.Connection, tmp_path: Path
 ) -> None:
     def env(who: str = "") -> WriteEnv:
-        return WriteEnv(conn, CAS(tmp_path / "cas"), REVIEWED, [], BASE, "r1", allowed_tenants=("north",), who=who)
+        return WriteEnv(
+            conn,
+            CAS(tmp_path / "cas"),
+            REVIEWED,
+            SeedConfig(allowed_tenants=("north",), recipes=()),
+            BASE,
+            "r1",
+            who=who,
+        )
 
     def refused(e: WriteEnv, lease: Lease, body: JsonValue = None) -> str:
         with pytest.raises(WriteRefused) as caught:
@@ -233,7 +242,7 @@ def test_the_live_tenant_check_reads_the_token_or_asks_once_and_refuses_what_it_
     assert opaque.calls == [("GET", BASE + "/me", None)]
     assert "its tenant is unknown" in refused(env("/me"), _lease(_FakeNet(200, b"<html>sign in</html>")))
 
-    asyncio.run(dataclasses.replace(env(), allowed_tenants=()).live(_lease(_FakeNet())))  # no allowlist: no check
+    asyncio.run(dataclasses.replace(env(), seed=SeedConfig()).live(_lease(_FakeNet())))  # no allowlist: no check
 
 
 def _record_captured(
@@ -352,35 +361,15 @@ def test_write_gate_refuses_before_network_calls(conn: sqlite3.Connection, tmp_p
             async with env.watch_creates(primary):
                 pass
 
-    unreviewed = WriteEnv(
-        conn,
-        cas,
-        UNREVIEWED,
-        [recipe],
-        BASE,
-        run_id,
-    )
+    unreviewed = WriteEnv(conn, cas, UNREVIEWED, SeedConfig(recipes=(recipe,)), BASE, run_id)
     wrong_tenant = WriteEnv(
-        conn,
-        cas,
-        REVIEWED,
-        [recipe],
-        BASE,
-        run_id,
-        allowed_tenants=("north",),
+        conn, cas, REVIEWED, SeedConfig(allowed_tenants=("north",), recipes=(recipe,)), BASE, run_id
     )
-    no_run = WriteEnv(
-        conn,
-        cas,
-        REVIEWED,
-        [recipe],
-        BASE,
-        None,
-    )
+    no_run = WriteEnv(conn, cas, REVIEWED, SeedConfig(recipes=(recipe,)), BASE, None)
     asyncio.run(check_refused(unreviewed, "not been reviewed"))
     asyncio.run(check_refused(wrong_tenant, "allowed_tenants"))
     with pytest.raises(WriteRefused, match="not been reviewed"):
-        asyncio.run(unreviewed.seed(primary, recipe))
+        asyncio.run(unreviewed.seed_one(primary, recipe.kind))
     asyncio.run(check_refused(no_run, "needs a Run"))
     assert net.sent == 0
 
@@ -397,13 +386,7 @@ def test_provision_proves_the_tenant_of_the_lease_that_sends_the_writes_too(
     seeder.bearer[BASE], sender.bearer[BASE] = _jwt({"tenant_id": "north"}), _jwt({"tenant_id": "south"})
 
     env = WriteEnv(
-        conn,
-        cas,
-        REVIEWED,
-        [_create_recipe()],
-        BASE,
-        run_id,
-        allowed_tenants=("north",),
+        conn, cas, REVIEWED, SeedConfig(allowed_tenants=("north",), recipes=(_create_recipe(),)), BASE, run_id
     )
 
     async def provision(lease: Lease) -> None:
@@ -434,7 +417,9 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
     async def run() -> None:
         run_id = _new_run(conn, "run_aim")
         net = _FakeNet(200, b'{"data": {"createItem": {"id": "105"}}, "id": "105"}')
-        env = WriteEnv(conn, cas, REVIEWED, [item, member], BASE, run_id, restores=[RESTORE_UNIT_SETTINGS])
+        env = WriteEnv(
+            conn, cas, REVIEWED, SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=(item, member)), BASE, run_id
+        )
         primary = _lease(net)
 
         _record_captured(
@@ -490,7 +475,12 @@ def test_provision_aims_route_params_id_keys_and_scope_and_rejects_leaked_ids(
 
         # Designated record (RestoreRecipe) requires a bound id position; matching value alone is not enough
         restore_env = WriteEnv(
-            conn, cas, REVIEWED, [], BASE, _new_run(conn, "run_aim_restore"), restores=[RESTORE_UNIT_SETTINGS]
+            conn,
+            cas,
+            REVIEWED,
+            SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()),
+            BASE,
+            _new_run(conn, "run_aim_restore"),
         )
         _record_captured(
             conn,
@@ -528,7 +518,15 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
     )
 
     def restore_env(run_id: str, restore_s: float = 30.0) -> WriteEnv:
-        return WriteEnv(conn, cas, REVIEWED, [], BASE, run_id, restores=[RESTORE_UNIT_SETTINGS], restore_s=restore_s)
+        return WriteEnv(
+            conn,
+            cas,
+            REVIEWED,
+            SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()),
+            BASE,
+            run_id,
+            restore_s=restore_s,
+        )
 
     async def run() -> None:
         # 1. Baseline ledgered LIVE during probe, TORN_DOWN on exit, and LIVE/ORPHANED rivals rejected without reading
@@ -579,7 +577,9 @@ def test_provision_restore_ledgers_baseline_rejects_live_or_racing_and_restores_
             )
         repaired = _FakeNet(200, UNIT)
         with pytest.raises(WriteRefused, match="matching restore recipe"):
-            await WriteEnv(conn, cas, REVIEWED, [], BASE, run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
+            await WriteEnv(conn, cas, REVIEWED, SeedConfig(recipes=()), BASE, run_fail).verify_restore(
+                _lease(repaired), orphan.fixture_id
+            )
         await restore_env(run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
         with pytest.raises(WriteRefused, match="no such orphaned restore"):
             await restore_env(run_fail).verify_restore(_lease(repaired), orphan.fixture_id)
@@ -660,7 +660,7 @@ def test_provision_serializes_concurrent_restores_across_event_loops(conn: sqlit
     order: list[str] = []
 
     async def probe(name: str, run_id: str) -> None:
-        env = WriteEnv(conn, cas, REVIEWED, [], BASE, run_id, restores=[RESTORE_UNIT_SETTINGS])
+        env = WriteEnv(conn, cas, REVIEWED, SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()), BASE, run_id)
         async with env.provision(_lease(_FakeNet(200, UNIT)), "UpdateUnitSettings"):
             order.append(f"{name} in")
             await asyncio.sleep(0.02)
@@ -796,7 +796,14 @@ async def test_a_captured_baseline_is_written_back_and_survives_a_crash(
 
     run_id, other = new_run(twin_store), 199 if baseline["airflowLimit"] != 199 else 198
     try:
-        env = WriteEnv(twin_store.conn, twin_store.cas, REVIEWED, [], base, run_id, restores=[RESTORE_UNIT_SETTINGS])
+        env = WriteEnv(
+            twin_store.conn,
+            twin_store.cas,
+            REVIEWED,
+            SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()),
+            base,
+            run_id,
+        )
         async with env.provision(admin, "UpdateUnitSettings"):
             assert len(fixtures.live(twin_store.conn, run_id)) == 1
             await set_airflow(other)
@@ -808,10 +815,9 @@ async def test_a_captured_baseline_is_written_back_and_survives_a_crash(
             twin_store.conn,
             twin_store.cas,
             REVIEWED,
-            [],
+            SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()),
             base,
             crashed,
-            restores=[RESTORE_UNIT_SETTINGS],
             restore_s=0.0,
         )
         async with crashed_env.provision(admin, "UpdateUnitSettings"):
@@ -879,7 +885,15 @@ async def test_the_live_tenant_check_asks_the_twin_who_the_session_is(
 ) -> None:
     def env(*allowed: str) -> WriteEnv:
         base = twin.origin("app")
-        return WriteEnv(twin_store.conn, twin_store.cas, REVIEWED, [], base, "r1", allowed_tenants=allowed, who="/me")
+        return WriteEnv(
+            twin_store.conn,
+            twin_store.cas,
+            REVIEWED,
+            SeedConfig(allowed_tenants=tuple(allowed), recipes=()),
+            base,
+            "r1",
+            who="/me",
+        )
 
     await env("org-central").live(admin)  # a fresh lease, no page loaded
     admin.tenants.clear()
@@ -913,7 +927,9 @@ def test_restore_requires_unique_matching_paths(
         operation="UpdateUnitSettings",
         body={"variables": {"input": {"unitId": "unit-02", **extra}, "other": {"airflowLimit": 150}}},
     )
-    env = WriteEnv(conn, cas, REVIEWED, [], BASE, _new_run(conn, "run_path"), restores=[RESTORE_UNIT_SETTINGS])
+    env = WriteEnv(
+        conn, cas, REVIEWED, SeedConfig(restores=(RESTORE_UNIT_SETTINGS,), recipes=()), BASE, _new_run(conn, "run_path")
+    )
     net = _FakeNet(200, UNIT)
 
     async def run() -> None:
@@ -938,3 +954,56 @@ def test_seed_interrupted_before_registration_keeps_id(
         asyncio.run(seed(conn, _lease(_FakeNet(200, PARTIAL)), _create_recipe(), base_url=BASE, run_id=run))
     [warning] = [e for e in events.for_run(conn, run) if e.event_type == "fixture.orphaned"]
     assert "item 9" in str(warning.payload["missed"]) and not fixtures.pending(conn, run)
+
+
+def test_seed_requires_the_reviewed_discovery_digest(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    manual, found = _create_recipe(), _create_recipe("other")
+    config = SeedConfig(recipes=(manual,), found=(found,))
+    run = _new_run(conn, "run_seed")
+    env = WriteEnv(conn, CAS(tmp_path / "cas"), REVIEWED, config, BASE, run)
+    assert env.active_recipes == (manual,)
+    with pytest.raises(WriteRefused, match="no seed recipe"):
+        asyncio.run(env.seed_one(_lease(_FakeNet()), found.kind))
+    policy = msgspec.structs.replace(REVIEWED, deny=msgspec.structs.replace(REVIEWED.deny, seed_digest=config.digest))
+    assert dataclasses.replace(env, policy=policy).active_recipes == (manual, found)
+    expired = msgspec.structs.replace(policy, deny=msgspec.structs.replace(policy.deny, reviewed_ms=0))
+    assert dataclasses.replace(env, policy=expired).active_recipes == (manual,)
+
+
+@pytest.mark.asyncio
+async def test_create_watch_filters_and_books_each_id_once(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    lease = Mock()
+    rid = runs.create(conn, mode=RunMode.EXPLORE).run_id
+    recipe = msgspec.structs.replace(_create_recipe(), created_by=("CreateItem",))
+    lease.network.faulted.return_value = False
+    lease.network.shape.return_value = Mock(method="POST", operation="CreateItem")
+    url = "https://example.test/graphql"
+    env = WriteEnv(conn, CAS(tmp_path / "cas"), REVIEWED, SeedConfig(recipes=(recipe,)), url, rid)
+    async with env.watch_creates(lease) as watch:
+        emit = lease.context.on.call_args.args[1]
+        for status, body in [
+            (400, b"{}"),
+            (200, b"{}"),
+            (200, b'{"data":{"createItem":{"id":"7"}}}'),
+            (200, b'{"data":{"createItem":{"id":"7"}}}'),
+        ]:
+            emit(Mock(request=Mock(method="POST", url=url), url=url, status=status, body=AsyncMock(return_value=body)))
+        lease.network.shape.return_value.operation = "Read"
+        emit(Mock(status=200))
+    assert [fx.remote_id for fx in watch.created] == ["7"]
+    assert len(watch.missed) == 1 and events.of_type(conn, "fixture.orphaned", run_id=rid)
+    lease.context.remove_listener.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_manual_seed_and_missing_create_coverage(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    env = WriteEnv(
+        conn, CAS(tmp_path / "cas"), REVIEWED, SeedConfig(recipes=(_create_recipe(),)), BASE, _new_run(conn, "run_new")
+    )
+    lease = _lease(_FakeNet(200, b'{"data":{"createItem":{"id":"42"}}}'))
+    assert (await env.seed_one(lease, "item")).remote_id == "42"
+    with pytest.raises(WriteRefused, match="no recipe"):
+        async with env.watch_creates(lease):
+            pytest.fail("no coverage")
+    with pytest.raises(WriteRefused, match="no active"):
+        await dataclasses.replace(env, run_id="missing").seed_one(lease, "item")

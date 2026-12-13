@@ -5,18 +5,21 @@ the sign-in expired, and what the result, findings and evidence are. `Browser` i
 
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urljoin, urlsplit
 
-from playwright.async_api import Page, Response
+from playwright.async_api import Error, Page, Response
 
 from argus.core.enums import PrepassResult
 from argus.core.models import (
     BugObservation,
+    MacroStep,
     MonitorHit,
     NavMacro,
     PageOutcome,
     PageTask,
+    ReproPlan,
     RouteParams,
     ac_macro_id,
     matches_assertion,
@@ -24,6 +27,7 @@ from argus.core.models import (
 )
 from argus.integrations import audits, macros, monitors, probes, reach
 from argus.integrations.browser_pool import Lease
+from argus.integrations.locators import LocatorMiss
 from argus.integrations.netlayer import CallRecord, is_auth_call
 from argus.store import navigation, pages, route_values
 from argus.store.cas import CAS
@@ -153,7 +157,7 @@ class LeasePage:
         conn: sqlite3.Connection,
         lease: Lease,
         page: Page,
-        mon: monitors.Monitor,
+        mon: monitors.LeaseMonitor,
         task: PageTask,
         *,
         base_url: str,
@@ -208,3 +212,74 @@ class LeasePage:
 
     def calls(self) -> Sequence[CallRecord]:
         return list(self.lease.network.calls)
+
+
+class ReproStepError(Exception):
+    """A step could not be replayed."""
+
+
+class ReproBrowser(Protocol):
+    async def run_step(self, step: MacroStep) -> None: ...
+    async def wait_texts(self, texts: Sequence[str]) -> bool: ...
+    async def hits(self) -> Sequence[MonitorHit]: ...
+
+
+def skip_replay(plan: ReproPlan) -> str | None:
+    if not plan.steps:
+        return plan.skip_reason
+    if not (plan.expect_texts or plan.match_keys):
+        return "nothing was recorded to look for (no --expect-text, no failed call's status or endpoint)"
+    return None
+
+
+async def reproduce(browser: ReproBrowser, plan: ReproPlan) -> tuple[bool | None, str, str | None]:
+    if (skip := skip_replay(plan)) is not None:
+        return None, skip, None
+    for step in plan.steps:
+        try:
+            await browser.run_step(step)
+        except ReproStepError as e:
+            did = " ".join(x for x in (step.op.value, step.target, step.value) if x)
+            return None, f"the step `{did}` failed: {macros.first_line(e)}", None
+    shown = bool(plan.expect_texts) and await browser.wait_texts(plan.expect_texts)
+    matched = [
+        h
+        for h in await browser.hits()
+        if plan.match_keys and all(k in f"{h.sig_key} {h.message}" for k in plan.match_keys)
+    ]
+    return shown or bool(matched), "", next((c for h in matched for c in h.evidence_cas), None)
+
+
+@dataclass
+class LeaseRepro:
+    conn: sqlite3.Connection
+    lease: Lease
+    monitor: monitors.LeaseMonitor
+    base_url: str
+    plan: ReproPlan
+
+    async def run_step(self, step: MacroStep) -> None:
+        try:
+            await macros.run_step(
+                self.conn,
+                self.lease,
+                step,
+                base_url=self.base_url,
+                fallback_page_id=self.plan.page_id,
+                run_id=self.plan.run_id,
+            )
+            await self.lease.network.idle(quiet_ms=300)
+        except (LocatorMiss, Error, TimeoutError) as e:
+            raise ReproStepError(macros.first_line(e)) from e
+
+    async def wait_texts(self, texts: Sequence[str]) -> bool:
+        page = await self.lease.page()
+        try:
+            for text in texts:
+                await macros.wait_for_text(page, text, 3000)
+        except TimeoutError:
+            return False
+        return True
+
+    async def hits(self) -> Sequence[MonitorHit]:
+        return await self.monitor.collect(await self.lease.page())

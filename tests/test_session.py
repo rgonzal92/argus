@@ -7,14 +7,11 @@ import asyncio
 import re
 import sqlite3
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.async_api import Locator as Target
-from playwright.async_api import Page, Response
+from playwright.async_api import Error, Page
 
 from argus.core.enums import MacroOp, SignalKind, TokenKind
 from argus.core.models import Locator, MacroStep, MonitorHit, NavMacro
@@ -22,13 +19,22 @@ from argus.core.sanitize import MASK, est_tokens
 from argus.integrations import session as session_module
 from argus.integrations.browser_pool import Lease
 from argus.integrations.macros import Replay, replay
-from argus.integrations.session import MAX_BATCH, PageMonitor, ProbeRunner, Session, SessionError, batch_steps
+from argus.integrations.netlayer import Block
+from argus.integrations.session import (
+    MAX_BATCH,
+    LeaseBrowser,
+    PageMonitor,
+    ProbeRunner,
+    Session,
+    SessionError,
+    batch_steps,
+)
 from argus.integrations.snapshot import MAX_TOKENS
 from argus.store import db
 from argus.store.cas import CAS
 from argus.store.events import token_totals
-from argus.store.navigation import get_locator, save_locator, save_macro
-from argus.store.pages import page_for_path
+from argus.store.navigation import get_locator, record_replay, save_locator, save_macro
+from argus.store.pages import ensure_page, page_for_path
 from synthetic_twin.app.server import LIVE_UNIT, Twin
 from twin_browser import BROWSER, DENY_HTTP, DENY_ROUTE, TwinStore, main_frame
 
@@ -61,12 +67,11 @@ def _session(
     run_probe: ProbeRunner | None = None,
 ) -> Session:
     return Session(
-        lease,
+        LeaseBrowser(lease, store.conn, twin.origin("app"), store.run_id, None, "explorer", monitor),
         store.conn,
         store.cas,
         base_url=twin.origin("app"),
         run_id=store.run_id,
-        monitor=monitor,
         run_probe=run_probe,
     )
 
@@ -515,57 +520,72 @@ class MemoryBrowser:
         self.hits: list[MonitorHit] = []
         self.waits = 0
 
-    async def open(self, page: Page, url: str) -> Response | None:
-        return None
+    replayed = False
+    writes = 0
+    pid: int | None = None
+    blocks: tuple[Block, ...] = ()
 
-    async def missing(self, page: Page, response: Response | None) -> str:
-        return ""
+    def allowed_writes(self) -> int:
+        return self.writes
+
+    def drain_blocks(self) -> tuple[Block, ...]:
+        return self.blocks
+
+    async def open(self, url: str) -> None:
+        if url.endswith("/error"):
+            raise SessionError("offline")
+        self.url = url
+
+    async def missing(self) -> str:
+        return "404"
+
+    async def eval(self, expression: str, scope: str | None = None, *, refs: str = "") -> object:
+        return {"scope": scope, "expression": expression}
 
     async def replay(self, macro: NavMacro) -> Replay:
-        return Replay(False, 0, "missing")
+        return Replay(self.replayed, 0, "missing")
 
-    async def press(self, page: Page, key: str) -> None:
+    async def press(self, key: str) -> None:
         return
 
-    async def wait_text(self, page: Page, what: str) -> None:
+    async def wait_text(self, what: str) -> None:
         return
 
-    async def screenshot(self, page: Page, target: Target | None) -> bytes:
+    async def screenshot(self, scope: str | None = None, *, refs: str = "") -> bytes:
         return b"image"
 
-    async def snapshot(self, page: Page, target: Target | None = None, depth: int | None = None) -> str:
-        return "scoped e2" if target is not None else "full e1"
+    async def snapshot(self, scope: str | None = None, depth: int | None = None, *, refs: str = "") -> str:
+        return "scoped e2" if scope else "full e1"
 
-    async def resolve(self, page: Page, element: str, text: str, offer: bool) -> session_module.Found:
-        self.snapshots.append(text)
-        if element == "missing" or (element == "e2" and "scoped" not in text):
+    async def act(self, op: MacroOp, element: str, value: str, *, refs: str = "") -> session_module.ActResult:
+        self.snapshots.append(refs)
+        if element == "missing" or (element == "e2" and "scoped" not in refs):
             raise SessionError("missing or stale")
-        return Mock(), None, None
-
-    async def act(self, target: Target, op: MacroOp, element: str, value: str) -> tuple[str, bool]:
         if element == "cancel":
             raise asyncio.CancelledError
-        return (MASK, True) if op is MacroOp.FILL else (value, False)
+        if op is MacroOp.FILL:
+            return session_module.ActResult(value=MASK, secret=True)
+        if element == "offer" and self.pid:
+            return session_module.ActResult(
+                value=value, offered=Locator(page_id=self.pid, intent="item", test_id="item")
+            )
+        if element == "save":
+            return session_module.ActResult(value=value, stored_intent=element, healed="test_id", a11y_regressed=True)
+        return session_module.ActResult(value=value)
 
-    async def settle(self, quiet_ms: int | None = 100) -> bool:
-        self.waits += 1
+    async def settle(self, quiet_ms: int | None = 100, *, reuse: bool = False) -> bool:
+        self.waits += int(not reuse)
         return True
 
-    async def collect(self, page: Page) -> session_module.Collected:
+    async def collect(self) -> session_module.Collected:
         hits, self.hits = self.hits, []
-        return hits, None, "/items"
+        return hits, self.pid, "/items"
 
 
 @pytest.mark.asyncio
 async def test_memory_session_partial_batch_and_cancel(conn: sqlite3.Connection, tmp_path: Path) -> None:
     browser = MemoryBrowser()
-    lease = cast(
-        Lease,
-        SimpleNamespace(
-            page=AsyncMock(return_value=Mock()), network=SimpleNamespace(allowed_writes=0, drain_blocks=list)
-        ),
-    )
-    session = Session(lease, conn, CAS(tmp_path / "cas"), base_url="https://app.example.com", browser=browser)
+    session = Session(browser, conn, CAS(tmp_path / "cas"), base_url="https://app.example.com")
     await session.snapshot()
     await session.snapshot("e1")
     browser.hits.append(
@@ -589,70 +609,111 @@ async def test_memory_session_partial_batch_and_cancel(conn: sqlite3.Connection,
 
 
 @pytest.mark.asyncio
-async def test_session_adapter_records_only_safe_input_and_recovers_snapshot(
-    conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from playwright.async_api import Error
-
-    from argus.integrations.locators import LocatorMiss, Resolved
-    from argus.store.pages import ensure_page
-
-    page = Mock(url="https://app.example.com/form", wait_for_load_state=AsyncMock())
-    target = Mock(count=AsyncMock(return_value=1), evaluate=AsyncMock(return_value=True))
-    page.get_by_ref.return_value = target
-    net = Mock(allowed_writes=0, drain_blocks=Mock(return_value=[]), idle=AsyncMock(return_value=True))
-    lease = cast(
-        Lease,
-        SimpleNamespace(
-            page=AsyncMock(return_value=page),
-            network=net,
-        ),
-    )
-    session = Session(lease, conn, CAS(tmp_path / "cas"), base_url="https://app.example.com", monitor=_FakeMonitor())
-    with db.write(conn):
-        pid = ensure_page(conn, "/form")
-    saved = Locator(page_id=pid, intent="password", test_id="password")
-    monkeypatch.setattr(session_module, "learn", AsyncMock())
-    monkeypatch.setattr(
-        session_module, "snapshot", AsyncMock(side_effect=[Error("navigation"), "full e1", "scoped e1", "done", "done"])
-    )
-    monkeypatch.setattr(session_module, "anchors_from_ref", AsyncMock(return_value=saved))
-    monkeypatch.setattr(
-        session_module, "resolve", AsyncMock(side_effect=[Resolved(target, "test_id", saved), LocatorMiss("missing")])
-    )
-    action = AsyncMock()
-    monkeypatch.setattr(session_module, "act", action)
-    await session.snapshot()
-    page.wait_for_load_state.assert_awaited_once()
-    await session.snapshot("e1")
-    await session.fill("e1", "sentinel-one")
-    await session.fill("password", "sentinel-two")
-    assert all(t.secret and t.step.value == MASK for t in session.steps) and len(session.steps) == 2
-    assert session.last_steps[0].value == MASK
-    with pytest.raises(SessionError, match="missing"):
-        await session.click("unknown")
-    target.count.return_value = 0
-    with pytest.raises(SessionError, match="new snapshot"):
-        await session.click("e1")
-    target.count.return_value = 1
-    target.evaluate.side_effect = Error("changed")
-    action.side_effect = Error("sentinel-three")
-    with pytest.raises(SessionError, match="secret input failed"):
-        await session.fill("e1", "sentinel-three")
-    assert await session.browser.settle(None)
-    page.goto = AsyncMock(return_value=None)
-    page.keyboard.press = AsyncMock()
-    page.screenshot = AsyncMock(return_value=b"image")
-    monkeypatch.setattr(session_module, "snapshot", AsyncMock(return_value="ready"))
-    monkeypatch.setattr(session_module, "not_found", AsyncMock(return_value=""))
-    monkeypatch.setattr(session_module, "wait_for_text", AsyncMock())
-    monkeypatch.setattr(session_module, "replay", AsyncMock(return_value=Replay(False, 0, "missing")))
-    await session.goto("/form")
+async def test_memory_browser_navigation_actions_and_harvest(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    browser = MemoryBrowser()
+    session = Session(browser, conn, CAS(tmp_path / "cas"), base_url="https://example.test")
+    assert await session.harvest("empty") is None
+    pid = browser.pid = ensure_page(conn, "/items")
+    save_macro(conn, NavMacro("items", pid, (MacroStep(op=MacroOp.GOTO, target="/items"),)))
+    record_replay(conn, "items", True, "a")
+    text = await session.goto("/items")
+    assert "macro items failed" in text and "not found" in text and browser.url == "https://example.test/items"
+    browser.replayed = True
+    assert "replayed macro" in await session.goto("/items")
+    assert "saved from ref" in await session.click("offer")
+    assert "a11y regression" in await session.click("save")
     await session.press("Tab")
-    await session.wait("ready")
     await session.wait("password=private-example")
-    assert session.last_steps[-1].value == "password=[masked]"
-    assert session.steps[-1].secret
-    await session.screenshot()
+    assert session.steps[-1].secret and session.last_steps[-1].value == "password=[masked]"
+    assert '"scope":"e1"' in await session.eval("1", "e1")
+    browser.writes += 1
+    saved = await session.harvest("saved")
+    assert saved and saved.writes and all("private-example" not in step.value for step in saved.steps)
+    browser.blocks = (Block(rule="staging_hosts", entry="example.test", method="POST", url="https://example.test"),)
+    assert "more writes" in await session.screenshot()
     assert session.cas.get(session.evidence[-1]) == b"image"
-    assert not (await session.browser.replay(NavMacro("form", pid, ()))).ok
+    assert "more writes" not in await session.snapshot()
+    assert "goto failed" in await session.goto("https://other.example.test/error")
+    assert "batch stopped" in await session.batch([("goto", "/error", "")])
+    assert "1 of 1" in await session.batch([("goto", "/new", "")])
+    await session.wait("idle")
+    with pytest.raises(SessionError):
+        await session.probe("unknown")
+
+    async def probe(s: Session, name: str, form: str | None) -> str:
+        return "observed"
+
+    session.run_probe = probe
+    assert "observed" in await session.probe("sample")
+
+
+@pytest.mark.asyncio
+async def test_lease_browser_masks_secrets_and_scopes_evaluation(conn: sqlite3.Connection) -> None:
+    page = Mock(
+        url="https://example.test/form",
+        frames=[],
+        wait_for_load_state=AsyncMock(),
+        aria_snapshot=AsyncMock(side_effect=[Error("navigation"), "ready"]),
+    )
+    target = Mock(
+        count=AsyncMock(return_value=1),
+        evaluate=AsyncMock(return_value=True),
+        fill=AsyncMock(),
+        element_handle=AsyncMock(),
+    )
+    page.get_by_ref.return_value = target
+    lease = Mock(page=AsyncMock(return_value=page))
+    lease.network.idle = AsyncMock(return_value=True)
+    lease.network.allowed_writes = 2
+    lease.network.drain_blocks.return_value = []
+    browser = LeaseBrowser(lease, conn, "https://example.test", None, None, "tester", None)
+    assert await browser.snapshot() == "ready"
+    page.wait_for_load_state.assert_awaited_once()
+    assert browser.allowed_writes() == 2 and not browser.drain_blocks()
+    assert await browser.settle(None)
+    result = await browser.act(MacroOp.FILL, "e1", "sentinel")
+    assert result.secret and result.value == MASK
+    target.evaluate.side_effect = Error("changed")
+    target.fill.side_effect = Error("sentinel")
+    with pytest.raises(SessionError, match="secret input failed"):
+        await browser.act(MacroOp.FILL, "e1", "sentinel")
+    handle = target.element_handle.return_value
+    handle.content_frame.return_value.evaluate.return_value = 1
+    handle.owner_frame.return_value.evaluate.return_value = 2
+    assert await browser.eval("x", "e1") == 1
+    handle.content_frame.return_value = None
+    assert await browser.eval("x", "e1") == 2
+    page.keyboard.press = AsyncMock()
+    await browser.press("Tab")
+    page.screenshot = AsyncMock(return_value=b"image")
+    assert await browser.screenshot() == b"image"
+    page.goto = AsyncMock(return_value=Mock(status=404))
+    await browser.open(page.url)
+    assert "404" in await browser.missing()
+    assert await browser.collect() == ((), None, "/form")
+    with pytest.raises(SessionError):
+        await browser.act(MacroOp.CLICK, "unknown", "")
+    target.count.side_effect = Error("gone")
+    with pytest.raises(SessionError, match="new snapshot"):
+        await browser.act(MacroOp.CLICK, "e1", "")
+    page.goto.side_effect = Error("offline")
+    with pytest.raises(SessionError, match="offline"):
+        await browser.open(page.url)
+
+    target.count.side_effect = None
+    target.screenshot = AsyncMock(return_value=b"scope")
+    assert await browser.screenshot("e1") == b"scope"
+    pid = ensure_page(conn, "/form")
+    save_locator(conn, Locator(page_id=pid, intent="save", test_id="ok"), None)
+    page.get_by_test_id.return_value = target
+    target.click = AsyncMock()
+    assert (await browser.act(MacroOp.CLICK, "save", "")).stored_intent == "save"
+    with pytest.raises(SessionError, match="no locator"):
+        await browser.act(MacroOp.CLICK, "missing", "")
+    macro = NavMacro("write", pid, (), writes=True)
+    assert not (await browser.replay(macro)).ok
+    page.frames = [Mock()]
+    page.frames[0].get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    await browser.wait_text("ready")
+    await browser.settle()
+    assert await browser.settle(reuse=True)

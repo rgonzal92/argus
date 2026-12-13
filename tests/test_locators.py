@@ -24,7 +24,7 @@ from argus.integrations.locators import (
     ref_role_name,
     resolve,
 )
-from argus.integrations.session import Session
+from argus.integrations.session import LeaseBrowser, Session
 from argus.integrations.snapshot import snapshot
 from argus.store import db, events
 from argus.store.navigation import get_locator, save_locator
@@ -193,7 +193,13 @@ async def test_a_renamed_test_id_heals_through_role_and_name_across_builds(
     The intent is confirmed on build a from a ref, then a click by intent on build b heals through role and name:
     no accessibility regression."""
     old_id, new_id = "UnitOverview-scheduleCheck-button", "UnitOverview-scheduleCheckAction-button"
-    session = Session(admin, twin_store.conn, twin_store.cas, base_url=twin.origin("app"), run_id=twin_store.run_id)
+    session = Session(
+        LeaseBrowser(admin, twin_store.conn, twin.origin("app"), twin_store.run_id, None, "explorer", None),
+        twin_store.conn,
+        twin_store.cas,
+        base_url=twin.origin("app"),
+        run_id=twin_store.run_id,
+    )
     pid = page_for_path(twin_store.conn, OVERVIEW)
     assert pid is not None
     await session.goto(OVERVIEW)

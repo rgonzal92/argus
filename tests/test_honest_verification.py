@@ -3,12 +3,12 @@ REPORT say about UNVERIFIED obligations, criterion steps and a partial sweep; th
 data; its usage errors; and the browser runtime's `reached` and logged `eval` step, on a runtime given a session."""
 
 import asyncio
-import contextlib
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import pytest
@@ -31,10 +31,9 @@ from argus.core.enums import (
 from argus.core.models import JsonValue, MacroStep, MonitorHit, ReproPlan
 from argus.engine import leases, summary, sweeps
 from argus.engine.ports import BROWSER_EVIDENCE, BROWSER_STEP
-from argus.integrations import macros, monitors
+from argus.integrations import page_check
 from argus.integrations.macros import path_of
-from argus.integrations.runtime import BrowserRuntime
-from argus.integrations.session import Session
+from argus.integrations.runtime import AuthPort, BrowserRuntime, RuntimeDriver
 from argus.store import cas as cas_store
 from argus.store import coverage, db, events, route_values, run_pages, runs
 from argus.store.pages import ensure_page
@@ -305,28 +304,19 @@ class _Session(SimpleNamespace):
         return "evidence (named elsewhere)\npage /units/u-7"
 
 
-class _Pool:
-    def refresh_net_cfg(self) -> None:
-        pass
-
-
 def test_the_runtime_says_where_a_lease_is_and_logs_an_eval_as_a_check(conn: sqlite3.Connection) -> None:
     run_id, page, _, _ = _run(conn)
     lease = _claim(conn, run_id)
-    rt = BrowserRuntime(cast(Any, _Pool()), cast(Any, None), conn, cast(Any, None), cast(Any, None))
-    assert rt.reached(lease) is None  # no session
-    fresh = Session(
-        cast(Any, SimpleNamespace(network=SimpleNamespace(allowed_writes=0))), conn, cast(Any, None), base_url=""
-    )
-    rt.sessions[lease] = fresh
-    assert rt.reached(lease) == (None, "")  # a session with no output yet is on no page
-    rt.sessions[lease] = cast(Any, _Session(page_id=None, path="/units/u-7/odd"))
-    assert rt.reached(lease) == (None, "/units/u-7/odd")  # a session on a page the store does not know
-    said = cast(
-        Any,
-        _Session(page_id=page, path="/units/u-7", last_steps=[], evidence=[], run_id=run_id, actor=f"explorer:{lease}"),
-    )
-    rt.sessions[lease] = said
+    driver = Mock(spec=RuntimeDriver)
+    said = _Session(page_id=None, path="", last_steps=[], evidence=[], run_id=run_id, actor=f"explorer:{lease}")
+    driver.open_session.return_value = said, AsyncMock()
+    rt = BrowserRuntime(Mock(), Mock(spec=AuthPort), conn, Mock(), Mock(), driver=driver)
+    assert rt.reached(lease) is None
+    asyncio.run(rt.session(lease))
+    assert rt.reached(lease) == (None, "")
+    said.path = "/units/u-7/odd"
+    assert rt.reached(lease) == (None, said.path)
+    said.page_id, said.path = page, "/units/u-7"
     assert rt.reached(lease) == (page, "/units/u-7")
     assert asyncio.run(rt.command(lease, "eval", "document.title.length > 0")) == "true"
     (step,) = events.of_type(conn, BROWSER_STEP, run_id=run_id)
@@ -343,63 +333,45 @@ def _hit(sig_key: str, *cas: str) -> MonitorHit:
     return MonitorHit(kind=SignalKind.HTTP_ERROR, sig_key=sig_key, message="", url="", ts_ms=1, evidence_cas=cas)
 
 
-def test_a_replay_says_its_verdict_why_and_the_matching_hits_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_replay_says_its_verdict_why_and_the_matching_hits_evidence() -> None:
     """bug reverify's replay, with the browser faked: no steps, nothing to look for, a step that fails, a matching
     Monitor hit (its Evidence, not an earlier hit's, goes to strike 2), and an expected text that shows."""
     hits: list[MonitorHit] = []
     shown: list[bool] = []
     failing: list[bool] = []
 
-    class _Mon:
-        async def collect(self, page: object) -> list[MonitorHit]:
+    class MemoryRepro:
+        async def run_step(self, step: MacroStep) -> None:
+            if failing:
+                raise page_check.ReproStepError("no answer")
+
+        async def wait_texts(self, texts: Sequence[str]) -> bool:
+            return bool(shown)
+
+        async def hits(self) -> list[MonitorHit]:
             return hits
 
-        async def settle(self) -> None:
-            pass
-
-    async def idle(**_: object) -> None:
-        pass
-
-    async def page() -> object:
-        return object()
-
-    lease = SimpleNamespace(network=SimpleNamespace(idle=idle), page=page)
-
-    @contextlib.asynccontextmanager
-    async def fresh() -> AsyncIterator[object]:
-        yield lease
-
-    async def run_step(*_: object, **__: object) -> None:
-        if failing:
-            raise TimeoutError("no answer")
-
-    async def wait_for_text(*_: object) -> None:
-        if not shown:
-            raise TimeoutError
-
-    monkeypatch.setattr(monitors, "attach", lambda *_, **__: _Mon())
-    monkeypatch.setattr(macros, "run_step", run_step)
-    monkeypatch.setattr(macros, "wait_for_text", wait_for_text)
-    rt = object.__new__(BrowserRuntime)
-    rt.fresh = fresh  # type: ignore[method-assign, assignment]
-    rt.conn, rt.cas = cast(Any, None), cast(Any, None)
-    rt._contract = cast(Any, None)  # type: ignore[method-assign]
-    rt._settings = cast(Any, SimpleNamespace(config=SimpleNamespace(app=SimpleNamespace(base_url=""))))
+    browser = MemoryRepro()
     step = (MacroStep(op=MacroOp.GOTO, target="/a"),)
     plan = ReproPlan(run_id="r", bug_id="b", build=None, page_id=1, skip_reason="a log line")
-    assert asyncio.run(rt.reproduce(plan)) == (None, "a log line", None)
+    assert asyncio.run(page_check.reproduce(browser, plan)) == (None, "a log line", None)
     plan = msgspec.structs.replace(plan, steps=step, skip_reason="")
-    assert asyncio.run(rt.reproduce(plan))[1].startswith("nothing was recorded to look for")
+    assert asyncio.run(page_check.reproduce(browser, plan))[1].startswith("nothing was recorded to look for")
     plan = msgspec.structs.replace(plan, match_keys=("500", "/orders"))
     failing.append(True)
-    assert asyncio.run(rt.reproduce(plan)) == (None, "the step `goto /a` failed: no answer", None)
+    assert asyncio.run(page_check.reproduce(browser, plan)) == (None, "the step `goto /a` failed: no answer", None)
     failing.clear()
     hits[:] = [_hit("404 /orders", "e1"), _hit("500 /orders", "e2", "e3")]
-    assert asyncio.run(rt.reproduce(plan)) == (True, "", "e2")
+    assert asyncio.run(page_check.reproduce(browser, plan)) == (True, "", "e2")
     hits[:] = []
-    assert asyncio.run(rt.reproduce(plan)) == (False, "", None)
+    assert asyncio.run(page_check.reproduce(browser, plan)) == (False, "", None)
+    assert asyncio.run(
+        page_check.reproduce(browser, msgspec.structs.replace(plan, match_keys=(), expect_texts=("NaN",)))
+    ) == (False, "", None)
     shown.append(True)
-    assert asyncio.run(rt.reproduce(msgspec.structs.replace(plan, match_keys=(), expect_texts=("NaN",)))) == (
+    assert asyncio.run(
+        page_check.reproduce(browser, msgspec.structs.replace(plan, match_keys=(), expect_texts=("NaN",)))
+    ) == (
         True,
         "",
         None,

@@ -17,6 +17,7 @@ import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page, Request, Route
 
+import test_audits
 from argus.core.config import GuardPolicy
 from argus.core.enums import SignalKind
 from argus.core.models import MonitorHit
@@ -65,7 +66,7 @@ async def _settle(net: Net) -> None:
     assert await net.idle(quiet_ms=300, timeout_ms=10_000), "the page never went quiet"
 
 
-def _monitor(lease: Lease, store: TwinStore, slow_ms: int = monitors.SLOW_MS) -> Monitor:
+def _monitor(lease: Lease, store: TwinStore, slow_ms: int = monitors.SLOW_MS) -> monitors.LeaseMonitor:
     return attach(lease, store.conn, store.cas, run_id=store.run_id, build="a", slow_ms=slow_ms)
 
 
@@ -310,7 +311,7 @@ async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     assert admin.network.sink.page_id(app_url(twin, "/devices/units/unit-01/overview")) is not None
     assert lookups == ["/devices/units/unit-01/overview"]
     for path in ("/devices/units/unit-02/overview", "/nowhere/1", "/nowhere/2"):
-        mon._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
+        mon.observe_error(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}", "oops")
     assert lookups == ["/devices/units/unit-01/overview", "/nowhere/1", "/nowhere/2"]
 
     # When sink is None, Monitor creates its own StoreSink and still caches once per route
@@ -318,7 +319,7 @@ async def test_the_monitor_shares_sink_cache_and_falls_back_when_no_sink(
     solo = _monitor(admin, twin_store)
     lookups.clear()
     for path in ("/devices/units/unit-01/overview", "/devices/units/unit-02/overview", "/missing/1", "/missing/2"):
-        solo._claim(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}")
+        solo.observe_error(app_url(twin, path), SignalKind.JS_ERROR, f"key {path}", "oops")
     assert lookups == ["/devices/units/unit-01/overview", "/missing/1", "/missing/2"]
 
 
@@ -431,12 +432,6 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
         return signals.known_keys(conn, pid, **kw)
 
     monkeypatch.setattr(monitors, "known_keys", counted)
-    mon = _monitor(admin, twin_store)
-    page = await admin.page()
-    await _open_units(page, twin)
-    await _settle(admin.network)
-    await mon.settle()
-    mon.drain()
     reasons: list[str] = []
     flush = admin.recorder.flush
 
@@ -445,6 +440,14 @@ async def test_an_ignored_signal_is_refreshed_without_a_hit_or_evidence(
         return await flush(cas, p, reason)
 
     monkeypatch.setattr(admin.recorder, "flush", counted_flush)
+
+    mon = _monitor(admin, twin_store)
+    page = await admin.page()
+    await _open_units(page, twin)
+    await _settle(admin.network)
+    await mon.settle()
+    mon.drain()
+    reasons.clear()
 
     def found(kind: SignalKind, rule: str, selector: str) -> Finding:
         return Finding(kind=kind, rule=rule, selector=selector, frame_url=page.url, message="planted")
@@ -623,6 +626,21 @@ async def test_a_2xx_graphql_answer_that_breaks_the_contract_is_schema_drift(
     assert set(drift) <= stored
 
 
+async def _graphql_hits(conn: sqlite3.Connection, tmp_path: Path, body: bytes | None) -> list[MonitorHit]:
+    mon = Monitor(conn, CAS(tmp_path / "cas"))
+    mon.observe_http(
+        "https://app.example.com/items",
+        method="POST",
+        request_body={"operationName": "List"},
+        request_path="/graphql",
+        resource_type="fetch",
+        status=200,
+        response_body=body,
+        content_type="application/json",
+    )
+    return await mon.collect()
+
+
 @pytest.mark.parametrize(
     ("body", "drift"),
     [
@@ -640,8 +658,12 @@ async def test_a_2xx_graphql_answer_that_breaks_the_contract_is_schema_drift(
         (b'{"x": "' + b"a" * monitors.JSON_CAP + b'"}', None),  # over the cap: not read
     ],
 )
-def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(body: bytes | None, drift: str | None) -> None:
-    assert monitors._graphql(body)[2] == drift
+@pytest.mark.asyncio
+async def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(
+    conn: sqlite3.Connection, tmp_path: Path, body: bytes | None, drift: str | None
+) -> None:
+    hits = await _graphql_hits(conn, tmp_path, body)
+    assert [h.sig_key.split(": ")[-1] for h in hits if h.kind == SignalKind.SCHEMA_DRIFT] == ([drift] if drift else [])
 
 
 # ---------------------------------------------------------------- errors inside a 200 GraphQL answer
@@ -666,8 +688,12 @@ def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(body: bytes | 
         ({"data": {"a": [{"b": {"__typename": "SaveFailure", "message": "nope"}}]}}, "SaveFailure: nope"),
     ],
 )
-def test_a_field_level_error_in_a_200_answer_is_found(body: dict[str, object], error: str) -> None:
-    assert monitors._graphql(json.dumps(body).encode())[1] == error
+@pytest.mark.asyncio
+async def test_a_field_level_error_in_a_200_answer_is_found(
+    conn: sqlite3.Connection, tmp_path: Path, body: dict[str, object], error: str
+) -> None:
+    (hit,) = await _graphql_hits(conn, tmp_path, json.dumps(body).encode())
+    assert hit.kind == SignalKind.GRAPHQL_ERROR and error in hit.message
 
 
 @pytest.mark.parametrize(
@@ -681,8 +707,9 @@ def test_a_field_level_error_in_a_200_answer_is_found(body: dict[str, object], e
         [{"data": {"update": {"errors": [{"message": "a batched answer is a list"}]}}}],
     ],
 )
-def test_ordinary_data_is_not_an_error(body: object) -> None:
-    assert monitors._graphql(json.dumps(body).encode())[1] is None
+@pytest.mark.asyncio
+async def test_ordinary_data_is_not_an_error(conn: sqlite3.Connection, tmp_path: Path, body: object) -> None:
+    assert not await _graphql_hits(conn, tmp_path, json.dumps(body).encode())
 
 
 @BROWSER
@@ -736,7 +763,7 @@ async def test_scan_deduplicates_frame_findings_even_if_evidence_fails(
         Net(ctx, netlayer.NetConfig(policy=GuardPolicy(version=1, staging_hosts=("app.example.com",)))),
         Mock(flush=AsyncMock(side_effect=OSError("full"))),
     )
-    monitor = Monitor(lease, conn, CAS(tmp_path / "cas"))
+    monitor = attach(lease, conn, CAS(tmp_path / "cas"))
     frame = Mock(url="https://app.example.com/frame")
     row = {"kind": "bad_text", "rule": "text", "selector": "span", "message": "NaN"}
     frame.evaluate = AsyncMock(return_value=[row, row])
@@ -758,17 +785,74 @@ async def test_concurrent_errors_share_only_one_page_capture(conn: sqlite3.Conne
         Net(ctx, netlayer.NetConfig(policy=GuardPolicy(version=1, staging_hosts=("app.example.com",)))),
         Mock(flush=flush),
     )
-    monitor = Monitor(lease, conn, CAS(tmp_path / "cas"))
+    monitor = attach(lease, conn, CAS(tmp_path / "cas"))
     page = Mock(spec=Page, url="https://app.example.com/form")
     for i in range(8):
-        monitor._hit(page, SignalKind.CONSOLE_ERROR, str(i), str(i))
+        monitor.observe_error(page.url, SignalKind.CONSOLE_ERROR, str(i), str(i), flush_target=page)
     await monitor.settle()
     flush.assert_awaited_once()
     assert [h.evidence_cas for h in monitor.drain()] == [("evidence",)] * 8
-    monitor._hit(page, SignalKind.CONSOLE_ERROR, "later", "later")
+    monitor.observe_error(page.url, SignalKind.CONSOLE_ERROR, "later", "later", flush_target=page)
     page.on.call_args.args[1](page.main_frame)
-    monitor._hit(page, SignalKind.CONSOLE_ERROR, "reload", "reload")
+    monitor.observe_error(page.url, SignalKind.CONSOLE_ERROR, "reload", "reload", flush_target=page)
     page.url += "/next"
-    monitor._hit(page, SignalKind.CONSOLE_ERROR, "next", "next")
+    monitor.observe_error(page.url, SignalKind.CONSOLE_ERROR, "next", "next", flush_target=page)
     await monitor.settle()
     assert flush.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_monitor_baselines_and_refreshes_ignored_without_evidence(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    url = "https://app.example.com/form"
+    with db.write(conn):
+        pid = ensure_page(conn, "/form")
+        signals.set_status(
+            conn, signals.record_signal(conn, pid, SignalKind.CONSOLE_ERROR, "ignored", ts_ms=1), "IGNORED"
+        )
+    cas = CAS(tmp_path / "cas")
+    flush = AsyncMock(return_value=("proof",))
+    shot = test_audits._png()
+    findings = [Finding(kind=SignalKind.WCAG, rule="label", selector="#field", message="missing", frame_url=url)]
+    for _ in range(2):
+        mon = Monitor(conn, cas, flush=flush)
+        mon.observe_console(url, kind="error", text="ignored")
+        mon.observe_console(url, kind="warning", text="skip")
+        await mon.audit_findings(url, pid, shot, scan_findings=[], wcag_findings=findings, layout_findings=[])
+        assert not await mon.collect()
+        flush.assert_not_awaited()
+    status, seen = conn.execute("SELECT status,last_seen_ms FROM signals WHERE sig_key='ignored'").fetchone()
+    assert status == "IGNORED" and seen > 1
+    assert conn.execute("SELECT count(*) FROM signals").fetchone()[0] == 2
+    for _ in range(2):
+        mon.observe_error(url, SignalKind.JS_ERROR, "err", "oops")
+        mon.observe_failed_request(url, method="GET", error_text="net::ERR_ABORTED", resource_type="fetch")
+        mon.observe_http(url, method="GET", status=502, resource_type="fetch", elapsed_ms=4000)
+    assert [h.kind for h in await mon.collect()] == [SignalKind.JS_ERROR, SignalKind.SLOW_CALL, SignalKind.HTTP_ERROR]
+    flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_context_events_forward_frames_and_filter_refusals(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    lease = Mock()
+    lease.network.refused_hosts = {"deny.test"}
+    lease.network.faulted.return_value = False
+    lease.network.shape.return_value = Mock(staging=True, call_key="GET /items")
+    lease.recorder.flush = AsyncMock(return_value=())
+    mon = attach(lease, conn, CAS(tmp_path / "cas"), slow_ms=0)
+    emit = dict(c.args for c in lease.context.on.call_args_list)
+    page = Mock(url="https://app.example.com/items")
+    loc = {"url": page.url + "/frame"}
+    for msg in ("deny.test", "broken"):
+        emit["console"](Mock(type="error", text=msg, page=page, location=loc))
+    error = Mock(stack="at file.js", message="oops")
+    error.name = "Error"
+    emit["weberror"](Mock(error=error, page=page, location=loc))
+    req = Mock(resource_type="fetch")
+    req.frame.page = page
+    emit["request"](req)
+    emit["requestfinished"](req)
+    console, js, slow = await mon.collect()
+    assert console.frame_url == js.frame_url == loc["url"]
+    assert slow.kind == SignalKind.SLOW_CALL
