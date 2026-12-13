@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import subprocess
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from functools import lru_cache
 from pathlib import Path
 
@@ -100,11 +100,8 @@ class Constraint(msgspec.Struct, frozen=True):
 
 
 def seeds_for_files(conn: sqlite3.Connection, repo_id: str, rel_paths: set[str]) -> list[int]:
-    return [
-        r[0]
-        for r in conn.execute("SELECT node_id, rel_path FROM code_nodes WHERE repo_id = ?", (repo_id,))
-        if r[1] in rel_paths
-    ]
+    sql = "SELECT node_id FROM code_nodes WHERE repo_id = ? AND rel_path IN (SELECT value FROM json_each(?))"
+    return [r[0] for r in conn.execute(sql, (repo_id, _json(rel_paths)))]
 
 
 def seeds_for_file_keys(conn: sqlite3.Connection, files: Collection[str]) -> list[int]:
@@ -456,6 +453,13 @@ _CONTRACTS = (
 )
 
 
+def _ticket_files(repos: list[tuple[str, str]], ticket_key: str) -> set[str] | None:
+    try:
+        return {file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)}
+    except OSError:
+        return None
+
+
 class MapFacts:
     """engine.ports.CodeFacts over the code map and git; a file is '<repo_id>:<rel_path>'. Read-only: it opens no
     write, and the engine asks it before opening its own. Repo roots are the ones the last `map sync` recorded."""
@@ -464,26 +468,51 @@ class MapFacts:
         self.conn = conn
         self._touched: dict[str, set[str] | None] = {}
 
+        self._revision: str | None = None
+        self._contracts: dict[str, dict[str, dict[str, list[str]]]] = {}
+
+        contracts = self._contracts
+
+        @lru_cache
+        def match(method: str, path: str) -> str | None:
+            return best_route(path, contracts[method])
+
+        self._match = match
+
+    def _repos(self) -> list[tuple[str, str]]:
+        return self.conn.execute("SELECT repo_id, root FROM repos ORDER BY repo_id").fetchall()
+
+    def history_loader(self, ticket_key: str) -> Callable[[], None]:
+        """Read SQLite here. The returned job can run Git on a worker thread."""
+        repos, touched = self._repos(), self._touched
+
+        def load() -> None:
+            if ticket_key not in touched:
+                touched[ticket_key] = _ticket_files(repos, ticket_key)
+
+        return load
+
     def touched_files(self, ticket_key: str) -> set[str] | None:
         if not ticket_key:
             return set()
         if ticket_key not in self._touched:
-            repos = self.conn.execute("SELECT repo_id, root FROM repos ORDER BY repo_id").fetchall()
-            try:
-                self._touched[ticket_key] = {
-                    file_key(repo, rel) for repo, root in repos for rel in files_for_ticket(Path(root), ticket_key)
-                }
-            except OSError:
-                self._touched[ticket_key] = None
+            self.history_loader(ticket_key)()
         found = self._touched[ticket_key]
         return None if found is None else set(found)
 
     def contract(self, method: str, path: str, status: int = 200) -> Sequence[str]:
         """The top-level fields a 2xx reply of this REST call must carry, from its OpenAPI operation; none when no
         document describes the call."""
-        rows = self.conn.execute(_CONTRACTS, (f"{method} %",)).fetchall()
-        mine = {str(key).split(" ", 1)[1]: msgspec.json.decode(fields) for key, fields in rows}
-        by_status = mine.get(best_route(path.lower(), mine) or "")
+        row = self.conn.execute("SELECT value FROM meta WHERE key='map_revision'").fetchone()
+        revision = row[0] if row else None
+        if revision != self._revision:
+            self._contracts.clear()
+            self._match.cache_clear()
+            self._revision = revision
+        if method not in self._contracts:
+            rows = self.conn.execute(_CONTRACTS, (f"{method} %",))
+            self._contracts[method] = {str(key).split(" ", 1)[1]: msgspec.json.decode(fields) for key, fields in rows}
+        by_status = self._contracts[method].get(self._match(method, path.lower()) or "")
         if not isinstance(by_status, dict):
             return []
         return list(by_status.get(str(status), by_status.get("2XX")) or []) if 200 <= status < 300 else []
@@ -492,7 +521,7 @@ class MapFacts:
         return impact(self.conn, seeds_for_file_keys(self.conn, files))
 
     def impact_of_pages(self, page_ids: Collection[int]) -> Sequence[ImpactHit]:
-        return impact(self.conn, [d[0] for p in page_ids for d in dependencies(self.conn, p)])
+        return impact(self.conn, list(walk_nodes(self.conn, page_ids=page_ids)))
 
     def search_code(self, text: str, *, limit: int = 20) -> Sequence[ImpactHit]:
         """Pages reached from the `limit` best nodes the text names. A page scores the sum, over those nodes, of its

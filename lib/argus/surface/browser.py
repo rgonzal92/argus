@@ -183,7 +183,10 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
         async with asyncio.timeout(max_s):
             n = cfg.browser.max_explorers
             with _errors(), rt.cached_states():
-                run = await prepass.run(conn, run_id, env, rt.page_check, facts=MapFacts(conn), concurrency=n)
+                facts = MapFacts(conn)
+                run = await prepass.run(
+                    conn, run_id, env, rt.page_check, facts=facts, concurrency=n, history_loader=facts.history_loader
+                )
     except TimeoutError:
         return lead + view.paused(run_id, max_s, len(prepass.pending(conn, run_id)))
     except (prepass.PrepassError, fsm.FsmError) as e:
