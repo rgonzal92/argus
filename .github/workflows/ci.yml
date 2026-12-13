@@ -84,7 +84,30 @@ jobs:
           and not test_a_cached_resolution_takes_under_5_ms"
 
       - name: SonarQube Scan
+        id: sonar
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          args: -Dsonar.qualitygate.wait=${{ github.event_name == 'pull_request' }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Require 90% coverage on new code
+        if: github.event_name == 'pull_request' && steps.sonar.outcome == 'success'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --retry 3 --max-time 30 --get \
+            --data "component=rgonzal92_argus" --data "pullRequest=$PR" \
+            --data "metricKeys=new_coverage,new_lines_to_cover" \
+            https://sonarcloud.io/api/measures/component |
+          jq -er --arg pr "$PR" '
+            .component
+            | if .pullRequest != $pr then error("Unexpected SonarQube PR") else . end
+            | .measures | map({key: .metric, value: (.periods[0].value | tonumber)}) | from_entries
+            | if .new_lines_to_cover == 0 then "No new lines to cover"
+              elif .new_lines_to_cover == null or .new_coverage == null then error("Missing SonarQube coverage")
+              elif .new_coverage < 90 then error("New code coverage \(.new_coverage)% is below 90%")
+              else "New code coverage \(.new_coverage)% meets 90%"
+              end'
