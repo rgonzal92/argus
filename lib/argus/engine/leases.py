@@ -9,6 +9,7 @@ import sqlite3
 import statistics
 from collections.abc import Collection, Iterable, Mapping
 from typing import Literal
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -34,7 +35,6 @@ from argus.core.models import (
     Struct,
     encode_json,
     matches_assertion,
-    sample_path,
 )
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import est_tokens, fence, for_model, mask
@@ -130,15 +130,18 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     """A criterion step's goal, its preconditions and its target, and how to work towards them."""
     ob = next(iter(obligations.by_step(conn, page.run_id).get((page.page_id, page.step), [])), None)
     goal, why = (ob.text, ob.hint) if ob else (page.step or "", None)
+    key = research.key(conn, page.run_id, page.step, goal)
     stated = "; ".join(hydrator.preconditions(goal))
     pre = stated or "none stated: read them from the goal"
-    seen = "; ".join(observed.candidates(conn, stated or goal))[:CANDIDATES_CAP]
+    seen = "; ".join(observed.candidates(conn, stated or goal, run_id=page.run_id))[:CANDIDATES_CAP]
     return [
         f"Goal: {goal}",
-        *research.notes(conn, goal),
+        "Try ticket examples first. Follow source filters, related records, pagination and virtual rows."
+        " Wait within the matching record.",
+        *research.notes(conn, key),
         *(
-            ["Read current settings and record --rule with values and applicable conditions, or --missing <piece>."]
-            if research.needs_live(conn, goal)
+            ["Read current settings. Give --rule with values and --expected with the result, or --missing <piece>."]
+            if research.needs_live(conn, key)
             else []
         ),
         f"Preconditions (as read from the text): {pre}",
@@ -154,6 +157,7 @@ def _criterion(conn: sqlite3.Connection, page: RunPage) -> list[str]:
             * bool(why)
         ),
         f"Target: {page.route}",
+        f'Finish with a scoped wait and --assert-text {page.step}="<exact visible result>".',
         "You may take several steps to set up the preconditions (find the data the goal needs through the app's lists"
         " and filters); finish on the target page; record what you used: --data"
         f' {page.step}=<item id or path> --found-by {page.step}="<list or filter used>", or --no-preconditions'
@@ -246,10 +250,15 @@ def brief(
     ac_only = lean and any(o.kind is ObligationKind.ACCEPTANCE_CRITERION for o in owed_rows)
     if ac_only:
         owed_rows = [o for o in owed_rows if o.kind is ObligationKind.ACCEPTANCE_CRITERION]
-    path, unset = sample_path(page.route, route_values.known(conn, route_params or {}))
+    path, unset = route_values.resolve(conn, page.route, route_params or {}, run.run_id)
+    if not unset and not route_values.direct(conn, path, run.run_id, route_params):
+        unset = ("current route declaration or confirmed parameters",)
     names, up = ", ".join(f":{n}" for n in unset), route_values.above(conn, page.route) or "/"
     start = f"reach it through the app's links and test it there, from: argus browser goto {up} --lease {page.lease_id}"
-    start += " --lookup" * bool(page.step)
+    if (serving := research.serving(conn, page.route)) and serving.mode in ("popup", "overlay", "frame"):
+        start = f"Open the {serving.mode} through {serving.entry}. Never open the target directly."
+    if "browser goto" in start:
+        start += " --lookup" * bool(page.step)
     seen = events.of_type(conn, PREPASS_PAGE, run_id=run.run_id, page_id=page.page_id)
     last = seen[-1].payload if seen else {}
     found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
@@ -281,8 +290,8 @@ def brief(
         answers.setdefault(d.question, set()).add(d.answer)
     if any(len(values) > 1 for values in answers.values()):
         lines.append("Decisions conflict. Ask a human to interpret them.")
-    macro = navigation.macro_for_page(conn, page.page_id)
-    intents = [loc.intent for loc in navigation.locators_for_page(conn, page.page_id)]
+    macro = navigation.macro_for_page(conn, page.page_id, run_id=page.run_id)
+    intents = [loc.intent for loc in navigation.locators_for_page(conn, page.page_id, page.run_id)]
     more = [  # what a brief over its cap leaves out, last first; nothing above is left out as a section
         (
             "known bugs",
@@ -336,6 +345,11 @@ def check_evidence(
             for r, d in _notes(p, "data")
             if r in acs and isinstance(d, dict)
         ]
+        for field in ("assertions", "filters", "searches"):
+            new.extend((acs[r], f"{field}: {value}") for r, value in _notes(p, field) if r in acs and value)
+        for field in ("rule", "expected"):
+            if p.get(field):
+                new.extend((int(i), f"{field}: {p[field]}") for i, _ in _notes(p, "checked"))
         new += [(acs[r], "no preconditions, the explorer's word") for r, _ in _notes(p, "no_preconditions") if r in acs]
         said |= {i: [n for j, n in new if j == i] for i, _ in new}
     return {i: "; ".join(n) for i, n in said.items()}
@@ -442,7 +456,7 @@ def claim(
         run = runs.get(conn, run_id)
         if run is None:
             raise LookupError(f"no run {run_id}")
-        if run.status not in _CLAIMABLE:
+        if research.issue(conn, run_id) or run.status not in _CLAIMABLE:
             return None
         if run_pages.limiting_lease(conn, run.run_id, now, max_explorers, one_per_run=run.budget is BudgetMode.LEAN):
             return None
@@ -453,6 +467,13 @@ def claim(
         page = run_pages.claim_next(conn, run_id, now=now, ttl_ms=ttl_ms)
         if page is None or page.lease_id is None or page.lease_expires_ms is None:
             return None
+        if (
+            page.step
+            or conn.execute(
+                "SELECT 1 FROM lookup_pages WHERE run_id=? AND page_id=? AND step=?", (run_id, page.page_id, page.step)
+            ).fetchone()
+        ):
+            conn.execute("INSERT INTO lookup_leases(lease_id) VALUES(?)", (page.lease_id,))
         payload: dict[str, JsonValue] = {
             "lease_id": page.lease_id,
             "attempts": page.attempts,
@@ -538,21 +559,38 @@ def _acs(owed: Iterable[Obligation], refs: Iterable[str]) -> None:
         raise ValueError(f"{bad[0]} is not a criterion of this step; it owes {', '.join(acs) or 'none'}")
 
 
+def corrected(lease: str, ref: str, oid: str) -> str:
+    return (
+        f'\nargus run record-page --lease {lease} --done --verified {oid} --checked "<what you asserted>"'
+        f' --data {ref}="<item id or path>" --found-by {ref}="<source | filter>"'
+        f' --rule "<rule and current values>" --expected "<result>" --assert-text {ref}="<visible result>"'
+        f'\nOr argus run record-page --lease {lease} --done --missing "<exact piece>"'
+    )
+
+
 def _need_data(
-    mine: Mapping[int, Obligation], res: Resolutions, data: Mapping[str, tuple[str, str]], bare: Collection[str]
+    lease: str,
+    mine: Mapping[int, Obligation],
+    res: Resolutions,
+    data: Mapping[str, tuple[str, str]],
+    bare: Collection[str],
 ) -> None:
     """A criterion is not verified without the item used and how it was found, or the explorer's word that it needs
     no particular data (`bare`), which a criterion whose text states preconditions cannot take."""
     for o in (o for o in mine.values() if o.kind is ObligationKind.ACCEPTANCE_CRITERION):
         pre, verified = "; ".join(hydrator.preconditions(o.text)), res.get(o.obligation_id, (None,))[0]
         if pre and o.ref in bare:
-            raise ValueError(f"{o.ref} has preconditions ({pre}): not --no-preconditions; give --data {o.ref}=<item>")
+            raise ValueError(
+                f"{o.ref} has preconditions ({pre}): not --no-preconditions; give --data {o.ref}=<item>"
+                + corrected(lease, o.ref, str(o.obligation_id))
+            )
         if verified is ObligationStatus.VERIFIED and o.ref not in bare and not all(data.get(o.ref, ("", ""))):
             raise ValueError(
                 f"{o.ref}{f' has preconditions ({pre})' if pre else ''}: give --data {o.ref}=<item id or path> and"
                 f' --found-by {o.ref}="<list or filter used>"'
                 + f", or --no-preconditions {o.ref} when it needs no particular data" * (not pre)
                 + f", or --no-match {o.ref} when nothing matched"
+                + corrected(lease, o.ref, str(o.obligation_id))
             )
 
 
@@ -579,6 +617,7 @@ def record_page(
     data: Mapping[str, tuple[str, str]] | None = None,
     no_match: Collection[str] = (),
     rule: str = "",
+    expected: str = "",
     gap: str = "",
     searches: Mapping[str, str] | None = None,
     no_preconditions: Collection[str] = (),
@@ -617,29 +656,65 @@ def record_page(
         found, actor = None, _explorer(lease_id)
         doubt, data = _doubt(conn, page, lease_id, reached, checked), data or {}
         missing = {}
+        lookup = conn.execute("SELECT failure,scope FROM lookup_leases WHERE lease_id=?", (lease_id,)).fetchone()
+        if (no_match or any(v[0] is ObligationStatus.VERIFIED for v in resolutions.values())) and (
+            research.issue(conn, page.run_id)
+            or (lookup and (lookup[0] or (lookup[1] and lookup[1] != research.live(conn, page.run_id))))
+        ):
+            raise ValueError(
+                f"Incomplete lookup ({(lookup and lookup[0]) or 'agency or Build changed'}). "
+                f'argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
+            )
+        steps = [
+            e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id
+        ]
+        final = steps[-1] if steps else None
+        if no_match and searches and not final:
+            raise ValueError(
+                f'No search recorded. argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
+            )
         for i, o in mine.items():
+            if o.kind is not ObligationKind.ACCEPTANCE_CRITERION:
+                continue
+            key = research.key(conn, page.run_id, o.ref, o.text)
             if (
-                o.kind is not ObligationKind.ACCEPTANCE_CRITERION
-                or o.ref in no_match
-                or (i not in resolutions and not gap)
+                (o.ref in no_match or resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED)
+                and not (final and final.payload.get("live"))
+                and research.requires_updates(conn, key)
             ):
+                raise ValueError(
+                    f'No live update observed. argus run record-page --lease {lease_id} --done --missing "live updates"'
+                )
+            if o.ref in no_match or (i not in resolutions and not gap):
                 continue
             why = gap.strip()
-            if research.facts(conn, o.text, stale=True):
+            if o.ref in no_preconditions and any(k == "data" for k, _, _ in research.facts(conn, key)):
+                why = why or "missing qualifying record and filter"
+            if research.facts(conn, key, stale=True):
                 why = why or "source changed, trace rule again"
-            elif research.needs_live(conn, o.text) and not rule.strip():
+            elif research.needs_live(conn, key) and not rule.strip():
                 why = why or "missing live setting and applicable rule"
+            elif research.needs_live(conn, key) and not expected.strip():
+                why = why or "missing expected result"
             if why:
                 missing[i] = mask(why[:EVIDENCE_CHARS])
         if missing:
             resolutions = {i: v for i, v in resolutions.items() if i not in missing}
             assertions = {r: t for r, t in (assertions or {}).items() if r not in {mine[i].ref for i in missing}}
             finding = None
-        if rule.strip() and checked:
-            checked = f"{rule.strip()} — {checked}"
         _acs(mine.values(), [*no_match, *data, *no_preconditions])
-        _need_data(mine, resolutions, data, no_preconditions)
-        if assertions:
+        _need_data(lease_id, mine, resolutions, data, no_preconditions)
+        for i, o in mine.items():
+            if (
+                o.kind is ObligationKind.ACCEPTANCE_CRITERION
+                and resolutions.get(i, (None,))[0] is ObligationStatus.VERIFIED
+                and not doubt
+                and not o.hint
+                and not (assertions or {}).get(o.ref)
+            ):
+                doubt = "missing final text assertion (--assert-text)"
+        confirmed: dict[str, str] = {}
+        if assertions and not doubt:
             eligible = {
                 o.ref
                 for i, o in mine.items()
@@ -647,23 +722,35 @@ def record_page(
                 and i in resolutions
                 and resolutions[i][0] is ObligationStatus.VERIFIED
             }
-            steps = [
-                e
-                for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id)
-                if e.payload.get("lease_id") == lease_id
-            ]
-            final = steps[-1] if steps else None
             for ref, text in assertions.items():
                 if (
                     ref not in eligible
                     or not final
                     or final.page_id != page.page_id
+                    or re.fullmatch(r"(?i)(loading[.… ]*|please wait[.… ]*|[-.… ]+)", text)
                     or not matches_assertion(text, final.payload.get("op"), final.payload.get("value"))
                 ):
-                    raise ValueError(f"--assert-text {ref} needs a matching final browser wait on the leased page")
-        for ref, (item, how) in data.items():  # so a later step can open the item the explorer found
-            path = item if item.startswith(("/", "http")) else re.sub(r":\w+", item, page.route, count=1)
-            route_values.learn(conn, [path], "discovered", detail=f"{ref}: {how}", now=now)
+                    raise ValueError(
+                        f"--assert-text {ref} needs a matching final browser wait on the leased page. "
+                        f'argus browser wait "<expected text>" --scope <ref> --lease {lease_id}'
+                    )
+                if ref in data:
+                    item = data[ref][0]
+                    frame = str(final.payload.get("frame") or "")
+                    records = final.payload.get("records")
+                    if not (
+                        urlsplit(item).path == frame
+                        or item in frame.split("/")
+                        or (isinstance(records, list) and research.scope(item) in records)
+                    ):
+                        doubt = "assertion does not identify the qualifying record"
+                    elif item.startswith(("/", "http://", "https://")) or item in frame.split("/"):
+                        confirmed[ref] = item if item.startswith(("/", "http://", "https://")) else frame
+        if not doubt and not missing:
+            for ref, path in confirmed.items():
+                route_values.learn(
+                    conn, [path], "discovered", detail=f"{ref}: {data[ref][1]}", now=now, run_id=page.run_id
+                )
         if finding is not None:
             if finding.expect_text:  # bug reverify replays the lease's steps; the last one waits for this text
                 step: dict[str, JsonValue] = {"lease_id": lease_id, "op": EXPECT_OP, "target": ""}
@@ -692,6 +779,8 @@ def record_page(
             bug_id=found,
             now=now,
         )
+        if said.verified and page.step:
+            obligations.satisfy_alternatives(conn, page)
         done = (
             run_pages.release(conn, lease_id)
             if said.retry
@@ -703,12 +792,16 @@ def record_page(
             raise StaleLease(f"lease {lease_id} is not held")
         if outcome == "blocked":
             obligations.step_blocked(conn, page, now=now)
+        provenance = {**{r: h for r, (_, h) in data.items()}, **(searches or {})}
         payload: dict[str, JsonValue] = {
             "lease_id": lease_id,
             "step": page.step,
             "outcome": outcome,
+            "sources": {r: mask(h.partition("|")[0].strip())[:EVIDENCE_CHARS] for r, h in provenance.items()},
+            "filters": {r: mask(h.partition("|")[2].strip())[:EVIDENCE_CHARS] for r, h in provenance.items()},
             "resolved": list(said.resolved),
-            "assertions": dict(assertions or {}),
+            "assertions": {r: mask(v[:EVIDENCE_CHARS]) for r, v in (assertions or {}).items()},
+            "expected": mask(expected[:EVIDENCE_CHARS]),
             "result_cas": result_cas,
             "reason": mask(reason[:EVIDENCE_CHARS]),  # for --blocked: the step that failed
             "unverified": {str(i): why for i, why in said.unverified.items()},
@@ -725,7 +818,11 @@ def record_page(
         events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
         fsm.advance(conn, page.run_id)
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
-        key = run.ticket_key if run else None
+        ticket_key = run.ticket_key if run else None
         verified = [mine[i] for i in said.verified if mine[i].kind is ac]
-        macros = {ac_macro_name(key, o.ref, o.text): (assertions or {}).get(o.ref) for o in verified if key}
+        macros = {
+            ac_macro_name(ticket_key, o.ref, o.text): None if o.ref in data else (assertions or {}).get(o.ref)
+            for o in verified
+            if ticket_key
+        }
         return Recorded(done, found, macros, own_change=own, downgraded=said.unverified, retried=said.retry)

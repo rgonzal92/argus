@@ -172,7 +172,10 @@ def test_v4_to_v5_migration_adds_criterion_steps_and_unverified_and_keeps_every_
         (f"AC-{1}",),
     )  # a criterion step on the same page: the key holds the step
     conn.execute("UPDATE coverage_obligations SET status = 'UNVERIFIED'")
-    conn.execute("INSERT INTO route_values VALUES ('/units/:id', 'discovered', '/units/9', 'found', 5)")
+    conn.execute(
+        "INSERT INTO route_values(route_pattern,source,path,detail,seen_ms) "
+        "VALUES ('/units/:id', 'discovered', '/units/9', 'found', 5)"
+    )
     indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert {"run_pages_claim", "run_pages_lease", "coverage_open"} <= indexes
     conn.close()
@@ -192,15 +195,24 @@ def test_v5_to_v6_migration_lets_route_values_come_from_a_spec_or_an_api_reply(t
 
     conn = db.connect(store)
     assert db.schema_drift(conn) == ([], [])
-    conn.execute("INSERT INTO route_values VALUES ('/units/:id', 'spec', '/units/8', '', 5)")
-    conn.execute("INSERT INTO route_values VALUES ('/units/:id', 'api', '/units/9', '', 6)")
+    conn.execute(
+        "INSERT INTO route_values(route_pattern,source,path,detail,seen_ms) "
+        "VALUES ('/units/:id', 'spec', '/units/8', '', 5)"
+    )
+    conn.execute(
+        "INSERT INTO route_values(route_pattern,source,path,detail,seen_ms) "
+        "VALUES ('/units/:id', 'api', '/units/9', '', 6)"
+    )
     assert [r[0] for r in conn.execute("SELECT path FROM route_values ORDER BY seen_ms")] == [
         "/units/7",
         "/units/8",
         "/units/9",
     ]
     with pytest.raises(sqlite3.IntegrityError):
-        conn.execute("INSERT INTO route_values VALUES ('/units/:id', 'guess', '/units/1', '', 7)")
+        conn.execute(
+            "INSERT INTO route_values(route_pattern,source,path,detail,seen_ms) "
+            "VALUES ('/units/:id', 'guess', '/units/1', '', 7)"
+        )
     conn.close()
 
 

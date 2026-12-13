@@ -115,14 +115,23 @@ Only the local index holds file and commit references. A new source commit or a
 changed file invalidates the old facts at sync. The Explorer reads live values again.
 
 Set `app.qa_tenant_id` in the private workspace config to require a particular tenant.
-Argus supports a source-confirmed native select with a test id and local persistence.
+Argus prepares an isolated copy of the login before the application opens.
+A menu or select can use a source-confirmed storage key. Argus checks the
+active ID on a successful first-party request for every lease. It never clicks
+the switch or changes the saved login.
 An unknown switch, a server-side switch or an unexpected active ID blocks browsing.
 This setting grants no write permission. For a known redirect, add an exact pair to
 `app.expected_redirects` as shown in `config.example.toml`.
 
-Use `browser goto --lookup` to keep a lease read-only through subsequent browser commands.
+Criterion leases start read-only. Use `browser goto --lookup` on other leases.
+Install with the reviewed setup or update workflow. The locked dependencies now
+include the Python wheel for `graphql-core` to validate GraphQL operations.
 Browser writes, probes and arbitrary script evaluation are unavailable in that mode.
-Use `--rule` on the record to describe the current values and the rule they select.
+Give the current values and rule with `--rule` and the predicted result with `--expected`.
+Finish each screen with a matching `browser wait` and `--assert-text`. Use
+`--scope` for a specific row. Name the list and filter in `--found-by`.
+Store the Mapper array in a private file for `run plan <run> --research @<file>`.
+Standard input with `--research -` also works.
 Use `--missing` for an unresolved dependency or `--no-match` with `--found-by` for an
 unsuccessful search. Either leaves the criterion unverified.
 

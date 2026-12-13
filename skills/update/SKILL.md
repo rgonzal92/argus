@@ -12,3 +12,5 @@ disable-model-invocation: true
 6. Resolve PATH warnings first. Run `argus admin doctor`. Report failures. Keep existing Grafana choices. Warn if logs are unavailable.
 7. When conversion or an expired login requires it, run `argus auth login` in the background. Ask the human to sign in and close the browser. Verify with `argus auth status`. Never read credentials.
 8. If review is needed, show the deny rules and seed recipes. Only on separate explicit human approval run `argus admin setup --deny-reviewed`. Otherwise leave writes gated.
+
+Check that doctor confirms the configured [subagents] models and efforts. Keep the plugin cache unchanged. Confirm the installed CLI supports `--expected` and `--amend-waiver` before dispatch. For unfinished work, use the displayed Run ID and verified previous runtime to resume. If unavailable, restore that installation first. Preserve the results, leases and fixtures. Preview again after reporting and cleanup. Apply only with approval.

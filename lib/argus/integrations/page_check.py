@@ -23,7 +23,6 @@ from argus.core.models import (
     RouteParams,
     ac_macro_id,
     matches_assertion,
-    sample_path,
 )
 from argus.integrations import audits, macros, monitors, probes, reach
 from argus.integrations.browser_pool import Lease
@@ -73,21 +72,21 @@ async def check(
 ) -> PageOutcome:
     """A route whose ':name' parts have no value is opened only by its macro: without one it is an error, never
     clean. A Section whose macro fails is an error, and skips nav_resilience."""
-    macro = navigation.macro_by_name(conn, task.macro) if task.macro else None
-    path, unset = sample_path(task.route, route_values.known(conn, route_params))
+    macro = navigation.macro_by_name(conn, task.macro, task.run_id) if task.macro else None
+    path, unset = route_values.resolve(conn, task.route, route_params, task.run_id)
     reached, up, section = False, route_values.above(conn, task.route), pages.is_section(conn, task.page_id)
     if macro is not None:
         reached, error = await browser.replay(macro, settle=True)
         if not reached and section:
             return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {error}")
-    if up and not reach.declared(conn, up):
+    if up and not reach.declared(conn, up, task.run_id):
         up = None
     if not reached and unset and up is not None:  # a link on the page above may hold the values
         await browser.open(urljoin(base_url, up))
         await browser.learn()
-        path, unset = sample_path(task.route, route_values.known(conn, route_params))
+        path, unset = route_values.resolve(conn, task.route, route_params, task.run_id)
     if not reached:
-        if not unset and not reach.declared(conn, path):
+        if not unset and not reach.declared(conn, path, task.run_id, route_params):
             return PageOutcome(PrepassResult.ERROR, error="No current route declaration. Follow a link from the app.")
         if unset:  # never a made-up id: a page that loads for it would pass as this one
             names, where = ", ".join(f":{n}" for n in unset), f"no link on {up}" if up else "no page above"
@@ -108,9 +107,11 @@ async def check(
     passed = [
         ac_macro_id(name)
         for name in task.ac_macros
-        if (found := navigation.macro_by_name(conn, name))
+        if (found := navigation.macro_by_name(conn, name, task.run_id))
         and found.target_page_id == task.page_id
         and found.steps
+        and not found.steps[-1].target
+        and not found.writes
         and matches_assertion(found.assert_text, found.steps[-1].op, found.steps[-1].value)
         and (await browser.replay(found, settle=False))[0]
     ]
@@ -141,12 +142,14 @@ async def _not_found(
     there, said in the error so the explorer starts from there."""
     shot = (cas.put(await browser.screenshot()),)
     async with awrite(conn):
-        route_values.forget(conn, task.route)
+        route_values.forget(conn, task.route, task.run_id)
     if up is None:
         return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no page above to reach it from")
     await browser.open(urljoin(base_url, up))
     if (href := reach.by_link(task.route, await browser.learn())) is None:
         return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; no link to it on {up}")
+    if not reach.declared(conn, href, task.run_id):
+        return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; unconfirmed link")
     if again := await browser.open(href):
         return PageOutcome(PrepassResult.ERROR, evidence_cas=shot, error=f"{why}; its link on {up} too ({again})")
     reached = f"{why}; reached through a link on {up}: {urlsplit(href).path}"
@@ -178,7 +181,7 @@ class LeasePage:
         return await reach.checked_missing(self.lease, self.page, response)
 
     async def learn(self) -> list[str]:
-        return await reach.learn(self.conn, self.page, self.lease.network.cfg)
+        return await reach.learn(self.conn, self.page, self.lease.network.cfg, self.task.run_id)
 
     async def replay(self, macro: NavMacro, *, settle: bool) -> tuple[bool, str]:
         t = self.task
@@ -191,7 +194,7 @@ class LeasePage:
             self.requested = next(
                 (urljoin(self.base_url, s.target) for s in reversed(macro.steps) if s.op.value == "goto"), ""
             )
-            return self.on_target()
+            return self.on_target() and not any(self.lease.network.lookup.failures.values())
 
         done = await macros.replay(
             self.conn, self.lease, macro, base_url=self.base_url, build=t.build, run_id=t.run_id, landed=landed
@@ -210,6 +213,7 @@ class LeasePage:
                 self.requested,
                 self.page.url,
                 macros.page_id_of(self.conn, self.page),
+                self.task.page_id,
             )
             == self.task.page_id
         )

@@ -330,7 +330,11 @@ def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket:
         missing_history=missing,
         research_notes=(
             *research.notes(conn, ""),
-            *(f"{a.id} {n}" for a in (ticket.acs if ticket else ()) for n in research.notes(conn, a.text)),
+            *(
+                f"{a.id} {n}"
+                for a in (ticket.acs if ticket else ())
+                for n in research.notes(conn, research.criterion(run.ticket_key, a.id, a.text))
+            ),
         ),
         known_bugs=known,
         decisions=tuple(_answered(conn, run, ticket, page_ids)),
@@ -338,13 +342,13 @@ def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket:
     )
 
 
-def learn_routes(conn: sqlite3.Connection, ticket: Ticket | None, base_url: str) -> None:
+def learn_routes(conn: sqlite3.Connection, ticket: Ticket | None, base_url: str, run_id: str | None = None) -> None:
     """Route values from the URLs on base_url's origin and the paths the ticket names (store/route_values)."""
     if ticket is not None and base_url:
         text = "\n".join(
             [ticket.summary, ticket.description, *(a.text for a in ticket.acs), *(t for _, t in ticket.details)]
         )
-        route_values.learn_text(conn, text, base_url, detail=f"named in {ticket.key}")
+        route_values.learn_text(conn, text, base_url, detail=f"named in {ticket.key}", run_id=run_id)
 
 
 def hydrate(
@@ -359,7 +363,7 @@ def hydrate(
     ticket, amb = d.ticket, d.ambiguities
     h = cas.put(encode_json(d))
     with db.write(conn):
-        learn_routes(conn, ticket, base_url)
+        learn_routes(conn, ticket, base_url, run_id)
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": ticket_hash(ticket) if ticket else None})
         ask(conn, run.ticket_key, amb)
         return fsm.transition(conn, run_id, RunStatus.HYDRATED, actor=ACTOR, payload={"cas": [h]})

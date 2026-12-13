@@ -14,14 +14,14 @@ apply_env puts the pages the expiry left in error back in the queue. The only en
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from types import EllipsisType
 
 import msgspec
 
 from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
 from argus.core.models import JsonValue, RunRecord
-from argus.engine import build_change, decisions, fsm, leases, obligations, triage
+from argus.engine import build_change, decisions, fsm, hydrator, leases, obligations, triage
 from argus.engine.ports import (
     ENV_WARNING,
     NET_TRACE,
@@ -88,6 +88,8 @@ def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int
     with db.write(conn):
         run = _run(conn, run_id)
         running = run.status is S.PREPASS_RUNNING
+        if running:
+            conn.execute("UPDATE investigation SET blocked=NULL WHERE run_id=?", (run_id,))
         if running and not (env.healthy or decisions.env_waved_on(conn, run, env)):
             _env_failed(conn, run, env, now)
             return False
@@ -108,12 +110,21 @@ def pending(conn: sqlite3.Connection, run_id: str) -> list[PageTask]:
     open_acs = coverage.for_run(conn, run_id, status=OB.OPEN, kind=K.ACCEPTANCE_CRITERION)
     tasks = []
     for p in (p for p in run_pages.for_run(conn, run_id) if p.prepass is None and not p.step):
-        macro = navigation.macro_for_page(conn, p.page_id)
+        macro = navigation.macro_for_page(conn, p.page_id, run_id=run_id)
         key, mine = run.ticket_key, [o for o in open_acs if o.page_id == p.page_id]
         names = (
-            [ac_macro_name(key, o.ref, o.text) for o in mine if not research.needs_live(conn, o.text)] if key else []
+            [
+                ac_macro_name(key, o.ref, o.text)
+                for o in mine
+                if not research.needs_live(conn, research.key(conn, run_id, o.ref, o.text))
+                and not research.requires_updates(conn, research.key(conn, run_id, o.ref, o.text))
+                and not hydrator.preconditions(o.text)
+                and not any(k == "data" for k, _, _ in research.facts(conn, research.key(conn, run_id, o.ref, o.text)))
+            ]
+            if key
+            else []
         )
-        acs = tuple(n for n in names if navigation.macro_by_name(conn, n))
+        acs = tuple(n for n in names if navigation.macro_by_name(conn, n, run_id))
         task = PageTask(run_id=run_id, page_id=p.page_id, route=p.route, build=run.build)
         tasks.append(msgspec.structs.replace(task, tenant=run.tenant, macro=macro and macro.name, ac_macros=acs))
     return tasks
@@ -201,6 +212,7 @@ async def run(
     facts: CodeFacts,
     concurrency: int = 1,
     history_loader: Callable[[str], Callable[[], None]] | None = None,
+    prepare: Callable[[], Awaitable[None]] | None = None,
 ) -> RunRecord:
     """`run prepass`: the env check, then up to `concurrency` page checks at once, each awaited outside any write
     and recorded as it completes (a check that raises or runs past PAGE_CHECK_S records an error), then finish()
@@ -211,6 +223,8 @@ async def run(
     # waits with them, up to the 5 s busy timeout. Writes are short; if the wait shows, open them with awrite.
     if not apply_env(conn, run_id, env):
         return _run(conn, run_id)
+    if prepare:
+        await prepare()
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
 
     ticket_key = _run(conn, run_id).ticket_key
@@ -234,6 +248,9 @@ async def run(
                     else f"{type(e).__name__}: {e}"
                 )
                 outcome = PageOutcome(result=PrepassResult.ERROR, error=why[:500])
+            if research.issue(conn, run_id):
+                stop.set()
+                return
             if history_loader and ticket_key and outcome.findings and not outcome.auth_expired:
                 if history is None:
                     history = asyncio.create_task(asyncio.to_thread(history_loader(ticket_key)))

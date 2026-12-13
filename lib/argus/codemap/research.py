@@ -7,7 +7,8 @@ from typing import Literal
 
 import msgspec
 
-from argus.codemap import sync
+from argus.codemap import impact, sync
+from argus.codemap.facts import file_key
 from argus.codemap.sources import git, regular
 from argus.core.config import WorkspaceConfig
 from argus.core.fingerprint import content_hash
@@ -19,83 +20,180 @@ from argus.store import db, research
 def refresh(conn: sqlite3.Connection, config: WorkspaceConfig, workspace: Path) -> None:
     """An automatic refresh must never drop a repo or replace an unavailable checkout with an empty map."""
     repos = config.source_repos
+    absent = {r.id for r in repos if not (workspace / r.root).is_dir()}
     indexed = {row[0] for row in conn.execute("SELECT repo_id FROM repos")}
-    if repos and indexed.issubset({r.id for r in repos}) and all((workspace / r.root).is_dir() for r in repos):
-        sync.sync(conn, repos, workspace, config.codemap.names)
-    elif conn.execute("SELECT 1 FROM research").fetchone():
+    removed = indexed - {r.id for r in repos}
+    if absent or removed:
         with db.write(conn):
-            conn.execute("UPDATE repos SET head_sha=NULL")
+            conn.executemany("UPDATE repos SET head_sha=NULL WHERE repo_id=?", [(r,) for r in absent | removed])
+    if repos:
+        sync.sync(conn, repos, workspace, config.codemap.names, unavailable=absent | removed)
 
 
 class Fact(Struct, frozen=True):
-    kind: Literal["rule", "data", "route", "tenant"]
+    kind: Literal["rule", "data", "route", "tenant", "independent"]
     note: str
     sources: tuple[tuple[str, str, int], ...]
     ac: str = ""
+    agency: research.Agency | None = None
+    serving: research.Serving | None = None
 
 
-def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str]) -> None:
-    rows = []
-    for f in msgspec.json.decode(raw, type=list[Fact]):
-        if not f.sources or not f.note.strip() or len(f.note) > 500 or mask(f.note) != f.note:
-            raise ValueError("Supply a short non-sensitive fact and its source references")
-        tenant = f.kind == "tenant"
-        if tenant and (f.ac or not re.fullmatch(r"[\w.-]+", f.note)):
-            raise ValueError("Tenant selection needs a local select test id")
-        if not tenant and f.ac not in criteria:
-            raise ValueError("Unknown criterion")
-        if f.kind == "route":
-            declarations = conn.execute(
-                """SELECT repo_id,rel_path,line FROM pages JOIN page_nodes USING(page_id)
-                JOIN code_nodes USING(node_id) WHERE route_pattern=?""",
-                (f.note,),
-            )
-            if not any(tuple(row) in f.sources for row in declarations):
-                raise ValueError("Cite the indexed route declaration for that pattern")
-        sources: list[tuple[str, str, int, str, str]] = []
-        local = False
-        for repo, path, line in f.sources:
-            row = conn.execute(
-                """SELECT root,head_sha,blake3_hash FROM indexed_files JOIN repos USING(repo_id)
+def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket: str) -> list[tuple[str, ...]]:
+    if not f.sources or not f.note.strip() or len(f.note) > 500 or mask(f.note) != f.note:
+        raise ValueError("Supply a short non-sensitive fact and its source references")
+    tenant = f.kind == "tenant"
+    if tenant and (f.ac or not f.agency):
+        raise ValueError("Supply agency storage and identifying request")
+    if not tenant and f.ac not in criteria:
+        raise ValueError("Unknown criterion")
+    if f.kind == "route":
+        declarations = conn.execute(
+            """SELECT repo_id,rel_path,line FROM pages JOIN page_nodes USING(page_id)
+                JOIN code_nodes USING(node_id) WHERE route_pattern=? AND kind IN ('route','overlay')""",
+            (f.note,),
+        )
+        if not any(tuple(row) in f.sources for row in declarations):
+            raise ValueError("Cite the indexed route declaration for that pattern")
+    sources: list[tuple[str, str, int, str, str]] = []
+    lines = []
+    for repo, path, line in sorted(set(f.sources)):
+        row = conn.execute(
+            """SELECT root,head_sha,blake3_hash FROM indexed_files JOIN repos USING(repo_id)
             WHERE repo_id=? AND rel_path=?""",
-                (repo, path),
-            ).fetchone()
-            if not row or not row[1] or not regular(Path(row[0]), path):
-                raise ValueError("Missing indexed source or commit")
-            root, sha, digest = Path(row[0]), row[1], row[2]
-            data = (root / path).read_bytes()
-            if (
-                not 0 < line <= len(data.splitlines())
-                or content_hash(data) != digest
-                or (git(root, "rev-parse", "HEAD") or "").strip() != sha
-            ):
-                raise ValueError("Stale source reference. Refresh the map.")
-            if tenant:
-                local |= b"localStorage.setItem" in data
-            if (
-                tenant
-                and not sources
-                and (f.note.encode() not in data or not re.search(rb"<(?:NativeSelect|select)\b", data))
-            ):
-                raise ValueError("First source must declare the tenant selector")
-            sources.append((repo, path, line, sha, digest))
-        if tenant and not local:
-            raise ValueError("Tenant switch needs a source for local persistence")
-        rows.append((research.scope("" if tenant else criteria[f.ac]), f.kind, f.note, encode_json(sources).decode()))
+            (repo, path),
+        ).fetchone()
+        if not row or not row[1] or not regular(Path(row[0]), path):
+            raise ValueError("Missing indexed source or commit")
+        root, sha, digest = Path(row[0]), row[1], row[2]
+        data = (root / path).read_bytes()
+        if (
+            not 0 < line <= len(data.splitlines())
+            or content_hash(data) != digest
+            or (git(root, "rev-parse", "HEAD") or "").strip() != sha
+        ):
+            raise ValueError("Stale source reference. Refresh the map.")
+        lines.append(data.splitlines()[line - 1].decode(errors="replace"))
+        sources.append((repo, path, line, sha, digest))
+    src = encode_json(sources).decode()
+    evidence = "\n".join(lines)
+    if tenant and (a := f.agency):
+        validate_agency(a, evidence)
+        return [(research.scope(""), "tenant", encode_json(a).decode(), src, "{}")]
+    route = f.serving or research.Serving()
+    rows: list[tuple[str, ...]] = [
+        (
+            research.scope(research.criterion(ticket, f.ac, criteria[f.ac])),
+            f.kind,
+            f.note,
+            src,
+            encode_json(route).decode(),
+        )
+    ]
+    if f.kind == "route":
+        if (
+            (route.mode in ("popup", "frame", "overlay") and not route.entry)
+            or (route.mode == "module" and not route.mount)
+            or (route.mount and not re.fullmatch(r"/[\w/-]+", route.mount))
+            or route.mount.startswith("//")
+            or any(":" + key not in f.note for key in (*route.tabs, *route.entities))
+            or any(
+                not v or v not in evidence
+                for v in [
+                    *route.entities.values(),
+                    *(v for vals in route.tabs.values() for v in vals),
+                    *filter(None, (route.entry, route.mount)),
+                ]
+            )
+        ):
+            raise ValueError("Cite serving path, entry, entity kinds and allowed tabs")
+        rows.append(
+            (
+                research.scope("route:" + f.note),
+                "serving",
+                encode_json(msgspec.structs.replace(route, alternative="")).decode(),
+                src,
+                "{}",
+            )
+        )
+    return rows
+
+
+def validate_agency(a: research.Agency, evidence: str) -> None:
+    key = re.escape(a.key)
+    if a.user_key:
+        if not re.fullmatch(r"[\w.-]+", a.user_key) or not re.search(
+            r"\buser(?:Id|Key)?\s*=\s*localStorage\.getItem\(['\"]" + re.escape(a.user_key) + r"['\"]\)", evidence
+        ):
+            raise ValueError("Cite signed-in user key derivation")
+        key = key.replace(re.escape("{user}"), r"\$\{user(?:Id|Key)?\}")
+    arg = r"['\"\x60]" + key + r"['\"\x60]"
+    if aliases := re.findall(r"\bconst\s+(\w+)\s*=\s*" + arg, evidence):
+        arg = "(?:" + arg + "|" + "|".join(aliases) + ")"
+    reads = re.findall(r"\b(sessionStorage|localStorage)\.getItem\(\s*" + arg + r"\s*\)", evidence)
+    if (
+        not a.storage
+        or tuple(dict.fromkeys(reads)) != a.storage
+        or not re.fullmatch(r"[\w.:-]+(?:\{user\})?", a.key)
+        or bool(a.user_key) != ("{user}" in a.key)
+        or not re.search("agency|tenant|org", a.key, re.I)
+        or re.search("auth|password|token|secret|session", a.key, re.I)
+        or not re.fullmatch(r"/[\w/-]+", a.path)
+        or a.path not in evidence
+        or not re.fullmatch(r"[\w-]+", a.field)
+        or any(v not in evidence for v in (a.field, a.operation, a.header, a.subscription))
+        or not re.search("agency|tenant|org", a.field, re.I)
+        or any(not re.search(r"\b" + s + r"\.setItem\(\s*" + arg + r"\s*,", evidence) for s in a.storage)
+    ):
+        raise ValueError("Cite active agency reads in precedence order, persistence and identifying request")
+
+
+def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: str = "") -> list[str]:
+    rows = []
+    errors = []
+    for i, value in enumerate(msgspec.json.decode(raw, type=list[msgspec.Raw]), 1):
+        try:
+            rows.extend(validate(conn, msgspec.json.decode(value, type=Fact), criteria, ticket))
+        except (ValueError, OSError) as e:
+            errors.append(f"#{i} " + (str(e) if type(e) is ValueError else "invalid fact or unavailable file"))
+    if errors and not rows:
+        raise ValueError("; ".join(errors[:5]))
     with db.write(conn):
-        conn.executemany("DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, _, _ in rows])
-        conn.executemany("INSERT OR IGNORE INTO research VALUES (?,?,?,?)", rows)
+        # A correction may contain only the rejected entries. Preserve the other current dependencies.
+        conn.executemany(
+            "DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, *_ in rows if k in ("tenant", "serving")]
+        )
+        if not errors:
+            conn.executemany(
+                f"DELETE FROM research WHERE scope=? AND kind=? AND {research.STALE}",
+                [(s, k) for s, k, *_ in rows],
+            )
+        conn.executemany("INSERT OR REPLACE INTO research VALUES (?,?,?,?,?)", rows)
+    return errors
 
 
 def find(conn: sqlite3.Connection, term: str) -> str:
     """Only return indexed anchors. Source reads still pass the normal file guard."""
-    rows = conn.execute(
-        """SELECT n.repo_id,n.rel_path,n.line,n.kind,n.name,p.head_sha
-    FROM code_nodes n JOIN repos p USING(repo_id)
-    WHERE instr(lower(name),lower(?)) OR instr(lower(rel_path),lower(?))
-    ORDER BY name=? DESC,n.node_id LIMIT 30""",
-        (term, term, term),
-    )
+    words = set(re.findall(r"\w+", term.lower()))
+    ranked = {n: i for i, (n, _) in enumerate(impact.search_nodes(conn, term, limit=150))}
+    ticket = conn.execute("SELECT ticket_key FROM runs WHERE status='HYDRATED' ORDER BY id DESC LIMIT 1").fetchone()
+    touched = impact.MapFacts(conn).touched_files(ticket[0]) if ticket and ticket[0] else set()
+    hits = []
+    for repo, path, line, kind, name, sha, node in conn.execute(
+        """SELECT f.repo_id,f.rel_path,coalesce(n.line,1),coalesce(n.kind,'file'),coalesce(n.name,''),
+        p.head_sha,n.node_id
+        FROM indexed_files f JOIN repos p USING(repo_id) LEFT JOIN code_nodes n USING(repo_id,rel_path)
+        WHERE p.head_sha IS NOT NULL"""
+    ):
+        matches = sum(w in (name + " " + path).lower() for w in words)
+        if matches or node in ranked:
+            hits.append(
+                (
+                    (file_key(repo, path) not in (touched or ()), -matches, ranked.get(node, 999)),
+                    (repo, path, line, kind, name, sha),
+                )
+            )
+    rows = [row for _, row in sorted(hits)[:30]]
     return for_model(
         "\n".join(f"{repo}:{path}:{line}@{sha} {kind} {name}" for repo, path, line, kind, name, sha in rows), 1500
     )

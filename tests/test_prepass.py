@@ -247,10 +247,14 @@ def test_pending_lists_unchecked_pages_by_priority_with_their_macros(conn: sqlit
     run_id, ids = _run(conn, {"/items": 1.0, "/dashboard": 3.0, "/members": 2.0}, build="a")
     step = MacroStep(op=MacroOp.GOTO, target="/items")
     with db.write(conn):
-        navigation.save_macro(conn, NavMacro(name="to-items", target_page_id=ids["/items"], steps=(step,)))
+        navigation.save_macro(
+            conn, NavMacro(name="to-items", target_page_id=ids["/items"], steps=(step,)), source_run=run_id
+        )
         for ac in (AC1, AC2):  # the second has a macro but no obligation in this Run
             name = ac_macro_name(KEY, ac, AC1_TEXT)
-            navigation.save_macro(conn, NavMacro(name=name, target_page_id=ids["/items"], steps=(step,)))
+            navigation.save_macro(
+                conn, NavMacro(name=name, target_page_id=ids["/items"], steps=(step,)), source_run=run_id
+            )
     _record(conn, run_id, ids["/members"])
     tasks = prepass.pending(conn, run_id)
     assert [t.route for t in tasks] == ["/dashboard", "/items"]
@@ -270,7 +274,7 @@ def test_pending_offers_no_macro_recorded_for_a_criterion_since_rewritten(conn: 
     step = MacroStep(op=MacroOp.GOTO, target="/items")
     old = ac_macro_name(KEY, AC1, "the badge shows a count")
     with db.write(conn):
-        navigation.save_macro(conn, NavMacro(name=old, target_page_id=ids["/items"], steps=(step,)))
+        navigation.save_macro(conn, NavMacro(name=old, target_page_id=ids["/items"], steps=(step,)), source_run=run_id)
     (items,) = prepass.pending(conn, run_id)
     assert items.ac_macros == ()
 

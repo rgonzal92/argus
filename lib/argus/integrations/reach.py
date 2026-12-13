@@ -20,7 +20,13 @@ _HEADINGS = "els => els.slice(0, 5).map(e => e.innerText.slice(0, 200))"
 
 
 def arrival(
-    conn: sqlite3.Connection, cfg: NetConfig, base: str, requested: str, final: str, actual: int | None
+    conn: sqlite3.Connection,
+    cfg: NetConfig,
+    base: str,
+    requested: str,
+    final: str,
+    actual: int | None,
+    leased: int | None = None,
 ) -> int | None:
     if origin_of(final) != origin_of(base):
         return None
@@ -28,18 +34,17 @@ def arrival(
     if (
         requested
         and origin_of(requested) == origin_of(base)
+        and (leased is None or leased == page_id(conn, src))
+        and not any(
+            (urlsplit(final).query, urlsplit(final).fragment, urlsplit(requested).query, urlsplit(requested).fragment)
+        )
         and any(r.source == src and r.destination == dest for r in cfg.redirects)
     ):
         return page_id(conn, src)
     return actual
 
 
-def declared(conn: sqlite3.Connection, url: str) -> bool:
-    if not conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
-        return True
-    path = urlsplit(url).path
-    routes = [r[0] for r in conn.execute("SELECT DISTINCT route_pattern FROM pages JOIN page_nodes USING(page_id)")]
-    return not any(s.startswith(":") for s in path.split("/")) and best_route(path, routes) is not None
+declared = route_values.direct
 
 
 async def links(page: Page, cfg: NetConfig) -> list[str]:
@@ -53,14 +58,14 @@ async def links(page: Page, cfg: NetConfig) -> list[str]:
     return [u for u in dict.fromkeys(out) if is_staging(cfg, u)]
 
 
-async def learn(conn: sqlite3.Connection, page: Page, cfg: NetConfig) -> list[str]:
+async def learn(conn: sqlite3.Connection, page: Page, cfg: NetConfig, run_id: str | None = None) -> list[str]:
     """Keep the route values the page's frames are on (visited) and its links hold (link). Returns the links."""
     hrefs = await links(page, cfg)
     seen = [f.url for f in page.frames if is_staging(cfg, f.url)]
     on = urlsplit(page.url).path
     async with awrite(conn):
-        route_values.learn(conn, seen, "visited", detail="seen in browser")
-        route_values.learn(conn, hrefs, "link", detail=f"a link on {on}")
+        route_values.learn(conn, seen, "visited", detail="seen in browser", run_id=run_id)
+        route_values.learn(conn, hrefs, "link", detail=f"a link on {on}", run_id=run_id)
     return hrefs
 
 
@@ -80,6 +85,8 @@ async def not_found(page: Page, response: Response | None) -> str:
 
 
 async def checked_missing(lease: Lease, page: Page, response: Response | None) -> str:
+    if response and response.status in (401, 403):
+        return f"permission denied HTTP {response.status}"
     why = await not_found(page, response)
     if isinstance(lease, Lease) and lease.tenant_matches and not await lease.tenant_matches():
         if why:

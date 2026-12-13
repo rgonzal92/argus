@@ -269,6 +269,7 @@ async def test_goto_replays_the_pages_verified_macro(admin: Lease, twin: Twin, t
                 aria_name="Help",
             ),
             "a",
+            run_id=twin_store.run_id,
         )
         save_macro(
             twin_store.conn,
@@ -280,6 +281,7 @@ async def test_goto_replays_the_pages_verified_macro(admin: Lease, twin: Twin, t
                     MacroStep(op=MacroOp.CLICK, target="help button"),
                 ),
             ),
+            source_run=twin_store.run_id,
         )
     s = _session(admin, twin, twin_store)
     out = await s.goto(settings_3)

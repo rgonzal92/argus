@@ -137,6 +137,11 @@ class Share:
         if (heard := self._heard.pop((event, f), None)) is not None:
             self.warm.context.remove_listener(cast(Any, event), heard)
 
+    async def route_web_socket(self, url: str, handler: Any) -> None:
+        # Research leases always use isolated contexts.
+        if self.rest:
+            await self.warm.context.route_web_socket(url, handler)
+
     async def route(self, url: str, handler: RouteHandler) -> None:
         """The network layer's route (netlayer.install), handed this share's requests by the context's route."""
         if url != "**/*":
@@ -219,7 +224,7 @@ class Lease:
     tenants: set[str] = field(default_factory=set)  # the session's own, once a write gate has read them
 
     async def page(self) -> Page:
-        return self.context.pages[0] if self.context.pages else await self.context.new_page()
+        return self.context.pages[-1] if self.context.pages else await self.context.new_page()
 
 
 class Pool:

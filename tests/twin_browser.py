@@ -72,7 +72,7 @@ from argus.core.config import (
 from argus.integrations.auth import LOGIN_TIMEOUT_S, WaitForHuman, WindowSignIn
 from argus.integrations.browser_pool import Lease, NetConfigSource, Pool, launch_args
 from argus.integrations.netlayer import StoreSink
-from argus.store import db
+from argus.store import db, route_values
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from conftest import ROOT
@@ -187,6 +187,9 @@ def new_run(store: TwinStore) -> str:
             "INSERT INTO runs(run_id, mode, ticket_key, status, created_ms, updated_ms)"
             " VALUES (?, 'VERIFY', 'DEMO-1', 'EXPLORING', ?, ?)",
             (run_id, now_ms(), now_ms()),
+        )
+        route_values.learn(
+            store.conn, [f"/devices/units/{LIVE_UNIT}/{tab}" for tab in ("settings", "overview")], "link", run_id=run_id
         )
     return run_id
 

@@ -75,7 +75,7 @@ LANGS = {
     ".json": "json",  # an OpenAPI document only (openapi.is_openapi)
 }
 POOL_THRESHOLD = 64
-RULES_VERSION = 8  # bump when an extractor reads the same source differently: every repo is parsed again
+RULES_VERSION = 9  # bump when an extractor reads the same source differently: every repo is parsed again
 _encode = msgspec.json.Encoder().encode
 _WORDS = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
@@ -191,13 +191,14 @@ def sync(
     names: CodemapNames | None = None,
     *,
     full: bool = False,
+    unavailable: set[str] | None = None,
 ) -> SyncReport:
     """Index the configured repos. `repos` is the full list: the rows of any repo not in it are dropped.
     `base` is the folder relative repo roots are taken from."""
     t0 = time.perf_counter()
     names = names or CodemapNames()
     children = nested_roots({r.id: (base / r.root).resolve() for r in repos})
-    ids = _encode([r.id for r in repos]).decode()
+    ids = _encode(sorted({r.id for r in repos} | (unavailable or set()))).decode()
     with write(conn):  # a dropped repo's nodes go with its files, by cascade
         dropped = conn.execute(
             "DELETE FROM indexed_files WHERE repo_id NOT IN (SELECT value FROM json_each(?))", (ids,)
@@ -223,6 +224,15 @@ def sync(
     for repo in repos:
         root = (base / repo.root).resolve()
         row = conn.execute("SELECT head_sha FROM repos WHERE repo_id = ?", (repo.id,)).fetchone()
+        with write(conn):
+            conn.execute(
+                "INSERT INTO repos(repo_id, root, role, service_name) VALUES (?,?,?,?)"
+                " ON CONFLICT(repo_id) DO UPDATE SET root = excluded.root, role = excluded.role,"
+                " service_name = excluded.service_name",
+                (repo.id, str(root), repo.role, repo.service_name),
+            )
+        if unavailable and repo.id in unavailable:
+            continue
         head = heads[repo.id] = (git(root, "rev-parse", "HEAD") or "").strip() or None
         indexed = dict(
             conn.execute("SELECT rel_path, blake3_hash FROM indexed_files WHERE repo_id = ?", (repo.id,)).fetchall()
@@ -252,13 +262,6 @@ def sync(
                 continue
             if digest is None or indexed.get(rel) != digest:
                 tasks.append(_Task(repo_id=repo.id, rel=rel, path=str(path), ts=ctx, tests=repo.role == "tests"))
-        with write(conn):
-            conn.execute(
-                "INSERT INTO repos(repo_id, root, role, service_name) VALUES (?,?,?,?)"
-                " ON CONFLICT(repo_id) DO UPDATE SET root = excluded.root, role = excluded.role,"
-                " service_name = excluded.service_name",
-                (repo.id, str(root), repo.role, repo.service_name),
-            )
     if len(tasks) >= POOL_THRESHOLD:
         with ProcessPoolExecutor(mp_context=get_context("forkserver")) as pool:
             parsed = list(pool.map(_parse, tasks, chunksize=16))
@@ -288,7 +291,7 @@ def sync(
             stale_meta += [(f"rule_counts:{r.id}", _encode(_repo_counts(conn, r.id)).decode()) for r in repos]
         for repo in repos:
             conn.execute(
-                "UPDATE repos SET head_sha = ?, last_synced_ms = ? WHERE repo_id = ?", (heads[repo.id], ts, repo.id)
+                "UPDATE repos SET head_sha = ?, last_synced_ms = ? WHERE repo_id = ?", (heads.get(repo.id), ts, repo.id)
             )
         conn.executemany(
             "INSERT INTO meta(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",

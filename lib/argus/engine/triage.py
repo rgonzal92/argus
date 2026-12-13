@@ -28,7 +28,6 @@ from argus.core.models import (
     ReproPlan,
     RouteParams,
     RunRecord,
-    sample_path,
 )
 from argus.engine import decisions, fsm, obligations
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
@@ -206,7 +205,7 @@ def repro_plan(
     elif ev.actor == SWEEP_ACTOR:
         why = f"the backend sweep found it in the logs, which no page shows: read `argus bug show {bug_id}` and decide"
     elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
-        path, unset = sample_path(route, route_values.known(conn, route_params or {}))
+        path, unset = route_values.resolve(conn, route, route_params or {}, ev.run_id)
         steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
         names = ", ".join(f":{n}" for n in unset)
         why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""

@@ -61,6 +61,7 @@ from argus.store import (
     events,
     grafana,
     pages,
+    research,
     route_values,
     run_pages,
     runs,
@@ -128,6 +129,8 @@ def _workspace(base_url: str, mapped: tw.Mapped, vault_seed: Path, tmp_path: Pat
     (root / ".argus").mkdir(parents=True)
     (root / ".argus" / "config.toml").write_text(_config(base_url), encoding="utf-8")
     (root / ".argus" / "guard_policy.json").write_text(_policy(), encoding="utf-8")
+    for repo in mapped.repos:
+        (root / repo.root).symlink_to(mapped.base / repo.root)
     shutil.copy(mapped.store, root / ".argus" / "argus.db")
     tw.copy_vault(vault_seed, root / ".argus", tmp_path / "data")  # the test login, signed in
     c = Ctx(root, data_dir=tmp_path / "data")
@@ -221,8 +224,15 @@ def claim_of(ctx: Ctx, run_id: str, out: str) -> tuple[str, int]:
 def stepped(ctx: Ctx, run_id: str, lease: str, page_id: int, *ops: str) -> None:
     """The explorer's browser steps, ending on `page_id`, as the daemon's browser commands log them."""
     with ctx.db() as conn, db.write(conn):
-        for op in ops or ("goto", "click"):
+        for op in ops or ("goto", "click", "wait"):
             step: dict[str, JsonValue] = {"lease_id": lease, "op": op, "target": "Save", "value": ""}
+            if op == "wait":
+                step.update(
+                    {
+                        "value": "red" if ops == ("wait",) else "12 minutes",
+                        "records": [research.scope("/devices/units/unit-fault-07/overview")],
+                    }
+                )
             events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
 
 
@@ -242,7 +252,19 @@ def bare(conn: sqlite3.Connection, run_id: str, ids: list[int]) -> list[str]:
         for o in coverage.for_run(conn, run_id)
         if o.obligation_id in ids and o.kind is ObligationKind.ACCEPTANCE_CRITERION
     ]
-    return ["--no-preconditions", ",".join(acs)] if acs else []
+    return (
+        [
+            "--no-preconditions",
+            ",".join(acs),
+            "--rule",
+            "show elapsed minutes, enabled",
+            "--expected",
+            "12 minutes",
+            *(v for r in acs for v in ("--assert-text", r + "=12 minutes")),
+        ]
+        if acs
+        else []
+    )
 
 
 def mine(conn: sqlite3.Connection, run_id: str, page_id: int) -> list[int]:
@@ -306,7 +328,7 @@ def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
 
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
     assert "<untrusted_evidence" in out and f"{AC1}: the drift badge on /zone-reports" in out
-    assert last(out) == f"next: argus run plan {run_id}"
+    assert last(out) == f"next: argus run plan {run_id} --research @<private-file>"
 
     out = ok(ctx, cmd_run.run_plan, run_id)
     assert f"run {run_id} PREPASS_RUNNING" in out and "/zone-reports QUEUED" in out
@@ -597,7 +619,7 @@ def test_record_page_verifies_and_the_run_moves_on(ctx: Ctx) -> None:
         if o.page_id == page_id
     ]
     assert acs  # the daemon stores the lease's steps as these criteria's macros, then closes its browser session
-    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": dict.fromkeys(acs)}
+    assert r.meta == {"lease": lease, "run": run_id, "ac_macros": dict.fromkeys(acs, "12 minutes")}
 
 
 FAULT_AC = "AC3: a unit with status Fault shows a red status chip on /devices/units"
@@ -616,7 +638,7 @@ def _fault_step(ctx: Ctx, acli: Path) -> tuple[str, str, int, int]:
         if held.step == f"AC-{3}":
             break
         ok(ctx, cmd_run.run_record_page, lease, "--done")
-    stepped(ctx, run_id, lease, page_id)
+    stepped(ctx, run_id, lease, page_id, "wait")
     (ac,) = mine(conn, run_id, page_id)
     return run_id, lease, page_id, ac
 
@@ -625,7 +647,20 @@ def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx
     """No test data was searched for: an explorer verified a Fault criterion on whatever unit it saw first."""
     run_id, lease, _, ac = _fault_step(ctx, acli)
     ac3 = f"AC-{3}"
-    argv = [lease, "--done", "--verified", str(ac), "--checked", "the chip is red"]
+    argv = [
+        lease,
+        "--done",
+        "--verified",
+        str(ac),
+        "--checked",
+        "the chip is red",
+        "--rule",
+        "Fault status is red",
+        "--expected",
+        "red",
+        "--assert-text",
+        ac3 + "=red",
+    ]
     r = call(ctx, cmd_run.run_record_page, *argv, exit=1)
     assert f"{ac3} has preconditions (a unit with status Fault)" in r.err and "--data" in r.err
     assert "--found-by" in call(ctx, cmd_run.run_record_page, *argv, "--data", f"{ac3}=unit-fault-07", exit=2).err
@@ -647,7 +682,16 @@ def test_a_verify_of_a_criterion_with_preconditions_needs_the_data_used(ctx: Ctx
 
 def test_no_match_records_the_criterion_unverified(ctx: Ctx, acli: Path) -> None:
     run_id, lease, _, ac = _fault_step(ctx, acli)
-    out = ok(ctx, cmd_run.run_record_page, lease, "--done", "--no-match", f"AC-{3}")
+    out = ok(
+        ctx,
+        cmd_run.run_record_page,
+        lease,
+        "--done",
+        "--no-match",
+        f"AC-{3}",
+        "--found-by",
+        f"AC-{3}=units, Fault filter",
+    )
     assert f"#{ac} recorded UNVERIFIED, not VERIFIED: no matching item" in out
     ob = next(o for o in coverage.for_run(ctx.db(), run_id) if o.obligation_id == ac)
     assert ob.status is ObligationStatus.UNVERIFIED
@@ -670,7 +714,8 @@ def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says
     out = ok(ctx, cmd_run.run_record_page, lease, *argv)
     assert f"#{first} recorded UNVERIFIED, not VERIFIED: reached no page, leased {route}" in out
     assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.UNVERIFIED}
-    said = f"#{first} UNVERIFIED acceptance_criterion AC-{1}: reached no page, leased {route}"
+    ref = next(o.ref for o in coverage.for_run(conn, run_id) if o.obligation_id == first)
+    said = f"#{first} UNVERIFIED acceptance_criterion {ref}: reached no page, leased {route}"
     assert said in ok(ctx, cmd_run.run_status, run_id)
 
 
@@ -687,7 +732,19 @@ def test_record_page_files_a_failed_check_as_a_bug(ctx: Ctx) -> None:
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id)
     first, *rest = mine(conn, run_id, page_id)
     argv = [lease, "--blocked", "--failed", str(first), "--bug", "Drift badge shows NaN", "--severity", "high"]
-    out = ok(ctx, cmd_run.run_record_page, *argv, "--symptom", "The badge renders NaN", "--expect-text", "NaN")
+    out = ok(
+        ctx,
+        cmd_run.run_record_page,
+        *argv,
+        "--rule",
+        "Drift is numeric",
+        "--expected",
+        "a number",
+        "--symptom",
+        "The badge renders NaN",
+        "--expect-text",
+        "NaN",
+    )
     (seen,) = bugs.run_sightings(conn, run_id)
     bug = bugs.get(conn, seen.bug_id)
     assert bug and (bug.status, bug.severity, bug.title) == (
@@ -1485,7 +1542,7 @@ def test_a_jira_failure_on_the_field_list_changes_nothing(ctx: Ctx, monkeypatch:
 
     monkeypatch.setattr(jira, "field_list", down)
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
-    assert last(ok(ctx, cmd_run.plan_hydrate, run_id)) == f"next: argus run plan {run_id}"
+    assert last(ok(ctx, cmd_run.plan_hydrate, run_id)) == f"next: argus run plan {run_id} --research @<private-file>"
     assert not (ctx.argus_dir / "jira_fields.json").exists()
 
 

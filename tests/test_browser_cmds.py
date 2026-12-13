@@ -145,6 +145,8 @@ async def ctx(
     argus_dir.mkdir(parents=True)
     (argus_dir / "config.toml").write_text(tw.config_toml(ws), encoding="utf-8")
     (argus_dir / "guard_policy.json").write_bytes(msgspec.json.encode(twin_policy))
+    for repo in mapped.repos:
+        (argus_dir.parent / repo.root).symlink_to(mapped.base / repo.root)
     shutil.copy(mapped.store, argus_dir / "argus.db")
     tw.copy_vault(vault_seed, argus_dir, tmp_path / "data")  # one signed-in account
     c = Ctx(tmp_path / "ws", data_dir=tmp_path / "data")
@@ -179,8 +181,15 @@ async def _dispatched(ctx: Ctx) -> tuple[str, dict[str, Claim]]:
     run = await prepass.run(conn, run_id, EnvReport(build="a", healthy=True), check, facts=facts)
     assert run.status is RunStatus.DISPATCHED
     claims = {}
-    while (c := leases.claim(conn, run_id)) is not None:
-        claims[c.route] = c
+    route_values.learn(
+        conn,
+        [SETTINGS_2, f"/devices/units/{LIVE_UNIT}/overview", f"/devices/units/{LIVE_UNIT}/settings"],
+        "link",
+        run_id=run_id,
+    )
+    while (c := leases.claim(conn, run_id, max_explorers=8)) is not None:
+        if c.route not in claims or "criterion step" not in c.brief:
+            claims[c.route] = c
     return run_id, claims
 
 
@@ -947,7 +956,9 @@ async def test_the_prepass_opens_no_route_whose_parts_have_no_value_unless_a_mac
 
     step = MacroStep(op=MacroOp.GOTO, target=overview)
     with db.write(conn):
-        navigation.save_macro(conn, NavMacro(name="open-unit", target_page_id=page_id, steps=(step,)))
+        navigation.save_macro(
+            conn, NavMacro(name="open-unit", target_page_id=page_id, steps=(step,)), source_run=run_id
+        )
     reached = await rt.page_check(msgspec.structs.replace(unset, macro="open-unit"))
     assert reached.result is not PrepassResult.ERROR, "the macro opens a real page: the check goes on"
 
@@ -1178,13 +1189,13 @@ async def test_a_page_check_requires_an_explicit_assertion(ctx: Ctx) -> None:
     name = ac_macro_name(e2e.KEY, f"AC-{2}", "the units list shows every unit")
     with db.write(conn):
         step = MacroStep(op=MacroOp.GOTO, target=UNITS)
-        navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)))
+        navigation.save_macro(conn, NavMacro(name=name, target_page_id=page_id, steps=(step,)), source_run=run_id)
     task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", ac_macros=(name,))
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert not outcome.ac_passed
     with db.write(conn):
         wait = MacroStep(op=MacroOp.WAIT, value="Units")
-        navigation.save_macro(conn, NavMacro(name, page_id, (step, wait), assert_text="Units"))
+        navigation.save_macro(conn, NavMacro(name, page_id, (step, wait), assert_text="Units"), source_run=run_id)
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.ac_passed == (f"AC-{2}",), outcome
 
@@ -1258,7 +1269,9 @@ async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselini
     with db.write(conn):
         section = pages.ensure_page(conn, f"{UNITS}#broken-tab")
         step = MacroStep(op=MacroOp.CLICK, target="no such intent")
-        navigation.save_macro(conn, NavMacro(name="open-broken", target_page_id=section, steps=(step,)))
+        navigation.save_macro(
+            conn, NavMacro(name="open-broken", target_page_id=section, steps=(step,)), source_run=run_id
+        )
     task = PageTask(run_id=run_id, page_id=section, route=f"{UNITS}#broken-tab", build="a", macro="open-broken")
     outcome = await browser.runtime_for(ctx).page_check(task)
     assert outcome.result is PrepassResult.ERROR and "open-broken" in outcome.error
@@ -1294,6 +1307,7 @@ async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_a
                 steps=(step, MacroStep(op=MacroOp.WAIT, value="Zone reports")),
                 assert_text="Zone reports",
             ),
+            source_run=run_id,
         )
     task = PageTask(run_id=run_id, page_id=page_id, route=UNITS, build="a", ac_macros=(name,))
     outcome = await browser.runtime_for(ctx).page_check(task)
@@ -1307,7 +1321,7 @@ async def test_a_page_check_audits_its_page_before_a_criterion_macro_navigates_a
     assert [r[0] for r in look] == ["a"] and verified[0] is None
     # Navigation must also reject a wrong landing and open the correct route.
     with db.write(conn):
-        navigation.save_macro(conn, NavMacro(name, page_id, (step,)))
+        navigation.save_macro(conn, NavMacro(name, page_id, (step,)), source_run=run_id)
         navigation.record_replay(conn, name, True, "a")
     await browser.runtime_for(ctx).page_check(msgspec.structs.replace(task, macro=name, ac_macros=()))
     assert navigation.macro_for_page(conn, page_id, verified_only=True) is None
@@ -1403,15 +1417,19 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     assert found and found[1] == "/devices/units/unit-fault-07/overview", shown
     (ac,) = [o for o in coverage.for_run(conn, run_id) if o.ref == ac3]
     record = [lease, "--done", "--verified", str(ac.obligation_id), "--checked", "the Fault filter lists one unit"]
-    assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err  # its preconditions name a Fault unit
+    link = re.search(r'link "([^"]+)" \[ref=(\w+)\][^\n]*\n\s*- /url: ' + found[1], shown)
+    assert link, shown
+    await _ok(browser.browser_wait, ctx, lease, link[1], "--scope", link[2])
+    record += ["--expected", "one matching unit", "--assert-text", f"{ac3}={link[1]}"]
     fact = {
         "ac": ac3,
         "kind": "rule",
         "note": "Read the active organization and status",
         "sources": [["web", "apps/main/src/devices/UnitsListPage.tsx", 56]],
     }
-    research.save(conn, json.dumps([fact]), {ac3: ac.text})
+    research.save(conn, json.dumps([fact]), {ac3: ac.text}, tw.KEY)
     record += ["--rule", "Current organization, status Fault, only matching rows"]
+    assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err
     used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])
     assert r.exit == 0 and "recorded UNVERIFIED" not in r.out, r.out + r.err
@@ -1431,11 +1449,24 @@ async def test_source_confirmed_tenant_persists_across_leases(ctx: Ctx) -> None:
     updated = msgspec.structs.replace(cfg, app=msgspec.structs.replace(cfg.app, qa_tenant_id="org-utc"))
     (ctx.argus_dir / "config.toml").write_text(tw.config_toml(updated))
     selector = "TopNav-orgSwitcher-select"
-    sources = [["web", "apps/shell/src/TopNav.tsx", 30], ["web", "apps/shell/src/ShellStore.ts", 129]]
-    research.save(conn, json.dumps([{"kind": "tenant", "note": selector, "sources": sources}]), {})
+    sources = [["web", "apps/shell/src/ShellStore.ts", i] for i in (24, 97, 98, 129)]
+    sources += [
+        ["web", "apps/main/src/graphql/documents.ts", i]
+        for i, line in enumerate((ctx.workspace / "web/apps/main/src/graphql/documents.ts").read_text().splitlines(), 1)
+        if "query Units(" in line
+    ]
+    sources.append(["web", "apps/shell/src/apollo.ts", 23])
+    agency = {
+        "key": "atlasActiveOrg",
+        "storage": ["localStorage"],
+        "path": "/graphql",
+        "operation": "Units",
+        "field": "organizationId",
+    }
+    research.save(conn, json.dumps([{"kind": "tenant", "note": selector, "sources": sources, "agency": agency}]), {})
     rt = browser.runtime_for(ctx)
     assert isinstance(rt.driver, runtime.PoolDriver)
-    async with rt.driver.fresh() as lease:
+    async with rt.driver.fresh(run_id) as lease:
         await rt.driver.tenant(lease, run_id, prepare=True)
         assert await (await lease.page()).get_by_test_id(selector).input_value() == "org-utc"
     lease_id = claims[UNITS].lease_id
@@ -1443,8 +1474,9 @@ async def test_source_confirmed_tenant_persists_across_leases(ctx: Ctx) -> None:
     page = await (await rt.pool()).get(lease_id).page()
     assert await page.get_by_test_id(selector).input_value() == "org-utc"
     await page.get_by_test_id(selector).select_option(value="org-central")
-    with pytest.raises(runtime.LeaseRefused, match="mismatch"):
-        await rt.driver.tenant((await rt.pool()).get(lease_id), run_id)
+    net = (await rt.pool()).get(lease_id).network
+    await net.idle()
+    assert net.lookup.failures["conflicting agency"]
 
 
 @BROWSER
@@ -1461,6 +1493,30 @@ async def test_redirect_must_be_listed_for_the_leased_root(ctx: Ctx) -> None:
     assert (await rt.page_check(task)).result is not PrepassResult.ERROR
     lease = claims[UNITS].lease_id
     await _ok(browser.browser_goto, ctx, lease, "/", "--lookup")
-    assert rt.reached(lease) == (root, UNITS)
+    assert rt.reached(lease) == (claims[UNITS].page_id, UNITS)
     await _ok(browser.browser_goto, ctx, lease, UNITS)
     assert rt.reached(lease) == (claims[UNITS].page_id, UNITS)
+
+
+@BROWSER
+async def test_lookup_survives_batch_reopening_and_retry(ctx: Ctx) -> None:
+    rid, claims = await _dispatched(ctx)
+    rt = browser.runtime_for(ctx)
+    conn = ctx.db()
+    page = claims[UNITS]
+    lease = page.lease_id
+    assert not conn.execute("SELECT 1 FROM lookup_leases WHERE lease_id=?", (lease,)).fetchone()
+    await _ok(browser.browser_goto, ctx, lease, UNITS, "--lookup")
+    steps = [{"op": "goto", "target": ZONE_REPORTS}, {"op": "wait", "value": "Zone reports"}]
+    batch = await _batch(ctx, lease, steps)
+    assert "2 of 2" in batch.out, batch.err
+    recorded = [e for e in events.of_type(conn, BROWSER_STEP, run_id=rid) if e.payload["lease_id"] == lease]
+    assert recorded[0].payload["path"] == UNITS
+    assert recorded[-1].payload["frame"] == ZONE_REPORTS
+    await rt.drop(lease)
+    assert (await _call(browser.browser_eval, ctx, lease, "document.title")).exit == EXIT_FAILED
+    await rt.drop(lease)
+    leases.release(conn, lease, reason="resume")
+    again = leases.claim(conn, rid, max_explorers=8)
+    assert again and again.page_id == page.page_id
+    assert (await _call(browser.browser_eval, ctx, again.lease_id, "document.title")).exit == EXIT_FAILED

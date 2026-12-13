@@ -22,9 +22,9 @@ DAEMON_FORM = 16  # the daemon runs argus.surface.browser's function of that nam
 _VERBS = "goto snapshot click fill select press wait eval screenshot batch"
 _GROUPS = (  # (module, flags, ops): the op `a b-c` is handled by argus.surface.<module>:a_b_c
     ("cmd_run", DAEMON_FORM, "env check"),
-    ("cmd_run", 0, "run start,run plan,run record-page,run status,run report,run compile-spec,inbox"),
+    ("cmd_run", 0, "run start,run record-page,run status,run report,run compile-spec,inbox"),
     ("cmd_run", UNBOOKED, "run claim-page,run brief"),
-    ("cmd_run", READS_STDIN, "plan hydrate,run close"),
+    ("cmd_run", READS_STDIN, "plan hydrate,run close,run plan"),
     (
         "browser",
         DAEMON_ONLY,
@@ -64,7 +64,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "start a Run: verify a ticket, or explore pages",
     ),
     "run plan": (
-        "<run> [--research <json>] [--page <route>] [--approve | --replan | --answer <id> <text>] "
+        "<run> [--research <json|@path|->] [--page <route>] [--approve | --replan | --answer <id> <text>] "
         "| --ask <question> | --answer <id> <text>",
         "plan a Run's pages or settle its plan Gate; or park or answer a question",
     ),
@@ -73,7 +73,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "run record-page": (
         "--lease <lease> [--verified <ids> --checked <what was asserted>] [--assert-text"
         " <AC>=<text>] [--data <AC>=<item> --found-by <AC>=<how>] "
-        "[--no-preconditions <AC>] [--no-match <AC>] [--rule <evidence>] [--missing <piece>] "
+        "[--no-preconditions <AC>] [--no-match <AC>] [--rule <evidence>] [--expected <result>] [--missing <piece>] "
         "[--failed <ids> --bug <title> --symptom <text> --severity <level>] "
         "[--expect-text <text>] [--http-status <code>] [--endpoint <call>] [--error-class <name>] "
         "[--top-frame <frame>] [--trace-id <id>] --done | --blocked [--reason <step that failed>] | --release",
@@ -89,7 +89,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     ),
     "run close": (
         "<run> [--sweep [--plan-id <id> --results <body> | --results null | --grafana <body>]"
-        " | --requeue | --waive <id> <reason>]",
+        " | --requeue | --waive <id> <reason> | --amend-waiver <id> <reason>]",
         "close a Run at its Gate; --results: null (the sweep was not run) or a JSON list, inline or in a file, one"
         " item per printed call in order, each the call's reply as returned (the JSON object, or that JSON as text);"
         " --grafana: the list_datasources reply, to store its one Loki datasource for the sweep",
@@ -109,7 +109,7 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     "browser fill": ("<ref> <text> --lease <lease>", "fill a field"),
     "browser select": ("<ref> <option> --lease <lease>", "choose an option"),
     "browser press": ("<key> --lease <lease>", "press a key"),
-    "browser wait": ("<text|idle> --lease <lease>", "wait for text, or for the network to settle"),
+    "browser wait": ("<text|idle> --lease <lease> [--scope <ref>]", "wait for text, or for the network to settle"),
     "browser eval": (
         "<expression> --lease <lease> [--scope <ref>]",
         "evaluate a JavaScript expression in the page, or in the frame a ref names (an iframe's ref: inside it)",
@@ -172,7 +172,13 @@ def reads_stdin(op: str) -> bool:
     return bool(OPS[op][1] & READS_STDIN)
 
 
-_BODY_FLAGS = ("--results", "--resolve", "--paste", "--grafana")  # each takes '-': its body on standard input
+_BODY_FLAGS = (
+    "--results",
+    "--resolve",
+    "--paste",
+    "--grafana",
+    "--research",
+)  # each takes '-': its body on standard input
 FILE_CAP = 8 << 20
 
 
@@ -369,6 +375,13 @@ def ask(path: str, request: bytes, tries: int = 1) -> tuple[str, str, int] | Non
     return None
 
 
+def runtime_problem(ws: str, *, stopping: bool = False) -> str:
+    if not os.path.isfile(os.path.join(ws, ".argus", "setup.json")):
+        return ""
+    module = importlib.import_module("argus.surface.workspace")
+    return str(module.mismatch(ws, head(os.path.dirname(os.path.dirname(PKG))), stopping=stopping))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     cut = args.index("--") if "--" in args else len(args)
@@ -392,6 +405,9 @@ def main(argv: list[str] | None = None) -> int:
     ws, reply = os.getcwd(), None
     while not os.path.isdir(os.path.join(ws, ".argus")) and ws != os.path.dirname(ws):
         ws = os.path.dirname(ws)
+    if problem := runtime_problem(ws, stopping=op == "admin daemon-stop"):
+        sys.stderr.write(f"argus: {problem}\n")
+        return 3
     try:
         rest, stdin = bodies(op, rest, ws)
     except ValueError as e:
@@ -405,8 +421,9 @@ def main(argv: list[str] | None = None) -> int:
         if op == "auth login":
             sys.stdout.write(LOGIN_HINT)
             sys.stdout.flush()
-        if (reply := ask(path, request)) is None and op == "admin daemon-stop":
-            reply = "no argus daemon is running\n", "", 0
+        reply = ask(path, request)
+        if op == "admin daemon-stop" and (reply is None or reply[2] == 75):
+            reply = ("no argus daemon is running\n" if reply is None else "argus daemon stopping\n"), "", 0
         elif reply is None or reply[2] == 75:  # none, or one on another version that now drains and exits
             if os.path.isfile(log := f"{ws}/.argus/daemon.log") and os.path.getsize(log) > 1 << 20:
                 os.replace(log, log + ".1")  # over 1 MiB: the old lines go to .1, which keeps one generation

@@ -581,12 +581,12 @@ MINT = "['bug', 'publish', '--mint', 'd1']"
 )
 def test_python_may_not_drive_argus_writes_or_secrets(ws: Ws, command: str, who: dict[str, str]) -> None:
     assert ws.bash(command, **who) == "deny"
-    assert ws.denials()[-1]["rule"] == "jira.python"
+    assert ws.denials()[-1]["rule"] == "argus.python"
 
 
 def test_a_subagents_python_may_not_name_argus_code_at_all(ws: Ws) -> None:
     read = "python3 -c 'from argus.store import runs; print(runs)'"
-    assert ws.bash(read, **SUBAGENT) == "deny" and ws.denials()[-1]["rule"] == "jira.python"
+    assert ws.bash(read, **SUBAGENT) == "deny" and ws.denials()[-1]["rule"] == "argus.python"
     assert ws.bash(read) is None  # the coordinator may read through Python
     assert ws.bash("python3 tools/report.py .argus/views/REPORT.md", **SUBAGENT) is None  # the workspace folder
     # `python -m argus...` is the argus command itself: the argus fences judge it, as for `argus ...`
@@ -2027,3 +2027,12 @@ def test_generated_agent_permissions(ws: Ws, agent: str) -> None:
                 )
                 expected = allowed and prefix != "env argus" and suffix != " | cat"
                 assert (not any(h[0] == "deny" for h in hits)) == expected, line
+
+
+@pytest.mark.parametrize("option", ["--waive", "--amend-waiver"])
+def test_waiver_needs_a_human(ws: Ws, option: str) -> None:
+    cmd = f'argus run close run_12 {option} 1 "sensitive reason"'
+    assert ws.bash(cmd) == "ask"
+    assert ws.bash(cmd, **SUBAGENT) == "deny"
+    assert ws.denials()[-1]["rule"] == "run.waiver"
+    assert "sensitive reason" not in str(ws.denials())

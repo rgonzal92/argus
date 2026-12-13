@@ -2,7 +2,6 @@
 """Bootstrap the exact installed plugin, even from a cache without Git metadata."""
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -18,29 +17,6 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "lib"))
 from argus.store import fs  # noqa: E402
 from argus.surface import workspace  # noqa: E402
-
-
-def files() -> dict[str, bytes]:
-    lib = PLUGIN / "lib/argus"
-    paths = [
-        PLUGIN / p
-        for p in (
-            "pyproject.toml",
-            "uv.lock",
-            ".python-version",
-            "hooks/guard.py",
-            "lib/argus/store/schema.sql",
-            "scripts/workspace.py",
-        )
-    ]
-    paths.extend(lib.rglob("*.py"))
-    return {str(p.relative_to(PLUGIN)): p.read_bytes() for p in sorted(paths)}
-
-
-def fingerprint(content: dict[str, bytes]) -> str:
-    return hashlib.sha256(
-        json.dumps({k: workspace.digest(v) for k, v in content.items()}, sort_keys=True).encode()
-    ).hexdigest()
 
 
 def install(dest: Path, content: dict[str, bytes]) -> None:
@@ -81,9 +57,9 @@ def main() -> None:
         parser.error("setup requires --url. update uses the existing URL.")
     root = Path.cwd()
     root = next((p for p in (root, *root.parents) if (p / ".argus").is_dir()), root)
-    content = files()
-    runtime = fingerprint(content)
-    indexer = fingerprint({k: v for k, v in content.items() if "/codemap/" in k or k.endswith("schema.sql")})
+    content = workspace.runtime_files(PLUGIN)
+    runtime = workspace.fingerprint(content)
+    indexer = workspace.fingerprint({k: v for k, v in content.items() if "/codemap/" in k or k.endswith("schema.sql")})
     local = Path.home() / ".local"
     dest = local / "lib/argus" / runtime
     cli = dest / ".venv/bin/argus"

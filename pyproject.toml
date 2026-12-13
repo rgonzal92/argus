@@ -12,6 +12,7 @@ dependencies = [
   "pillow>=11",
   "cryptography>=44",
   "truststore>=0.10",
+  "graphql-core>=3.3.2,<3.4",
 ]
 
 [project.scripts]

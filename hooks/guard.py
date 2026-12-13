@@ -454,7 +454,8 @@ class Call:
             r"publish|mint|approvals|setup|vault|import\s+jira\b|\.jira\b|\bjira\.\w+\(", self.text
         )
         if progs and ops and any("argus" in w for w in code):  # Python naming argus code, not the workspace folder
-            out.append(("deny", "jira.python", "drive argus with the `argus` command, not Python: `argus bug publish`"))
+            rule = "jira.python" if re.search(r"\bjira\b", self.text) else "argus.python"
+            out.append(("deny", rule, "Use the approved argus command directly"))
         return [h for h in [*out, self.fence_secrets(), self.fence_breaker()] if h]
 
     def fence_mcp(self) -> Hit | None:
@@ -498,6 +499,8 @@ class Call:
                 {(nf[k], nf[k + 1]) for k in range(len(nf) - 1)},
                 re.search(r"publish|--mint|--approve-", self.text),
             )
+            if ("run", "close") in ops and any(w.partition("=")[0] in ("--waive", "--amend-waiver") for w in a):
+                return "deny" if self.agent else "ask", "run.waiver", "Confirm the human waiver and reason"
             publish = ("bug", "publish") in ops or any(set(w) & set("$`{*?[") for w in nf[:2]) or (len(nf) < 2 and told)
             if (reconcile := ("bug", "reconcile") in ops) or ("admin", "setup") in ops:
                 return (

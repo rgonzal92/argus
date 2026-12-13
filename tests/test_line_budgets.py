@@ -23,14 +23,15 @@ from conftest import ROOT
 # Raised 2026-12-12 (user decision): lib total 15,000, split in proportion to each layer's use; hooks stay 550.
 # From here a cap holds headroom: raising one past these needs the user's sign-off again.
 # Approved architecture rebalance transfers 100 surface and 50 views statements to engine.
+# Approved evidence verification work keeps the same total and file limits.
 BUDGETS = {
-    "core": 1442,
-    "store": 1270,
-    "codemap": 2850,
-    "integrations": 4432,
-    "engine": 2488,
-    "views": 688,
-    "surface": 1830,
+    "core": 1280,
+    "store": 1350,
+    "codemap": 2760,
+    "integrations": 4530,
+    "engine": 2540,
+    "views": 590,
+    "surface": 1950,
 }
 LIB_TOTAL = 15_000
 HOOKS_BUDGET = 550

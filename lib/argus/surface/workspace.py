@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import tomllib
@@ -15,7 +16,7 @@ from argus.codemap.sources import nested_roots, ownership_notes, repos
 from argus.core import subagents
 from argus.core.channels import find_channel
 from argus.store import agents
-from argus.store.preflight import check_idle
+from argus.store.preflight import Unfinished, check_idle
 
 FORMAT = 1
 SETTINGS = ".claude/settings.local.json"
@@ -86,6 +87,71 @@ def convert(text: str) -> str:
     return updated
 
 
+def runtime_files(plugin: Path) -> dict[str, bytes]:
+    lib = plugin / "lib/argus"
+    paths = [
+        plugin / p
+        for p in (
+            "pyproject.toml",
+            "uv.lock",
+            ".python-version",
+            "hooks/guard.py",
+            "lib/argus/store/schema.sql",
+            "scripts/workspace.py",
+        )
+    ]
+    paths.extend(lib.rglob("*.py"))
+    return {str(p.relative_to(plugin)): p.read_bytes() for p in sorted(paths)}
+
+
+def fingerprint(content: dict[str, bytes]) -> str:
+    return hashlib.sha256(json.dumps({k: digest(v) for k, v in content.items()}, sort_keys=True).encode()).hexdigest()
+
+
+def previous_cli(runtime: str) -> Path | None:
+    if not re.fullmatch("[a-f0-9]{64}", runtime):
+        return None
+    dest = Path.home() / ".local/lib/argus" / runtime
+    cli = dest / ".venv/bin/argus"
+    try:
+        if (
+            dest.resolve() == dest
+            and cli.resolve() == cli
+            and os.access(cli, os.X_OK)
+            and read(dest / ".runtime-id") == runtime.encode()
+            and fingerprint(runtime_files(dest)) == runtime
+        ):
+            return cli
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def mismatch(root: str, current: str, *, stopping: bool = False) -> str:
+    marker = Path(root) / ".argus/setup.json"
+    try:
+        state = json.loads(read(marker) or b"{}")
+        runtime = state.get("runtime")
+        if runtime:
+            if stopping and current != runtime:
+                inspect_store(marker.parent / "argus.db")
+                return ""
+            cli = previous_cli(runtime)
+            if not cli:
+                return f"Restore matching installation {runtime} before continuing. Preserve .argus and its Run data."
+            if runtime != current:
+                return (
+                    f"Workspace uses runtime {runtime}. Resume with {cli} run status. Finish cleanup before updating."
+                )
+            if state.get("verification") != 2:
+                return "Use the matching plugin or run /argus:update after cleanup."
+    except Unfinished as exc:
+        return str(exc)
+    except (OSError, ValueError, AttributeError, TypeError, sqlite3.Error):
+        return "Cannot verify Workspace runtime. Restore setup.json before continuing."
+    return ""
+
+
 def inspect_store(path: Path) -> int:
     if path.is_symlink():
         raise ValueError(f"Refusing a symbolic link at {path}")
@@ -94,7 +160,19 @@ def inspect_store(path: Path) -> int:
     # Opening a clean WAL database in mode=ro alone still creates -wal and -shm files.
     query = "?mode=ro" if Path(f"{path}-wal").exists() else "?mode=ro&immutable=1"
     with closing(sqlite3.connect(path.as_uri() + query, uri=True)) as conn:
-        check_idle(conn)
+        try:
+            check_idle(conn)
+        except Unfinished as exc:
+            runtime = json.loads(read(path.parent / "setup.json") or b"{}").get("runtime", "")
+            cli = previous_cli(runtime)
+            resume = (
+                f"Resume with {cli} run status {str(exc).split()[0]}"
+                if cli
+                else "Restore the matching installation before continuing"
+            )
+            raise Unfinished(
+                f"{exc} Runtime {runtime or 'unknown'}. {resume}. Keep results and leases intact."
+            ) from None
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
@@ -189,6 +267,7 @@ def plan(
     state = dict(
         format=FORMAT,
         runtime=runtime,
+        verification=2,
         indexer=indexer,
         sources=sources,
         write_settings=write,

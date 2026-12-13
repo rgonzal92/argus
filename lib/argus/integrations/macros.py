@@ -65,13 +65,13 @@ async def act(target: Target, op: MacroOp, value: str, timeout_ms: float = STEP_
         raise ValueError(f"{op} does not act on an element")
 
 
-async def wait_for_text(page: Page, text: str, timeout_ms: float = STEP_TIMEOUT_MS) -> None:
+async def wait_for_text(page: Page, text: str, timeout_ms: float = STEP_TIMEOUT_MS, *, exact: bool = False) -> None:
     """Wait until visible text appears in any frame of the page. Raises TimeoutError."""
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
         for frame in page.frames:
             with contextlib.suppress(Error):  # a frame detached meanwhile
-                if await frame.get_by_text(text).filter(visible=True).count():
+                if await frame.get_by_text(text, exact=exact).filter(visible=True).count():
                     return
         if time.monotonic() >= deadline:
             raise TimeoutError(f"text {text!r} did not appear within {timeout_ms:.0f} ms")
@@ -102,7 +102,9 @@ async def run_step(
 ) -> None:
     page = await lease.page()
     if step.op is MacroOp.GOTO:
-        if not declared(conn, step.target):
+        if not declared(
+            conn, step.target, run_id, lease.network.cfg.route_params if isinstance(lease, Lease) else None
+        ):
             raise LocatorMiss("No current route declaration")
         await page.goto(urljoin(base_url, step.target), timeout=timeout_ms)
     elif step.op is MacroOp.PRESS:
@@ -111,7 +113,7 @@ async def run_step(
         if step.value == "idle":
             await lease.network.idle(timeout_ms=int(timeout_ms))
         else:
-            await wait_for_text(page, step.value, timeout_ms)
+            await wait_for_text(page, step.value, timeout_ms, exact=isinstance(lease, Lease) and lease.network.research)
     else:
         page_id = page_id_of(conn, page) or fallback_page_id
         found = await resolve(conn, page, page_id, step.target, build=build, run_id=run_id, actor=actor)
@@ -151,6 +153,8 @@ async def replay(
                 timeout_ms=timeout_ms,
             )
             await lease.network.idle(quiet_ms=quiet_ms, timeout_ms=int(timeout_ms))
+            if isinstance(lease, Lease) and lease.tenant_matches and not await lease.tenant_matches():
+                raise LocatorMiss("QA agency unconfirmed")
             done += 1
         if landed and not await landed():
             error = "macro ended on another page"

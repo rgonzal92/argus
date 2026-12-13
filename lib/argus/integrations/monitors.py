@@ -283,7 +283,7 @@ class Monitor:
         self._known: dict[int, dict[tuple[SignalKind, str], tuple[str, bool]]] = {}
 
         self.watch = Watch(contract)
-        self._unset = route_values.unset(conn)  # ':name' routes with no value yet: an API reply may hold one
+        self._unset = route_values.unset(conn, run_id)  # ':name' routes with no value yet: an API reply may hold one
         self._pending: dict[
             tuple[Page | None, str], list[tuple[str | None, int | None, SignalKind, str, str, str]]
         ] = {}
@@ -624,6 +624,12 @@ class Monitor:
         status: int,
         flush_target: Page | None,
     ) -> None:
+        if isinstance(self, LeaseMonitor):
+            proof = self.lease.network.lookup
+            if proof.agency and (not proof.proven or proof.failures["conflicting agency"]):
+                return
+        if status < 200 or status >= 300 or (isinstance(got, dict) and got.get("errors")):
+            return
         call = shape.call_key
         for kind, key, message in self.watch.saw(
             shape.method,
@@ -638,12 +644,14 @@ class Monitor:
             self.observe_error(url, kind, key, message, flush_target=flush_target)
         if rows := [(k, rid, encode_json(f).decode()) for (k, rid), f in self.watch.seen.items()]:
             self.watch.seen.clear()
-            self.writes.put(lambda conn: observed.record(conn, rows))
+            self.writes.put(lambda conn: observed.record(conn, rows, self.run_id))
         # a bare REST list is the records of the segment its URL ends on
         new = {} if shape.is_write else paths(self._unset, {shape.path_pattern.rsplit("/", 1)[-1]: got})
         if new:
             self._unset = [r for r in self._unset if r not in new]
-            self.writes.put(lambda conn: route_values.learn(conn, new.values(), "api", detail=call) and None)
+            self.writes.put(
+                lambda conn: route_values.learn(conn, new.values(), "api", detail=call, run_id=self.run_id) and None
+            )
 
 
 class LeaseMonitor(Monitor):

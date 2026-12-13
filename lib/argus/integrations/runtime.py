@@ -4,12 +4,12 @@ page checks, Bug reverification replay, session-backed `env check`, and Fixture 
 import asyncio
 import contextlib
 import contextvars
-import json
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from copy import deepcopy
 from sqlite3 import Connection
-from typing import Protocol
-from urllib.parse import urljoin
+from typing import Any, Protocol, cast
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, StorageState, ViewportSize
 
@@ -28,6 +28,7 @@ from argus.core.models import (
     ReproPlan,
     RunRecord,
 )
+from argus.core.sanitize import mask
 from argus.integrations import env_seed, macros, monitors, page_check, probes
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
@@ -132,7 +133,7 @@ class PoolDriver:
     ) -> None:
         self._pool, self.auth, self.conn, self.cas, self._settings = pool, auth, conn, cas, settings
         self._intel = intel
-        self._prepared: dict[str, str] = {}
+        self._prepared: dict[str, tuple[object, StorageState]] = {}
         self._switch = asyncio.Lock()
         self._states: contextvars.ContextVar[list[StorageState] | None] = contextvars.ContextVar(
             "prepass_states", default=None
@@ -170,18 +171,21 @@ class PoolDriver:
             self._states.reset(tok)
 
     @contextlib.asynccontextmanager
-    async def fresh(self) -> AsyncIterator[Lease]:
+    async def fresh(self, run_id: str = "") -> AsyncIterator[Lease]:
         pool, cached = await self.pool(), self._states.get()
         if cached is not None and not cached:
             cached.append(self.auth.state())
         state = cached[0] if cached else self.auth.state()
-        lease = await pool.lease(secrets.token_hex(8), state)
+        if run_id:
+            state = self.prepare(run_id, state)
+        lease = await pool.lease(secrets.token_hex(8), state, isolated=bool(run_id))
         try:
             yield lease
         finally:
             await pool.release(lease.lease_id)
 
     def invalidate(self) -> None:
+        self._prepared.clear()
         if (cached := self._states.get()) is not None:
             cached.clear()
 
@@ -189,79 +193,105 @@ class PoolDriver:
         async with self.fresh() as lease:
             return await env_via(lease, base_url, self._settings.config.env)
 
+    def block(self, rid: str, why: str) -> LeaseRefused:
+        self.conn.execute(
+            """INSERT INTO investigation(run_id,blocked) VALUES(?,?)
+         ON CONFLICT(run_id) DO UPDATE SET blocked=excluded.blocked""",
+            (rid, why),
+        )
+        return LeaseRefused(why, next_step=f"Check sign-in and agency facts, then argus run prepass {rid}")
+
+    def prepare(self, rid: str, state: StorageState) -> StorageState:
+        app = self._settings.config.app
+        current = self.conn.execute("SELECT agency FROM investigation WHERE run_id=?", (rid,)).fetchone()
+        expected = app.qa_tenant_id
+        if current and current[0] and (not expected or current[0] != research.scope(expected)):
+            raise self.block(rid, "Configured QA agency changed. Restore it before resuming.")
+        if not expected:
+            return state
+        run, a = runs.get(self.conn, rid), research.agency(self.conn)
+        if not run or (run.tenant and run.tenant != expected) or not a:
+            raise self.block(rid, "QA agency conflict or missing source-confirmed storage and request")
+        identity = (run.build, a, expected, state)
+        if rid in self._prepared and self._prepared[rid][0] == identity:
+            return self._prepared[rid][1]
+        saved: Any = deepcopy(state)
+        base = urlsplit(app.base_url)
+        origin = f"{base.scheme}://{base.netloc}"
+        origins = saved.setdefault("origins", [])
+        local = next((x["localStorage"] for x in origins if origin_of(x["origin"]) == origin_of(origin)), None)
+        if local is None:
+            local = []
+            origins.append({"origin": origin, "localStorage": local})
+        user = next((x["value"] for x in local if x["name"] == a.user_key), "")
+        if a.user_key and (not user or len(user) > 200 or not all(c.isalnum() or c in "._-@" for c in user)):
+            raise self.block(rid, "Cannot derive signed-in agency storage key")
+        key = a.key.replace("{user}", user)
+        if "sessionStorage" in a.storage:
+            saved.setdefault("sessionStorage", {}).setdefault(origin, {})[key] = expected
+        if "localStorage" in a.storage:
+            local[:] = [x for x in local if x["name"] != key] + [{"name": key, "value": expected}]
+        self._prepared[rid] = (identity, saved)
+        return cast(StorageState, saved)
+
+    async def confirm_run(self, rid: str) -> None:
+        async with self.fresh(rid) as lease:
+            await self.tenant(lease, rid, prepare=True)
+
     async def tenant(self, lease: Lease, run_id: str, *, prepare: bool = False) -> None:
         app = self._settings.config.app
-        expected = app.qa_tenant_id
-        if not expected:
+        if not app.qa_tenant_id:
             return
-        selectors = [n for k, n, _ in research.facts(self.conn, "") if k == "tenant"]
-        run = runs.get(self.conn, run_id)
-        if not run or (run.tenant and run.tenant != expected) or len(selectors) != 1:
-            raise LeaseRefused("QA tenant conflict or missing source-confirmed local switch")
-        page = await lease.page()
-        old = lease.network.research
-        lease.network.research = True
-        try:
-            async with self._switch:
-                if page.url == "about:blank":
-                    if run_id in self._prepared and not self._pool.warm():
-                        await page.add_init_script(self._prepared[run_id])
-                    await page.goto(app.base_url)
-                control = page.get_by_test_id(selectors[0])
+        async with self._switch:
+            if not prepare and (why := research.issue(self.conn, run_id)):
+                raise LeaseRefused(why)
+            net = lease.network
+            proof = net.lookup
+            proof.agency = research.agency(self.conn)
+            proof.expected = app.qa_tenant_id
+            if not proof.agency or run_id not in self._prepared:
+                raise self.block(run_id, "QA agency missing source-confirmed preparation")
+            page = await lease.page()
+            old, net.research = net.research, True
 
-                async def active() -> str:
-                    await control.wait_for(state="visible", timeout=5000)
-                    if origin_of(page.url) != origin_of(app.base_url) or not await control.evaluate(
-                        "e=>e.tagName==='SELECT'"
-                    ):
-                        raise LeaseRefused("Cannot verify QA tenant control")
-                    return await control.input_value()
+            async def matches() -> bool:
+                return (
+                    proof.proven
+                    and not proof.failures["conflicting agency"]
+                    and origin_of(page.url) == origin_of(app.base_url)
+                    and proof.agency == research.agency(self.conn)
+                    and app.qa_tenant_id == self._settings.config.app.qa_tenant_id
+                    and run_id in self._prepared
+                )
 
-                async def matches() -> bool:
-                    try:
-                        return await active() == expected
-                    except Error:
-                        return False
-
-                lease.tenant_matches = matches
-                if await active() != expected:
-                    if not prepare or run_id in self._prepared:
-                        raise LeaseRefused("QA tenant mismatch. Lease blocked.")
-                    before = tuple(lease.network.blocks)
-                    await control.select_option(value=expected, timeout=5000)
-                    await lease.network.idle()
-                    if any(
-                        b not in before and b.method not in ("GET", "HEAD", "OPTIONS") for b in lease.network.blocks
-                    ):
-                        raise LeaseRefused("Tenant switch attempted a write. Lease blocked.")
-                    await page.reload()
-                    if await active() != expected:
-                        raise LeaseRefused("QA tenant switch did not persist")
-                if prepare and run_id not in self._prepared:
-                    keys = await page.evaluate(
-                        "id=>Object.keys(localStorage).filter(k=>localStorage.getItem(k)===id)", expected
+            lease.tenant_matches = matches
+            try:
+                await page.goto(app.base_url)
+                if not await net.idle() or not await matches() or proof.failures["blocked write"]:
+                    raise self.block(
+                        run_id, "Cannot confirm QA agency. Check sign-in, key precedence and identifying request."
                     )
-                    if len(keys) > 1:
-                        keys = []
-                    self._prepared[run_id] = (
-                        f"if (window===top && location.origin===new URL({json.dumps(app.base_url)}).origin) "
-                        f"for(const key of {json.dumps(keys)}) if(localStorage.getItem(key)===null) "
-                        f"localStorage.setItem(key,{json.dumps(expected)})"
-                    )
-        except Error:
-            raise LeaseRefused("Cannot confirm active QA tenant. Lease blocked.") from None
-        finally:
-            lease.network.research = old
+                self.conn.execute(
+                    """INSERT INTO investigation(run_id,agency) VALUES(?,?)
+                    ON CONFLICT(run_id) DO UPDATE SET agency=excluded.agency,blocked=NULL""",
+                    (run_id, research.scope(app.qa_tenant_id)),
+                )
+            except Error:
+                raise self.block(run_id, "Cannot confirm QA agency at startup. Check sign-in.") from None
+            finally:
+                net.research = old
 
     async def page_check(self, task: PageTask) -> PageOutcome:
         """Pre-pass check of one page (page_check.check) on a fresh lease with its monitors attached, then reach it,
         compare its visual baseline, scan, audit layout and WCAG, replay its AC macros and run PREPASS_PROBES."""
         cfg = self._settings.config
         mon: monitors.LeaseMonitor | None = None
-        async with self.fresh() as lease:
+        async with self.fresh(task.run_id) as lease:
             try:
+                if task.ac_macros:
+                    lease.network.research = True
                 if cfg.app.qa_tenant_id:
-                    await self.tenant(lease, task.run_id, prepare=True)
+                    await self.tenant(lease, task.run_id)
                 mon = monitors.attach(
                     lease, self.conn, self.cas, run_id=task.run_id, build=task.build, contract=self._contract
                 )
@@ -276,9 +306,12 @@ class PoolDriver:
                     base_url=cfg.app.base_url,
                     look_key=look_key(task),
                 )
-                return await page_check.check(
+                outcome = await page_check.check(
                     self.conn, self.cas, browser, task, base_url=cfg.app.base_url, route_params=cfg.app.route_params
                 )
+                if lease.tenant_matches and not await lease.tenant_matches():
+                    raise self.block(task.run_id, "QA agency unconfirmed after page check. Verify identifying request.")
+                return outcome
             finally:  # an early return, an error or a time limit still waits for the hits being recorded
                 if mon is not None:
                     with contextlib.suppress(Exception):
@@ -314,7 +347,10 @@ class PoolDriver:
         actor, base, pool = f"explorer:{lease_id}", self._settings.config.app.base_url, await self.pool()
         rid, bld = run.run_id, run.build
         sink = StoreSink(self.conn, cas=self.cas, run_id=rid, actor=actor, build=bld)
-        lease = await pool.lease(lease_id, self.auth.state(), sink=sink)
+        lease = await pool.lease(lease_id, self.prepare(rid, self.auth.state()), sink=sink, isolated=True)
+        lease.network.research = bool(
+            self.conn.execute("SELECT 1 FROM lookup_leases WHERE lease_id=?", (lease_id,)).fetchone()
+        )
         try:
             await self.tenant(lease, rid)
             mon = monitors.attach(lease, self.conn, self.cas, run_id=rid, build=bld, contract=self._contract)
@@ -350,7 +386,9 @@ class PoolDriver:
     async def reproduce(self, plan: ReproPlan) -> Verdict:
         if (skip := page_check.skip_replay(plan)) is not None:
             return None, skip, None
-        async with self.fresh() as lease:
+        async with self.fresh(plan.run_id) as lease:
+            lease.network.research = True
+            await self.tenant(lease, plan.run_id)
             mon = monitors.attach(
                 lease, self.conn, self.cas, run_id=plan.run_id, build=plan.build, contract=self._contract
             )
@@ -411,6 +449,11 @@ class BrowserRuntime:
                 return await call()
         return result
 
+    async def confirm_run(self, rid: str) -> None:
+        if not isinstance(self.driver, PoolDriver):
+            raise LeaseRefused("QA agency needs an isolated context")
+        await self.driver.confirm_run(rid)
+
     async def page_check(self, task: PageTask) -> PageOutcome:
         return await self._with_refresh(lambda: self.driver.page_check(task), lambda out: out.auth_expired)
 
@@ -455,12 +498,22 @@ class BrowserRuntime:
                 raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
             if not await self._heartbeat(lease_id):
                 raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
+            if op == "lookup":
+                self.conn.execute("INSERT OR IGNORE INTO lookup_leases(lease_id) VALUES(?)", (lease_id,))
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO lookup_pages SELECT run_id,page_id,step FROM run_pages WHERE lease_id=?",
+                    (lease_id,),
+                )
             s = await self.session(lease_id)
             if isinstance(adapter := getattr(s, "browser", None), LeaseBrowser):
-                if op == "lookup":
-                    adapter.lease.network.research = True
+                if op == "lookup" and not adapter.lease.network.research:
+                    await self.drop(lease_id)
+                    s = await self.session(lease_id)
+                    adapter = cast(LeaseBrowser, s.browser)
                 if adapter.lease.network.research and op in ("probe", "eval"):
                     raise LeaseRefused("Only read-only browsing during criterion research")
+            if hasattr(s, "locations") and isinstance(s, Session):
+                s.locations.clear()
             limit = asyncio.timeout(self.command_s)
             failed: Exception | None = None
             try:
@@ -468,6 +521,29 @@ class BrowserRuntime:
                     out = await call(s)
             except (SessionError, Error, TimeoutError) as e:
                 failed = e
+            if isinstance(adapter, LeaseBrowser):
+                net = adapter.lease.network
+                if (
+                    net.lookup.agency
+                    and (not net.lookup.proven or net.lookup.failures["conflicting agency"])
+                    and isinstance(self.driver, PoolDriver)
+                    and s.run_id
+                ):
+                    raise self.driver.block(s.run_id, "QA agency unconfirmed on navigation. Check sign-in and request.")
+                if net.research:
+                    if net.lookup.blocked_sockets and failed is None:
+                        out = (
+                            f"Live updates unavailable ({net.lookup.blocked_sockets} blocked). Static results only.\n"
+                            + out
+                        )
+                    failures = ", ".join(f"{k} ({v})" for k, v in net.lookup.failures.items() if v)
+                    self.conn.execute(
+                        "UPDATE lookup_leases SET failure=coalesce(nullif(failure,''),?),"
+                        "scope=coalesce(scope,?) WHERE lease_id=?",
+                        (failures, research.live(self.conn, s.run_id), lease_id),
+                    )
+                    if failures and failed is None:
+                        out = f"Incomplete lookup: {failures}\n" + out
             taken = [(st.op.value, st.target, st.value) for st in s.last_steps]
             taken += [("eval", "", "")] if op == "eval" and failed is None else []  # an assertion: no macro step
             kept, s.evidence = list(dict.fromkeys(s.evidence)), []  # also a failed command's: its blobs exist
@@ -476,9 +552,19 @@ class BrowserRuntime:
                     if kept:  # named in an event, so gc keeps the blob as long as the Run's other evidence
                         ev: dict[str, JsonValue] = {"lease_id": lease_id, "cas": list(kept)}
                         events.append(self.conn, str(s.run_id), s.actor, BROWSER_EVIDENCE, ev, page_id=s.page_id)
-                    for o, target, value in taken:
+                    for idx, (o, target, value) in enumerate(taken):
                         body: dict[str, JsonValue] = {"lease_id": lease_id, "op": o, "target": target, "value": value}
-                        events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=s.page_id)
+                        pid = s.page_id
+                        if isinstance(adapter, LeaseBrowser) and adapter.lease.network.lookup.received:
+                            body["live"] = True
+                        if hasattr(s, "locations") and isinstance(s, Session) and idx < len(s.locations):
+                            actual, path, frame, records = s.locations[idx]
+                            body.update(
+                                {"path": mask(path), "frame": mask(frame), "records": list(records), "actual": actual}
+                            )
+                            if idx < len(taken) - 1:
+                                pid = actual
+                        events.append(self.conn, str(s.run_id), s.actor, BROWSER_STEP, body, page_id=pid)
             if failed is not None:
                 if lease_id in self.sessions:  # not once drop() has run: it would count a dead lease forever
                     self.fails[lease_id] = self.fails.get(lease_id, 0) + 1
@@ -505,7 +591,7 @@ class BrowserRuntime:
                 case "press":
                     return s.press(args[0])
                 case "wait":
-                    return s.wait(args[0])
+                    return s.wait(args[0], scope) if scope else s.wait(args[0])
                 case "eval":
                     return s.eval(args[0], scope)
                 case "screenshot":
@@ -520,10 +606,21 @@ class BrowserRuntime:
     async def probe(self, lease_id: str, name: str, form: str | None = None) -> str:
         return await self._exec(lease_id, "probe", lambda s: s.probe(name, form))
 
-    def reached(self, lease_id: str) -> tuple[int | None, str] | None:
+    def reached(self, lease_id: str, *, require_complete: bool = False) -> tuple[int | None, str] | None:
         """Where the lease's browser is now: (the stored page, None on a page the store lacks; its URL path). None
         with no session."""
         s = self.sessions.get(lease_id)
+        if (
+            require_complete
+            and s
+            and isinstance(adapter := getattr(s, "browser", None), LeaseBrowser)
+            and adapter.lease.network.research
+        ):
+            net = adapter.lease.network
+            if any(net.lookup.failures.values()) or (net.lookup.agency and not net.lookup.proven) or net.pending_reads:
+                raise ValueError(
+                    f'Incomplete lookup. argus run record-page --lease {lease_id} --done --missing "<exact piece>"'
+                )
         return (s.page_id, s.path) if s is not None else None
 
     async def finish(self, lease_id: str, ac_macros: dict[str, str | None], *, source_run: str) -> None:

@@ -1,0 +1,213 @@
+"""Read-only traffic. Proof and failures live longer than the browser event queues."""
+
+import json
+from collections import Counter
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+from graphql import FieldNode, FragmentDefinitionNode, GraphQLError, OperationDefinitionNode, VariableNode, parse
+from playwright.async_api import WebSocketRoute
+
+from argus.store.research import Agency
+
+
+def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate field")
+    return dict(pairs)
+
+
+def operation(doc: Any, mutations: frozenset[str], kind: str = "query", field: str = "") -> str | None:
+    if (
+        not isinstance(doc, dict)
+        or set(doc) - {"query", "operationName", "variables"}
+        or not isinstance(doc.get("query"), str)
+        or not isinstance(doc.get("variables", {}), dict)
+    ):
+        return None
+    try:
+        defs = parse(doc["query"], max_tokens=20000, allow_empty_selection_sets=False).definitions
+    except (GraphQLError, RecursionError):
+        return None
+    names = []
+    for node in defs:
+        if isinstance(node, FragmentDefinitionNode):
+            continue
+        if not isinstance(node, OperationDefinitionNode) or node.operation.value != kind:
+            return None
+        names.append(node.name.value if node.name else "")
+    if not names or len(set(names)) != len(names) or mutations.intersection(names) or (len(names) > 1 and "" in names):
+        return None
+    selected = doc.get("operationName", names[0] if len(names) == 1 else None)
+    if not isinstance(selected, str) or selected not in names:
+        return None
+    if field:
+        node = next(
+            n for n in defs if isinstance(n, OperationDefinitionNode) and (n.name.value if n.name else "") == selected
+        )
+        if field not in {v.variable.name.value for v in node.variable_definitions or ()} or not any(
+            isinstance(arg.value, VariableNode) and arg.value.name.value == field
+            for root in node.selection_set.selections
+            if isinstance(root, FieldNode)
+            for arg in root.arguments or ()
+        ):
+            return None
+    return selected
+
+
+def payload(method: str, url: str, body: bytes | None) -> dict[str, Any]:
+    if method == "POST":
+        return json.loads((body or b"").decode(), object_pairs_hook=unique) if not urlsplit(url).query else {}
+    doc = unique(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+    if "variables" in doc:
+        doc["variables"] = json.loads(doc["variables"], object_pairs_hook=unique)
+    return doc
+
+
+def allowed(method: str, url: str, body: bytes | None, party: bool, mutations: frozenset[str]) -> bool:
+    parts = urlsplit(url)
+    gql = parts.path.rstrip("/").lower().endswith("/graphql")
+    if (
+        method in ("GET", "HEAD", "OPTIONS")
+        and not body
+        and not ({"query", "operationName", "extensions"} & dict(parse_qsl(parts.query, keep_blank_values=True)).keys())
+        and (not gql or method == "OPTIONS")
+    ):
+        return True
+    try:
+        return (
+            party
+            and gql
+            and method in ("GET", "POST")
+            and (method == "POST" or not body)
+            and operation(payload(method, url, body), mutations) is not None
+        )
+    except (ValueError, RecursionError):
+        return False
+
+
+class Lookup:
+    def __init__(self) -> None:
+        self.failures: Counter[str] = Counter()
+        self.agency: Agency | None = None
+        self.expected = ""
+        self.blocked_sockets = 0
+        self.received = False
+        self.proven = False
+
+    def fail(self, why: str) -> None:
+        self.failures[why] += 1
+
+    def observe(
+        self, method: str, url: str, body: bytes | None, status: int, response: bytes, headers: dict[str, str]
+    ) -> None:
+        if self.agency and urlsplit(url).path == self.agency.path and not 200 <= status < 300:
+            self.proven = False
+        if not 200 <= status < 300 or status == 206:
+            self.fail("permission denied" if status in (401, 403) else f"incomplete read HTTP {status}")
+            return
+        a = self.agency
+        path = urlsplit(url).path
+        try:
+            if path.rstrip("/").lower().endswith("/graphql"):
+                reply = json.loads(response)
+                if (
+                    not isinstance(reply, dict)
+                    or reply.get("errors")
+                    or reply.get("data") is None
+                    or reply.get("hasNext")
+                ):
+                    self.fail("GraphQL errors or incomplete data")
+                    return
+            if a and path == a.path:
+                doc = payload(method, url, body) if a.operation else {}
+                if a.operation and operation(doc, frozenset(), field="" if a.header else a.field) != a.operation:
+                    return
+                value = (
+                    headers.get(a.header.lower())
+                    if a.header
+                    else (doc["variables"] if a.operation else unique(parse_qsl(urlsplit(url).query))).get(a.field)
+                )
+                if str(value) != self.expected or value is None:
+                    self.fail("conflicting agency")
+                else:
+                    self.proven = True
+        except (ValueError, KeyError, RecursionError):
+            self.fail("incomplete response")
+
+    async def socket(self, ws: WebSocketRoute, mutations: frozenset[str], denied: Any) -> None:
+        a = self.agency
+        if not a or not a.subscription or urlsplit(ws.url).path != a.path or denied(None):
+            self.blocked_sockets += 1
+            if a and a.subscription:
+                self.fail("live updates unavailable")
+            await ws.close()
+            return
+        server = ws.connect_to_server()
+        subscriptions: set[str] = set()
+
+        async def closed(code: int | None, reason: str | None) -> None:
+            if subscriptions:
+                self.fail("live updates unavailable")
+            await ws.close(code=code)
+
+        async def send(message: str | bytes) -> None:
+            try:
+                msg = json.loads(message, object_pairs_hook=unique)
+                doc = msg.get("payload")
+                if (
+                    isinstance(message, str)
+                    and not denied(message.encode())
+                    and (
+                        msg in ({"type": "connection_init"}, {"type": "ping"}, {"type": "pong"})
+                        or (
+                            isinstance(msg.get("id"), str)
+                            and (
+                                (set(msg) == {"type", "id"} and msg["type"] == "complete")
+                                or (
+                                    set(msg) == {"type", "id", "payload"}
+                                    and msg["type"] == "subscribe"
+                                    and msg["id"]
+                                    and msg["id"] not in subscriptions
+                                    and operation(doc, mutations, "subscription", a.field) is not None
+                                    and doc["query"] == a.subscription
+                                    and str(doc["variables"][a.field]) == self.expected
+                                )
+                            )
+                        )
+                    )
+                ):
+                    if msg["type"] == "subscribe":
+                        subscriptions.add(msg["id"])
+                    if msg["type"] == "complete":
+                        subscriptions.discard(msg["id"])
+                    server.send(message)
+                    return
+            except (ValueError, AttributeError, KeyError, RecursionError):
+                pass
+            self.fail("unsafe live updates blocked")
+            await ws.close()
+
+        def receive(message: str | bytes) -> None:
+            try:
+                msg = json.loads(message)
+                kind = msg.get("type")
+                if kind in ("next", "error", "complete") and msg.get("id") not in subscriptions:
+                    self.fail("unknown live response")
+                if kind == "complete":
+                    subscriptions.discard(msg.get("id", ""))
+                if (
+                    kind not in ("connection_ack", "ping", "pong", "next", "complete")
+                    or (msg.get("payload") or {}).get("errors")
+                    or (kind == "next" and (msg.get("payload") or {}).get("data") is None)
+                ):
+                    self.fail("subscription error")
+                elif kind == "next" and msg.get("id") in subscriptions:
+                    self.received = True
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                self.fail("unknown live response")
+            ws.send(message)
+
+        ws.on_message(send)
+        server.on_message(receive)
+        server.on_close(closed)

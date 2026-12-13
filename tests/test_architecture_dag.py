@@ -28,7 +28,17 @@ FORBIDDEN = {
     "scipy",
     "tree_sitter_language_pack",
 }
-THIRD_PARTY = {"msgspec", "blake3", "zstandard", "ast_grep_py", "playwright", "PIL", "cryptography", "truststore"}
+THIRD_PARTY = {
+    "msgspec",
+    "blake3",
+    "zstandard",
+    "ast_grep_py",
+    "playwright",
+    "PIL",
+    "cryptography",
+    "truststore",
+    "graphql",
+}
 CORE_THIRD_PARTY = {"msgspec", "blake3"}  # core: no heavy imports
 DYNAMIC_IMPORT_ALLOWED = {LIB / "surface" / "cli.py"}
 

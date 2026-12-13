@@ -107,7 +107,7 @@ async def resolve(
     settle_ms: int = SETTLE_MS,
 ) -> Resolved:
     """The element an intent names on this page, healing its locator once when its first anchor misses."""
-    loc = get_locator(conn, page_id, intent)
+    loc = get_locator(conn, page_id, intent, run_id)
     if loc is None:
         raise LocatorMiss(f"no locator for intent {intent!r} on this page: name the element by its ref in a snapshot")
     anchors = _anchors(frame_root(page, loc.frame_chain), loc)
@@ -168,7 +168,7 @@ async def _heal(
     }
     async with awrite(conn):
         record_usage(conn, run_id, loc.page_id, healed=True)
-        record_heal(conn, healed, build, a11y_regressed=regressed)
+        record_heal(conn, healed, build, a11y_regressed=regressed, run_id=run_id)
         if regressed:
             record_signal(
                 conn,

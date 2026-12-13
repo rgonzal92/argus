@@ -77,6 +77,7 @@ async def _settings_macro(store: TwinStore, name: str) -> NavMacro:
                     aria_name=label,
                 ),
                 "a",
+                run_id=store.run_id,
             )
     macro = NavMacro(
         name=name,
@@ -101,7 +102,7 @@ async def test_warm_replays_land_on_the_target_and_are_counted(admin: Lease, twi
     first = await replay(twin_store.conn, admin, macro, base_url=base, build="a", run_id=twin_store.run_id)
     assert first.ok, first
     for _ in range(5):
-        r = await replay(twin_store.conn, admin, macro, base_url=base, build="a")
+        r = await replay(twin_store.conn, admin, macro, base_url=base, build="a", run_id=twin_store.run_id)
         assert r.ok, r
     page = await admin.page()
     await page.wait_for_url(f"**{SETTINGS}", timeout=5000)  # the shell copies the module's path in a moment later
@@ -124,7 +125,7 @@ async def test_a_failed_replay_is_booked_and_unverifies_the_macro(
         target_page_id=macro.target_page_id,
         steps=(*macro.steps[:2], MacroStep(op=CLICK, target="no such button")),
     )
-    r = await replay(twin_store.conn, admin, broken, base_url=twin.origin("app"), build="a")
+    r = await replay(twin_store.conn, admin, broken, base_url=twin.origin("app"), build="a", run_id=twin_store.run_id)
     assert (r.ok, r.steps_done) == (False, 2)
     assert "no such button" in r.error
     row = _macro_row(twin_store.conn, "settings broken")

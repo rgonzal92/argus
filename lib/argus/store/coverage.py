@@ -20,7 +20,7 @@ _COLS = (
 _REOPEN = "status = 'OPEN', resolved_by = NULL, bug_id = NULL, evidence_cas = NULL, waiver_reason = NULL"
 # An upsert with the same text keeps the row's state; a new text reopens it, without the old text's hint. SET reads
 # the row as it was.
-_SAME = "text = excluded.text AND archived=0"
+_SAME = "text = excluded.text AND archived=0 AND (excluded.page_id IS NULL OR excluded.page_id IS page_id)"
 _RESET = ("resolved_by", "bug_id", "evidence_cas", "waiver_reason", "hint")
 _UPSERT = ", ".join(
     [f"status = CASE WHEN {_SAME} THEN status ELSE 'OPEN' END"]
