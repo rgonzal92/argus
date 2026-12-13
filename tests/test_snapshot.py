@@ -4,6 +4,7 @@ tokens, fenced as untrusted evidence, and booked in the token ledger."""
 
 import re
 import sqlite3
+from unittest.mock import patch
 
 from argus.core.enums import TokenKind
 from argus.core.sanitize import MASK, est_tokens
@@ -197,3 +198,8 @@ async def test_snapshot_masks_password_values_in_every_frame(admin: Lease) -> No
     await page.get_by_label("Password", exact=True).fill("hunter2-typed")
     scoped = await snapshot(page, page.locator("body"))
     assert "hunter2" not in scoped and MASK in scoped, scoped
+
+
+def test_ref_changes_skip_sequence_matching() -> None:
+    with patch("difflib.SequenceMatcher", side_effect=AssertionError):
+        assert diff(BEFORE, BEFORE.replace("e1", "e99")) == diff("", "")

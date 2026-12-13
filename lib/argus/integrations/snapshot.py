@@ -72,9 +72,12 @@ def diff(before: str, after: str) -> str:
     can act on it, then the removed lines without one, since their elements are gone. A cap trims removals."""
     old, new_raw = before.splitlines(), after.splitlines()
     new = [strip_refs(line) for line in new_raw]
+    normalized = [strip_refs(line) for line in old]
+    if normalized == new:
+        return NO_CHANGE
     added: list[str] = []
     removed: list[str] = []
-    matcher = difflib.SequenceMatcher(None, [strip_refs(line) for line in old], new, autojunk=False)
+    matcher = difflib.SequenceMatcher(None, normalized, new, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag != "equal":  # a delete has no new lines, an insert no old ones
             removed += [f"- {strip_refs(line)}" for line in old[i1:i2]]

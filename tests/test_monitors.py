@@ -641,7 +641,7 @@ async def test_a_2xx_graphql_answer_that_breaks_the_contract_is_schema_drift(
     ],
 )
 def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(body: bytes | None, drift: str | None) -> None:
-    assert monitors._graphql_drift(body) == drift
+    assert monitors._graphql(body)[2] == drift
 
 
 # ---------------------------------------------------------------- errors inside a 200 GraphQL answer
@@ -667,7 +667,7 @@ def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(body: bytes | 
     ],
 )
 def test_a_field_level_error_in_a_200_answer_is_found(body: dict[str, object], error: str) -> None:
-    assert monitors._graphql_error(json.dumps(body).encode()) == error
+    assert monitors._graphql(json.dumps(body).encode())[1] == error
 
 
 @pytest.mark.parametrize(
@@ -682,7 +682,7 @@ def test_a_field_level_error_in_a_200_answer_is_found(body: dict[str, object], e
     ],
 )
 def test_ordinary_data_is_not_an_error(body: object) -> None:
-    assert monitors._graphql_error(json.dumps(body).encode()) is None
+    assert monitors._graphql(json.dumps(body).encode())[1] is None
 
 
 @BROWSER
@@ -746,3 +746,29 @@ async def test_scan_deduplicates_frame_findings_even_if_evidence_fails(
     assert not hit.evidence_cas and "full" in monitor.error
     assert await monitor.collect(page) == []
     assert conn.execute("SELECT count(*) FROM signals").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_errors_share_only_one_page_capture(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    ctx = Mock()
+    flush = AsyncMock(return_value=("evidence",))
+    lease = Lease(
+        "burst",
+        ctx,
+        Net(ctx, netlayer.NetConfig(policy=GuardPolicy(version=1, staging_hosts=("app.example.com",)))),
+        Mock(flush=flush),
+    )
+    monitor = Monitor(lease, conn, CAS(tmp_path / "cas"))
+    page = Mock(spec=Page, url="https://app.example.com/form")
+    for i in range(8):
+        monitor._hit(page, SignalKind.CONSOLE_ERROR, str(i), str(i))
+    await monitor.settle()
+    flush.assert_awaited_once()
+    assert [h.evidence_cas for h in monitor.drain()] == [("evidence",)] * 8
+    monitor._hit(page, SignalKind.CONSOLE_ERROR, "later", "later")
+    page.on.call_args.args[1](page.main_frame)
+    monitor._hit(page, SignalKind.CONSOLE_ERROR, "reload", "reload")
+    page.url += "/next"
+    monitor._hit(page, SignalKind.CONSOLE_ERROR, "next", "next")
+    await monitor.settle()
+    assert flush.await_count == 4

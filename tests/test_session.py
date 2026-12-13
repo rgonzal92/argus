@@ -583,6 +583,9 @@ async def test_memory_session_partial_batch_and_cancel(conn: sqlite3.Connection,
         await session.batch([("click", "e1", ""), ("click", "cancel", "")])
     assert [s.target for s in session.last_steps] == ["e1"]
     assert "full e1" in await session.snapshot()
+    before = browser.waits
+    await session.batch([("click", "e1", "")])
+    assert browser.waits == before + 1
 
 
 @pytest.mark.asyncio

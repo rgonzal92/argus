@@ -5,6 +5,7 @@ The DOM checks are plain functions evaluated in every frame, the cross-origin on
 (`frame.evaluate`), so a page's Content-Security-Policy never blocks them and nothing is fetched from a CDN. They
 read the DOM only: no accessibility snapshot is taken, so the model's element refs are never reset."""
 
+import asyncio
 import contextlib
 import io
 import re
@@ -12,7 +13,7 @@ import sqlite3
 
 import msgspec
 from PIL import Image, ImageChops
-from playwright.async_api import Error, Page, ViewportSize
+from playwright.async_api import Error, Frame, Page, ViewportSize
 
 from argus.core.enums import SignalKind
 from argus.core.fingerprint import normalize_route
@@ -159,13 +160,13 @@ async def run_in_frames(page: Page, body: str) -> list[Finding]:
     """Evaluate a DOM check (`body` runs after PRELUDE and returns `out`) in every frame. A frame that detaches
     or navigates meanwhile is skipped."""
     js = f"async (limit) => {{ {PRELUDE}\n{body} }}"
-    found: list[Finding] = []
-    for frame in page.frames:
+
+    async def check(frame: Frame) -> list[Finding]:
         try:
             rows = await frame.evaluate(js, LIMIT)
         except Error:
-            continue
-        found += [
+            return []
+        return [
             Finding(
                 kind=SignalKind(r["kind"]),
                 rule=str(r["rule"]),
@@ -175,7 +176,9 @@ async def run_in_frames(page: Page, body: str) -> list[Finding]:
             )
             for r in rows
         ]
-    return found
+
+    results = await asyncio.gather(*(check(frame) for frame in page.frames))
+    return [item for group in results for item in group]
 
 
 async def wcag(page: Page) -> list[Finding]:
