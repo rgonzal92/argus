@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -41,6 +42,19 @@ TICKET = {
         "AC2: the units grid on /devices/units lists the units",
     },
 }
+
+
+def screen_facts(conn: sqlite3.Connection, *, fault: bool = False) -> str:
+    facts = []
+    for i, route in enumerate(["/zone-reports", "/devices/units"] + ["/devices/units/:unitId/:tabId"] * fault, 1):
+        row = conn.execute(
+            """SELECT repo_id,rel_path,line FROM pages JOIN page_nodes USING(page_id)
+            JOIN code_nodes USING(node_id) WHERE kind='route' AND route_pattern=? LIMIT 1""",
+            (route,),
+        ).fetchone()
+        for kind, note in [("route", route), ("rule", "Check current display settings")]:
+            facts.append({"kind": kind, "ac": f"AC-{i}", "note": note, "sources": [list(row)]})
+    return json.dumps(facts)
 
 
 def git(root: Path, *args: str) -> None:

@@ -116,6 +116,7 @@ def request_research(ctx: Ctx, rid: str, ticket: hydrator.Ticket | None) -> bool
     if ctx.config.app.qa_tenant_id and not cached.agency(conn):
         missing.append("agency")
     if not missing:
+        conn.execute("UPDATE investigation SET pending=NULL WHERE run_id=?", (rid,))
         return False
     conn.execute(
         """INSERT INTO investigation(run_id,pending) VALUES(?,?)
@@ -267,14 +268,23 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 {a.id: a.text for a in ticket.acs} if ticket else {},
                 run.ticket_key or "",
             )
-            if planning and not errors:
+            if planning and not errors and not json.loads(raw):
                 conn.execute(
                     "UPDATE investigation SET pending=? WHERE run_id=?",
                     ("done:" + (hydrator.ticket_hash(ticket) if ticket else "explore"), run_id),
                 )
+            elif planning and not errors:
+                request_research(ctx, run_id, ticket)
             return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)), head="\n".join(errors[:5]))
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
+        elif (
+            not replan
+            and conn.execute(
+                "SELECT 1 FROM investigation WHERE run_id=? AND pending NOT LIKE 'done:%'", (run_id,)
+            ).fetchone()
+        ):
+            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
         elif approve:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:

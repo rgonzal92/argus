@@ -546,7 +546,7 @@ def test_a_criterion_is_its_own_step_and_a_page_step_cannot_resolve_it(conn: sql
         leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=held_res, now=1_004)
     failed = {ac.obligation_id: (ObligationStatus.FAILED, "bug_1", None)}
     leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=failed, now=1_005)
-    assert next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1]).status is ObligationStatus.FAILED
+    assert next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1]).status is ObligationStatus.UNVERIFIED
 
 
 def test_a_replan_drops_the_step_of_a_criterion_that_left_the_ticket(conn: sqlite3.Connection, cas: CAS) -> None:

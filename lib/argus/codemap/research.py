@@ -231,13 +231,10 @@ def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: s
         conn.executemany(
             "DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, *_ in rows if k == "tenant"]
         )
-        if errors:
-            rows = [r for r in rows if r[1] != "independent"]
-        else:
-            conn.executemany(
-                f"DELETE FROM research WHERE scope=? AND kind=? AND {research.STALE}",
-                [(s, k) for s, k, *_ in rows],
-            )
+        conn.executemany(
+            f"DELETE FROM research WHERE scope=? AND kind=? AND note=? AND details=? AND {research.STALE}",
+            [(s, k, n, d) for s, k, n, _, d in rows],
+        )
         conn.executemany("INSERT OR REPLACE INTO research VALUES (?,?,?,?,?)", rows)
     return errors
 

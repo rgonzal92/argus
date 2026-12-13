@@ -1032,7 +1032,8 @@ def test_no_declaration_only_or_partial_independence(
         mapper.save(conn, json.dumps([claim]), criteria, "DEMO-7")
     claim["sources"] = [*route["sources"], ["web", "App.tsx", 1]]
     assert mapper.save(conn, json.dumps([route, claim, {"invalid": 1}]), criteria, "DEMO-7")
-    assert research.needs_live(conn, key)
+    assert any(k == "independent" for k, _, _ in research.facts(conn, key))
+    assert not research.needs_live(conn, key)
     mapper.save(conn, json.dumps([claim]), criteria, "DEMO-7")
     assert not research.needs_live(conn, key)
     other = route | {"note": "/orders", "sources": [["web", "App.tsx", 5]]}
