@@ -328,3 +328,30 @@ def test_v13_screen_and_source_facts_survive_without_trusting_old_exemptions(tmp
         assert conn.execute("SELECT count(*) FROM research").fetchone()[0] == 3
     finally:
         conn.close()
+
+
+def test_upgrade_keeps_history_and_requires_fresh_evidence_for_open_runs() -> None:
+    raw = sqlite3.connect(":memory:", autocommit=True)
+    try:
+        for migration in db.MIGRATIONS[:14]:
+            for stmt in db._statements(migration):
+                raw.execute(stmt)
+        raw.execute("PRAGMA user_version=14")
+        for status in ("REPORTED", "EXPLORING"):
+            raw.execute(
+                "INSERT INTO runs(run_id,mode,status,ticket_key,created_ms,updated_ms) "
+                "VALUES(?,'VERIFY',?,'DEMO-7',1,1)",
+                (status, status),
+            )
+            raw.execute(
+                """INSERT INTO coverage_obligations(run_id,kind,ref,text,status,resolved_by,updated_ms)
+                VALUES(?,'acceptance_criterion','check','Ready','VERIFIED','explorer',3)""",
+                (status,),
+            )
+        db.migrate(raw)
+        assert dict(raw.execute("SELECT run_id,status FROM coverage_obligations")) == {
+            "REPORTED": "VERIFIED",
+            "EXPLORING": "UNVERIFIED",
+        }
+    finally:
+        raw.close()

@@ -2,7 +2,7 @@
 
 import sqlite3
 from collections import Counter
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from argus.core.fingerprint import normalize_route
 from argus.core.models import best_route as best_route
@@ -51,20 +51,27 @@ def hosts(
 ) -> dict[str, tuple[str, int, research.Serving | None]]:
     rules = research.servings(conn) if rules is None else rules
     rows = conn.execute(
-        """SELECT route_pattern,page_id FROM pages WHERE host_route IS NULL AND
+        """SELECT route_pattern,page_id,(SELECT count(DISTINCT CASE
+            WHEN owner.value LIKE 'comp:@%#%' AND substr(owner.value,7,1) NOT IN ('.','/') THEN owner.value
+            ELSE r.repo_id || ':' || r.rel_path || ':' || owner.value END)
+        FROM page_nodes pn JOIN code_nodes r USING(node_id) JOIN json_each(r.attrs,'$.owners') owner
+        WHERE pn.page_id=pages.page_id AND instr(r.name,'*')=0)
+        FROM pages WHERE host_route IS NULL AND
         (NOT ? OR EXISTS (SELECT 1 FROM page_nodes pn JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
         WHERE pn.page_id=pages.page_id AND role='frontend' AND head_sha IS NOT NULL AND kind='route'))""",
         (declared,),
     )
     candidates = [
-        ((serving.prefix(pattern) if serving else "") + pattern, (pattern, pid, serving))
-        for pattern, pid in rows
+        (
+            (serving.prefix(pattern) if serving else "") + pattern,
+            (pattern, pid, serving) if owners <= 1 and (key not in rules or serving) else ("", 0, None),
+        )
+        for pattern, pid, owners in rows
         for key in [research.scope("route:" + pattern)]
         for serving in [rules.get(key)]
-        if key not in rules or serving is not None
     ]
     counts = Counter(path for path, _ in candidates)
-    return {path: row for path, row in candidates if counts[path] == 1}
+    return {path: row if counts[path] == 1 else ("", 0, None) for path, row in candidates}
 
 
 def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
@@ -74,20 +81,39 @@ def page_for_path(conn: sqlite3.Connection, path: str) -> int | None:
     clean = urlsplit(path).path
     patterns = hosts(conn)
     if matched := best_route(clean, patterns):
-        return patterns[matched][1]
+        return patterns[matched][1] or None
     return page_id(conn, normalize_route(path)) if "#" in path else None
 
 
-def target_path(target: str) -> str:
+def selectors(serving: research.Serving | None, url: str) -> dict[str, str]:
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+    return {
+        k: vs[0]
+        for k, allowed in (serving.tabs if serving else {}).items()
+        if k.startswith("?") and (vs := query.get(k[1:])) and len(vs) == 1 and vs[0] in allowed
+    }
+
+
+def selected_path(path: str, fields: dict[str, str]) -> str:
+    query = urlencode(sorted((k[1:], v) for k, v in fields.items() if k.startswith("?")))
+    return path + ("?" + query if query else "")
+
+
+def target_path(conn: sqlite3.Connection, target: str) -> str:
     parts = urlsplit(target)
-    return parts.path + ("#" + parts.fragment if parts.fragment else "")
+    path = parts.path
+    if parts.query and (pid := page_for_path(conn, path)):
+        path = selected_path(path, selectors(research.serving(conn, route(conn, pid) or ""), target))
+    return path + ("#" + parts.fragment if parts.fragment else "")
 
 
 def resolve_page(conn: sqlite3.Connection, target: str) -> int | None:
     """A route pattern or Section ('<host>#<section>') exactly, else the page a path is on; a '#<section>' suffix
     resolves against the matched host route when that Section exists."""
     if (found := page_id(conn, target)) is not None:
-        return found
+        if any(row[1] == found for row in hosts(conn).values()) or "#" in target:
+            return found
+        return None
     path, _, section = target.partition("#")
     host = page_for_path(conn, path)
     if host is None or not section:

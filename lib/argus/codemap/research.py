@@ -168,17 +168,19 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
     ).decode()
     if f.kind == "rule":
         matches: list[dict[str, object]] = []
+        linked = False
         for pattern, _, _, _, ui, file, start, name in conn.execute(RENDERERS):
             if (f.screen and f.screen != pattern) or (ui, file) not in files:
                 continue
             cited = {n for r, p, n in f.sources if (r, p) == (ui, file)}
+            linked |= start in cited
             matches.extend(
                 row | {"screen": pattern}
                 for row in outcomes.rendered(files[ui, file], file, cited, start, name, f.field)
             )
         if len(matches) == 1:
             detail = encode_json(matches[0]).decode()
-        elif f.screen or f.field or not re.search(r"\b(?:settings\??\.|return\s|const\s+\w+\s*=)", evidence):
+        elif f.screen or f.field or not linked or f.settings:
             raise ValueError("Cite one rule on its rendering screen and field")
     if f.kind == "independent":
         detail = encode_json(static_screen(conn, f, criteria[f.ac], lines)).decode()
@@ -198,7 +200,22 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             or (route.mode == "module" and not route.mount)
             or (route.mount and not re.fullmatch(r"/[\w/-]+", route.mount))
             or route.mount.startswith("//")
-            or not (route.tabs.keys() | route.entities.keys())
+            or any(
+                not re.fullmatch(r"\?[a-zA-Z]\w*", k)
+                or re.search("secret|auth|token|password|key", k, re.I)
+                or not set(vals)
+                <= {
+                    value
+                    for pattern, _, _, _, ui, file, start, name in conn.execute(RENDERERS)
+                    if pattern == f.note and (ui, file) in files
+                    for value in outcomes.selectors(
+                        files[ui, file], file, {n for r, p, n in f.sources if (r, p) == (ui, file)}, start, name, k[1:]
+                    )
+                }
+                for k, vals in route.tabs.items()
+                if k.startswith("?")
+            )
+            or not ({k for k in route.tabs if not k.startswith("?")} | route.entities.keys())
             <= {p[1:] for p in f.note.split("/") if p.startswith(":")}
             or route.tabs.keys() & route.entities.keys()
             or any(

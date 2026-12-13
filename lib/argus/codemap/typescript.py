@@ -718,6 +718,8 @@ class _File:
         if exported:
             node.attrs["route_export"] = exported
         if component:
+            if part or "index" in attrs:
+                node.attrs.setdefault("owners", []).append(component[0])
             node.refs.append(("imports" if component[1] else "renders", component[0], ""))
             self.facts.tally("route-lazy", n=component[1])
         if prefix and parent != path:

@@ -7,6 +7,7 @@ page's risk. Every page owes an impacted_page obligation, every criterion one ac
 one backend_sweep, and a deep Run one dark_feature obligation per dark feature of its pages. The code map is asked
 before the write opens."""
 
+import json
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -18,7 +19,7 @@ from argus.core.sanitize import clean, mask
 from argus.engine import decisions, fsm, hydrator, obligations, unverified
 from argus.engine.hydrator import ACTOR, AcceptanceCriterion, Dossier, Ticket
 from argus.engine.ports import CodeFacts
-from argus.store import coverage, db, events, pages, research, run_pages, runs
+from argus.store import coverage, db, events, pages, research, route_values, run_pages, runs
 from argus.store.cas import CAS
 
 K = ObligationKind
@@ -90,6 +91,36 @@ def _ac_page(
     return ranked[0] if len(ranked) == 1 else None
 
 
+def _concrete(
+    conn: sqlite3.Connection, ac: AcceptanceCriterion, table: dict[int, _Page], assignments: list[tuple[str, str, str]]
+) -> list[tuple[str, str, str]]:
+    requested: dict[str, list[dict[str, str]]] = {}
+    for path in _PATH.findall(ac.text):
+        path = path.rstrip(".-")
+        if ":" in path or mask(path) != path or not (pid := pages.resolve_page(conn, path)):
+            continue
+        route = table[pid].route
+        if ":" in route:
+            serving = research.serving(conn, route)
+            pattern = (serving.prefix(route) if serving else "") + route
+            requested.setdefault(route, []).append(
+                route_values.values(pattern.partition("#")[0], path.partition("#")[0])
+            )
+    if not requested:
+        return assignments
+    if not assignments and not conn.execute("SELECT 1 FROM repos").fetchone():
+        assignments = [(route, "", "{}") for route in requested]
+    expanded: list[tuple[str, str, str]] = []
+    for route, group, encoded in assignments:
+        params = json.loads(encoded)
+        matches = [v for v in requested.get(route, []) if not any(v[k] != params[k] for k in v.keys() & params)]
+        expanded.extend(
+            (route, group if not fields else "", json.dumps(params | fields, sort_keys=True))
+            for fields in matches or [{}]
+        )
+    return list(dict.fromkeys(expanded))
+
+
 def build(
     conn: sqlite3.Connection,
     run: RunRecord,
@@ -108,7 +139,7 @@ def build(
     for route in extra:
         if (page_id := pages.resolve_page(conn, route)) is None:
             raise PlanError(f"no page for {route}; sync the map or fix the route")
-        targets[pages.target_path(route)] = page_id
+        targets[pages.target_path(conn, route)] = page_id
         named[page_id] = PageReason.TARGET if run.mode is RunMode.EXPLORE else PageReason.TICKET
     named |= {t.page_id: PageReason.TARGET for t in dossier.targets}
     ranked = [h.page_id for h in dossier.impact]
@@ -119,7 +150,7 @@ def build(
     steps: list[tuple[str, int]] = []
     for target, pid in targets.items():
         if target != table[pid].route:
-            if not re.fullmatch(r"/[\w./#-]+", target) or target.startswith("//") or mask(target) != target:
+            if not re.fullmatch(r"/[\w./#?=&-]+", target) or target.startswith("//") or mask(target) != target:
                 raise PlanError("Unsafe target path")
             ref = "target:" + target
             steps.append((ref, pid))
@@ -144,7 +175,7 @@ def build(
         raise PlanError("Finish research before planning")
     for ac in acs:
         key = research.criterion(run.ticket_key, ac.id, ac.text)
-        assignments = research.screens(conn, key)
+        assignments = _concrete(conn, ac, table, research.screens(conn, key))
         unsupported = (
             pending
             and pending[0]
@@ -157,8 +188,8 @@ def build(
         problem = unsettled.pop(ac.id, "")
         for route, group, params in assignments or [("", "", "{}")]:
             page_id = page_ids.get(route) if route else _ac_page(conn, ac, table, ranked or list(named))
-            ref = f"{ac.id}@{page_id}" if len(assignments) > 1 or params != "{}" else ac.id
-            if params != "{}":
+            ref = f"{ac.id}@{page_id}" if len(assignments) > 1 else ac.id
+            if params != "{}" and len(assignments) > 1:
                 ref += "-" + research.scope(params)[:12]
             if route:
                 screens.append((ref, ac.id, group, params))
@@ -211,6 +242,8 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = 
     """The plan's pages, steps and obligations; on a re-plan, the refs of the criteria that left the ticket."""
     conn.execute("DELETE FROM screens WHERE run_id=?", (run_id,))
     conn.executemany("INSERT INTO screens VALUES(?,?,?,?,?)", [(run_id, *row) for row in plan.screens])
+    if replan:
+        obligations.invalidate_changed(conn, run_id)
     conn.execute("UPDATE investigation SET pending=NULL WHERE run_id=?", (run_id,))
     for page_id, (reason, priority) in plan.pages.items():
         run_pages.add(conn, run_id, page_id, reason, priority)
