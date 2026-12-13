@@ -16,3 +16,7 @@ Rules:
 - The token covers exactly the previewed payload, once. If the draft changes, or the publish fails, start again at step 1, and only if the human asks.
 - Never write to Jira any other way: no Jira CLI write and no Jira MCP write, even if a token exists.
 - Attachments and status transitions are manual; relay any by-hand steps argus prints.
+
+## Retry a failed draft
+
+Check Jira for the original write first. Stop if it is present or delivery is unclear. For a missing comment, use `argus run report <run> --restage-comment`. For a missing bug, use `argus bug update <bug> --stage`. Use `--confirmed-absent` only after verifying absence. Preview the new draft and get fresh human approval.
