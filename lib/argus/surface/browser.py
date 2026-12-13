@@ -196,7 +196,13 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
 def _torn(done: _Torn, *, orphans_only: bool = False) -> str:
     return "".join(
         f"{fx.kind} {fx.remote_id}: {status}"
-        + (f" (remove it by hand: {fx.teardown_op})\n" if status is FixtureStatus.ORPHANED else "\n")
+        + (
+            f" (repair by hand, then argus seed verify-restore {fx.run_id} {fx.fixture_id})\n"
+            if status is FixtureStatus.ORPHANED and fx.teardown_args.get("restore")
+            else f" (remove it by hand: {fx.teardown_op})\n"
+            if status is FixtureStatus.ORPHANED
+            else "\n"
+        )
         for fx, status in done
         if status is FixtureStatus.ORPHANED or not orphans_only
     )
@@ -208,6 +214,15 @@ async def seed_setup(ctx: Ctx, args: Args) -> str:
     with _errors():
         fx = await runtime_for(ctx).seed(run_id, kind)
     return f"seeded {kind} {fx.remote_id} for {run_id}\nnext: argus seed teardown {run_id}\n"
+
+
+async def seed_verify_restore(ctx: Ctx, args: Args) -> str:
+    run_id, number = args.finish(2, 2)
+    if not number.isascii() or not number.isdigit():
+        raise Usage("expected a numeric fixture id")
+    with _errors():
+        await runtime_for(ctx).verify_restore(run_id, int(number))
+    return f"fixture {number}: original values verified"
 
 
 async def seed_teardown(ctx: Ctx, args: Args) -> str:

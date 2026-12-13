@@ -238,6 +238,13 @@ class BrowserRuntime:
             except SeedError as e:
                 raise LeaseRefused(str(e)) from None
 
+    async def verify_restore(self, run_id: str, fixture_id: int) -> None:
+        async with self.fresh() as lease:
+            try:
+                await self._writes(self._settings.policy, run_id).verify_restore(lease, fixture_id)
+            except SeedError as e:
+                raise LeaseRefused(str(e)) from None
+
     async def teardown(self, run_id: str) -> list[tuple[Fixture, FixtureStatus]]:
         if not fixtures.live(self.conn, run_id):
             return []

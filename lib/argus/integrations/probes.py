@@ -195,7 +195,9 @@ async def _fuzz(
     return findings, notes
 
 
-async def boundary_inputs(writes: WriteEnv, lease: Lease, *, target: str, constraints: Sequence[Bound]) -> ProbeResult:
+async def boundary_inputs(
+    writes: WriteEnv, lease: Lease, *, target: str, constraints: Sequence[Bound], page_id: int | None = None
+) -> ProbeResult:
     """Replay the captured `target` call once per value just outside each constraint on a mutable body field."""
     nullable = {b.field.lower() for b in constraints if b.rule == "nullable"}
     cands = sorted(
@@ -208,7 +210,7 @@ async def boundary_inputs(writes: WriteEnv, lease: Lease, *, target: str, constr
         key=str,
     )
     try:
-        async with writes.provision(lease, target, fields={f for f, _, _ in cands}) as aimed:
+        async with writes.provision(lease, target, page_id=page_id, fields={f for f, _, _ in cands}) as aimed:
             tries = [t for t in cands if t[0].lower() in aimed.mutable_fields]
             findings, notes = await _fuzz(lease, aimed, tries)
     except WriteRefused as e:
@@ -324,10 +326,12 @@ def dispatcher(env: ProbeEnv) -> ProbeRunner:
                 if not form or s.page_id is None:
                     return render(_not_run("boundary_inputs", "name the call to aim at, on a stored page"))
                 return render(
-                    await boundary_inputs(env.writes(s), s.lease, target=form, constraints=env.constraints(s.page_id))
+                    await boundary_inputs(
+                        env.writes(s), s.lease, target=form, page_id=s.page_id, constraints=env.constraints(s.page_id)
+                    )
                 )
             case "double_submit":
-                macro = macro_for_page(s.conn, s.page_id) if s.page_id is not None else None
+                macro = macro_for_page(s.conn, s.page_id, submission=True) if s.page_id is not None else None
                 if macro is None:
                     return render(_not_run("double_submit", "no macro leads to this page"))
                 return render(await double_submit(env.writes(s), s.lease, macro, build=s.build))
