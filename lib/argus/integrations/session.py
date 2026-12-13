@@ -40,7 +40,7 @@ from argus.integrations.macros import (
     wait_for_text,
 )
 from argus.integrations.netlayer import Block, is_staging, origin_of
-from argus.integrations.reach import arrival, checked_missing, declared, learn
+from argus.integrations.reach import arrival, checked_missing, declared, learn, redirect
 from argus.integrations.snapshot import diff, render, snapshot
 from argus.store import research
 from argus.store.cas import CAS
@@ -155,7 +155,10 @@ class LeaseBrowser:
     timeout_ms: int = ACTION_TIMEOUT_MS
     _response: Response | None = None
     frame_url: str = ""
+    mode: str = ""
     records: tuple[str, ...] = ()
+    live: tuple[str, ...] = ()
+    proof: tuple[Page, Frame, str, str] | None = None
     requested: str = ""
     _settled_page: Page | None = None
 
@@ -210,6 +213,7 @@ class LeaseBrowser:
             if isinstance(self.lease, Lease):
                 frame = await (await target.element_handle(timeout=self.timeout_ms)).owner_frame()
                 self.frame_url = frame.url if frame else page.url
+            self.requested = ""
             safe, secret = await self._perform(target, op, element, value)
         if found is None:
             return ActResult(value=safe, secret=secret, offered=offered)
@@ -281,7 +285,9 @@ class LeaseBrowser:
         with _errors():
             self._response = await (await self.lease.page()).goto(url, timeout=self.timeout_ms)
 
-            self.requested = url
+            if self.lease.network.cfg.redirects:
+                await self.settle()
+            self.requested = redirect(self.lease.network.cfg, self.base_url, url, (await self.lease.page()).url)
 
     async def missing(self) -> str:
         with _errors():
@@ -289,15 +295,16 @@ class LeaseBrowser:
 
     async def replay(self, macro: NavMacro) -> Replay:
         self._response = None
-        self.requested = next(
-            (urljoin(self.base_url, s.target) for s in reversed(macro.steps) if s.op == MacroOp.GOTO), ""
-        )
+        self.requested = ""
         with _errors():
-            return await replay(
+            done = await replay(
                 self.conn, self.lease, macro, base_url=self.base_url, build=self.build, run_id=self.run_id
             )
+            self.requested = done.requested
+            return done
 
     async def press(self, key: str) -> None:
+        self.requested = ""
         with _errors(f"press {key}: "):
             await (await self.lease.page()).keyboard.press(key)
 
@@ -313,12 +320,13 @@ class LeaseBrowser:
                 self.lease.network.lookup.fail("incomplete read")
                 raise SessionError("Reads are still pending")
             if target:
-                await (
+                target = (
                     target.get_by_text(what, exact=True)
                     .or_(target.filter(has_text=re.compile("^" + re.escape(what) + "$")))
                     .filter(visible=True)
-                    .first.wait_for(timeout=self.timeout_ms)
+                    .first
                 )
+                await target.wait_for(timeout=self.timeout_ms)
             else:
                 await wait_for_text(page, what, self.timeout_ms, exact=True)
             for frame in page.frames:
@@ -328,16 +336,27 @@ class LeaseBrowser:
                     continue
                 if not is_staging(self.lease.network.cfg, frame.url):
                     raise SessionError("Unconfirmed assertion origin")
+                self.proof = (page, frame, page.url, frame.url)
                 self.frame_url = frame.url
+                self.mode = (
+                    "frame"
+                    if frame is not page.main_frame
+                    else "popup"
+                    if page is not self.lease.context.pages[0]
+                    else "shell"
+                )
                 if target:
-                    text = await target.inner_text()
-                    rid = await target.get_attribute("data-id")
-                    href = urlsplit(await target.get_attribute("href") or "").path
-                    self.records = tuple(
-                        research.scope(v)
-                        for v in [text.strip(), *re.findall(r"[\w.-]+", text)[:100], rid or "", href, *href.split("/")]
-                        if v
-                    )
+                    # Bind proof to the matched element's nearest record, never surrounding text.
+                    overlay, identity = await target.evaluate("""el => {
+                        const row = el.closest('[data-id],[data-itemid],a[href]');
+                        const overlay=!!el.closest('dialog,[role="dialog"],[role="alertdialog"],[popover]');
+                        if (!row) return [overlay,[]];
+                        const id = row.dataset.id || row.dataset.itemid;
+                        return [overlay,[id, row.origin === location.origin && row.pathname].filter(Boolean)];
+                    }""")
+                    self.mode = "overlay" if overlay else self.mode
+                    self.records = tuple(research.scope(v) for v in identity)
+                self.live = tuple(self.lease.network.lookup.live(self.records))
                 return
             raise SessionError("Wait for the exact expected text on the required screen")
 
@@ -384,7 +403,7 @@ class Session:
         self.run_id, self.build, self.actor = run_id, build, actor
         self.run_probe, self.timeout_ms = run_probe, timeout_ms
         self.steps: list[Taken] = []  # since the last goto
-        self.locations: list[tuple[int | None, str, str, tuple[str, ...]]] = []
+        self.locations: list[tuple[int | None, str, str, tuple[str, ...], list[str], str]] = []
         self.last_steps: list[MacroStep] = []  # the steps the latest command took (secrets masked)
         self.evidence: list[str] = []  # CAS hashes captured since the runtime last took them: screenshots, hits
         self._settled = False
@@ -618,8 +637,10 @@ class Session:
             path = path_of(page)
             frame = urlsplit(driver.frame_url).path if driver.frame_url else path
             pid = resolve_page(self.conn, frame) if frame != path else page_id_of(self.conn, page)
-            self.locations.append((pid, path, frame, driver.records))
+            self.locations.append((pid, path, frame, driver.records, list(driver.live), driver.mode))
             driver.frame_url, driver.records = "", ()
+            if self.last_steps[-1].op != MacroOp.WAIT or self.last_steps[-1].value == "idle":
+                driver.proof, driver.live = None, ()
             if driver.lease.tenant_matches and not await driver.lease.tenant_matches():
                 driver.lease.network.lookup.fail("unconfirmed agency")
                 raise SessionError("QA agency unconfirmed")
@@ -628,7 +649,7 @@ class Session:
             return ""
         hits, self.page_id, self.path = await self.browser.collect()
         if self.locations and self.last_steps and self.last_steps[-1].op == MacroOp.WAIT:
-            frame_pid, path, frame, _ = self.locations[-1]
+            frame_pid, path, frame, *_ = self.locations[-1]
             if frame != path:
                 self.page_id = frame_pid
         self.evidence += [c for h in hits for c in h.evidence_cas]

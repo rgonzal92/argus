@@ -242,17 +242,32 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 or extra
             ):
                 raise Usage("Submit research separately before planning")
-            ticket = (
-                ctx.ticket(run.ticket_key or "") if run.status in planner.GATES else hydrator.load(ctx.cas, run).ticket
+            pending = conn.execute("SELECT pending FROM investigation WHERE run_id=?", (run_id,)).fetchone()
+            planning = run.status == "HYDRATED" or (
+                run.status in planner.GATES and pending and pending[0] and not pending[0].startswith("done:")
             )
+            ticket = (
+                ctx.ticket(run.ticket_key or "")
+                if planning and run.status in planner.GATES
+                else hydrator.load(ctx.cas, run).ticket
+            )
+            raw = args.stdin().decode() if trace == "-" else trace
+            if not planning and not (
+                (items := json.loads(raw))
+                and isinstance(items, list)
+                and all(isinstance(x, dict) and x.get("kind") == "tenant" for x in items)
+            ):
+                raise Usage(
+                    "Only tenant recovery is allowed after planning. Submit other facts during a requested replan."
+                )
             research.refresh(conn, ctx.config, ctx.workspace)
             errors = research.save(
                 conn,
-                args.stdin().decode() if trace == "-" else trace,
+                raw,
                 {a.id: a.text for a in ticket.acs} if ticket else {},
                 run.ticket_key or "",
             )
-            if not errors:
+            if planning and not errors:
                 conn.execute(
                     "UPDATE investigation SET pending=? WHERE run_id=?",
                     ("done:" + (hydrator.ticket_hash(ticket) if ticket else "explore"), run_id),
@@ -356,7 +371,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
     ):
         raise Usage(
             f"no matching item: argus run record-page --lease {lease} --done --no-match {no_match[0]}"
-            f' --found-by {no_match[0]}="<source and filter>"\nOmit --verified and --checked'
+            f' --found-by {no_match[0]}="</list/path | exact filter value>"\nOmit --verified and --checked'
         )
     if gap is not None and (not gap.strip() or outcome != ["done"] or verified or failed or no_match):
         raise Usage(f'argus run record-page --lease {lease} --done --missing "<exact piece>"')

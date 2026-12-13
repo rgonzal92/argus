@@ -3,12 +3,13 @@
 import json
 import re
 import sqlite3
+from itertools import product
 from typing import Literal
 
 import msgspec
 
 from argus.core.fingerprint import content_hash
-from argus.core.models import Struct
+from argus.core.models import Struct, mount_prefix
 
 
 class Agency(Struct, frozen=True):
@@ -29,6 +30,16 @@ class Serving(Struct, frozen=True):
     tabs: dict[str, tuple[str, ...]] = msgspec.field(default_factory=dict)
     entities: dict[str, str] = msgspec.field(default_factory=dict)
     alternative: str = ""
+
+    def prefix(self, route: str) -> str:
+        return mount_prefix(self.mount, route)
+
+    def merge(self, other: "Serving") -> "Serving":
+        if self.tabs.keys() != other.tabs.keys() or self != msgspec.structs.replace(other, tabs=self.tabs):
+            raise ValueError("Conflicting route mode, entry or parameters")
+        return msgspec.structs.replace(
+            self, tabs={k: tuple(dict.fromkeys(v + other.tabs[k])) for k, v in self.tabs.items()}
+        )
 
 
 def criterion(ticket: str | None, ref: str, text: str) -> str:
@@ -58,9 +69,40 @@ def agency(conn: sqlite3.Connection) -> Agency | None:
     return msgspec.json.decode(rows[0], type=Agency) if len(rows) == 1 else None
 
 
+def servings(conn: sqlite3.Connection) -> dict[str, Serving | None]:
+    result: dict[str, Serving | None] = {}
+    for key, note, stale in conn.execute(f"SELECT scope,note,{STALE} FROM research WHERE kind='serving'"):
+        if stale:
+            result.setdefault(key, None)
+        else:
+            row = msgspec.json.decode(note, type=Serving)
+            result[key] = prior.merge(row) if (prior := result.get(key)) else row
+    return result
+
+
 def serving(conn: sqlite3.Connection, route: str) -> Serving | None:
-    rows = [n for k, n, _ in facts(conn, "route:" + route) if k == "serving"]
-    return msgspec.json.decode(rows[0], type=Serving) if len(rows) == 1 else None
+    return servings(conn).get(scope("route:" + route))
+
+
+def screens(conn: sqlite3.Connection, text: str) -> list[tuple[str, str, str]]:
+    rows = conn.execute(
+        f"""SELECT note,details FROM research WHERE scope=? AND kind='route' AND NOT {STALE}""", (scope(text),)
+    )
+    groups: dict[tuple[str, str], set[str]] = {}
+    for route, detail in rows:
+        serving = msgspec.json.decode(detail, type=Serving)
+        for combo in product(*serving.tabs.values()):
+            params = json.dumps(dict(zip(serving.tabs, combo, strict=True)), sort_keys=True)
+            groups.setdefault((route, params), set()).add(serving.alternative)
+    # A screen is optional only when all its citations agree on the same alternative.
+    return sorted(
+        (route, next(iter(group)) if len(group) == 1 else "", params) for (route, params), group in groups.items()
+    )
+
+
+def binding(conn: sqlite3.Connection, run_id: str, ref: str) -> dict[str, str]:
+    row = conn.execute("SELECT params FROM screens WHERE run_id=? AND ref=?", (run_id, ref)).fetchone()
+    return json.loads(row[0]) if row else {}
 
 
 def scope(text: str) -> str:
@@ -84,6 +126,17 @@ def notes(conn: sqlite3.Connection, text: str) -> list[str]:
     ]
 
 
+def settings(conn: sqlite3.Connection, text: str) -> set[str]:
+    return {
+        r[0]
+        for r in conn.execute(
+            f"""SELECT j.value FROM research, json_each(details,'$.settings') j
+        WHERE scope=? AND kind='rule' AND NOT {STALE}""",
+            (scope(text),),
+        )
+    }
+
+
 def requires_updates(conn: sqlite3.Connection, text: str) -> bool:
     return bool(
         re.search(r"\b(live updates?|real[- ]?time|graphql subscription)\b", " ".join([text, *notes(conn, text)]), re.I)
@@ -92,8 +145,18 @@ def requires_updates(conn: sqlite3.Connection, text: str) -> bool:
 
 def needs_live(conn: sqlite3.Connection, text: str) -> bool:
     kinds = {k for k, _, _ in facts(conn, text)}
+    static = {
+        r[0]
+        for r in conn.execute(
+            f"""SELECT details->>'static' FROM research WHERE scope=? AND kind='independent' AND NOT {STALE}""",
+            (scope(text),),
+        )
+    }
     return (
         "rule" in kinds
         or bool(facts(conn, text, stale=True))
-        or ("independent" not in kinds and bool(conn.execute("SELECT 1 FROM repos").fetchone()))
+        or (
+            bool(conn.execute("SELECT 1 FROM repos").fetchone())
+            and ("route" not in kinds or any(route not in static for route, _, _ in screens(conn, text)))
+        )
     )

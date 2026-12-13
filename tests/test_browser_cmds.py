@@ -52,7 +52,7 @@ from argus.core.enums import (
     TokenKind,
 )
 from argus.core.jsondoc import resolve_baseline
-from argus.core.models import BugObservation, Fixture, JsonValue, MacroStep, NavMacro, ReproPlan
+from argus.core.models import BugObservation, Fixture, JsonValue, Locator, MacroStep, NavMacro, ReproPlan
 from argus.core.sanitize import MASK
 from argus.engine import hydrator, leases, prepass, triage
 from argus.engine.leases import Claim
@@ -970,7 +970,7 @@ async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_che
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
     with db.write(conn):
-        section = pages.ensure_page(conn, f"{UNITS}#side-panel")  # a URL-less Section of the units page
+        section = pages.ensure_page(conn, f"{UNITS}#save-current-view")
     units = pages.page_for_path(conn, UNITS)
     assert units is not None
     ran: list[str] = []
@@ -988,12 +988,39 @@ async def test_a_section_page_check_skips_nav_resilience_and_keeps_the_other_che
         spy(audits, name)
     for name in runtime.PREPASS_PROBES:
         spy(probes, name)
-    for page_id, route in ((section, f"{UNITS}#side-panel"), (units, UNITS)):
+    with db.write(conn):
+        navigation.save_locator(
+            conn,
+            Locator(
+                page_id=units,
+                intent="open view dialog",
+                frame_chain="#module-main",
+                test_id="SharedViewsButtonGroup-create-button",
+            ),
+            "a",
+            run_id=run_id,
+        )
+        navigation.save_macro(
+            conn,
+            NavMacro(
+                name="view dialog",
+                target_page_id=section,
+                steps=(
+                    MacroStep(op=MacroOp.GOTO, target=UNITS),
+                    MacroStep(op=MacroOp.CLICK, target="open view dialog"),
+                    MacroStep(op=MacroOp.WAIT, value="Save current view"),
+                ),
+                assert_text="Save current view",
+            ),
+            source_run=run_id,
+        )
+    for page_id, route in ((section, f"{UNITS}#save-current-view"), (units, UNITS)):
         task = PageTask(
             run_id=run_id,
             page_id=page_id,
             route=route,
             build="a",
+            macro="view dialog" if page_id == section else None,
         )
         outcome = await browser.runtime_for(ctx).page_check(task)
         assert outcome.result is not PrepassResult.ERROR and not outcome.auth_expired, outcome
@@ -1270,7 +1297,14 @@ async def test_failed_section_macro_in_prepass_reports_error_instead_of_baselini
         section = pages.ensure_page(conn, f"{UNITS}#broken-tab")
         step = MacroStep(op=MacroOp.CLICK, target="no such intent")
         navigation.save_macro(
-            conn, NavMacro(name="open-broken", target_page_id=section, steps=(step,)), source_run=run_id
+            conn,
+            NavMacro(
+                name="open-broken",
+                target_page_id=section,
+                steps=(step, MacroStep(op=MacroOp.WAIT, value="Broken tab")),
+                assert_text="Broken tab",
+            ),
+            source_run=run_id,
         )
     task = PageTask(run_id=run_id, page_id=section, route=f"{UNITS}#broken-tab", build="a", macro="open-broken")
     outcome = await browser.runtime_for(ctx).page_check(task)
@@ -1419,8 +1453,16 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     record = [lease, "--done", "--verified", str(ac.obligation_id), "--checked", "the Fault filter lists one unit"]
     link = re.search(r'link "([^"]+)" \[ref=(\w+)\][^\n]*\n\s*- /url: ' + found[1], shown)
     assert link, shown
+    await _ok(
+        browser.browser_wait,
+        ctx,
+        lease,
+        "Status: Fault",
+        "--scope",
+        tw.ref(shown, r'paragraph(?= \[ref=\w+\]: "Status: Fault")'),
+    )
     await _ok(browser.browser_wait, ctx, lease, link[1], "--scope", link[2])
-    record += ["--expected", "one matching unit", "--assert-text", f"{ac3}={link[1]}"]
+    record += ["--expected", link[1], "--assert-text", f"{ac3}={link[1]}"]
     fact = {
         "ac": ac3,
         "kind": "rule",
@@ -1428,7 +1470,7 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
         "sources": [["web", "apps/main/src/devices/UnitsListPage.tsx", 56]],
     }
     research.save(conn, json.dumps([fact]), {ac3: ac.text}, tw.KEY)
-    record += ["--rule", "Current organization, status Fault, only matching rows"]
+    record += ["--rule", "Status=Fault | only matching rows"]
     assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err
     used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])

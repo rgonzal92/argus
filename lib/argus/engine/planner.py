@@ -42,7 +42,7 @@ class Plan(NamedTuple):
     # why, by criterion, for each one with an open question and no --review: one with a hint gets a step whose
     # result leases.record_page caps at UNVERIFIED; the rest are recorded UNVERIFIED at plan time
     unsettled: Mapping[str, str] = {}
-    screens: tuple[tuple[str, str, str], ...] = ()
+    screens: tuple[tuple[str, str, str, str], ...] = ()
 
 
 class _Page(NamedTuple):
@@ -128,48 +128,41 @@ def build(
     prior = {(o.ref, o.text): o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION, active=True)}
     existing = {(p.step, p.page_id) for p in run_pages.for_run(conn, run.run_id) if p.step}
     screens = []
+    required = set(named) | set(ranked)
     for ac in acs:
-        key = research.criterion(run.ticket_key, ac.id, ac.text)
-        routes = {n for k, n, _ in research.facts(conn, key) if k == "route"}
-        if routes:
-            hint = unsettled.pop(ac.id, "")
-            for route in sorted(routes):
-                target = pages.page_id(conn, route)
-                ref = f"{ac.id}@{target}" if len(routes) > 1 else ac.id
-                group = conn.execute(
-                    "SELECT details->>'alternative' FROM research WHERE scope=? AND kind='route' AND note=?",
-                    (research.scope(key), route),
-                ).fetchone()[0]
-                screens.append((ref, ac.id, group))
-                obligations.append((K.ACCEPTANCE_CRITERION, ref, ac.text, target))
-                if target is None or hint:
-                    unsettled[ref] = hint or "missing screen declaration"
-                else:
-                    named.setdefault(target, PageReason.TICKET)
-                    steps.append((ref, target))
-            continue
-        old = prior.get((ac.id, ac.text))
-        page_id = old.page_id if old else _ac_page(conn, ac, table, ranked or list(named))
-        obligations.append((K.ACCEPTANCE_CRITERION, ac.id, ac.text, page_id))
-        if page_id is None:
-            unsettled.setdefault(ac.id, "missing source-backed screen assignment")
-        if page_id is not None:
+        assignments = research.screens(conn, research.criterion(run.ticket_key, ac.id, ac.text))
+        problem = unsettled.pop(ac.id, "")
+        for route, group, params in assignments or [("", "", "{}")]:
+            page_id = pages.page_id(conn, route) if route else _ac_page(conn, ac, table, ranked or list(named))
+            ref = f"{ac.id}@{page_id}" if len(assignments) > 1 or params != "{}" else ac.id
+            if params != "{}":
+                ref += "-" + research.scope(params)[:12]
+            if route:
+                screens.append((ref, ac.id, group, params))
+            old = prior.get((ref, ac.text))
+            if old and not route:
+                page_id = old.page_id
+            obligations.append((K.ACCEPTANCE_CRITERION, ref, ac.text, page_id))
+            if page_id is None:
+                unsettled[ref] = problem or "missing source-backed screen assignment"
+                continue
             named.setdefault(page_id, PageReason.TICKET)
-        if old:
-            # A later Decision or a new source of hints applies on the next Run.
-            unsettled.pop(ac.id, None)
-            if page_id is not None and (ac.id, page_id) in existing:
-                steps.append((ac.id, page_id))
-            continue
-        if page_id is not None and ac.id not in unsettled:
-            steps.append((ac.id, page_id))
-        if ac.id in unsettled:  # a comment that names the criterion comes before what the code says
-            its_id = re.compile(rf"(?i)\b{re.sub(r'\W', r'\\W?', ac.id)}\b")
-            quoted = next((c for c in dossier.ticket.comments if its_id.search(c)), "") if dossier.ticket else ""
-            said = facts.criterion_hint(page_id, ac.text) if page_id is not None and not quoted else ""
-            quote = f'{unverified.COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
-            unsettled[ac.id] += quote if quoted else f"{unverified.HINTED}{said}" * bool(said)
-            steps += [(ac.id, page_id)] if page_id is not None and (quoted or said) else []  # explored, then capped
+            if not group:
+                required.add(page_id)
+            if old and old.page_id == page_id:
+                # Later decisions apply on the next Run.
+                if (ref, page_id) in existing:
+                    steps.append((ref, page_id))
+            elif problem:
+                its_id = re.compile(rf"(?i)\b{re.sub(r'\W', r'\\W?', ac.id)}\b")
+                quoted = next((c for c in dossier.ticket.comments if its_id.search(c)), "") if dossier.ticket else ""
+                said = facts.criterion_hint(page_id, ac.text) if not quoted else ""
+                quote = f'{unverified.COMMENTED}"{mask(clean(" ".join(quoted.split())))[:COMMENT_CAP]}"'
+                unsettled[ref] = problem + (quote if quoted else f"{unverified.HINTED}{said}" * bool(said))
+                if quoted or said:
+                    steps.append((ref, page_id))
+            else:
+                steps.append((ref, page_id))
     chosen = list(dict.fromkeys([*named, *ranked]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")
@@ -178,6 +171,8 @@ def build(
         for p in chosen
     }
     for p in chosen:
+        if p not in required:
+            continue
         route = table[p].route
         obligations.append((K.IMPACTED_PAGE, route, f"{route} works as it did before the change", p))
         if run.budget is BudgetMode.DEEP:
@@ -190,7 +185,7 @@ def build(
 def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = False) -> list[str]:
     """The plan's pages, steps and obligations; on a re-plan, the refs of the criteria that left the ticket."""
     conn.execute("DELETE FROM screens WHERE run_id=?", (run_id,))
-    conn.executemany("INSERT INTO screens VALUES(?,?,?,?)", [(run_id, *row) for row in plan.screens])
+    conn.executemany("INSERT INTO screens VALUES(?,?,?,?,?)", [(run_id, *row) for row in plan.screens])
     conn.execute("UPDATE investigation SET pending=NULL WHERE run_id=?", (run_id,))
     for page_id, (reason, priority) in plan.pages.items():
         run_pages.add(conn, run_id, page_id, reason, priority)

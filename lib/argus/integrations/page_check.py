@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error, Page, Response
 
-from argus.core.enums import PrepassResult
+from argus.core.enums import MacroOp, PrepassResult
 from argus.core.models import (
     BugObservation,
     MacroStep,
@@ -27,7 +27,7 @@ from argus.core.models import (
 from argus.integrations import audits, macros, monitors, probes, reach
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import LocatorMiss
-from argus.integrations.netlayer import CallRecord, is_auth_call
+from argus.integrations.netlayer import CallRecord, is_auth_call, is_staging, origin_of
 from argus.store import navigation, pages, route_values
 from argus.store.cas import CAS
 from argus.store.write_queue import awrite
@@ -75,6 +75,20 @@ async def check(
     macro = navigation.macro_by_name(conn, task.macro, task.run_id) if task.macro else None
     path, unset = route_values.resolve(conn, task.route, route_params, task.run_id)
     reached, up, section = False, route_values.above(conn, task.route), pages.is_section(conn, task.page_id)
+    if section and not (
+        macro
+        and macro.target_page_id == task.page_id
+        and not macro.writes
+        and macro.steps
+        and any(step.op is MacroOp.CLICK for step in macro.steps)
+        and macro.assert_text
+        and macro.assert_text.casefold() == task.route.partition("#")[2].replace("-", " ").casefold()
+        and matches_assertion(macro.assert_text, macro.steps[-1].op, macro.steps[-1].value)
+    ):
+        return PageOutcome(
+            PrepassResult.ERROR,
+            error=f"Section needs a navigation macro and visible section marker ({task.macro or task.route})",
+        )
     if macro is not None:
         reached, error = await browser.replay(macro, settle=True)
         if not reached and section:
@@ -175,9 +189,10 @@ class LeasePage:
         self.base_url, self.look_key = base_url, look_key
 
     async def open(self, url: str) -> str:
-        self.requested = url
         response: Response | None = await self.page.goto(url)
-        await self.lease.network.idle(**IDLE)
+        if not await self.lease.network.idle(**IDLE) and isinstance(self.lease, Lease) and self.lease.network.research:
+            self.lease.network.lookup.fail("incomplete read")
+        self.requested = reach.redirect(self.lease.network.cfg, self.base_url, url, self.page.url)
         return await reach.checked_missing(self.lease, self.page, response)
 
     async def learn(self) -> list[str]:
@@ -186,15 +201,16 @@ class LeasePage:
     async def replay(self, macro: NavMacro, *, settle: bool) -> tuple[bool, str]:
         t = self.task
 
-        async def landed() -> bool:
+        async def landed(requested: str) -> bool:
             if settle:
-                await self.lease.network.idle(**IDLE)
-                if pages.is_section(self.conn, t.page_id):
-                    return True
-            self.requested = next(
-                (urljoin(self.base_url, s.target) for s in reversed(macro.steps) if s.op.value == "goto"), ""
+                await macros.settled(self.lease, quiet_ms=IDLE["quiet_ms"], timeout_ms=IDLE["timeout_ms"])
+
+            self.requested = requested
+            return (
+                self.page is await self.lease.page()
+                and not self.lease.network.incomplete
+                and self.on_target("" if settle else ac_macro_id(macro.name))
             )
-            return self.on_target() and not any(self.lease.network.lookup.failures.values())
 
         done = await macros.replay(
             self.conn, self.lease, macro, base_url=self.base_url, build=t.build, run_id=t.run_id, landed=landed
@@ -204,18 +220,28 @@ class LeasePage:
     async def screenshot(self) -> bytes:
         return await audits.screenshot(self.page)
 
-    def on_target(self) -> bool:
-        return (
-            reach.arrival(
-                self.conn,
-                self.lease.network.cfg,
-                self.base_url,
-                self.requested,
-                self.page.url,
-                macros.page_id_of(self.conn, self.page),
-                self.task.page_id,
+    def on_target(self, ref: str = "") -> bool:
+        if "#" in self.task.route:
+            return (
+                origin_of(self.page.url) == origin_of(self.base_url)
+                and pages.best_route(urlsplit(self.page.url).path, [self.task.route.partition("#")[0]]) is not None
             )
-            == self.task.page_id
+        actual = macros.page_id_of(self.conn, self.page)
+        return reach.arrival(
+            self.conn,
+            self.lease.network.cfg,
+            self.base_url,
+            self.requested,
+            self.page.url,
+            actual,
+            self.task.page_id,
+        ) == self.task.page_id and route_values.on_screen(
+            self.conn,
+            self.task.route,
+            self.task.run_id,
+            ref,
+            self.task.route if actual != self.task.page_id else urlsplit(self.page.url).path,
+            "shell",
         )
 
     def at_sign_in(self) -> bool:
@@ -264,12 +290,15 @@ async def reproduce(browser: ReproBrowser, plan: ReproPlan) -> tuple[bool | None
         except ReproStepError as e:
             did = " ".join(x for x in (step.op.value, step.target, step.value) if x)
             return None, f"the step `{did}` failed: {macros.first_line(e)}", None
-    shown = bool(plan.expect_texts) and await browser.wait_texts(plan.expect_texts)
-    matched = [
-        h
-        for h in await browser.hits()
-        if plan.match_keys and all(k in f"{h.sig_key} {h.message}" for k in plan.match_keys)
-    ]
+    try:
+        shown = bool(plan.expect_texts) and await browser.wait_texts(plan.expect_texts)
+        matched = [
+            h
+            for h in await browser.hits()
+            if plan.match_keys and all(k in f"{h.sig_key} {h.message}" for k in plan.match_keys)
+        ]
+    except ReproStepError as e:
+        return None, str(e), None
     return shown or bool(matched), "", next((c for h in matched for c in h.evidence_cas), None)
 
 
@@ -280,10 +309,30 @@ class LeaseRepro:
     monitor: monitors.LeaseMonitor
     base_url: str
     plan: ReproPlan
+    requested: str = ""
+    destination: str = ""
+
+    def matches(self, url: str) -> bool:
+        actual = pages.page_for_path(self.conn, url)
+        target = self.plan.page_id
+        if self.plan.path and self.plan.path != urlsplit(url).path:
+            return False
+        if (
+            self.requested
+            and reach.arrival(self.conn, self.lease.network.cfg, self.base_url, self.requested, url, actual, target)
+            == target
+            and actual != target
+        ):
+            return True
+        return (
+            actual == target
+            and is_staging(self.lease.network.cfg, url)
+            and (not self.destination or self.destination == urlsplit(url).path)
+        )
 
     async def run_step(self, step: MacroStep) -> None:
         try:
-            await macros.run_step(
+            source = await macros.run_step(
                 self.conn,
                 self.lease,
                 step,
@@ -291,7 +340,21 @@ class LeaseRepro:
                 fallback_page_id=self.plan.page_id,
                 run_id=self.plan.run_id,
             )
-            await self.lease.network.idle(quiet_ms=300)
+            await macros.settled(
+                self.lease, quiet_ms=300, check_error=bool(self.plan.match_keys) and step is self.plan.steps[-1]
+            )
+            if step.op is not MacroOp.WAIT:
+                self.requested = (
+                    reach.redirect(self.lease.network.cfg, self.base_url, source, (await self.lease.page()).url)
+                    if source
+                    else ""
+                )
+                if step.op is MacroOp.GOTO and not self.plan.path:
+                    self.destination = (
+                        urlsplit(step.target).path
+                        if pages.page_for_path(self.conn, step.target) == self.plan.page_id
+                        else ""
+                    )
         except (LocatorMiss, Error, TimeoutError) as e:
             raise ReproStepError(macros.first_line(e)) from e
 
@@ -299,10 +362,33 @@ class LeaseRepro:
         page = await self.lease.page()
         try:
             for text in texts:
-                await macros.wait_for_text(page, text, 3000)
+                if not matches_assertion(text, "wait", text):
+                    raise ReproStepError("Unsafe or incomplete expected text")
+                await macros.wait_for_text(page, text, 3000, exact=True, accepts=self.matches)
         except TimeoutError:
             return False
         return True
 
     async def hits(self) -> Sequence[MonitorHit]:
-        return await self.monitor.collect(await self.lease.page())
+        page = await self.lease.page()
+        net = self.lease.network
+        hits = [
+            h
+            for h in await self.monitor.collect(page)
+            if (not h.url or self.matches(h.url)) and (not h.frame_url or self.matches(h.frame_url))
+        ]
+        if (
+            (
+                net.incomplete
+                and (
+                    net.pending_reads
+                    or (net.lookup.agency and not net.lookup.proven)
+                    or not self.plan.reproduced_error(net.lookup.failures, hits)
+                )
+            )
+            or not self.matches(page.url)
+            or origin_of(page.url) != origin_of(self.base_url)
+            or is_auth_call(self.lease.network.cfg.policy, page.url)
+        ):
+            raise ReproStepError("Incomplete lookup or unexpected page")
+        return hits

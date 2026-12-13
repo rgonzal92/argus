@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlsplit
 from graphql import FieldNode, FragmentDefinitionNode, GraphQLError, OperationDefinitionNode, VariableNode, parse
 from playwright.async_api import WebSocketRoute
 
-from argus.store.research import Agency
+from argus.store.research import Agency, scope
 
 
 def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -86,14 +86,24 @@ def allowed(method: str, url: str, body: bytes | None, party: bool, mutations: f
         return False
 
 
+def _record_ids(data: Any) -> set[str]:
+    if isinstance(data, dict) and type(data.get("id")) in (int, str):
+        return {scope(str(data["id"]))}
+    children = data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()
+    return {rid for row in children for rid in _record_ids(row)}
+
+
 class Lookup:
     def __init__(self) -> None:
         self.failures: Counter[str] = Counter()
         self.agency: Agency | None = None
         self.expected = ""
         self.blocked_sockets = 0
-        self.received = False
+        self.streams: dict[WebSocketRoute, dict[str, set[str]]] = {}
         self.proven = False
+
+    def live(self, records: tuple[str, ...]) -> list[str]:
+        return [rid for rid in records if any(rid in ids for subs in self.streams.values() for ids in subs.values())]
 
     def fail(self, why: str) -> None:
         self.failures[why] += 1
@@ -117,7 +127,17 @@ class Lookup:
                     or reply.get("data") is None
                     or reply.get("hasNext")
                 ):
-                    self.fail("GraphQL errors or incomplete data")
+                    completed = (
+                        isinstance(reply, dict)
+                        and "data" in reply
+                        and reply.get("errors")
+                        and not reply.get("hasNext")
+                        and not any(
+                            term in str(reply["errors"]).lower()
+                            for term in ("forbidden", "unauthor", "permission", "access denied", "unauthenticat")
+                        )
+                    )
+                    self.fail("GraphQL response error" if completed else "GraphQL errors or incomplete data")
                     return
             if a and path == a.path:
                 doc = payload(method, url, body) if a.operation else {}
@@ -144,10 +164,15 @@ class Lookup:
             await ws.close()
             return
         server = ws.connect_to_server()
-        subscriptions: set[str] = set()
+        subscriptions: dict[str, set[str]] = {}
+        self.streams[ws] = subscriptions
+
+        async def disconnected(code: int | None, reason: str | None) -> None:
+            self.streams.pop(ws, None)
+            await server.close(code=code)
 
         async def closed(code: int | None, reason: str | None) -> None:
-            if subscriptions:
+            if self.streams.pop(ws, None):
                 self.fail("live updates unavailable")
             await ws.close(code=code)
 
@@ -178,9 +203,9 @@ class Lookup:
                     )
                 ):
                     if msg["type"] == "subscribe":
-                        subscriptions.add(msg["id"])
+                        subscriptions[msg["id"]] = set()
                     if msg["type"] == "complete":
-                        subscriptions.discard(msg["id"])
+                        subscriptions.pop(msg["id"], None)
                     server.send(message)
                     return
             except (ValueError, AttributeError, KeyError, RecursionError):
@@ -190,24 +215,28 @@ class Lookup:
 
         def receive(message: str | bytes) -> None:
             try:
-                msg = json.loads(message)
+                msg = json.loads(message, object_pairs_hook=unique)
                 kind = msg.get("type")
                 if kind in ("next", "error", "complete") and msg.get("id") not in subscriptions:
                     self.fail("unknown live response")
                 if kind == "complete":
-                    subscriptions.discard(msg.get("id", ""))
+                    subscriptions.pop(msg.get("id", ""), None)
                 if (
                     kind not in ("connection_ack", "ping", "pong", "next", "complete")
                     or (msg.get("payload") or {}).get("errors")
-                    or (kind == "next" and (msg.get("payload") or {}).get("data") is None)
+                    or (
+                        kind == "next"
+                        and ((msg.get("payload") or {}).get("data") is None or msg["payload"].get("hasNext"))
+                    )
                 ):
                     self.fail("subscription error")
                 elif kind == "next" and msg.get("id") in subscriptions:
-                    self.received = True
+                    subscriptions[msg["id"]] = _record_ids(msg["payload"]["data"])
             except (ValueError, TypeError, AttributeError, RecursionError):
                 self.fail("unknown live response")
             ws.send(message)
 
+        ws.on_close(disconnected)
         ws.on_message(send)
         server.on_message(receive)
         server.on_close(closed)

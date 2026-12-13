@@ -35,6 +35,7 @@ from argus.store import (
     grafana,
     navigation,
     observed,
+    research,
     route_values,
     run_pages,
     runs,
@@ -76,15 +77,23 @@ def _types(conn: sqlite3.Connection, run_id: str) -> list[str]:
 
 
 def _did(
-    conn: sqlite3.Connection, run_id: str, lease: str, page_id: int | None, op: str = "wait", frame: str = ""
+    conn: sqlite3.Connection,
+    run_id: str,
+    lease: str,
+    page_id: int | None,
+    op: str = "wait",
+    frame: str = "",
+    value: str = "Saved",
 ) -> None:
     """A browser step the lease took, ending on `page_id`, as the daemon's runtime logs it."""
+    record_path = frame or (page_route(conn, page_id) if page_id else "")
     step: dict[str, JsonValue] = {
         "lease_id": lease,
         "op": op,
         "target": "Save",
-        "value": "Saved",
-        "frame": frame or (page_route(conn, page_id) if page_id else ""),
+        "value": value,
+        "records": [research.scope(record_path)] if record_path else [],
+        "frame": record_path,
     }
     with db.write(conn):
         events.append(conn, run_id, f"explorer:{lease}", BROWSER_STEP, step, page_id=page_id, ts_ms=999)
@@ -405,8 +414,12 @@ def test_a_doubted_verify_with_tries_left_queues_the_step_again_and_its_next_bri
 
 
 def test_a_no_match_is_an_answer_not_a_slip_and_is_not_retried(conn: sqlite3.Connection) -> None:
-    run_id, _, ac, lease = _verify(conn, {"/a": 1.0}, tries=1)
-    rec = leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC1], now=1_001)
+    run_id, ids, ac, lease = _verify(conn, {"/a": 1.0}, tries=1)
+    _did(conn, run_id, lease, ids["/a"], "fill", value="sample")
+    _did(conn, run_id, lease, ids["/a"], value="0 results")
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "/a | sample"}, now=1_001
+    )
     assert (rec.page.status, rec.downgraded, rec.retried) == (P.DONE, {ac: "no matching item"}, {})
     (ob,) = coverage.for_run(conn, run_id)
     assert (ob.status, ob.waiver_reason) == (ObligationStatus.UNVERIFIED, "no matching item")  # stored with it
@@ -632,7 +645,11 @@ def test_no_match_on_a_hinted_criterion_keeps_the_hint_in_its_reason(conn: sqlit
     coverage.note(conn, ac, "not settled. A hint: Limit max 200")
     run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
     lease = _claim(conn, run_id, 1_000).lease_id
-    rec = leases.record_page(conn, lease, outcome="done", resolutions={}, no_match=[AC1], now=1_001)
+    _did(conn, run_id, lease, ids["/a"], "fill", value="sample")
+    _did(conn, run_id, lease, ids["/a"], value="0 results")
+    rec = leases.record_page(
+        conn, lease, outcome="done", resolutions={}, no_match=[AC1], searches={AC1: "/a | sample"}, now=1_001
+    )
     assert rec.downgraded == {ac: "not settled. A hint: Limit max 200; recorded no matching item"}
 
 

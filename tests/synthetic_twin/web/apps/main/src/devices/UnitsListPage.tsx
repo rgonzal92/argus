@@ -155,6 +155,7 @@ export const UnitsListPage = observer(function UnitsListPage() {
       <PageTitle title="Units" totalCount={units.length} filteredCount={filteredCount ?? units.length} />
       <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, alignItems: 'center', mb: 1.5 }}>
         <SearchField value={fleetStore.search} onChange={onSearch} label="Search units" />
+        <p>Status: {fleetStore.statusFilter.join(', ') || 'All'}</p>
         <FilterChips
           options={STATUS_OPTIONS}
           selected={fleetStore.statusFilter}

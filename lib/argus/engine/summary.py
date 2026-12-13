@@ -1,5 +1,6 @@
 """Read the Run facts shared by status, the report and the staged Jira comment."""
 
+import json
 import sqlite3
 
 from argus.core import sanitize
@@ -87,12 +88,13 @@ def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, .
     groups: dict[str, dict[str, set[str]]] = {}
     lines = []
     checks_by_ref = {o.ref: o for o in rows if o.kind is K.ACCEPTANCE_CRITERION}
-    for ac, group, ref in conn.execute(
-        "SELECT criterion,alternative,ref FROM screens WHERE run_id=? ORDER BY criterion,ref", (rid,)
+    for ac, group, ref, params in conn.execute(
+        "SELECT criterion,alternative,ref,params FROM screens WHERE run_id=? ORDER BY criterion,ref", (rid,)
     ):
         if not (o := checks_by_ref.get(ref)):
             continue
         route = pages.route(conn, o.page_id) if o.page_id else "unknown"
+        route = str(route) + "".join(f" {k}={v}" for k, v in json.loads(params).items())
         status = o.status.value
         groups.setdefault(ac, {}).setdefault(group or ref, set()).add(status)
         lines.append(f"{ac} {route} {status}" + (f" (alternative {group})" if group else ""))

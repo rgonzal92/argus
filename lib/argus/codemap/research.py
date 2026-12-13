@@ -1,5 +1,6 @@
 """Validate the Mapper's source references against the local index."""
 
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -37,6 +38,35 @@ class Fact(Struct, frozen=True):
     ac: str = ""
     agency: research.Agency | None = None
     serving: research.Serving | None = None
+    settings: tuple[str, ...] = ()
+
+
+RENDERERS = """SELECT p.route_pattern,r.repo_id,r.rel_path,r.line,c.repo_id,c.rel_path,c.line,c.name
+    FROM pages p JOIN page_nodes USING(page_id) JOIN code_nodes r USING(node_id)
+    JOIN code_edges e ON e.src=r.node_id AND e.kind IN ('imports','renders')
+    JOIN code_nodes c ON c.node_id=e.dst AND c.kind='component' WHERE r.kind='route'"""
+
+
+def static_screen(conn: sqlite3.Connection, f: Fact, goal: str, lines: list[str]) -> str:
+    """Only a complete static render of the literal under test can waive setting reads."""
+    cited = dict(zip(sorted(set(f.sources)), lines, strict=True))
+    for route, repo, path, line, ui, file, start, name in conn.execute(RENDERERS):
+        renderer = cited.get((ui, file, start), "")
+        if (
+            (repo, path, line) in cited
+            and (
+                m := re.fullmatch(
+                    r"\s*(?:export\s+)?const\s+"
+                    + re.escape(name)
+                    + r"\s*=\s*\(\s*\)\s*=>\s*<([a-z]\w*)>([^<>{}]+)</\1>\s*;?\s*",
+                    renderer,
+                )
+            )
+            and m[2].strip()
+            and m[2].strip() in goal
+        ):
+            return str(route)
+    raise ValueError("Cite the route and its static renderer. Otherwise supply a rule and current values.")
 
 
 def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket: str) -> list[tuple[str, ...]]:
@@ -50,11 +80,25 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
     if f.kind == "route":
         declarations = conn.execute(
             """SELECT repo_id,rel_path,line FROM pages JOIN page_nodes USING(page_id)
-                JOIN code_nodes USING(node_id) WHERE route_pattern=? AND kind IN ('route','overlay')""",
+                JOIN code_nodes USING(node_id) WHERE route_pattern=? AND kind='route'""",
             (f.note,),
         )
         if not any(tuple(row) in f.sources for row in declarations):
             raise ValueError("Cite the indexed route declaration for that pattern")
+        if (
+            f.serving
+            and f.serving.mode == "overlay"
+            and not any(
+                (ui, file, at) in f.sources
+                for route, _, _, _, ui, file, _, name in conn.execute(RENDERERS)
+                if route == f.note
+                for (at,) in conn.execute(
+                    "SELECT line FROM code_nodes WHERE kind='overlay' AND repo_id=? AND rel_path=? AND name LIKE ?",
+                    (ui, file, name + ".%"),
+                )
+            )
+        ):
+            raise ValueError("Cite an overlay rendered by this route")
     sources: list[tuple[str, str, int, str, str]] = []
     lines = []
     for repo, path, line in sorted(set(f.sources)):
@@ -80,14 +124,23 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
     if tenant and (a := f.agency):
         validate_agency(a, evidence)
         return [(research.scope(""), "tenant", encode_json(a).decode(), src, "{}")]
+    if f.settings and (
+        f.kind != "rule"
+        or any(not re.fullmatch(r"[\w. -]+", k) or k not in evidence or mask(k) != k for k in f.settings)
+    ):
+        raise ValueError("Cite each setting name in the rule")
     route = f.serving or research.Serving()
+    settings = sorted(set(f.settings).union(re.findall(r"\bsettings\??\.(\w+)", evidence)))
+    detail = encode_json({"settings": settings} if f.kind == "rule" else route).decode()
+    if f.kind == "independent":
+        detail = encode_json({"static": static_screen(conn, f, criteria[f.ac], lines)}).decode()
     rows: list[tuple[str, ...]] = [
         (
             research.scope(research.criterion(ticket, f.ac, criteria[f.ac])),
             f.kind,
             f.note,
             src,
-            encode_json(route).decode(),
+            detail,
         )
     ]
     if f.kind == "route":
@@ -96,7 +149,14 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             or (route.mode == "module" and not route.mount)
             or (route.mount and not re.fullmatch(r"/[\w/-]+", route.mount))
             or route.mount.startswith("//")
-            or any(":" + key not in f.note for key in (*route.tabs, *route.entities))
+            or not (route.tabs.keys() | route.entities.keys())
+            <= {p[1:] for p in f.note.split("/") if p.startswith(":")}
+            or route.tabs.keys() & route.entities.keys()
+            or any(
+                not vs or any(not re.fullmatch(r"[\w.-]+", v) or v in (".", "..") for v in vs)
+                for vs in route.tabs.values()
+            )
+            or math.prod(map(len, route.tabs.values())) > 256
             or any(
                 not v or v not in evidence
                 for v in [
@@ -107,6 +167,8 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             )
         ):
             raise ValueError("Cite serving path, entry, entity kinds and allowed tabs")
+        if not f.serving:
+            return rows
         rows.append(
             (
                 research.scope("route:" + f.note),
@@ -151,9 +213,15 @@ def validate_agency(a: research.Agency, evidence: str) -> None:
 def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: str = "") -> list[str]:
     rows = []
     errors = []
+    known = research.servings(conn)
     for i, value in enumerate(msgspec.json.decode(raw, type=list[msgspec.Raw]), 1):
         try:
-            rows.extend(validate(conn, msgspec.json.decode(value, type=Fact), criteria, ticket))
+            additions = validate(conn, msgspec.json.decode(value, type=Fact), criteria, ticket)
+            key, kind, note, *_ = additions[-1]
+            if kind == "serving":
+                row = msgspec.json.decode(note, type=research.Serving)
+                known[key] = prior.merge(row) if (prior := known.get(key)) else row
+            rows.extend(additions)
         except (ValueError, OSError) as e:
             errors.append(f"#{i} " + (str(e) if type(e) is ValueError else "invalid fact or unavailable file"))
     if errors and not rows:
@@ -161,9 +229,11 @@ def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: s
     with db.write(conn):
         # A correction may contain only the rejected entries. Preserve the other current dependencies.
         conn.executemany(
-            "DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, *_ in rows if k in ("tenant", "serving")]
+            "DELETE FROM research WHERE scope=? AND kind=?", [(s, k) for s, k, *_ in rows if k == "tenant"]
         )
-        if not errors:
+        if errors:
+            rows = [r for r in rows if r[1] != "independent"]
+        else:
             conn.executemany(
                 f"DELETE FROM research WHERE scope=? AND kind=? AND {research.STALE}",
                 [(s, k) for s, k, *_ in rows],

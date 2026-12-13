@@ -112,7 +112,21 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
     own, via = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else (None, None)
     with db.write(conn):
         events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
-        looked = {"lease_id": claim.lease_id, "op": MacroOp.WAIT.value, "target": "", "value": "Drift"}
+        mode = {
+            "lease_id": claim.lease_id,
+            "op": "wait",
+            "target": "Mode",
+            "value": "Mode: enabled",
+            "frame": "/settings",
+        }
+        events.append(conn, run_id, actor, BROWSER_STEP, dict(mode), page_id=claim.page_id)
+        looked = {
+            "lease_id": claim.lease_id,
+            "op": MacroOp.WAIT.value,
+            "target": "",
+            "value": "Drift",
+            "frame": claim.route,
+        }
         events.append(conn, run_id, actor, BROWSER_STEP, dict(looked), page_id=claim.page_id)  # the check: a wait
         bug = (
             triage.observe(conn, run_id, NAN, own_change=own, via=via, page_id=claim.page_id, actor=actor)
@@ -133,8 +147,8 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
         resolutions=res,
         checked="the badge shows a number",
         no_preconditions=bare,
-        rule="Drift is numeric",
-        expected="number",
+        rule="Mode=enabled | Drift is numeric",
+        expected="number" if bug else "Drift",
         assertions={} if bug else dict.fromkeys(bare, "Drift"),
     )
 

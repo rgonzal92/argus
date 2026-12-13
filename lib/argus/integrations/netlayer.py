@@ -469,6 +469,7 @@ class Net:
             await session.send("Fetch.enable", {"patterns": patterns})
         except Error:
             return  # keep the bounded route.fetch check
+        page.on("framenavigated", lambda _: self.lookup.streams.clear())
         self._protected.add(page)
 
     def _protected_stream(self, request: Request) -> bool:
@@ -520,6 +521,7 @@ class Net:
         method, url, body = request.method.upper(), request.url, request.post_data_buffer
         if self.lookup.agency and request.resource_type == "document":
             self.lookup.proven = False
+            self.lookup.streams.clear()
         block = self._check(method, url, body)
         if block is not None and not self._excused(block, request):
             self._record_block(block, request)
@@ -786,6 +788,14 @@ class Net:
     def allowed_writes(self) -> int:
         """Monotonic count of allowed, non-noise write requests issued in this Lease's context."""
         return self._allowed_writes
+
+    @property
+    def incomplete(self) -> bool:
+        return (
+            self.pending_reads
+            or any(self.lookup.failures.values())
+            or bool(self.lookup.agency and not self.lookup.proven)
+        )
 
     @property
     def pending_reads(self) -> bool:

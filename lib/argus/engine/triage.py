@@ -186,6 +186,7 @@ def repro_plan(
     if run.historical:
         raise ValueError("Historical sighting. Observe this Bug in a new Run before rechecking it.")
     steps, texts, why = list[MacroStep](), list[str](), ""
+    observed_path = ""
     if lease_id := ev.payload.get("lease_id"):
         raw = [
             e.payload
@@ -198,6 +199,7 @@ def repro_plan(
             if op == EXPECT_OP:
                 texts.append(str(s.get("value")))
             elif op in _STEP_OPS:
+                observed_path = str((s.get("frame") if op == "wait" else s.get("path")) or "")
                 steps.append(
                     MacroStep(op=MacroOp(op), target=str(s.get("target") or ""), value=str(s.get("value") or ""))
                 )
@@ -210,7 +212,7 @@ def repro_plan(
         names = ", ".join(f":{n}" for n in unset)
         why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
-    return ReproPlan(ev.run_id, bug_id, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why)
+    return ReproPlan(ev.run_id, bug_id, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why, observed_path)
 
 
 def record_reverify(

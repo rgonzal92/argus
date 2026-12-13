@@ -240,6 +240,16 @@ ALTER TABLE locator_cache ADD COLUMN scope TEXT;
 ALTER TABLE research ADD COLUMN details TEXT NOT NULL DEFAULT '{}';
 UPDATE research SET scope='legacy:'||scope;
 """,
+    """
+ALTER TABLE screens ADD COLUMN params TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(params));
+ALTER TABLE research RENAME TO prior_research;
+CREATE TABLE research(scope TEXT, kind TEXT, note TEXT, sources TEXT CHECK(json_valid(sources)),
+ details TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(details)),
+ PRIMARY KEY(scope,kind,note,details)) STRICT, WITHOUT ROWID;
+INSERT INTO research SELECT * FROM prior_research;
+DROP TABLE prior_research;
+UPDATE research SET kind='unresolved' WHERE kind='independent';
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
