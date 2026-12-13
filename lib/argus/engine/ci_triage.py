@@ -67,13 +67,13 @@ _ROLE = (
 )
 _WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
 # Playwright list reporter: '  1) [chromium] › tests/a.spec.ts:5:7 › suite › title ────', then '  1 flaky' lists.
-_PW_TEST = re.compile(r"^\s*(?P<n>\d+\) )?(?:\[[^\]]+\] › )?(?P<file>.+?):(?P<line>\d+):\d+ › (?P<title>.+)$")
+_PW_TEST = re.compile(r"^(?P<n>\d+\) )?(?:\[[^\]]+\] › )?(?P<file>.+?):(?P<line>\d+):\d+ › (?P<title>.+)$")
 _PW_PAD = " \t─"  # a title's trailing padding and the reporter's box rule
 _PW_SUMMARY = re.compile(r"^\s*\d+ (?P<what>failed|flaky|passed|skipped|did not run|interrupted)\b")
 # pytest: '=== FAILURES ===', '___ test_x ___', 'FAILED tests/a.py::test_x - Err', 'RERUN tests/a.py::test_x'.
 _PY_SECTION = re.compile(r"^=+ (?P<name>.+?) =+$")
 _PY_BLOCK = re.compile(r"^_{2,} (?:ERROR at (?:setup|teardown) of )?(?P<title>\S.*?) _{2,}$")
-_PY_RESULT = re.compile(r"^(?P<kind>FAILED|ERROR|RERUN) (?P<id>.+?::.+?)(?: - (?P<msg>.*))?$")
+_PY_RESULT = re.compile(r"^(?P<kind>FAILED|ERROR|RERUN) (?P<result>.+)$")
 _PY_WHERE = re.compile(r"^(?P<file>[\w./\\-]+\.py):(?P<line>\d+): \w+")
 _AT = re.compile(r"(?P<file>[\w./\\-]+\.(?:py|[cm]?[jt]sx?)):(?P<line>\d+)")  # a stack frame's file:line
 _DTD = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.I)
@@ -114,9 +114,9 @@ def _playwright(lines: list[str]) -> list[CiFailure]:
         if s := _PW_SUMMARY.match(line):
             in_summary, in_flaky = True, s["what"] == "flaky"
         elif in_summary:
-            if in_flaky and (m := _PW_TEST.match(line)):
+            if in_flaky and (m := _PW_TEST.match(line.lstrip())):
                 flaky.add(f"{m['file']}:{m['line']} › {m['title'].rstrip(_PW_PAD)}")
-        elif (h := _PW_TEST.match(line)) and h["n"]:
+        elif (h := _PW_TEST.match(line.lstrip())) and h["n"]:
             blocks.append((h, []))
         elif blocks:
             blocks[-1][1].append(line)
@@ -142,8 +142,12 @@ def _pytest(lines: list[str]) -> list[CiFailure]:
             elif blocks:
                 blocks[-1][1].append(line)
         elif r := _PY_RESULT.match(line):
-            results.setdefault(r["id"], set()).add(r["kind"])
-            messages[r["id"]] = r["msg"] or messages.get(r["id"], "")
+            node, _, message = r["result"].partition(" - ")
+            file_part, _, name = node.partition("::")
+            if not file_part or not name:
+                continue
+            results.setdefault(node, set()).add(r["kind"])
+            messages[node] = message or messages.get(node, "")
     failed = {i for i, kinds in results.items() if kinds & {"FAILED", "ERROR"}}
     out = []
     for title, body in blocks:
