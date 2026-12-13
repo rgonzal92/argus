@@ -123,16 +123,20 @@ class FakeRuntime:
 
     def __init__(self, *, broken: bool = False) -> None:
         self.calls: list[tuple[object, ...]] = []
+        self.lock = asyncio.Lock()
         self.warming = False  # a profile kept warm keeps the daemon up
         self.broken = broken
         self.stopped = asyncio.Event()  # bound to the daemon's loop on first use
         self.closed = False
 
     def record_lock(self, lease_id: str) -> asyncio.Lock:
-        return asyncio.Lock()
+        return self.lock
 
     async def recheck(self, lease_id: str) -> None:
-        pass
+        assert self.lock.locked()
+        self.calls.append(("recheck", lease_id))
+        if self.broken:
+            raise ValueError("browser evidence changed")
 
     def reached(self, lease_id: str, *, require_complete: bool = False) -> tuple[int | None, str] | None:
         return None
@@ -468,3 +472,19 @@ def test_old_wire_format_requests_reload_before_decoding_input(ws: Path) -> None
     with running(ws) as (d, _):
         reply = ask(d.path, request("test stdin", "-", v="old", stdin="plain text"))
         assert reply and reply["exit"] == 75
+
+
+def test_record_page_rechecks_under_lock(ws: Path) -> None:
+    rt = FakeRuntime()
+    with running(ws, browser=rt) as (d, _):
+        for flag in ("--verified", "--failed", "--no-match"):
+            rt.broken = True
+            reply = ask(d.path, request("run record-page", "--lease", "L", "--done", flag, "1"))
+            assert reply and "browser evidence changed" in str(reply["err"])
+            assert not rt.lock.locked()
+        rt.broken = False
+        reply = ask(d.path, request("run record-page", "--lease", "L", "--done", "--verified", "1"))
+        assert reply and "--checked" in str(reply["err"])
+        reply = ask(d.path, request("run record-page", "L", "--release"))
+        assert reply and not reply["ok"]
+        assert rt.calls.count(("recheck", "L")) == 4
