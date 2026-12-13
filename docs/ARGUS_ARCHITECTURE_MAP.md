@@ -50,11 +50,15 @@ A layer imports only from layers of a lower level, and surface also from views
   - public: `landlock_abi`, `bwrap_available`
 - `argus.core.sanitize`: Make outside text safe to show a model: strip control and invisible characters, mask credentials, cap its size, and fence it as untrusted evidence so instructions inside it are read as data.
   - public: `MASK`, `clean`, `mask`, `sensitive_key`, `mask_json`, `est_tokens`, `cap`, `fence`, `for_model`
+- `argus.core.subagents`: Workspace preferences shared by the bootstrap preview and the installed CLI.
+  - public: `ROLES`, `EFFORTS`, `resolve`
 - `argus.core.traceparent`: W3C Trace Context `traceparent` header: parse, validate and create.
   - public: `TraceParent`, `parse`, `new`
 
 ### store (level 1)
 
+- `argus.store.agents`: Local Claude Code agent definitions.
+  - public: `TEMPLATES`, `Change`, `plan`, `applied`
 - `argus.store.approvals`: Single-use approval tokens for Jira writes: .argus/approvals/<token_id>.json, mode 0600, five minutes.
   - public: `TTL_MS`, `ApprovalError`, `mint`, `check`, `consume`, `sweep`
 - `argus.store.bugs`: Bug memory and the three-tier search.
@@ -251,7 +255,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.codemap.sync` | `argus.codemap.csharp`, `argus.codemap.facts`, `argus.codemap.graphql`, `argus.codemap.impact`, `argus.codemap.modules`, `argus.codemap.openapi`, `argus.codemap.pwtest`, `argus.codemap.sources`, `argus.codemap.typescript`, `argus.core.allowlists`, `argus.core.config`, `argus.core.fingerprint`, `argus.store.db`, `argus.store.pages` |
 | `argus.codemap.typescript` | `argus.codemap.facts`, `argus.codemap.graphql`, `argus.core.config` |
 | `argus.core.auth` | `argus.core.models` |
-| `argus.core.config` | `argus.core.channels`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models` |
+| `argus.core.config` | `argus.core.channels`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.subagents` |
 | `argus.core.jsondoc` | `argus.core.models` |
 | `argus.core.models` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.sanitize` |
 | `argus.core.observability` | `argus.core.config`, `argus.core.models` |
@@ -290,6 +294,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.integrations.session` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.reach`, `argus.integrations.snapshot`, `argus.store.cas`, `argus.store.db`, `argus.store.navigation`, `argus.store.pages`, `argus.store.write_queue` |
 | `argus.integrations.snapshot` | `argus.core.enums`, `argus.core.sanitize`, `argus.store.events` |
 | `argus.integrations.vault` | `argus.core.config`, `argus.store.fs` |
+| `argus.store.agents` | `argus.core.subagents`, `argus.store.fs` |
 | `argus.store.approvals` | `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.core.policy`, `argus.store.db`, `argus.store.fs` |
 | `argus.store.bugs` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.ids`, `argus.core.minhash`, `argus.core.models`, `argus.store.db`, `argus.store.pages` |
 | `argus.store.cas` | `argus.core.fingerprint`, `argus.store.db`, `argus.store.fs` |
@@ -308,13 +313,13 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.store.runs` | `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.store.db`, `argus.store.pages` |
 | `argus.store.signals` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.store.db` |
 | `argus.store.write_queue` | `argus.store.db` |
-| `argus.surface.admin` | `argus.codemap.discover`, `argus.codemap.impact`, `argus.core.auth`, `argus.core.config`, `argus.core.models`, `argus.core.observability`, `argus.core.policy`, `argus.core.sandbox`, `argus.core.sanitize`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.fs`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.pages`, `argus.surface.cli`, `argus.surface.context`, `argus.surface.workspace`, `argus.views.setup` |
+| `argus.surface.admin` | `argus.codemap.discover`, `argus.codemap.impact`, `argus.core.auth`, `argus.core.config`, `argus.core.models`, `argus.core.observability`, `argus.core.policy`, `argus.core.sandbox`, `argus.core.sanitize`, `argus.core.subagents`, `argus.integrations.vault`, `argus.store.agents`, `argus.store.bugs`, `argus.store.db`, `argus.store.fs`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.pages`, `argus.surface.cli`, `argus.surface.context`, `argus.surface.workspace`, `argus.views.setup` |
 | `argus.surface.browser` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.prepass`, `argus.engine.summary`, `argus.engine.triage`, `argus.integrations.auth`, `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.integrations.runtime`, `argus.integrations.session`, `argus.store.pages`, `argus.store.runs`, `argus.surface.context`, `argus.views.run`, `argus.views.setup` |
 | `argus.surface.cmd_misc` | `argus.codemap.explain`, `argus.codemap.impact`, `argus.codemap.sync`, `argus.core.enums`, `argus.core.ids`, `argus.core.sanitize`, `argus.engine.ci_triage`, `argus.engine.feedback`, `argus.engine.hydrator`, `argus.engine.triage`, `argus.integrations.jira`, `argus.store.approvals`, `argus.store.bugs`, `argus.store.db`, `argus.store.drafts`, `argus.store.events`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals`, `argus.surface.context`, `argus.views.dossier`, `argus.views.explain`, `argus.views.inbox`, `argus.views.setup`, `argus.views.tables` |
 | `argus.surface.cmd_run` | `argus.codemap.impact`, `argus.core.config`, `argus.core.enums`, `argus.core.fingerprint`, `argus.core.ids`, `argus.core.models`, `argus.core.policy`, `argus.engine.build_change`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.planner`, `argus.engine.spec_compiler`, `argus.engine.summary`, `argus.engine.sweeps`, `argus.engine.triage`, `argus.engine.unverified`, `argus.integrations.envcheck`, `argus.integrations.jira`, `argus.integrations.vault`, `argus.store.bugs`, `argus.store.db`, `argus.store.pages`, `argus.store.runs`, `argus.surface.context`, `argus.views.inbox`, `argus.views.run` |
-| `argus.surface.context` | `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.hydrator`, `argus.integrations.jira`, `argus.integrations.vault`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fs`, `argus.store.preflight`, `argus.surface.cli` |
+| `argus.surface.context` | `argus.core.config`, `argus.core.enums`, `argus.core.ids`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.hydrator`, `argus.integrations.jira`, `argus.integrations.vault`, `argus.store.agents`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fs`, `argus.store.preflight`, `argus.surface.cli` |
 | `argus.surface.daemon` | `argus.core.enums`, `argus.core.sanitize`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures`, `argus.store.write_queue`, `argus.surface.cli`, `argus.surface.context` |
-| `argus.surface.workspace` | `argus.codemap.sources`, `argus.core.channels`, `argus.store.preflight` |
+| `argus.surface.workspace` | `argus.codemap.sources`, `argus.core.channels`, `argus.core.subagents`, `argus.store.agents`, `argus.store.preflight` |
 | `argus.views.dossier` | `argus.codemap.impact`, `argus.core.sanitize`, `argus.store.bugs`, `argus.store.decisions`, `argus.store.navigation`, `argus.store.pages`, `argus.store.signals` |
 | `argus.views.explain` | `argus.codemap.explain`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize` |
 | `argus.views.inbox` | `argus.core.models`, `argus.core.sanitize`, `argus.engine.fsm`, `argus.store.drafts`, `argus.store.runs` |

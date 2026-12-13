@@ -114,10 +114,11 @@ def recorded(
     return f"lease {lease}: page {page.route} {page.status}{found}{said}"
 
 
-def claimed(claim: Claim | None, note: str, data: StatusSummary) -> str:
+def claimed(claim: Claim | None, note: str, data: StatusSummary, agent: str = "argus:argus-explorer") -> str:
     head = [note] if note else []
     if claim is None:
         return status(data, head="\n".join([*head, "no page claimed"]))
+    head.insert(0, f"subagent: {agent}")
     head.append(f"claimed lease {claim.lease_id}: page {claim.route} (page {claim.page_id})")
     return ended("\n".join([*head, claim.brief]), data.next_step)
 

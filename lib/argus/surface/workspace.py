@@ -12,7 +12,9 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from argus.codemap.sources import nested_roots, ownership_notes, repos
+from argus.core import subagents
 from argus.core.channels import find_channel
+from argus.store import agents
 from argus.store.preflight import check_idle
 
 FORMAT = 1
@@ -118,6 +120,7 @@ class Plan:
     discover: bool
     state: dict[str, Any]
     preview: dict[str, Any]
+    agent_changes: list[agents.Change]
 
     def approval(self) -> str:
         return digest(json.dumps([self.state, self.preview, self.config], sort_keys=True).encode())[:24]
@@ -192,7 +195,13 @@ def plan(
         mapping=digest(json.dumps(inputs, sort_keys=True).encode()),
         **current,
     )
+    resolved = subagents.resolve(doc.get("subagents", {}))
+    hashes, files = agents.plan(root, resolved, previous.get("agent_hashes", {}))
+    if resolved or "agent_hashes" in previous:
+        state.update(subagents=resolved, agent_hashes=hashes)
     changes = [key for key, value in state.items() if previous.get(key) != value]
+    if files and "agent_hashes" not in changes:
+        changes.append("agent_hashes")
     if not store.exists():
         changes.append("store")
     if link:
@@ -207,6 +216,10 @@ def plan(
         "browser": channel,
         "sources": sources,
         "changes": changes,
+        "subagents": resolved,
+        "agent_files": {
+            str(f.path): ("remove" if not f.content else "replace" if f.before else "create") for f in files
+        },
         "cli": link or "current",
         "runtime": runtime[:12],
         "previous": previous.get("runtime", "")[:12],
@@ -219,4 +232,4 @@ def plan(
         if sources
         else ["No sources. Code mapping and automatic discovery will be limited."],
     }
-    return Plan(root, old, config, sources, write, refresh, state, preview)
+    return Plan(root, old, config, sources, write, refresh, state, preview, files)

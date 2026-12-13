@@ -11,6 +11,16 @@
 budget = "standard"   # default dispatch budget per Run: lean | standard | deep
 retention_days = 14   # how long `admin gc` keeps evidence
 
+# Optional. Run /argus:update after editing. Each role inherits omitted fields from [subagents].
+# [subagents]
+# model = "sonnet"
+# effort = "medium"   # low | medium | high | xhigh | max (depends on model)
+# [subagents.explorer]
+# model = "opus"      # alias, full model ID or inherit
+# effort = "high"
+# [subagents.mapper]
+# effort = "low"
+
 [app]
 base_url = "https://app.staging.example.com"       # where routes are opened; the one key [app] needs
 # The only hosts argus may write to ("host" or "host:port"). Unset: base_url's host and the host of each

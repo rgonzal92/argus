@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 import msgspec
 
+from argus.core import subagents
 from argus.core.channels import CHANNELS as CHANNELS
 from argus.core.channels import Channel as Channel
 from argus.core.channels import channel_installed as channel_installed
@@ -384,6 +385,7 @@ class WorkspaceConfig(Struct, frozen=True):
     deny: DenyConfig = DenyConfig()
     budget: BudgetMode = BudgetMode.STANDARD
     retention_days: int = 14
+    subagents: dict[str, dict[str, str]] = msgspec.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         ids = [r.id for r in self.source_repos]
@@ -424,7 +426,8 @@ def parse_config(text: str, over: Callable[[dict[str, Any]], dict[str, Any]] = d
     """Raises ValueError naming the first bad field. `over` gets the file's document and returns the one to use
     (what `admin setup --discover` found, under what the file says)."""
     try:
-        doc = over(tomllib.loads(text))
+        raw = tomllib.loads(text)
+        doc = over(raw) | {"subagents": subagents.resolve(raw.get("subagents", {}))}
         auth, seed = doc.get("auth"), doc.get("seed")
         if (isinstance(auth, dict) and "personas" in auth) or (
             isinstance(seed, dict)

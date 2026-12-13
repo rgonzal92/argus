@@ -131,6 +131,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
             raise Refused("not signed in", next_step="argus auth login")
     except VaultError as e:
         raise Refused(str(e)) from None
+    ctx.agent("explorer")  # repair a broken definition before opening a Run would block updates
     with _engine(ctx) as conn:
         mode = RunMode.EXPLORE if explore else RunMode.VERIFY
         b = BudgetMode(budget)
@@ -224,10 +225,11 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
         kind, error = hydrator.check_drift_for(conn, ctx.cas, run, ctx.ticket, once=True)
         note = error or view.drift(run, kind)
         most, g, known = _most(ctx), ctx.config.grafana, ctx.config.app.route_params
+        agent = ctx.agent("explorer")
         got = leases.claim(
             conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g, route_params=known
         )
-        return view.claimed(got, note, summary.status(conn, run_id, max_explorers=most))
+        return view.claimed(got, note, summary.status(conn, run_id, max_explorers=most), agent)
 
 
 def run_brief(ctx: Ctx, args: Args) -> str:

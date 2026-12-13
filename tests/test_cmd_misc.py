@@ -91,6 +91,7 @@ def test_map_sync_status_lists_the_unresolved_rows_for_the_mapper(ctx: Ctx) -> N
     r = call(ctx, cmd_misc.map_sync, "--status")
     assert r.exit == 0, r.err
     assert "unresolved" in r.out.splitlines()[0]
+    assert "subagent: argus:argus-mapper\nmapper batch:" in r.out
     assert "@atlas/legacy/RetiredThermostatWidget" in r.out and "unknown_alias" in r.out
 
 

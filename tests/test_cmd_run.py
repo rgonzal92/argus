@@ -52,6 +52,7 @@ from argus.engine.ports import (
 )
 from argus.integrations import jira
 from argus.store import (
+    agents,
     bugs,
     coverage,
     db,
@@ -553,6 +554,7 @@ def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> 
 def test_run_brief_prints_the_leases_brief_again(ctx: Ctx) -> None:
     run_id, conn = dispatched(ctx), ctx.db()
     first = ok(ctx, cmd_run.run_claim_page, run_id)
+    assert first.startswith("subagent: argus:argus-explorer\n")
     lease = next(w.rstrip(":,") for w in first.split() if w.startswith("lease_"))
     for argv in ((lease,), ("--lease", lease)):
         again = ok(ctx, cmd_run.run_brief, *argv)
@@ -1577,3 +1579,17 @@ def test_simultaneous_starts_share_one_run(ctx: Ctx) -> None:
         futures = [pool.submit(start) for _ in range(2)]
         assert len({f.result() for f in futures}) == 1
     assert len(runs.open_runs(ctx.db())) == 1
+
+
+def test_local_agent_checked_before_claim(ctx: Ctx) -> None:
+    run_id = dispatched(ctx)
+    prefs = {"explorer": {"model": "opus"}}
+    hashes, changes = agents.plan(ctx.workspace, prefs, {})
+    (change,) = changes
+    change.apply()
+    (ctx.argus_dir / "setup.json").write_text(json.dumps({"agent_hashes": hashes, "subagents": prefs}))
+    change.path.write_text("local edit")
+    assert "modified" in call(ctx, cmd_run.run_claim_page, run_id, exit=1).err
+    assert not any(p.lease_id for p in run_pages.for_run(ctx.db(), run_id))
+    change.path.write_bytes(change.content)
+    assert ok(ctx, cmd_run.run_claim_page, run_id).startswith("subagent: argus-explorer\n")
