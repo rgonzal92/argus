@@ -1162,3 +1162,99 @@ async def test_new_page_visible_to_network_and_monitor(conn: sqlite3.Connection,
     await sink.flush()
     for table in ("api_calls", "signals"):
         assert conn.execute(f"SELECT page_id FROM {table}").fetchone()[0] == pid
+
+
+@pytest.mark.asyncio
+async def test_direct_reads_strip_private_headers_on_redirect_and_recheck_each_hop() -> None:
+    ctx = Mock(spec=BrowserContext)
+    net = Net(ctx, CFG)
+    net.bearer[origin_of(APP)] = "example"
+    redirect = Mock(spec=APIResponse, status=302, headers={"location": f"{API}/items"})
+    denied = Mock(spec=APIResponse, status=302, headers={"location": "/admin/wipe"})
+    ctx.request.fetch = AsyncMock(side_effect=[redirect, denied])
+    with pytest.raises(Blocked):
+        await net.request("GET", f"{APP}/items", headers={"Accept": "application/json"})
+    first, second = ctx.request.fetch.await_args_list
+    assert first.kwargs["headers"]["authorization"] == "example"
+    assert "traceparent" in first.kwargs["headers"]
+    assert second.kwargs["headers"] == {"accept": "application/json"}
+    assert net.drain_blocks()[0].url == f"{API}/admin/wipe"
+    redirect.dispose.assert_awaited_once()
+    denied.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_direct_write_returns_the_redirect_without_replaying_it() -> None:
+    ctx = Mock(spec=BrowserContext)
+    response = Mock(spec=APIResponse, status=307, headers={"location": "/other"})
+    ctx.request.fetch = AsyncMock(return_value=response)
+    net = Net(ctx, CFG)
+    assert await net.request("POST", f"{APP}/items") is response
+    ctx.request.fetch.assert_awaited_once()
+    assert net.calls[-1].status == 307
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["/next", "/admin/wipe", "https://other.example.com/items"])
+async def test_page_write_redirects_are_checked_before_replay(destination: str) -> None:
+    net = Net(Mock(), CFG)
+    req = Mock(spec=Request, method="POST", url=f"{APP}/items", post_data_buffer=b"{}", headers={})
+    req.frame.page.url = APP
+    route = Mock(spec=Route)
+    redirect = Mock(spec=APIResponse, status=307, headers={"location": destination})
+    success = Mock(spec=APIResponse, status=201, headers={})
+    route.fetch.side_effect = [redirect, success]
+    await net._route(route, req)
+    redirect.dispose.assert_awaited_once()
+    if destination == "/next":
+        assert route.fetch.await_args.kwargs["url"] == f"{APP}/next"
+        route.fulfill.assert_awaited_once_with(response=success)
+        success.dispose.assert_awaited_once()
+    else:
+        route.fetch.assert_awaited_once()
+        route.abort.assert_awaited_once_with("blockedbyclient")
+        assert net.blocked(req)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, 429, "timeout"])
+async def test_monitor_reports_real_failures_only(
+    conn: sqlite3.Connection, tmp_path: Path, fault: netlayer.FaultKind | None
+) -> None:
+    ctx = Mock(spec=BrowserContext)
+    net = await install(ctx, CFG, StoreSink(conn))
+    recorder = Mock(spec=Recorder)
+    recorder.flush.return_value = ()
+    monitor = Monitor(Lease("test", ctx, net, recorder), conn, CAS(tmp_path / "cas"))
+    with db.write(conn):
+        ensure_page(conn, "/items")
+    req = Mock(
+        spec=Request,
+        method="GET",
+        url=f"{API}/items",
+        post_data_buffer=None,
+        headers={},
+        resource_type="fetch",
+        failure="net::ERR_TIMED_OUT",
+    )
+    req.frame.page.url = f"{APP}/items"
+    route = Mock(spec=Route)
+    if fault:
+        net.arm_fault("GET /items", fault)
+    else:
+        route.fetch.side_effect = PlaywrightError("connection lost")
+    net._on_request(req)
+    monitor._on_request(req)
+    await net._route(route, req)
+    if fault == 429:
+        assert route.fulfill.await_args.kwargs["status"] == 429
+        net._on_response(Mock(request=req, url=req.url, status=429, headers={}))
+        monitor._on_finished(req)
+    else:
+        route.abort.assert_awaited_once_with("timedout" if fault else "failed")
+        monitor._on_failed(req)
+    net._on_done(req)
+    hits = await monitor.collect()
+    assert [hit.kind for hit in hits] == ([] if fault else [SignalKind.HTTP_ERROR])
+    assert net.calls[-1].faulted == bool(fault)
+    assert conn.execute("SELECT count(*) FROM api_calls").fetchone()[0] == 1

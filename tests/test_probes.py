@@ -2,8 +2,11 @@
 the registered probes in a Session through `env_seed.WriteEnv` on the active Lease.
 Target aiming and Restore safety live on `WriteEnv`'s interface in test_env_seed.py; defects in test_defects.py."""
 
+from unittest.mock import AsyncMock, Mock
+
 import msgspec
 import pytest
+from playwright.async_api import Page
 
 from argus.codemap.impact import Constraint
 from argus.core.enums import FixtureStatus, Severity
@@ -121,3 +124,38 @@ async def test_boundary_inputs_uses_the_active_lease(admin: Lease, twin: Twin, t
     assert "probe boundary_inputs: ran" in out and "airflowLimit=201 accepted" in out, out
     done = await teardown(twin_store.conn, lambda _: admin.network, run_id)
     assert [(f.kind, st) for f, st in done] == [("unit", FixtureStatus.TORN_DOWN)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 503])
+async def test_navigation_probe_reports_reload_errors(status: int) -> None:
+    page = Mock(spec=Page, url="https://example.com/items")
+    page.go_back.return_value = page.go_forward.return_value = None
+    page.reload.return_value = Mock(status=status)
+    lease = Mock(spec=Lease, network=Mock(), context=Mock())
+    lease.page.return_value = page
+    lease.network.idle = AsyncMock()
+    result = await probes.nav_resilience(lease, base_url=page.url, via="/", route="/items")
+    assert result.ran and bool(result.findings) == (status == 503)
+    if result.findings:
+        assert "reload loaded HTTP 503" in result.findings[0].symptom
+    lease.context.remove_listener.assert_called_once_with(*lease.context.on.call_args.args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hits,broken", [(0, False), (1, False), (1, True)])
+async def test_network_probe_distinguishes_unmatched_handled_and_broken(hits: int, broken: bool) -> None:
+    frame = Mock(url="https://example.com/items")
+    row = {"kind": "bad_text", "rule": "text", "selector": "span", "message": "NaN"}
+    frame.evaluate = AsyncMock(return_value=[row] if broken else [])
+    page = Mock(spec=Page, url=frame.url, frames=[frame])
+    lease = Mock(spec=Lease, network=Mock(), context=Mock())
+    lease.page.return_value = page
+    lease.network.idle = AsyncMock()
+    lease.network.arm_fault.return_value.hits = hits
+    session = Mock(spec=Session, lease=lease, base_url=page.url)
+    run = probes.dispatcher(probes.ProbeEnv(writes=Mock()))
+    text = await run(session, "network_fault", "GET /items")
+    assert ("no call matched" if not hits else "unhandled: NaN" if broken else "handled: GET /items") in text
+    assert ("finding:" in text) == broken
+    lease.network.disarm.assert_called_once_with()

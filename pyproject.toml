@@ -83,7 +83,8 @@ relative_files = true
 
 [tool.coverage.report]
 skip_empty = true
-fail_under = 78  # CI run (no browser, no served twin: no Node) measured 78.39%; raise it as coverage grows
+fail_under = 90
+precision = 2
 
 [tool.vulture]
 paths = ["lib/argus", "hooks", "tests"]

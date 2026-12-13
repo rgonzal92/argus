@@ -11,11 +11,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page, Request, Route
 
+from argus.core.config import GuardPolicy
 from argus.core.enums import SignalKind
 from argus.core.models import MonitorHit
 from argus.integrations import audits, monitors, netlayer
@@ -25,7 +27,7 @@ from argus.integrations.monitors import Monitor, attach, normalize_message
 from argus.integrations.netlayer import Block, Net
 from argus.store import db, route_values, signals
 from argus.store.cas import CAS
-from argus.store.pages import page_for_path
+from argus.store.pages import ensure_page, page_for_path
 from synthetic_twin.app.server import LIVE_UNIT, Twin
 from twin_browser import BROWSER, DENY_ROUTE, TwinStore, app_url, config_tool_frame, main_frame
 
@@ -719,3 +721,28 @@ async def test_a_list_reply_gives_a_name_route_its_value(admin: Lease, twin: Twi
     await mon.writes.flush()
     path, source, detail = route_values.learned(twin_store.conn)["/admin/users/:userId"]
     assert source == "api" and path.startswith("/admin/users/") and detail.startswith("POST /graphql "), path
+
+
+@pytest.mark.asyncio
+async def test_scan_deduplicates_frame_findings_even_if_evidence_fails(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    with db.write(conn):
+        ensure_page(conn, "/form")
+    ctx = Mock()
+    lease = Lease(
+        "scan",
+        ctx,
+        Net(ctx, netlayer.NetConfig(policy=GuardPolicy(version=1, staging_hosts=("app.example.com",)))),
+        Mock(flush=AsyncMock(side_effect=OSError("full"))),
+    )
+    monitor = Monitor(lease, conn, CAS(tmp_path / "cas"))
+    frame = Mock(url="https://app.example.com/frame")
+    row = {"kind": "bad_text", "rule": "text", "selector": "span", "message": "NaN"}
+    frame.evaluate = AsyncMock(return_value=[row, row])
+    page = Mock(spec=Page, url="https://app.example.com/form", frames=[frame])
+    (hit,) = await monitor.collect(page)
+    assert hit.frame_url == frame.url and hit.kind == SignalKind.BAD_TEXT
+    assert not hit.evidence_cas and "full" in monitor.error
+    assert await monitor.collect(page) == []
+    assert conn.execute("SELECT count(*) FROM signals").fetchone()[0] == 1
