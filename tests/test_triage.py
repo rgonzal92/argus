@@ -27,7 +27,7 @@ from argus.core.enums import (
 )
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import fsm, sweeps, triage, unverified
+from argus.engine import fsm, summary, sweeps, triage, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
@@ -72,6 +72,9 @@ class Facts:
 
     def services(self, page_id: int) -> list[str]:
         return ["stats"]
+
+    def criterion_hint(self, page_id: int, text: str) -> str:
+        return ""
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         self.place_calls += 1
@@ -253,8 +256,10 @@ def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     bug_id = _observe(conn, run.run_id, facts=NOT_OWN)
     said = events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"]
-    assert said == "its endpoint" and f"(placed by {said})" in view.report_md(conn, run, None)  # what place said
-    assert f"(placed by {said})" in fsm.comment(conn, run)  # the staged Jira comment
+    assert said == "its endpoint" and f"(placed by {said})" in view.report_md(
+        summary.report_data(conn, run.run_id)
+    )  # what place said
+    assert f"(placed by {said})" in summary.comment(conn, run)  # the staged Jira comment
     assert f"(placed by {said})" in tables.bug_detail(conn, _bug(conn, bug_id), bugs.sightings(conn, bug_id))
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]
     assert decisions.open_blocking(conn, KEY, run.run_id) == []
@@ -268,8 +273,8 @@ def test_without_review_an_unplaceable_bug_blocks_the_run_and_asks_nobody(conn: 
     assert (ob.ref, ob.status, ob.waiver_reason) == (f"bug {bug_id}", ObligationStatus.UNVERIFIED, unverified.UNPLACED)
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [False]  # never FAILED on a guess
     assert events.of_type(conn, triage.BUG_OBSERVED)[0].payload["via"] is None
-    assert "(the code map could not place it)" in view.report_md(conn, run, None)
-    assert "(the code map could not place it)" in fsm.comment(conn, run)
+    assert "(the code map could not place it)" in view.report_md(summary.report_data(conn, run.run_id))
+    assert "(the code map could not place it)" in summary.comment(conn, run)
     assert fsm.qa_status(conn, run) is QAStatus.BLOCKED  # and never PASSED
 
 

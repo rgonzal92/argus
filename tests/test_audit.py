@@ -15,7 +15,7 @@ from argus.core import observability as logs
 from argus.core.enums import BugStatus, PageReason, SignalKind, TokenKind
 from argus.core.jsondoc import SeedError
 from argus.core.models import Fixture
-from argus.engine import build_change, feedback, fsm, leases, obligations, prepass, sweeps, triage
+from argus.engine import build_change, feedback, fsm, leases, obligations, prepass, summary, sweeps, triage
 from argus.integrations import env_seed, jira
 from argus.store import bugs, coverage, db, drafts, events, navigation, run_pages, signals
 from argus.views import run as view
@@ -86,8 +86,8 @@ def test_repeat(conn: sqlite3.Connection) -> None:
 
 def test_report_twice(conn: sqlite3.Connection) -> None:
     r = m._run_at(conn, m.S.CLOSED)
-    _, d = fsm.report(conn, r, "human")
-    assert d and fsm.report(conn, r, "human")[1] == d
+    _, d = summary.report(conn, r, "human")
+    assert d and summary.report(conn, r, "human")[1] == d
     assert len(drafts.staged(conn)) == 1
 
 
@@ -143,12 +143,12 @@ def test_temp(conn: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.Monk
 
 def test_restage(conn: sqlite3.Connection) -> None:
     r = m._run_at(conn, m.S.CLOSED)
-    _, d = fsm.report(conn, r, "human")
+    _, d = summary.report(conn, r, "human")
     assert d
     drafts.mark_failed(conn, d.draft_id, uncertain=True)
     with pytest.raises(ValueError):
-        fsm.report(conn, r, "human", restage=True)
-    _, new = fsm.report(conn, r, "human", restage=True, checked=True)
+        summary.report(conn, r, "human", restage=True)
+    _, new = summary.report(conn, r, "human", restage=True, checked=True)
     assert new and new.draft_id != d.draft_id and new.payload == d.payload
 
 
@@ -217,7 +217,7 @@ def test_duplicate_warning_is_printed_once(conn: sqlite3.Connection) -> None:
     p = m._page(conn, r, "/dash", m.Q.DONE)
     run_pages.add(conn, r, p, PageReason.TICKET, 0, step=m.AC1)
     signals.record_signal(conn, p, SignalKind.BAD_TEXT, "unique-warning", run_id=r)
-    assert view.report_md(conn, m._run(conn, r), None).count("unique-warning") == 1
+    assert view.report_md(summary.report_data(conn, m._run(conn, r).run_id)).count("unique-warning") == 1
 
 
 def test_expiry_during_ownership_lookup(conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:

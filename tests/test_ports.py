@@ -32,6 +32,9 @@ class FakeFacts:
     def services(self, page_id: int) -> list[str]:
         return ["lending"]
 
+    def criterion_hint(self, page_id: int, text: str) -> str:
+        return ""
+
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         return None if obs.top_frame is None else ({"web:src/a.ts"}, "its stack frame")
 

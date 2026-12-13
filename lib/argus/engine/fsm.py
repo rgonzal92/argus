@@ -3,48 +3,34 @@ Run's status changes after it is created: table check, guard (by name in GUARDS;
 UPDATE guarded by the status read, and the run.transition event, all in the caller's write. A Gate (6.4) is its
 list of reasons to wait; advance() takes the automatic steps. Each command opens its own write."""
 
-import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
-from typing import Literal
 
-from argus.core import sanitize
-from argus.core.enums import BudgetMode, BugStatus, DraftAction, QAStatus, RunMode
+from argus.core.enums import BudgetMode, BugStatus, QAStatus, RunMode
 from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
-from argus.core.models import Decision, Draft, JsonValue, Obligation, RunPage, RunRecord, Struct
-from argus.engine import obligations
+from argus.core.models import Decision, JsonValue, Obligation, RunPage, RunRecord, Struct
+from argus.engine import decisions, obligations
+from argus.engine.decisions import CLOSE_GATE, PLAN_GATE, Gate, Pause
 from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
-from argus.engine.unverified import NO_LOG_CHECK
-from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
+from argus.engine.ports import TRANSITION_EVENT as TRANSITION_EVENT
+from argus.store import bugs, coverage, db, events, fixtures, run_pages, runs
 from argus.store.db import now_ms
-from argus.store.decisions import Gate
 
 Conn = sqlite3.Connection
 Payload = Mapping[str, JsonValue]
-TRANSITION_EVENT = "run.transition"
 AUTO_PASS_EVENT, APPROVED_EVENT, STARTED_EVENT = "gate.auto_pass", "gate.approved", "run.started"
 WAIVED_EVENT, RELEASED_EVENT = "obligation.waived", "lease.released"
 AUTO, COORDINATOR, HUMAN = "daemon", "coordinator", "human"  # actors: argus on its own, the session, a person
 PREPASS = "prepass"  # the actor of what the pre-pass does
-Pause = Literal["env", "build", "sign-in"]  # why T7 was taken: an unhealthy app, another Build, an expired sign-in
 CONFIRMED = frozenset({BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED})  # FILED: CONFIRMED first
 NO_REASON, REVIEW = "a human gives a reason", "the Run was started with --review"
 TERMINAL = frozenset({S.REPORTED, S.ABORTED})
 BEFORE_CLOSED = tuple(s for s in S if s not in (S.CLOSED, *TERMINAL))  # in declaration order
-_YES = frozenset({"yes", "y", "own", "ok", "continue", "proceed"})
 MAX_EXPLORERS = 3  # live leases across all Runs, unless browser.max_explorers says otherwise
-PLAN_GATE: Gate = "plan"
-CLOSE_GATE: Gate = "close"
-
-
-def affirmative(text: str) -> bool:
-    """A human's answer read as a yes: its first word is yes, y, own, ok, continue or proceed."""
-    words = re.findall(r"[a-z]+", text.lower())
-    return bool(words) and words[0] in _YES
 
 
 class Transition(Struct, frozen=True):
@@ -98,16 +84,7 @@ class GuardRefused(FsmError):
         self.reasons = reasons
 
 
-class RunScopedDecision(FsmError):
-    """A Run's own question must be answered through that Run so its Gate and side effects apply."""
-
-    def __init__(self, decision_id: int, run_id: str) -> None:
-        super().__init__(f"decision {decision_id} is {run_id}'s own question: answer it through the Run")
-        self.decision_id = decision_id
-        self.run_id = run_id
-
-
-def _get(conn: Conn, run_id: str, *, live: bool = False) -> RunRecord:
+def require(conn: Conn, run_id: str, *, live: bool = False) -> RunRecord:
     run = runs.get(conn, run_id)
     if run is None:
         raise FsmError(f"no run {run_id}")
@@ -130,7 +107,7 @@ def transition(
     (not overridable). Raises IllegalTransition, GuardRefused or StaleStatus, and the caller's write rolls back."""
     if not conn.in_transaction:
         raise RuntimeError("a transition runs inside the caller's write transaction")
-    run = _get(conn, run_id)
+    run = require(conn, run_id)
     t = TRANSITIONS.get((run.status, to))
     if t is None:
         raise IllegalTransition(f"{run_id}: no transition from {run.status} to {to}")
@@ -141,27 +118,29 @@ def transition(
         raise StaleStatus(f"{run_id}: status changed from {run.status} before {t.id}")
     body |= {"transition": t.id, "from": run.status.value, "to": to.value}
     events.append(conn, run_id, actor, TRANSITION_EVENT, body, ts_ms=ts)
-    return _get(conn, run_id)
+    return require(conn, run_id)
 
 
 def _pages(conn: Conn, run_id: str, *statuses: Q) -> list[RunPage]:
     return [p for p in run_pages.for_run(conn, run_id) if p.status in statuses]
 
 
-def _open(conn: Conn, run_id: str, kind: K | None = None) -> list[Obligation]:
+def _open(conn: Conn, run_id: str, kind: K | None = None, *, rows: list[Obligation] | None = None) -> list[Obligation]:
+    if rows is not None:
+        return [o for o in rows if o.status is O.OPEN and (kind is None or o.kind is kind)]
     return coverage.for_run(conn, run_id, status=O.OPEN, kind=kind)
 
 
 def open_ambiguities(conn: Conn, run: RunRecord, *, gate: Gate | None = None, run_only: bool = False) -> list[Decision]:
     """Unanswered blocking ambiguities for `run`, optionally narrowed to one Gate or to the Run's own questions."""
-    return decisions.open_blocking(conn, run.ticket_key, run.run_id, gate=gate, run_only=run_only)
+    return decisions.open_blocking(conn, run, gate=gate, run_only=run_only)
 
 
-def _asks(conn: Conn, run: RunRecord, gate: Gate) -> list[Decision]:
+def _asks(conn: Conn, run: RunRecord, gate: Gate, rows: list[Obligation] | None = None) -> list[Decision]:
     """The questions that hold `run` at a Gate. Without --review only the Run's own do (the environment, the Build,
     sign-in): a ticket's open question never holds, its criterion was recorded UNVERIFIED at plan time instead, so
     the Run ends BLOCKED and the human answers afterwards."""
-    return open_ambiguities(conn, run, gate=gate, run_only=not run.review)
+    return decisions.open_blocking(conn, run, gate=gate, run_only=not run.review, rows=rows)
 
 
 def _unchecked(conn: Conn, run: RunRecord) -> list[str]:
@@ -253,19 +232,23 @@ GUARDS: dict[str, Guard] = {
 }
 
 
-def plan_gate(conn: Conn, run: RunRecord) -> list[str]:
+def plan_gate(conn: Conn, run: RunRecord, *, rows: list[Obligation] | None = None) -> list[str]:
     """6.4: an unanswered blocking question of the Run (env, Build; not an unplaced bug's), and with --review of
     the ticket too; drift; --review. Empty: pass."""
-    drift = [f"drift (obligation {o.obligation_id}): re-plan or proceed" for o in _open(conn, run.run_id, K.DRIFT)]
-    return _ask_reasons(_asks(conn, run, "plan")) + drift + _unless(not run.review, REVIEW)
+    drift = [
+        f"drift (obligation {o.obligation_id}): re-plan or proceed" for o in _open(conn, run.run_id, K.DRIFT, rows=rows)
+    ]
+    return _ask_reasons(_asks(conn, run, "plan", rows)) + drift + _unless(not run.review, REVIEW)
 
 
-def close_gate(conn: Conn, run: RunRecord, *, settling: bool = False, manual: bool = False) -> list[str]:
+def close_gate(
+    conn: Conn, run: RunRecord, *, rows: list[Obligation] | None = None, settling: bool = False, manual: bool = False
+) -> list[str]:
     """6.4: an OPEN obligation (drift is one), the Run's own close-Gate blocking question (an unplaced bug), a
     SUSPECTED bug with no second-strike attempt (a sweep at the close Gate finds one), --review."""
     questions = _ask_reasons(open_ambiguities(conn, run, gate="close"))
     unchecked = [f"suspected bug {b} has had no second-strike attempt" for b in _unchecked(conn, run)]
-    opened = [o for o in _open(conn, run.run_id) if not settling or not obligations.can_settle(o)]
+    opened = [o for o in _open(conn, run.run_id, rows=rows) if not settling or not obligations.can_settle(o)]
     if fixtures.pending(conn, run.run_id):
         return ["fixture creation in progress"]
     return _still_open(opened) + questions + unchecked + _unless(manual or not run.review, REVIEW)
@@ -316,7 +299,7 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
     if not conn.in_transaction:
         raise RuntimeError("advance runs inside the caller's write transaction")
     while True:
-        s = (run := _get(conn, run_id)).status
+        s = (run := require(conn, run_id)).status
         if s is S.PLANNED:
             transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=AUTO)
         elif s is S.AWAITING_PLAN_APPROVAL and not plan_gate(conn, run):
@@ -330,6 +313,35 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
             _close(conn, run, AUTO)
         else:
             return run
+
+
+def start_or_resume(
+    conn: Conn,
+    *,
+    mode: RunMode,
+    signed_in: bool,
+    ticket_key: str | None = None,
+    targets: Sequence[str] = (),
+    tenant: str | None = None,
+    budget: BudgetMode = BudgetMode.STANDARD,
+    review: bool = False,
+) -> tuple[RunRecord, bool]:
+    """Serialize the open-Run lookup with creation so two starts cannot race."""
+    with db.write(conn):
+        if signed_in and mode is RunMode.VERIFY and ticket_key:
+            for run in reversed(runs.open_runs(conn)):
+                if (run.ticket_key, run.tenant) == (ticket_key, tenant) and run.status in BEFORE_CLOSED:
+                    return run, True
+        return start(
+            conn,
+            mode=mode,
+            signed_in=signed_in,
+            ticket_key=ticket_key,
+            targets=targets,
+            tenant=tenant,
+            budget=budget,
+            review=review,
+        ), False
 
 
 def start(
@@ -360,7 +372,7 @@ def start(
 def approve(conn: Conn, run_id: str, actor: str) -> RunRecord:
     """T5 by a human, refused only by an unanswered blocking question. Proceeding past drift waives it (6.7)."""
     with db.write(conn):
-        if _get(conn, run_id).status is S.PLANNED:
+        if require(conn, run_id).status is S.PLANNED:
             transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=AUTO)
         events.append(conn, run_id, actor, APPROVED_EVENT, {"gate": "plan"})
         obligations.approved(conn, run_id, actor)
@@ -372,47 +384,15 @@ def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
     """Store a Decision's answer, then advance: a Gate with nothing left to decide passes on its own. The answer to
     an unplaced bug's question (triage) sets its sightings' own_change here: a yes makes it the ticket's own."""
     with db.write(conn):
-        _get(conn, run_id, live=True)
-        if (asked := decisions.get(conn, decision_id)) is None:
-            raise FsmError(f"no decision {decision_id}")
-        if asked.run_id not in (None, run_id):
-            raise FsmError(f"decision {decision_id} is {asked.run_id}'s, not {run_id}'s")
-        decisions.answer(conn, decision_id, text)
-        if asked.run_id == run_id and asked.bug_id is not None:
-            bugs.set_own_change(conn, asked.bug_id, run_id, affirmative(text))
+        require(conn, run_id, live=True)
+        decisions.record_answer(conn, decision_id, text, run_id=run_id)
         return advance(conn, run_id)
-
-
-def answer_standalone(conn: Conn, decision_id: int, text: str) -> None:
-    """Store an answer to a workspace Decision (refuses a Run's own question, which must go through `answer`)."""
-    with db.write(conn):
-        if (asked := decisions.get(conn, decision_id)) is None:
-            raise FsmError(f"no decision {decision_id}")
-        if asked.run_id is not None:
-            raise RunScopedDecision(decision_id, asked.run_id)
-        decisions.answer(conn, decision_id, text)
-
-
-def park(
-    conn: Conn,
-    question: str,
-    *,
-    page_id: int | None = None,
-    ticket_key: str | None = None,
-    tenant: str | None = None,
-    assumption: str | None = None,
-) -> int:
-    """Park a non-blocking workspace Decision."""
-    with db.write(conn):
-        return decisions.ask(
-            conn, question, page_id=page_id, ticket_key=ticket_key, tenant=tenant, assumption=assumption
-        )
 
 
 def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) -> RunRecord:
     """A human waives one of the Run's OPEN obligations with a reason, then advance."""
     with db.write(conn):
-        _get(conn, run_id, live=True)
+        require(conn, run_id, live=True)
         reason = reason.strip()
         if not obligations.waive(conn, run_id, obligation_id, reason):
             raise FsmError(f"{obligation_id} is not an OPEN obligation of {run_id}")
@@ -423,7 +403,7 @@ def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) 
 def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
     """T12: the pages of the OPEN obligations go back to QUEUED with their attempts reset."""
     with db.write(conn):
-        _get(conn, run_id, live=True)
+        require(conn, run_id, live=True)
         own = obligations.by_step(conn, run_id, status=O.OPEN)
         pages = sorted({p for p, _ in own})
         if not pages or not run_pages.requeue(conn, run_id, own):
@@ -436,7 +416,7 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
 def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
     """T11 by a human: refused while an obligation is OPEN or the Run's close-Gate blocking question is unanswered."""
     with db.write(conn):
-        run = _get(conn, run_id, live=True)
+        run = require(conn, run_id, live=True)
         return _close(conn, run, actor)
 
 
@@ -446,7 +426,12 @@ def abort(conn: Conn, run_id: str, reason: str, actor: str) -> RunRecord:
     with db.write(conn):
         for p in _pages(conn, run_id, Q.CLAIMED):
             if p.lease_id and run_pages.release(conn, p.lease_id):
-                ended: dict[str, JsonValue] = {"lease_id": p.lease_id, "attempts": p.attempts, "to": Q.QUEUED.value}
+                ended: dict[str, JsonValue] = {
+                    "lease_id": p.lease_id,
+                    "step": p.step,
+                    "attempts": p.attempts,
+                    "to": Q.QUEUED.value,
+                }
                 events.append(conn, run_id, actor, RELEASED_EVENT, ended | {"reason": "aborted"}, page_id=p.page_id)
         runs.set_fields(conn, run_id, {"abort_reason": reason})
         return transition(conn, run_id, S.ABORTED, actor=actor, payload={"reason": reason})
@@ -458,65 +443,12 @@ async def abort_with_teardown(
     """T14 after awaiting `teardown` outside any write; tears nothing down for an abort it would refuse."""
     if conn.in_transaction:
         raise RuntimeError("teardown runs outside any write transaction")
-    if (_get(conn, run_id).status, S.ABORTED) not in TRANSITIONS:
+    if (require(conn, run_id).status, S.ABORTED) not in TRANSITIONS:
         raise IllegalTransition(f"{run_id}: no transition to {S.ABORTED} from its status")
     if not reason.strip():
         raise GuardRefused("T14", [NO_REASON])
     await teardown()
     return abort(conn, run_id, reason, actor)
-
-
-def placed(conn: Conn, run_id: str) -> dict[str, str]:
-    """By bug id, what placed each bug the Run saw in the code, as a note for the report, the comment and `bug
-    show`: the sighting event's `via`, or that the code map could not place it (`own_change` None). A sighting with
-    neither (one from before `via`, or an EXPLORE Run's) has no note."""
-    return {
-        str(p["bug_id"]): f" (placed by {p['via']})" if p.get("via") else " (the code map could not place it)"
-        for p in (e.payload for e in events.of_type(conn, BUG_OBSERVED, run_id=run_id))
-        if p.get("via") or p.get("own_change", 0) is None
-    }
-
-
-def comment(conn: Conn, run: RunRecord) -> str:
-    """The Jira comment report() stages: QA Status, each obligation with its Unverified reason or waiver, and the
-    bugs the Run saw with what placed them."""
-    obligations, sightings = coverage.for_run(conn, run.run_id), bugs.run_sightings(conn, run.run_id)
-    lines = [
-        f"QA Status: {run.qa_status or 'none'} (build {run.build or 'unknown'}, argus {run.run_id})",
-        *unlinked_reason(conn, run),
-        "Coverage:",
-    ]
-    lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in obligations]
-    lines += [NO_LOG_CHECK] * (not any(o.kind is K.BACKEND_SWEEP for o in obligations))
-    lines += ["Bugs seen:"] * bool(sightings)
-    notes = placed(conn, run.run_id)
-    own = {s.bug_id for s in sightings if s.own_change}
-    for bug in filter(None, (bugs.get(conn, b) for b in dict.fromkeys(s.bug_id for s in sightings))):
-        mine = bug.bug_id in own
-        note = " (to check)" * (bug.status is BugStatus.SUSPECTED) + " [this change]" * mine
-        note += notes.get(bug.bug_id, "")
-        lines.append(f"- {bug.jira_key or bug.bug_id} {bug.status}: {bug.title}{note}")
-    return "\n".join(lines)
-
-
-def report(
-    conn: Conn, run_id: str, actor: str, *, restage: bool = False, checked: bool = False
-) -> tuple[RunRecord, Draft | None]:
-    """T13; stages a VERIFY Run's comment Draft (section 7 step 1), cleaned and masked; publishes nothing."""
-    with db.write(conn):
-        run, draft = _get(conn, run_id), None
-        if run.status is S.REPORTED and any(
-            e.payload.get("transition") == "T13" for e in events.of_type(conn, TRANSITION_EVENT, run_id=run_id)
-        ):
-            return run, drafts.comment(conn, run_id, restage, checked)
-        if restage:
-            raise ValueError("report the Run before restaging")
-        _get(conn, run_id, live=True)
-        if run.mode is RunMode.VERIFY and run.ticket_key:
-            body: dict[str, JsonValue] = {"body": sanitize.mask(sanitize.clean(comment(conn, run)))}
-            draft = drafts.stage(conn, DraftAction.COMMENT, run.ticket_key, body, run_id=run_id)
-        payload: dict[str, JsonValue] = {"draft_id": draft.draft_id} if draft else {}
-        return transition(conn, run_id, S.REPORTED, actor=actor, payload=payload), draft
 
 
 def _replanned(conn: Conn, run_id: str) -> bool:
@@ -528,58 +460,23 @@ def pause(
 ) -> None:
     """T7 in the caller's write: the Run waits at the plan Gate on a new blocking Ambiguity of its own. The event
     says why (`pause`) and names the Build, the Decision and, for an unhealthy app, the failure."""
-    asked = decisions.ask(conn, question, run_id=run_id, gate=PLAN_GATE, blocking=True, ts_ms=now)
+    asked = decisions.ask_pause(conn, run_id, question, ts_ms=now)
     body: dict[str, JsonValue] = {"pause": why, "build": build, "decision": asked, "env": failure}
     transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=PREPASS, payload=body, ts_ms=now)
 
 
-def _shape(body: Payload, build: str | None) -> Pause:
-    """Why a T7 event written before its `pause` field made the Run wait, read from what it names."""
-    if body.get("env") is not None:
-        return "env"
-    return "sign-in" if body.get("build") in (None, build) else "build"
-
-
-def pauses(conn: Conn, run: RunRecord, *, after_seq: int = 0) -> list[Payload]:
-    """The Run's T7 events, oldest first, each with its `pause`: as written, else read from its shape."""
-    build = run.build
-    result: list[Payload] = []
-    for e in reversed(events.for_run(conn, run.run_id, after_seq)):
-        body = e.payload
-        if e.event_type == "env.build_changed" and body.get("continued") and isinstance(old := body.get("from"), str):
-            build = old
-        if e.event_type == TRANSITION_EVENT and body.get("transition") == "T7":
-            result.append(body if "pause" in body else {"pause": _shape(body, build), **body})
-    return result[::-1]
-
-
-def _build_refused(conn: Conn, run: RunRecord) -> bool:
-    """The Run's last pause asked about another Build, and a human said no to it."""
-    found = pauses(conn, run)
-    last = found[-1] if found else {}
-    asked = decisions.get(conn, d) if isinstance(d := last.get("decision"), int) else None
-    return bool(last.get("pause") == "build" and asked and asked.answer and not affirmative(asked.answer))
-
-
-def limiting_lease(conn: Conn, run: RunRecord, now: int, limit: int) -> RunPage | None:
-    """The live Lease to wait for when a claim would exceed either limit."""
-    busy = run_pages.live_leases(conn, now)
-    own = next((p for p in busy if p.run_id == run.run_id), None)
-    if len(busy) >= limit:
-        return own or busy[0]
-    return own if run.budget is BudgetMode.LEAN else None
-
-
-def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) -> str:
+def next_step(
+    conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS, rows: list[Obligation] | None = None
+) -> str:
     """The one command that moves the Run forward now (6.7). A claim that cannot succeed (max_explorers leases
     live across all Runs, or a lean Run holding one) is not offered: recording a live lease, the Run's own
     first, is what frees one."""
-    run, r = _get(conn, run_id), run_id
-    s, opened = run.status, _open(conn, run_id)
+    run, r = require(conn, run_id), run_id
+    s, opened = run.status, _open(conn, run_id, rows=rows)
     if s in TERMINAL:
         return f"nothing: {r} is {s}"
     closing = s is S.AWAITING_CLOSE_DECISION
-    asks = _asks(conn, run, CLOSE_GATE if closing else PLAN_GATE)
+    asks = _asks(conn, run, CLOSE_GATE if closing else PLAN_GATE, rows)
     if (closing or s is S.AWAITING_PLAN_APPROVAL) and asks:
         return f"argus run plan {r} --answer {asks[0].decision_id} <answer>"
     at_gate = s in (S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION) and not run.review
@@ -588,7 +485,9 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
     live = [p for p in claimed if (p.lease_expires_ms or 0) > now]  # a claim re-queues the expired ones
     if s in (S.DISPATCHED, S.EXPLORING) and (_pages(conn, r, Q.QUEUED) or len(live) < len(claimed)):
-        if held := limiting_lease(conn, run, now, max_explorers):
+        if held := run_pages.limiting_lease(
+            conn, run.run_id, now, max_explorers, one_per_run=run.budget is BudgetMode.LEAN
+        ):
             return f"argus run record-page {held.lease_id}"
         return f"argus run claim-page {r}"
     if s is S.EXPLORING and live:
@@ -606,7 +505,9 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     opened.sort(key=lambda o: o.kind not in (K.DRIFT, K.BACKEND_SWEEP))
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
-    if s is S.PREPASS_RUNNING and _build_refused(conn, run):  # the pre-pass refuses to go on: only abort is left
+    if s is S.PREPASS_RUNNING and decisions.build_refused(
+        conn, run
+    ):  # the pre-pass refuses to go on: only abort is left
         return f"argus run close --abort {r} <reason>"
     if s is S.CLOSED and fixtures.live(conn, r):  # T13 refuses the report while a fixture is LIVE
         return f"argus seed teardown {r}"

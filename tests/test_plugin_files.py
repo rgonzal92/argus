@@ -87,9 +87,9 @@ def _function(path: Path, name: str) -> ast.FunctionDef:
 
 def engine_commands() -> list[str]:
     """Commands the engine prints for a model: fsm.next_step (whole commands, and the bare ops it completes in
-    an f-string) and dispatcher.brief."""
+    an f-string) and leases.brief."""
     next_step = _strings(_function(ENGINE / "fsm.py", "next_step"))
-    brief = _strings(_function(ENGINE / "dispatcher.py", "brief"))
+    brief = _strings(_function(ENGINE / "leases.py", "brief"))
     whole = [m.group(0) for s in next_step + brief for m in ARGUS_CMD.finditer(s)]
     bare = [f"argus {s}" for s in next_step if re.fullmatch(r"[a-z]+(?: [a-z][a-z0-9-]*)?(?: --[a-z-]+)?", s)]
     return whole + bare

@@ -4,7 +4,7 @@ runs.ticket_hash is what drift is checked against (spec 6.7). The code map is as
 
 import re
 import sqlite3
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import NamedTuple
@@ -15,14 +15,14 @@ from argus.core.enums import BugStatus, RunMode, RunStatus
 from argus.core.fingerprint import content_hash
 from argus.core.models import Bug, Decision, JsonValue, RawTicket, RunRecord, Struct, encode_json
 from argus.core.sanitize import est_tokens, fence, for_model
-from argus.engine import fsm, obligations
+from argus.engine import decisions, fsm, obligations
 from argus.engine.ports import CodeFacts
-from argus.store import bugs, db, decisions, events, pages, runs
+from argus.store import bugs, db, events, pages, route_values, runs
 from argus.store.cas import CAS
 
 ACTOR = "coordinator"
 RENDER_CAP = 800
-UNSETTLED = "is not settled"  # how the blocking question of a TBD or '?' criterion reads after its id
+
 SEARCH_ALONE, SEARCH_SUPPLEMENT = 10, 3  # code-search pages: without a commit's impact, and added to one
 _FENCE_TOKENS = est_tokens(fence("")) + 1
 _LIVE_BUGS = (BugStatus.SUSPECTED, BugStatus.CONFIRMED, BugStatus.FILED, BugStatus.REGRESSED)
@@ -239,10 +239,6 @@ def ticket_hash(ticket: Ticket) -> str:
     return content_hash("\n".join(_norm(p) for p in parts).encode())
 
 
-def criterion_question(key: str, ac: AcceptanceCriterion) -> str:
-    return f"{key} {ac.id} {UNSETTLED}: {ac.text}"
-
-
 def ambiguities(ticket: Ticket) -> list[Ambiguity]:
     """TBD or a question mark in a criterion blocks; a vague word or a role in the Ticket does not, and comes
     with the assumption the Run makes meanwhile."""
@@ -252,7 +248,7 @@ def ambiguities(ticket: Ticket) -> list[Ambiguity]:
     as_whom = "Checked with one signed-in account. Access for other accounts was not tested."
     for ac in ticket.acs:
         if _UNSETTLED.search(_URL_QUERY.sub("", ac.text)):
-            out.append(Ambiguity(criterion_question(k, ac), True, None))
+            out.append(Ambiguity(decisions.criterion_question(k, ac.id, ac.text), True, None))
         elif m := _VAGUE.search(ac.text):
             q = f"{k} {ac.id} says '{m[1]}', which is vague: {ac.text}"
             out.append(Ambiguity(q, False, f"'{m[1]}' means no worse than the page behaves today"))
@@ -267,7 +263,7 @@ def ambiguities(ticket: Ticket) -> list[Ambiguity]:
 def ask(conn: sqlite3.Connection, ticket_key: str | None, amb: Sequence[Ambiguity]) -> None:
     """Record the ambiguities as the ticket's open questions, inside the caller's write."""
     for a in amb:
-        decisions.ask(conn, a.question, ticket_key=ticket_key, assumption=a.assumption, blocking=a.blocking)
+        decisions.ask_ticket(conn, ticket_key, a.question, assumption=a.assumption, blocking=a.blocking)
 
 
 def _targets(conn: sqlite3.Connection, run_id: str) -> tuple[PageRef, ...]:
@@ -337,7 +333,18 @@ def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket:
     )
 
 
-def hydrate(conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None) -> RunRecord:
+def learn_routes(conn: sqlite3.Connection, ticket: Ticket | None, base_url: str) -> None:
+    """Route values from the URLs on base_url's origin and the paths the ticket names (store/route_values)."""
+    if ticket is not None and base_url:
+        text = "\n".join(
+            [ticket.summary, ticket.description, *(a.text for a in ticket.acs), *(t for _, t in ticket.details)]
+        )
+        route_values.learn_text(conn, text, base_url, detail=f"named in {ticket.key}")
+
+
+def hydrate(
+    conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts, ticket: Ticket | None, base_url: str = ""
+) -> RunRecord:
     """T2. Builds the dossier, stores it, sets dossier_cas and ticket_hash, asks the ticket's ambiguities and
     moves the Run to HYDRATED, all in one write. Raises HydrateError (nothing written) or an FsmError."""
     run = runs.get(conn, run_id)
@@ -347,6 +354,7 @@ def hydrate(conn: sqlite3.Connection, cas: CAS, run_id: str, *, facts: CodeFacts
     ticket, amb = d.ticket, d.ambiguities
     h = cas.put(encode_json(d))
     with db.write(conn):
+        learn_routes(conn, ticket, base_url)
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": ticket_hash(ticket) if ticket else None})
         ask(conn, run.ticket_key, amb)
         return fsm.transition(conn, run_id, RunStatus.HYDRATED, actor=ACTOR, payload={"cas": [h]})
@@ -400,3 +408,43 @@ def check_drift(conn: sqlite3.Connection, cas: CAS, run_id: str, ticket: Ticket)
     with nullcontext(conn) if conn.in_transaction else db.write(conn):
         obligations.ticket_drifted(conn, run_id, text, criteria=what == "criteria")
     return what
+
+
+def ticket_with_notices(reply: RawTicket) -> tuple[Ticket, list[str]]:
+    ticket = ticket_from_json(reply)
+    notices: list[str] = []
+    fields = reply.raw.get("fields") if isinstance(reply.raw, dict) else None
+    if isinstance(fields, dict):
+        if any(k not in fields for k in ("summary", "description", *reply.fields.values())):
+            notices.append("Jira omitted requested ticket fields. Check the field mapping.")
+        comment = fields.get("comment")
+        rows = comment.get("comments") if isinstance(comment, dict) else None
+        if (
+            not isinstance(rows, list)
+            or len(rows) != len(ticket.comments)
+            or (isinstance(comment, dict) and isinstance(total := comment.get("total"), int) and total > len(rows))
+        ):
+            notices.append("Jira comments may be incomplete. Check the ticket before relying on hints.")
+    return ticket, notices
+
+
+DRIFT_CHECKED = "drift.checked"
+
+
+def check_drift_for(
+    conn: sqlite3.Connection, cas: CAS, run: RunRecord, fetch_ticket: Callable[[str], Ticket], *, once: bool = False
+) -> tuple[str, str]:
+    if once and events.of_type(conn, DRIFT_CHECKED, run_id=run.run_id):
+        return "", ""
+    kind = error = ""
+    if run.ticket_key and run.ticket_hash and run.status not in _CLOSED:
+        try:
+            ticket = fetch_ticket(run.ticket_key)
+        except HydrateError as e:
+            error = f"drift not checked: {e}"
+        else:
+            kind = check_drift(conn, cas, run.run_id, ticket)
+    if once:
+        with db.write(conn):
+            events.append(conn, run.run_id, fsm.COORDINATOR, DRIFT_CHECKED, {})
+    return kind, error

@@ -100,9 +100,7 @@ def add_sighting(
     )
     if not cur.rowcount:
         conn.execute(
-            "UPDATE bug_sightings SET own_change=CASE WHEN EXISTS("
-            "SELECT 1 FROM decisions d WHERE d.run_id=bug_sightings.run_id AND d.bug_id=bug_sightings.bug_id "
-            "AND d.answer IS NOT NULL) THEN own_change ELSE max(own_change,?) END, trace_id=coalesce(?,trace_id),"
+            "UPDATE bug_sightings SET own_change=max(own_change,?), trace_id=coalesce(?,trace_id),"
             " evidence_cas=coalesce(?,evidence_cas),ts_ms=max(ts_ms,?) WHERE bug_id=? AND run_id=? AND strike=?",
             (int(own_change), trace_id, evidence_cas, ts, bug_id, run_id, strike),
         )

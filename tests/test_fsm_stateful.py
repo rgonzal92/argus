@@ -38,7 +38,8 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, sweeps, triage
+from argus.engine import decisions as policy
+from argus.engine import fsm, hydrator, leases, obligations, planner, prepass, summary, sweeps, triage
 from argus.engine.hydrator import HydrateError, PageRef
 from argus.engine.leases import StaleLease
 from argus.engine.planner import PlanError
@@ -55,7 +56,7 @@ ROUTES = ("/dashboard", "/items", "/members")
 OWN, OTHER = "web:src/dashboard/DashboardPage.tsx", "web:src/shared/Badge.tsx"
 TICKET = "Badge count\nAC1: the badge on /dashboard shows the count\nAC2: the list on /items loads"
 CHANGED = TICKET + "\nAC3: the list on /members loads"
-REFUSED = (fsm.FsmError, PlanError, HydrateError, StaleLease, PrepassError)
+REFUSED = (policy.DecisionError, fsm.FsmError, PlanError, HydrateError, StaleLease, PrepassError)
 MAX_EXPLORERS = 2
 OUTCOMES = st.sampled_from(["clean", "clean", "anomaly", "error", "finding", "ac"])
 
@@ -88,6 +89,9 @@ class Facts:
 
     def services(self, page_id: int) -> list[str]:
         return ["stats"]
+
+    def criterion_hint(self, page_id: int, text: str) -> str:
+        return ""
 
     def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str] | None:
         files = {"/dashboard": {OWN}, "/items": {OTHER}}.get(self.route[page_id])
@@ -231,7 +235,7 @@ class RunMachine(RuleBasedStateMachine):
             elif s is S.AWAITING_CLOSE_DECISION:
                 self._close_gate(run, data)
             elif s is S.CLOSED:
-                fsm.report(self.conn, r, "human")
+                summary.report(self.conn, r, "human")
         except REFUSED:
             pass
 
@@ -284,7 +288,9 @@ class RunMachine(RuleBasedStateMachine):
         elif choice == "record" and held:
             page = data.draw(st.sampled_from(held))
             assert page.lease_id
-            mine = dispatcher.owed(self.conn, page, status=OB.OPEN)  # the step's: a criterion's, or its page's
+            mine = obligations.by_step(self.conn, page.run_id, status=OB.OPEN).get(
+                (page.page_id, page.step), []
+            )  # the step's: a criterion's, or its page's
             seen = [s.bug_id for s in bugs.run_sightings(self.conn, r)]
             resolutions: dict[int, tuple[ObligationStatus, str | None, str | None]] = {}
             for o in mine:
@@ -466,5 +472,5 @@ def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_pa
     asyncio.run(prepass.run(conn, r, EnvReport(build="a", healthy=True), clean, facts=facts))
     logs.trace(conn, r)
     logs.submit(conn, r, [[]])
-    reported, _ = fsm.report(conn, r, "human")
+    reported, _ = summary.report(conn, r, "human")
     assert (reported.status, reported.qa_status) == (S.REPORTED, QAStatus.PASSED)

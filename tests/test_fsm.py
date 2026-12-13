@@ -3,6 +3,9 @@ Gates (6.4), QA Status (6.5), advance() and the Run commands."""
 
 import sqlite3
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -25,7 +28,8 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import fsm, sweeps, triage, unverified
+from argus.engine import decisions as policy
+from argus.engine import fsm, summary, sweeps, triage, unverified
 from argus.engine.fsm import TRANSITIONS, FsmError, GuardRefused, IllegalTransition, StaleStatus
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
@@ -707,13 +711,13 @@ def test_answering_another_question_leaves_own_change_alone(conn: sqlite3.Connec
 
 
 def test_affirmative_reads_the_first_word() -> None:
-    assert [fsm.affirmative(t) for t in ("Yes.", "y", "own", "OK go", "continue on b")] == [True] * 5
-    assert [fsm.affirmative(t) for t in ("no", "not own", "", "maybe yes", "nope")] == [False] * 5
+    assert [policy.affirmative(t) for t in ("Yes.", "y", "own", "OK go", "continue on b")] == [True] * 5
+    assert [policy.affirmative(t) for t in ("no", "not own", "", "maybe yes", "nope")] == [False] * 5
 
 
 def test_answer_an_unknown_decision(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_PLAN_APPROVAL, review=True)
-    with pytest.raises(FsmError, match="no decision"):
+    with pytest.raises(policy.DecisionError, match="no decision"):
         fsm.answer(conn, run_id, 999, "yes")
 
 
@@ -837,7 +841,7 @@ def test_report_stages_the_verification_comment_and_publishes_nothing(conn: sqli
     _ob(conn, run_id, status=OB.VERIFIED)
     _ob(conn, run_id, ref=AC2, status=OB.WAIVED)
     _bug(conn, run_id, title="Badge shows NaN")
-    run, draft = fsm.report(conn, run_id, "coordinator")
+    run, draft = summary.report(conn, run_id, "coordinator")
     assert run.status is S.REPORTED
     assert draft is not None
     assert (draft.action, draft.target_key, draft.run_id) == (DraftAction.COMMENT, KEY, run_id)
@@ -856,7 +860,7 @@ def test_report_stages_the_verification_comment_and_publishes_nothing(conn: sqli
 def test_report_cleans_and_masks_the_comment(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.CLOSED)
     _bug(conn, run_id, title="Badge leaks token=s3cr3tvalue\u200b and \u202eflips")
-    _, draft = fsm.report(conn, run_id, "coordinator")
+    _, draft = summary.report(conn, run_id, "coordinator")
     assert draft is not None
     body = str(draft.payload["body"])
     assert "s3cr3tvalue" not in body and "token=[masked]" in body
@@ -867,14 +871,14 @@ def test_report_is_refused_while_a_fixture_is_live(conn: sqlite3.Connection) -> 
     run_id = _run_at(conn, S.CLOSED)
     _fixture(conn, run_id)
     with pytest.raises(GuardRefused, match="T13"):
-        fsm.report(conn, run_id, "coordinator")
+        summary.report(conn, run_id, "coordinator")
     assert _run(conn, run_id).status is S.CLOSED
     assert conn.execute("SELECT count(*) FROM jira_drafts").fetchone()[0] == 0
 
 
 def test_an_explore_report_stages_no_draft(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.CLOSED, mode=RunMode.EXPLORE)
-    run, draft = fsm.report(conn, run_id, "coordinator")
+    run, draft = summary.report(conn, run_id, "coordinator")
     assert (run.status, draft) == (S.REPORTED, None)
 
 
@@ -889,7 +893,7 @@ def test_a_terminal_run_refuses_every_command(conn: sqlite3.Connection, status: 
         lambda: fsm.requeue(conn, run_id),
         lambda: fsm.close(conn, run_id, "human"),
         lambda: fsm.abort(conn, run_id, "x", "human"),
-        lambda: fsm.report(conn, run_id, "human"),
+        lambda: summary.report(conn, run_id, "human"),
     ]
     for command in commands:
         with pytest.raises(FsmError):
@@ -1036,29 +1040,6 @@ def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connec
     assert events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run_id)[-1].payload["left_out"] == 5
 
 
-def test_a_pause_says_why_the_run_waits_and_an_older_one_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
-    run_id = _run_at(conn, S.PREPASS_RUNNING)
-    conn.execute("UPDATE runs SET build = 'a' WHERE run_id = ?", (run_id,))
-    older: list[tuple[dict[str, JsonValue], str]] = [  # T7 as it was written before the `pause` field
-        ({"build": "a", "decision": 1, "env": "health: HTTP 500"}, "env"),
-        ({"build": "b", "decision": 2, "env": None}, "build"),  # another Build than the Run's
-        ({"build": "a", "decision": 3, "env": None}, "sign-in"),
-        ({"build": None, "decision": 4, "env": None}, "sign-in"),  # the Build was unknown
-    ]
-    with db.write(conn):
-        for body, _ in older:
-            events.append(conn, run_id, fsm.PREPASS, fsm.TRANSITION_EVENT, {**body, "transition": "T7"})
-    run = _run(conn, run_id)
-    assert [p["pause"] for p in fsm.pauses(conn, run)] == [why for _, why in older]
-    with db.write(conn):  # written now: the field says it, whatever the shape
-        fsm.pause(conn, run_id, "sign-in", "sign-in expired: sign in again", "b", 7)
-    last = fsm.pauses(conn, run)[-1]
-    assert (last["pause"], last["build"], last["env"], last["transition"]) == ("sign-in", "b", None, "T7")
-    assert events.of_type(conn, fsm.TRANSITION_EVENT, run_id=run_id)[-1].actor == fsm.PREPASS
-    assert _status(conn, run_id) is S.AWAITING_PLAN_APPROVAL and decisions.get(conn, int(str(last["decision"])))
-    assert [p["decision"] for p in fsm.pauses(conn, run, after_seq=2)] == [3, 4, last["decision"]]
-
-
 def _lease(conn: sqlite3.Connection, run_id: str, route: str) -> str:
     _page(conn, run_id, route)
     with db.write(conn):
@@ -1134,7 +1115,7 @@ def test_answer_refuses_another_runs_own_question(conn: sqlite3.Connection) -> N
     run_a, run_b = _run_at(conn, S.AWAITING_CLOSE_DECISION), _run_at(conn, S.AWAITING_CLOSE_DECISION)
     bug = _bug(conn, run_b)
     asked = decisions.ask(conn, f"cannot place {bug}", run_id=run_b, gate="close", bug_id=bug, blocking=True)
-    with pytest.raises(FsmError, match=f"decision {asked} is {run_b}'s"):
+    with pytest.raises(policy.DecisionError, match=f"decision {asked} is {run_b}'s"):
         fsm.answer(conn, run_a, asked, "yes")
     got = decisions.get(conn, asked)
     assert got is not None and got.answer is None
@@ -1149,7 +1130,11 @@ def test_unlinked_bug_blocks_and_explains_close(conn: sqlite3.Connection, status
     bug_id = _bug(conn, r, status=status, own=True)
     run = fsm.close(conn, r, "human")
     assert run.qa_status is QAStatus.BLOCKED
-    for text in (run_view.status(conn, r), run_view.report_md(conn, run, None), fsm.comment(conn, run)):
+    for text in (
+        run_view.status(summary.status(conn, r)),
+        run_view.report_md(summary.report_data(conn, run.run_id)),
+        summary.comment(conn, run),
+    ):
         assert bug_id in text and "no failed obligation" in text
     b = bugs.get(conn, bug_id)
     assert b and "evidence -" in tables.bug_detail(conn, b, bugs.sightings(conn, bug_id))
@@ -1169,3 +1154,22 @@ def test_page_stays_open_for_sweep_and_bug_check(conn: sqlite3.Connection) -> No
     triage.record_reverify(conn, r, bug, None)
     assert _run(conn, r).status is S.CLOSED
     assert coverage.for_run(conn, r, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.UNVERIFIED
+
+
+def test_concurrent_starts_resume_the_same_run(tmp_path: Path) -> None:
+    path = tmp_path / "shared.db"
+    db.connect(path).close()
+    ready = Barrier(2)
+
+    def worker() -> tuple[str, bool]:
+        conn = db.connect(path)
+        try:
+            ready.wait(timeout=5)
+            run, resumed = fsm.start_or_resume(conn, mode=RunMode.VERIFY, ticket_key=KEY, signed_in=True)
+            return run.run_id, resumed
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = [future.result() for future in [pool.submit(worker), pool.submit(worker)]]
+    assert a[0] == b[0] and a[1] != b[1]

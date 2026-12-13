@@ -6,6 +6,8 @@ QA verification of a web app from Jira tickets: argus plans what a ticket's chan
 
 ### Runs
 
+**Pause** — A break in the pre-pass while a person decides how to proceed after a failed environment check, an expired sign-in, or a Build change.
+
 **Run**:
 One verification of a ticket, or one exploration of pages, from its start to its report.
 _Avoid_: batch, session, job

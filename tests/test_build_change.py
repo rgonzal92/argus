@@ -21,8 +21,9 @@ from argus.core.enums import (
 )
 from argus.core.models import JsonValue
 from argus.engine import build_change, fsm, leases, prepass, unverified
+from argus.engine import decisions as policy
 from argus.engine.ports import EnvReport, PageOutcome
-from argus.store import coverage, db, decisions, events, run_pages
+from argus.store import coverage, db, decisions, events, run_pages, runs
 
 S, K, OB, Q = RunStatus, ObligationKind, ObligationStatus, PageQueueStatus
 KEY, AC1, AC2 = pre.KEY, pre.AC1, pre.AC2
@@ -80,7 +81,7 @@ def test_without_review_the_first_build_change_starts_over_by_itself_and_the_sec
     (asked,) = decisions.open_blocking(conn, None, run_id)
     assert pre._get(conn, run_id).status is S.AWAITING_PLAN_APPROVAL and "from b to c" in asked.question
     assert fsm.next_step(conn, run_id) == f"argus run plan {run_id} --answer {asked.decision_id} <answer>"
-    (paused,) = fsm.pauses(conn, pre._get(conn, run_id))  # the event says what it is: no reader guesses
+    (paused,) = policy.pauses(conn, pre._get(conn, run_id))  # the event says what it is: no reader guesses
     assert (paused["pause"], paused["build"], paused["decision"]) == ("build", "c", asked.decision_id)
     fsm.answer(conn, run_id, asked.decision_id, "yes")  # no --review: the Gate passes on the answer
     assert _seen(conn, run_id, "c") and pre._get(conn, run_id).build == "c"
@@ -145,7 +146,7 @@ def test_a_yes_to_an_unhealthy_app_on_another_build_is_not_a_yes_to_that_build(c
     assert not prepass.apply_env(conn, run_id, down)  # the failure is waved on; the Build is asked about
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
     assert "The Build changed from a to b" in asked.question and pre._get(conn, run_id).build == "a"
-    assert [p["pause"] for p in fsm.pauses(conn, pre._get(conn, run_id))] == ["env", "build"]
+    assert [p["pause"] for p in policy.pauses(conn, pre._get(conn, run_id))] == ["env", "build"]
 
 
 def test_a_refused_build_change_changes_nothing_and_leaves_only_an_abort(conn: sqlite3.Connection) -> None:
@@ -172,7 +173,7 @@ def test_a_sign_in_pause_before_a_build_change_does_not_read_as_a_refused_build(
     (asked,) = decisions.open_blocking(conn, KEY, run_id)
     fsm.answer(conn, run_id, asked.decision_id, "signed in again")
     assert _seen(conn, run_id, "b")
-    assert [p["pause"] for p in fsm.pauses(conn, pre._get(conn, run_id))] == ["sign-in"]
+    assert [p["pause"] for p in policy.pauses(conn, pre._get(conn, run_id))] == ["sign-in"]
     assert fsm.next_step(conn, run_id) == f"argus run prepass {run_id}"
 
 
@@ -286,4 +287,13 @@ def test_old_sign_in_pause_before_a_switch(conn: sqlite3.Connection) -> None:
     with db.write(conn):
         events.append(conn, r, "prepass", fsm.TRANSITION_EVENT, {"transition": "T7", "build": "a"})
     assert _seen(conn, r, "b")
-    assert fsm.pauses(conn, pre._get(conn, r))[0]["pause"] == "sign-in"
+    assert policy.pauses(conn, pre._get(conn, r))[0]["pause"] == "sign-in"
+
+
+def test_close_only_fetches_a_known_build(conn: sqlite3.Connection) -> None:
+    rid = machine._run_at(conn, RunStatus.EXPLORING)
+    run = machine._run(conn, rid)
+    assert build_change.check_at_close(conn, run, lambda: pytest.fail("unexpected fetch")) == ""
+    runs.set_fields(conn, rid, {"build": "a"})
+    run = machine._run(conn, rid)
+    assert build_change.check_at_close(conn, run, lambda: None) == ""

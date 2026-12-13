@@ -20,6 +20,8 @@ from argus.core.enums import TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue
 from argus.core.sanitize import est_tokens, mask
+from argus.engine import hydrator
+from argus.integrations import jira
 from argus.integrations.vault import Vault
 from argus.store import db, events
 from argus.store.cas import CAS
@@ -245,6 +247,14 @@ class Ctx:
             notes = []
             self._notices.set(notes)
         return notes
+
+    def ticket(self, key: str) -> hydrator.Ticket:
+        try:
+            ticket, notices = hydrator.ticket_with_notices(jira.view_for(key, self.config.jira))
+        except jira.JiraError as e:
+            raise hydrator.HydrateError(str(e)) from e
+        self.notices.extend(notices)
+        return ticket
 
     def db(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)

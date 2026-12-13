@@ -133,7 +133,9 @@ def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int, ttl_ms: int)
     """Push the lease's expiry to now + ttl_ms. False when the lease is no longer held (expired and re-queued,
     finished or released)."""
     cur = conn.execute(
-        "UPDATE run_pages SET lease_expires_ms = ? WHERE lease_id = ? AND status = 'CLAIMED'", (now + ttl_ms, lease_id)
+        "UPDATE run_pages SET lease_expires_ms = ? WHERE lease_id = ? AND status = 'CLAIMED'"
+        " AND lease_expires_ms > ? AND run_id IN (SELECT run_id FROM runs WHERE status NOT IN ('REPORTED','ABORTED'))",
+        (now + ttl_ms, lease_id, now),
     )
     return cur.rowcount == 1
 
@@ -195,3 +197,14 @@ def requeue(conn: sqlite3.Connection, run_id: str, steps: Iterable[tuple[int, st
         [(run_id, p, s) for p, s in steps],
     )
     return cur.rowcount
+
+
+def limiting_lease(
+    conn: sqlite3.Connection, run_id: str, now: int, limit: int, *, one_per_run: bool = False
+) -> RunPage | None:
+    """The live Lease to wait for when a claim would exceed either limit."""
+    busy = live_leases(conn, now)
+    own = next((p for p in busy if p.run_id == run_id), None)
+    if len(busy) >= limit:
+        return own or busy[0]
+    return own if one_per_run else None

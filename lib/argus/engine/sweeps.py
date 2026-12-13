@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Sequence
+from contextlib import suppress
 from typing import NamedTuple
 
 import msgspec
@@ -244,3 +245,27 @@ def record(
         events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
         fsm.advance(conn, run_id)
         return outcome, left_out
+
+
+def prepare_from_grafana(
+    conn: sqlite3.Connection, run_id: str, config: GrafanaConfig, facts: CodeFacts, *, grafana_reply: JsonValue = None
+) -> tuple[Plan | None, bool]:
+    source = None
+    if grafana_reply is not None:
+        with suppress(ValueError):
+            source = observability.grafana_sources(grafana_reply, config.service_label, kinds=("loki",))[0][0]
+    plan = prepare(conn, run_id, config, facts, source=source)
+    missing = plan is None and grafana_reply is not None
+    if missing:
+        record(conn, run_id, None, facts=facts, config=config, plan_id=None, no_source=True)
+    return plan, missing
+
+
+def outcome_note(conn: sqlite3.Connection, run_id: str) -> tuple[str, int]:
+    """The last sweep's PARTIAL line when the call cap cut it short and nothing failed; else ''."""
+    swept = events.of_type(conn, SWEEP_RECORDED, run_id=run_id)
+    p = swept[-1].payload if swept else {}
+    left, done = p.get("left_out"), p.get("swept")
+    if p.get("outcome") != "UNVERIFIED" or not isinstance(left, int) or not isinstance(done, int) or not left:
+        return "", left if isinstance(left, int) else 0
+    return unverified.partial(done, left), left

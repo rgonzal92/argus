@@ -1,6 +1,10 @@
 """views/tables.py map_status: the mapper batch's header counts the rows it prints."""
 
+import sqlite3
+
+import test_triage as triage
 from argus.codemap.status import MapperRow, MapStatus
+from argus.store import bugs
 from argus.views import tables
 
 TOTALS = {"nodes": 10, "edges": 90, "unresolved_edges": 500}
@@ -37,3 +41,17 @@ def test_imports_of_git_ignored_files_say_to_run_code_generation() -> None:
     out = tables.map_status(MapStatus(TOTALS, [], [], 0, [], generated=(("web", 300),)))
     assert "web imports: 300 imports of git-ignored files" in out and "run the app's code generation" in out
     assert "git-ignored" not in tables.map_status(MapStatus(TOTALS, [], [], 0, []))
+
+
+def test_two_strikes_share_one_placement_read(conn: sqlite3.Connection) -> None:
+    run = triage._run(conn)
+    key = triage._observe(conn, run.run_id)
+    triage._reverify(conn, run.run_id, key, True)
+    reads = []
+    conn.set_trace_callback(lambda sql: reads.append(sql) if "bug.observed" in sql else None)
+    try:
+        text = tables.bug_detail(conn, triage._bug(conn, key), bugs.run_sightings(conn, run.run_id))
+        assert "strike 1" in text and "strike 2" in text
+        assert len(reads) == 1
+    finally:
+        conn.set_trace_callback(None)

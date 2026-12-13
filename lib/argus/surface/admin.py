@@ -26,7 +26,8 @@ from argus.core import policy as pol
 from argus.core import sandbox
 from argus.core.auth import AuthStatus
 from argus.core.config import SESSION, WorkspaceConfig, channel_installed, parse_config, parse_policy
-from argus.core.models import DoctorCheck, GrafanaSource
+from argus.core.models import DoctorCheck
+from argus.core.observability import grafana_sources
 from argus.core.sanitize import mask
 from argus.integrations.vault import VaultError
 from argus.store import bugs, db, fs, grafana, navigation, pages
@@ -117,33 +118,6 @@ def sandbox_settings(existing: object, secret: Sequence[Path] = ()) -> dict[str,
         return box | {"excludedCommands": excluded}
     preset = {"autoAllowBashIfSandboxed": False}  # a sandboxed command still asks, unless the user chose otherwise
     return preset | box | {"enabled": True, "excludedCommands": excluded, "filesystem": fs}
-
-
-def _named(name: str, uid: str) -> str:
-    return f"{name!r} (uid {uid})" if name else f"uid {uid}"
-
-
-def grafana_sources(
-    doc: object, service_label: str, picks: Sequence[str] = (), kinds: Sequence[str] = ("loki", "tempo")
-) -> list[tuple[GrafanaSource, str]]:
-    """Select one source of each kind in `kinds` from a list_datasources reply; other kinds are not looked at, so
-    two Tempo sources cannot hide a single Loki one."""
-    items = doc.get("datasources") if isinstance(doc, dict) else doc
-    usable = [d for d in items if isinstance(d, dict) and d.get("uid")] if isinstance(items, list) else []
-    found = {(str(d["uid"]), str(d.get("name") or "")): d["type"] for d in usable if d.get("type") in kinds}
-    if not found:
-        raise ValueError("no Loki or Tempo datasource in the list")
-    if unknown := [p for p in picks if not any(p in s for s in found)]:
-        raise ValueError(f"{', '.join(unknown)} names no Loki or Tempo datasource in the list")
-    out = []
-    for kind in sorted(set(found.values())):
-        every = [s for s, k in found.items() if k == kind]
-        chosen = [s for s in every if set(s) & set(picks)] if len(every) > 1 else every
-        if len(chosen) != 1:
-            listed = "; ".join(_named(name, uid) for uid, name in every)
-            raise ValueError(f"{len(every)} {kind} datasources, pick one with --uid <uid> or --name <name>: {listed}")
-        out.append((GrafanaSource(kind=kind, datasource_uid=chosen[0][0], service_label=service_label), chosen[0][1]))
-    return out
 
 
 def jira_fields(mapped: Mapping[str, str], export: object) -> tuple[bool, str]:

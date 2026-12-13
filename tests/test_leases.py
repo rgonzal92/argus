@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from argus.core.config import GrafanaConfig, GrafanaTools
 from argus.core.enums import (
     BudgetMode,
+    BugStatus,
     ObligationKind,
     ObligationStatus,
     PageQueueStatus,
@@ -17,12 +19,26 @@ from argus.core.enums import (
     RunMode,
     RunStatus,
     Severity,
+    TokenKind,
 )
-from argus.core.models import BugObservation, JsonValue
-from argus.engine import fsm, leases, unverified
-from argus.engine.leases import StaleLease
-from argus.engine.ports import BROWSER_STEP, EXPECT_OP, ac_macro_name
-from argus.store import bugs, coverage, db, events, run_pages, runs
+from argus.core.models import BugObservation, JsonValue, Locator, RunPage, RunRecord
+from argus.core.sanitize import est_tokens
+from argus.engine import fsm, leases, summary, unverified
+from argus.engine.leases import BRIEF_CAP, PageRow, StaleLease
+from argus.engine.ports import BROWSER_STEP, EXPECT_OP, NET_TRACE, PREPASS_PAGE, ac_macro_name
+from argus.store import (
+    bugs,
+    coverage,
+    db,
+    decisions,
+    events,
+    grafana,
+    navigation,
+    observed,
+    route_values,
+    run_pages,
+    runs,
+)
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
 from argus.views import run as view
@@ -205,12 +221,14 @@ def test_concurrent_claims_never_hand_out_the_same_page(tmp_path: Path) -> None:
 def test_heartbeat_extends_a_live_lease_only(conn: sqlite3.Connection) -> None:
     run_id, _ = _run(conn, {"/a": 1.0, "/b": 1.0})
     claim = _claim(conn, run_id, 1_000, max_explorers=1)
-    assert leases.heartbeat(conn, claim.lease_id, now=100_000)
+    assert run_pages.heartbeat(conn, claim.lease_id, ttl_ms=TTL, now=100_000)
     (page,) = [p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id]
     assert page.lease_expires_ms == 100_000 + TTL
     assert leases.claim(conn, run_id, now=1_000 + TTL, max_explorers=1) is None  # not expired: pushed out
-    assert not leases.heartbeat(conn, claim.lease_id, now=100_000 + TTL)  # expired, even before a claim saw it
-    assert not leases.heartbeat(conn, "lease_unknown", now=1)
+    assert not run_pages.heartbeat(
+        conn, claim.lease_id, ttl_ms=TTL, now=100_000 + TTL
+    )  # expired, even before a claim saw it
+    assert not run_pages.heartbeat(conn, "lease_unknown", ttl_ms=TTL, now=1)
     assert "lease.heartbeat" not in _types(conn, run_id)
 
 
@@ -236,9 +254,11 @@ def test_the_brief_of_a_live_lease_is_rebuilt_and_a_stale_lease_is_refused(conn:
 def test_release_requeues_then_blocks_on_the_second_attempt(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     first = _claim(conn, run_id, 1_000)
-    assert leases.release(conn, first.lease_id, reason="SubagentStop", now=1_001) is P.QUEUED
+    page = leases.release(conn, first.lease_id, reason="SubagentStop", now=1_001)
+    assert page and page.status is P.QUEUED
     second = _claim(conn, run_id, 1_002)
-    assert leases.release(conn, second.lease_id, reason="SubagentStop", now=1_003) is P.BLOCKED
+    page = leases.release(conn, second.lease_id, reason="SubagentStop", now=1_003)
+    assert page and page.status is P.BLOCKED
     assert leases.release(conn, second.lease_id, reason="again", now=1_004) is None
     assert _status(conn, run_id) == {ids["/a"]: P.BLOCKED}
     released = events.of_type(conn, "lease.released", run_id=run_id)
@@ -292,15 +312,17 @@ def test_an_expiry_that_blocks_another_runs_last_page_ends_its_exploring(conn: s
 def test_an_abort_ends_the_runs_leases(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0, "/b": 1.0})
     other, _ = _run(conn, {"/c": 1.0})
+    run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
     claim = _claim(conn, run_id, 1_000, max_explorers=1)
     assert leases.claim(conn, other, now=1_001, max_explorers=1) is None
     fsm.abort(conn, run_id, "wrong build", "human")
-    assert not leases.heartbeat(conn, claim.lease_id, now=1_002)
+    assert not run_pages.heartbeat(conn, claim.lease_id, ttl_ms=TTL, now=1_002)
     with pytest.raises(StaleLease):
         leases.record_page(conn, claim.lease_id, outcome="done", resolutions={}, now=1_003)
     assert _claim(conn, other, 1_004, max_explorers=1)
     assert _status(conn, run_id) == {ids["/a"]: P.QUEUED, ids["/b"]: P.QUEUED}
     (released,) = events.of_type(conn, "lease.released", run_id=run_id)
+    assert released.payload["step"] == AC1
     assert (released.page_id, released.payload["lease_id"]) == (ids["/a"], claim.lease_id)
 
 
@@ -308,7 +330,7 @@ def test_a_lease_of_a_terminal_run_is_not_live(conn: sqlite3.Connection) -> None
     run_id, _ = _run(conn, {"/a": 1.0})
     claim = _claim(conn, run_id, 1_000)
     conn.execute("UPDATE runs SET status = 'ABORTED' WHERE run_id = ?", (run_id,))  # a lease left over
-    assert not leases.heartbeat(conn, claim.lease_id, now=1_001)
+    assert not run_pages.heartbeat(conn, claim.lease_id, ttl_ms=TTL, now=1_001)
     with pytest.raises(StaleLease):
         leases.record_page(conn, claim.lease_id, outcome="done", resolutions={}, now=1_002)
 
@@ -380,7 +402,7 @@ def test_a_no_match_is_an_answer_not_a_slip_and_is_not_retried(conn: sqlite3.Con
     (ob,) = coverage.for_run(conn, run_id)
     assert (ob.status, ob.waiver_reason) == (ObligationStatus.UNVERIFIED, "no matching item")  # stored with it
     run = runs.get(conn, run_id)
-    assert run and f"{AC1}: " in fsm.comment(conn, run) and "no matching item" in fsm.comment(conn, run)
+    assert run and f"{AC1}: " in summary.comment(conn, run) and "no matching item" in summary.comment(conn, run)
 
 
 def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn: sqlite3.Connection) -> None:
@@ -616,7 +638,7 @@ def test_record_page_files_a_finding_in_the_same_write(conn: sqlite3.Connection)
     ac = coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves", page_id=ids["/a"])
     odd = coverage.add(conn, run_id, ObligationKind.ANOMALY, "odd", "Odd", page_id=ids["/a"])
     lease = _claim(conn, run_id, 1_000).lease_id
-    obs = BugObservation(route_pattern="/a", title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
+    obs = BugObservation(title="Badge NaN", symptom="NaN", severity=Severity.HIGH)
     finding = leases.Finding(obs, own_change=True, expect_text="NaN for cookie: sid=abc123")
     res = {ac: (ObligationStatus.VERIFIED, None, None), odd: (ObligationStatus.FAILED, None, None)}
     _did(conn, run_id, lease, ids["/a"])
@@ -743,7 +765,7 @@ def test_criterion_blocks_are_independent_of_the_page_and_each_other(conn: sqlit
         run_pages.add(conn, run_id, pid, PageReason.TICKET, 2.0, step=step)
         claim = _claim(conn, run_id, 1000)
         leases.record_page(conn, claim.lease_id, outcome="blocked", resolutions={}, reason=reason, now=1001)
-    out = view.status(conn, run_id)
+    out = view.status(summary.status(conn, run_id))
     assert f"/a [{AC1}]: first issue" in out and f"/a [AC-{2}]: second issue" in out
     assert coverage.for_run(conn, run_id)[0].status is ObligationStatus.VERIFIED
     with db.write(conn):
@@ -751,7 +773,7 @@ def test_criterion_blocks_are_independent_of_the_page_and_each_other(conn: sqlit
     for n in range(leases.MAX_ATTEMPTS):
         claim = _claim(conn, run_id, 2000 + n)
         leases.release(conn, claim.lease_id, reason="SubagentStop", now=2000 + n)
-    out = view.status(conn, run_id)
+    out = view.status(summary.status(conn, run_id))
     assert "first issue" not in out and f"/a [{AC1}]: Lease released on last attempt" in out
 
 
@@ -780,3 +802,418 @@ def test_close_requeues_only_the_blocked_criterion(conn: sqlite3.Connection) -> 
     again = _claim(conn, run_id, 1004)
     assert other.ref in again.brief and AC1 not in again.brief
     assert leases.claim(conn, run_id, now=1005) is None
+
+
+B = BudgetMode
+Q, C = PageQueueStatus.QUEUED, PageQueueStatus.CLEARED
+AC2 = f"AC-{2}"
+TRACE = "0123456789abcdef0123456789abcdef"
+OK_TRACE = "f" * 32  # of a call that went through
+ARCHETYPES = ("clean_nav", "clean_no_nav", "anomaly", "error", "open_ac")
+
+
+def _dispatch_run(conn: sqlite3.Connection, budget: BudgetMode, ts_ms: int = 1_000) -> RunRecord:
+    run = runs.create(conn, mode=RunMode.VERIFY, ticket_key="DEMO-7", budget=budget, ts_ms=ts_ms)
+    conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (RunStatus.PREPASS_RUNNING.value, run.run_id))
+    return run
+
+
+def _page(conn: sqlite3.Connection, run_id: str, route: str, result: PrepassResult, *, nav: bool) -> int:
+    page_id = ensure_page(conn, route)
+    run_pages.add(conn, run_id, page_id, PageReason.IMPACT, 1.0)
+    run_pages.set_prepass(conn, run_id, page_id, result)
+    if nav:
+        navigation.save_locator(conn, Locator(page_id=page_id, intent="save button", test_id="save"), "b1")
+    return page_id
+
+
+def _archetypes(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
+    ids = {
+        "clean_nav": _page(conn, run_id, "/clean", PrepassResult.CLEAN, nav=True),
+        "clean_no_nav": _page(conn, run_id, "/bare", PrepassResult.CLEAN, nav=False),
+        "anomaly": _page(conn, run_id, "/odd", PrepassResult.ANOMALY, nav=True),
+        "error": _page(conn, run_id, "/down", PrepassResult.ERROR, nav=True),
+        "open_ac": _page(conn, run_id, "/ac", PrepassResult.CLEAN, nav=True),
+    }
+    coverage.add(conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saving shows a toast", page_id=ids["open_ac"])
+    done = coverage.add(
+        conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC2, "Badge is green", page_id=ids["clean_nav"]
+    )
+    coverage.resolve(conn, done, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+    return ids
+
+
+def _saved(conn: sqlite3.Connection, run_id: str) -> list[tuple[int, int]]:
+    rows = conn.execute(
+        "SELECT page_id, est_tokens FROM token_ledger WHERE run_id = ? AND kind = 'prepass_saved' ORDER BY page_id",
+        (run_id,),
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
+def _explored_history(conn: sqlite3.Connection, costs: list[int]) -> None:
+    """An earlier Run whose explored pages cost these many tokens each (brief + browser output)."""
+    old = runs.create(conn, mode=RunMode.EXPLORE, ts_ms=10)
+    for n, cost in enumerate(costs):
+        page_id = ensure_page(conn, f"/old/{n}")
+        run_pages.add(conn, old.run_id, page_id, PageReason.TARGET, 1.0)
+        assert run_pages.claim_next(conn, old.run_id, now=10, ttl_ms=100)
+        events.record_tokens(conn, TokenKind.BRIEF, cost // 2, run_id=old.run_id, page_id=page_id, ts_ms=10)
+        events.record_tokens(conn, TokenKind.BROWSER_OUTPUT, cost - cost // 2, run_id=old.run_id, page_id=page_id)
+
+
+# ---------------------------------------------------------------- decide (pure)
+
+
+def _row(page_id: int, result: PrepassResult | None, *, ac: bool = False, nav: bool = True) -> PageRow:
+    return PageRow(page_id=page_id, prepass=result, open_ac=ac, navigation=nav)
+
+
+ROWS = [
+    _row(1, PrepassResult.CLEAN),
+    _row(2, PrepassResult.CLEAN, nav=False),
+    _row(3, PrepassResult.ANOMALY),
+    _row(4, PrepassResult.ERROR),
+    _row(5, PrepassResult.CLEAN, ac=True),
+]
+
+
+@pytest.mark.parametrize(
+    ("budget", "queued"),
+    [(B.LEAN, {5}), (B.STANDARD, {2, 3, 4, 5}), (B.DEEP, {1, 2, 3, 4, 5})],
+)
+def test_decide_is_the_budget_table(budget: BudgetMode, queued: set[int]) -> None:
+    decided = leases.decide(budget, ROWS)
+    assert decided == {r.page_id: Q if r.page_id in queued else C for r in ROWS}
+
+
+def test_decide_queues_a_page_without_a_prepass_result_in_standard() -> None:
+    assert leases.decide(B.STANDARD, [_row(9, None)]) == {9: Q}
+    assert leases.decide(B.LEAN, [_row(9, None)]) == {9: C}
+
+
+# ---------------------------------------------------------------- apply
+
+
+@pytest.mark.parametrize(
+    ("budget", "queued"),
+    [
+        (B.LEAN, {"open_ac"}),
+        (B.STANDARD, {"open_ac", "anomaly", "error", "clean_no_nav"}),
+        (B.DEEP, set(ARCHETYPES)),
+    ],
+)
+def test_apply_sets_statuses_and_one_saved_row_per_cleared_page(
+    conn: sqlite3.Connection, budget: BudgetMode, queued: set[str]
+) -> None:
+    run = _dispatch_run(conn, budget)
+    ids = _archetypes(conn, run.run_id)
+    with db.write(conn):
+        decided = leases.apply(conn, run.run_id)
+    expect = {ids[name]: Q if name in queued else C for name in ARCHETYPES}
+    assert decided == expect
+    assert {p.page_id: p.status for p in run_pages.for_run(conn, run.run_id)} == expect
+    cleared = sorted(ids[name] for name in ARCHETYPES if name not in queued)
+    assert _saved(conn, run.run_id) == [(p, 0) for p in cleared]  # no history: valued 0
+
+
+def test_apply_needs_the_callers_write(conn: sqlite3.Connection) -> None:
+    run = _dispatch_run(conn, B.STANDARD)
+    _archetypes(conn, run.run_id)
+    with pytest.raises(RuntimeError, match="transaction"):
+        leases.apply(conn, run.run_id)
+
+
+def test_saved_rows_are_valued_at_the_median_explorer_page_cost(conn: sqlite3.Connection) -> None:
+    _explored_history(conn, [100, 900, 200])
+    run = _dispatch_run(conn, B.STANDARD, ts_ms=2_000)
+    ids = _archetypes(conn, run.run_id)
+    with db.write(conn):
+        leases.apply(conn, run.run_id)
+    assert _saved(conn, run.run_id) == [(ids["clean_nav"], 200)]
+
+
+def test_an_even_history_rounds_the_median(conn: sqlite3.Connection) -> None:
+    _explored_history(conn, [100, 201])
+    run = _dispatch_run(conn, B.LEAN, ts_ms=2_000)
+    _archetypes(conn, run.run_id)
+    with db.write(conn):
+        leases.apply(conn, run.run_id)
+    assert {v for _, v in _saved(conn, run.run_id)} == {150}
+
+
+def test_apply_leaves_pages_already_past_the_queue_alone(conn: sqlite3.Connection) -> None:
+    run = _dispatch_run(conn, B.LEAN)
+    ids = _archetypes(conn, run.run_id)
+    run_pages.set_status_many(conn, run.run_id, {ids["error"]: PageQueueStatus.DONE})
+    with db.write(conn):
+        decided = leases.apply(conn, run.run_id)
+    assert ids["error"] not in decided
+    assert {p.page_id: p.status for p in run_pages.for_run(conn, run.run_id)}[ids["error"]] is PageQueueStatus.DONE
+
+
+# ---------------------------------------------------------------- brief
+
+
+def _claimed(conn: sqlite3.Connection, run_id: str, page_id: int) -> RunPage:
+    page = run_pages.claim_next(conn, run_id, now=1, ttl_ms=100)
+    assert page and page.page_id == page_id and page.lease_id
+    return page
+
+
+def _rich_page(conn: sqlite3.Connection, budget: BudgetMode, *, huge: int = 1) -> tuple[RunRecord, RunPage]:
+    run = _dispatch_run(conn, budget)
+    page_id = _page(conn, run.run_id, "/items/:itemId", PrepassResult.ANOMALY, nav=True)
+    filler = " lorem" * huge
+    coverage.add(
+        conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, f"Open criterion one{filler}", page_id=page_id
+    )
+    done = coverage.add(
+        conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC2, "Closed criterion two", page_id=page_id
+    )
+    coverage.resolve(conn, done, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
+    coverage.add(
+        conn, run.run_id, ObligationKind.IMPACTED_PAGE, "/items/:itemId", "Impacted page check", page_id=page_id
+    )
+    for n in range(huge):
+        coverage.add(
+            conn, run.run_id, ObligationKind.ANOMALY, f"odd-{n}", f"Anomaly number {n}{filler}", page_id=page_id
+        )
+        navigation.save_locator(conn, Locator(page_id=page_id, intent=f"intent {n}{filler}", test_id=f"t{n}"), "b1")
+    obs = BugObservation(route_pattern="/items/:itemId", title="Known broken badge", symptom="x", severity=Severity.LOW)
+    bugs.insert_bug(conn, obs, fingerprint="fp1", ts_ms=5)
+    decision = decisions.ask(conn, "Which tenant owns the badge?", page_id=page_id)
+    decisions.answer(conn, decision, "The default tenant")
+    with db.write(conn):
+        failed: dict[str, JsonValue] = {"service": "lending", "failed": "GET /api/items/:id -> 500"}
+        events.append(conn, run.run_id, "prepass", NET_TRACE, failed, page_id=page_id, trace_id=TRACE)
+        events.append(
+            conn, run.run_id, "prepass", NET_TRACE, {"service": "lending"}, page_id=page_id, trace_id=OK_TRACE
+        )
+        seen: dict[str, JsonValue] = {"result": "anomaly", "hits": 7, "error": ""}
+        seen["found"] = ["http_error: GET /api/items/:id -> 500", "console_error: badge is undefined"]
+        events.append(conn, run.run_id, "prepass", PREPASS_PAGE, seen, page_id=page_id)
+    return run, _claimed(conn, run.run_id, page_id)
+
+
+def test_the_brief_gives_the_path_to_open_or_names_the_parts_without_a_value(conn: sqlite3.Connection) -> None:
+    """A brief once named the route pattern only: an explorer that opened '/items/:itemId' as written got a 404."""
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        ready = leases.brief(conn, run, page, cap=1200, route_params={"itemId": "42"})
+        bare = leases.brief(conn, run, page, cap=1200)
+    assert f"\nOpen it: argus browser goto /items/42 --lease {page.lease_id}\n" in ready and "No path" not in ready
+    assert "\nIf the goto fails or the page reads as not found, reach it through the app" in ready
+    no_path = "\nNo path to open: no value for :itemId was learned (a visited URL, a link, the ticket); reach it"
+    assert no_path in bare and "browser goto /items/" not in bare  # never a made-up id
+    assert (
+        f"from: argus browser goto / --lease {page.lease_id}\n" in bare
+        or "from: argus browser goto /items --lease" in bare
+    )
+    assert "\nRecord --blocked only when that fails too, with --reason naming the step that failed.\n" in bare
+    with db.write(conn):
+        route_values.learn(conn, ["https://app.staging.example.com/items/7?tab=1"], "visited", detail="seen by admin")
+        learned = leases.brief(conn, run, page, cap=1200)
+    assert (
+        f"\nOpen it: argus browser goto /items/7 --lease {page.lease_id}\n" in learned
+    )  # learned, opened as configured
+
+
+def test_the_brief_names_what_the_prepass_found_and_lists_only_failed_calls(conn: sqlite3.Connection) -> None:
+    """An anomaly brief listed every trace id the pre-pass saw, a Loki call each, and never said what was wrong."""
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    lines = text.splitlines()
+    at = lines.index("Pre-pass found (7):")
+    assert lines[at + 1 : at + 3] == ["- http_error: GET /api/items/:id -> 500", "- console_error: badge is undefined"]
+    assert at < lines.index("Open obligations:") < lines.index("Failed calls the pre-pass saw:")
+    (call,) = [x for x in lines if x.startswith(f"- {TRACE} ")]
+    assert call.startswith(f"- {TRACE} GET /api/items/:id -> 500: query_loki_logs ")
+    assert OK_TRACE not in text and "left out" not in text
+    with db.write(conn):
+        failed: dict[str, JsonValue] = {"result": "error", "error": "no value for :itemId, so the page was not opened"}
+        events.append(conn, run.run_id, "prepass", PREPASS_PAGE, failed, page_id=page.page_id)
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    assert "\nPre-pass error: no value for :itemId, so the page was not opened\n" in text and "found (" not in text
+
+
+@pytest.mark.parametrize(("calls", "left"), [(0, "cached intents"), (40, "failed calls, cached intents")])
+def test_a_brief_over_its_cap_says_which_sections_it_left_out(conn: sqlite3.Connection, calls: int, left: str) -> None:
+    """A brief over its cap was cut wherever the cap fell, with a count of lines and no word on what they were."""
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        for n in range(60):  # more cached intents than fit
+            navigation.save_locator(conn, Locator(page_id=page.page_id, intent=f"open the row {n} menu" * 4), "b1")
+        for n in range(calls):  # and more failed calls
+            failed: dict[str, JsonValue] = {"service": "lending", "failed": "GET /api/items/:id -> 500"}
+            events.append(conn, run.run_id, "prepass", NET_TRACE, failed, page_id=page.page_id, trace_id=f"{n:032x}")
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    lines = text.splitlines()
+    assert lines[2] == f"[left out to fit the brief: {left}]", "right under the header"
+    assert est_tokens(text) <= BRIEF_CAP[B.STANDARD] and "Cached intents" not in text and "more lines" not in text
+    for kept in ("Pre-pass found (7):", "Open obligations:", "Known broken badge", "The default tenant"):
+        assert kept in text
+    assert ("Failed calls the pre-pass saw:" in text) is (calls == 0)
+
+
+def test_the_brief_holds_what_the_explorer_needs(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    assert text.startswith("<untrusted_evidence")
+    for needle in (
+        "/items/:itemId",
+        str(page.lease_id),
+        AC1,
+        "Open criterion one",
+        "Impacted page check",
+        "Known broken badge",
+    ):
+        assert needle in text
+    assert "The default tenant" in text
+    assert "intent 0" in text
+    assert TRACE in text
+    assert 'app=\\"lending\\"' in text  # the synthesized LogQL selector, JSON-escaped
+    assert "Closed criterion two" not in text
+    (row,) = conn.execute("SELECT kind, page_id, est_tokens FROM token_ledger WHERE run_id = ?", (run.run_id,))
+    assert tuple(row) == ("brief", page.page_id, est_tokens(text))
+
+
+def test_a_lean_brief_names_only_the_open_acceptance_criteria(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.LEAN)
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN], service_label="app")
+    assert AC1 in text
+    assert "Open criterion one" in text
+    for absent in (AC2, "Closed criterion two", "Impacted page check", "Anomaly number", TRACE):
+        assert absent not in text
+
+
+@pytest.mark.parametrize(("budget", "cap"), [(B.LEAN, 600), (B.STANDARD, 1200), (B.DEEP, 1200)])
+def test_brief_caps_hold_with_huge_inputs(conn: sqlite3.Connection, budget: BudgetMode, cap: int) -> None:
+    assert BRIEF_CAP[budget] == cap
+    run, page = _rich_page(conn, budget, huge=400)
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=cap, service_label="app")
+    assert est_tokens(text) <= cap
+    assert "more lines left out" in text
+    assert str(page.lease_id) in text  # the header with the record command survives the cap
+
+
+def test_a_trace_without_a_service_is_listed_without_a_query(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.DEEP)
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=1200, service_label=None)
+    assert TRACE in text
+    assert "logql" not in text
+
+
+def test_a_known_bug_that_is_fixed_is_not_listed(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    conn.execute("UPDATE bugs SET status = ?", (BugStatus.FIXED.value,))
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=1200)
+    assert "Known broken badge" not in text
+
+
+def test_lean_brief_falls_back_to_open_obligations_when_no_open_acs_remain(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.LEAN)
+    ac = coverage.for_run(conn, run.run_id, status=ObligationStatus.OPEN, kind=ObligationKind.ACCEPTANCE_CRITERION)[0]
+    with db.write(conn):
+        coverage.resolve(conn, ac.obligation_id, ObligationStatus.VERIFIED, ResolvedBy.EXPLORER)
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN], service_label="app")
+    assert "Open obligations:" in text
+    assert "Impacted page check" in text
+    assert "Anomaly number 0" in text
+
+
+def test_brief_uses_grafana_config_and_stored_loki_datasource(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    cfg = GrafanaConfig(
+        server="obs",
+        service_label="fallback_svc",
+        tools=GrafanaTools(query_loki="loki_run", datasource="uid", logql="expr", start="from", end="to"),
+    )
+    with db.write(conn):
+        no_source = leases.brief(conn, run, page, cap=1200, grafana=cfg)
+        grafana.put_sources(conn, [grafana.GrafanaSource(kind="loki", datasource_uid="loki-1", service_label="svc")])
+        with_source = leases.brief(conn, run, page, cap=1200, grafana=cfg)
+    assert TRACE in no_source and "loki_run" not in no_source
+    assert "mcp__obs__loki_run" in with_source
+    assert '"uid":"loki-1"' in with_source
+    assert '"expr":"{svc=\\"lending\\"}' in with_source
+    assert '"from":"' in with_source and '"to":"' in with_source
+
+
+def test_a_criterion_steps_brief_carries_its_goal_preconditions_and_target_within_the_cap(
+    conn: sqlite3.Connection,
+) -> None:
+    """Briefs carried no goal and no preconditions: an explorer opened the page and checked whatever showed."""
+    run = _dispatch_run(conn, B.LEAN)
+    page_id = _page(conn, run.run_id, "/devices/units/:unitId", PrepassResult.CLEAN, nav=True)
+    goal = "Given a unit in Fault status, when its page opens, then a unit with an open alert shows the alert count"
+    coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, goal, page_id=page_id)
+    coverage.add(conn, run.run_id, ObligationKind.IMPACTED_PAGE, "/devices/units/:unitId", "Works", page_id=page_id)
+    run_pages.add(conn, run.run_id, page_id, PageReason.TICKET, 2.0, step=AC1)
+    page = _claimed(conn, run.run_id, page_id)
+    assert page.step == AC1
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
+    lines = text.splitlines()
+    assert f"Goal: {goal}" in lines
+    assert "Preconditions (as read from the text): a unit in Fault status; a unit with an open alert" in lines
+    assert "Target: /devices/units/:unitId" in lines
+    assert any("several steps to set up the preconditions" in x and "finish on the target page" in x for x in lines)
+    assert any(f"--found-by {AC1}=" in x and f"or --no-preconditions {AC1} when it needs no" in x for x in lines)
+    assert "reach it through the app's links" in text and "Impacted page" not in text and "Works" not in text
+    assert est_tokens(text) <= BRIEF_CAP[B.LEAN] and "own replies listed" not in text  # nothing seen yet
+    with db.write(conn):
+        rows = [("units", f"u{n}", '{"status":"Fault"}') for n in range(9)]
+        observed.record(conn, [*rows, ("zones", "z1", '{"kind":"Indoor"}')])
+        seen = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
+    (line,) = [x for x in seen.splitlines() if "own replies listed" in x]
+    assert 'units u0 {"status":"Fault"}' in line and "zones" not in line and "check one before you rely" in line
+    assert len(line.split(": ", 1)[1]) <= leases.CANDIDATES_CAP and est_tokens(seen) <= BRIEF_CAP[B.LEAN]
+    with db.write(conn):
+        coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "the count shows", page_id=page_id)
+        bare = leases.brief(conn, run, page, cap=BRIEF_CAP[B.LEAN])
+    assert "Preconditions (as read from the text): none stated: read them from the goal" in bare.splitlines()
+
+
+def test_a_page_steps_brief_says_how_to_record_a_criterion_it_owes(conn: sqlite3.Connection) -> None:
+    run = _dispatch_run(conn, B.STANDARD)
+    page_id = _page(conn, run.run_id, "/devices", PrepassResult.CLEAN, nav=True)
+    page = _claimed(conn, run.run_id, page_id)
+    with db.write(conn):
+        plain = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD])
+        coverage.add(conn, run.run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "the list shows", page_id=page_id)
+        owing = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD])
+    said = '; a criterion also takes --data <AC>=<item> --found-by <AC>="<how>", or --no-preconditions <AC>'
+    assert said not in plain and said in owing
+
+
+def test_dispatch_queues_a_criterion_step_while_its_criterion_is_open(conn: sqlite3.Connection) -> None:
+    run = _dispatch_run(conn, B.LEAN)
+    ids = _archetypes(conn, run.run_id)
+    run_pages.add(conn, run.run_id, ids["open_ac"], PageReason.TICKET, 2.0, step=AC1)
+    run_pages.add(conn, run.run_id, ids["clean_nav"], PageReason.TICKET, 2.0, step=AC2)  # verified by the pre-pass
+    with db.write(conn):
+        leases.apply(conn, run.run_id)
+    got = {(p.page_id, p.step): p.status for p in run_pages.for_run(conn, run.run_id)}
+    assert got[(ids["open_ac"], AC1)] is Q and got[(ids["clean_nav"], AC2)] is C
+    assert got[(ids["open_ac"], "")] is C, "lean: its criterion has a step of its own"
+
+
+def test_conflicting_answers_show_scope(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    with db.write(conn):
+        decision = decisions.ask(conn, "Which tenant owns the badge?", ticket_key=run.ticket_key)
+        decisions.answer(conn, decision, "Another tenant")
+        text = leases.brief(conn, run, page, cap=BRIEF_CAP[B.STANDARD], service_label="app")
+    assert (
+        "conflict" in text
+        and f"page={page.page_id}" in text
+        and f"ticket={run.ticket_key}" in text
+        and "tenant=" in text
+    )

@@ -10,16 +10,15 @@ from collections.abc import Iterator
 from argus.codemap.impact import MapFacts
 from argus.core.config import SYSTEM_CLOCK, Clock
 from argus.core.enums import FixtureStatus
-from argus.core.models import Fixture, encode_json
+from argus.core.models import Fixture, RunRecord, encode_json
 from argus.core.sanitize import fence, mask
-from argus.engine import fsm, prepass, triage
+from argus.engine import fsm, hydrator, prepass, summary, triage
 from argus.integrations.auth import Auth, AuthInProgress, AuthRefused, NotSignedIn, SignInWaiter
 from argus.integrations.browser_pool import ChannelUnavailable, Pool
 from argus.integrations.netlayer import StoreSink, net_config
 from argus.integrations.runtime import BREAKER, COMMAND_S, BrowserRuntime, LeaseRefused
 from argus.integrations.session import batch_steps
 from argus.store import pages, runs
-from argus.surface.cmd_run import drift_note
 from argus.surface.context import (
     EXIT_FAILED,
     Args,
@@ -177,7 +176,12 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
     rt, base = runtime_for(ctx), checked_base(ctx)
     with _errors():
         env = await rt.env_check(base)
-    note = await asyncio.to_thread(drift_note, ctx, run)  # Jira and the store's write lock, off the loop
+
+    def check_ticket(run: RunRecord) -> tuple[str, str]:
+        return hydrator.check_drift_for(ctx.db(), ctx.cas, run, ctx.ticket)
+
+    kind, error = await asyncio.to_thread(check_ticket, run)
+    note = error or view.drift(run, kind)
     lead = f"{note}\n" if note else ""
     try:
         async with asyncio.timeout(max_s):
@@ -193,7 +197,7 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
         raise Refused(str(e), next_step=fsm.next_step(conn, run_id, max_explorers=cfg.browser.max_explorers)) from None
     said = fence(env.detail) if env.detail else "healthy"
     head = f"{lead}run {run_id}: {run.status}, build {run.build or 'unknown'}, {said}"
-    return view.status(conn, run_id, most=ctx.config.browser.max_explorers, head=head)
+    return view.status(summary.status(conn, run_id, max_explorers=ctx.config.browser.max_explorers), head=head)
 
 
 def _torn(done: _Torn, *, orphans_only: bool = False) -> str:
@@ -249,7 +253,7 @@ async def run_abort(ctx: Ctx, args: Args) -> str:
     except fsm.FsmError as e:
         raise Refused(str(e), next_step=f'argus run close --abort {run_id} "<why>"') from None
     return _torn(done, orphans_only=True) + view.status(
-        conn, run_id, most=ctx.config.browser.max_explorers, head=f"run {run_id}: {run.status}"
+        summary.status(conn, run_id, max_explorers=ctx.config.browser.max_explorers), head=f"run {run_id}: {run.status}"
     )
 
 
@@ -268,7 +272,9 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
     with _errors():
         again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
     status = triage.record_reverify(conn, plan.run_id, bug_id, again, evidence_cas=blob)  # no verdict: Gate moves on
-    return view.reverified(conn, plan.run_id, bug_id, status, again, why, most=ctx.config.browser.max_explorers)
+    return view.reverified(
+        bug_id, status, again, why, summary.status(conn, plan.run_id, max_explorers=ctx.config.browser.max_explorers)
+    )
 
 
 async def auth_login(ctx: Ctx, args: Args) -> Reply:
