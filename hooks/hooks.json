@@ -2,7 +2,7 @@
   "description": "argus guard: Jira, staging, Grafana, secrets and circuit-breaker fences (spec section 11)",
   "hooks": {
     "PreToolUse": [
-      {"matcher": "*", "hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh\"", "timeout": 10}]}
+      {"matcher": "*", "hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh\"", "timeout": 10, "onFailure": "block"}]}
     ],
     "PostToolUse": [
       {"matcher": "Bash|Read|mcp__.*", "hooks": [{"type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh\"", "timeout": 10}]}

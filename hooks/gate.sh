@@ -13,7 +13,9 @@ for d in "$PWD" "${CLAUDE_PROJECT_DIR:-}"; do
     if [ -d "$d/.argus" ]; then
       ARGUS_WS=$d && export ARGUS_WS
       printf '%s' "$ev" | exec python3 -I -S -c 'import sys; sys.path[:0] = [sys.argv[1]]; import guard; guard.main()' "$here"
+      exit $?
     fi
+    case $d in */*) ;; *) break ;; esac
     d=${d%/*}
   done
 done

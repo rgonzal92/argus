@@ -646,6 +646,8 @@ def _cached(home: Path, version: str, text: bytes) -> Path:
     guard = home / ".claude" / "plugins" / "cache" / "argus" / "argus" / version / "hooks" / "guard.py"
     guard.parent.mkdir(parents=True)
     guard.write_bytes(text)
+    for name in ("hooks.json", "gate.sh"):
+        guard.with_name(name).write_bytes((admin.CHECKOUT / "hooks" / name).read_bytes())
     return guard
 
 
@@ -788,3 +790,10 @@ def test_only_the_asked_kinds_of_grafana_source_are_looked_at() -> None:
         observability.grafana_sources(listing, "service_name")
     with pytest.raises(ValueError, match="no Loki or Tempo"):
         observability.grafana_sources(listing[:2], "service_name", kinds=("loki",))
+
+
+@pytest.mark.parametrize("name", ["gate.sh", "hooks.json"])
+def test_doctor_detects_old_entrypoint(ctx: Ctx, home: Path, name: str) -> None:
+    guard = _cached(home, "one", (admin.CHECKOUT / "hooks/guard.py").read_bytes())
+    guard.with_name(name).write_bytes(b"old")
+    assert _line(call(ctx, doctor=True).out, "plugin copy").startswith("WARN")
