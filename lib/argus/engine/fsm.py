@@ -495,7 +495,16 @@ def next_step(
     s, opened = run.status, _open(conn, run_id, rows=rows)
     if s in TERMINAL:
         return f"nothing: {r} is {s}"
-    if why := research.issue(conn, r):
+    if s is S.PREPASS_RUNNING and decisions.build_refused(conn, run):
+        return f"argus run close --abort {r} <reason>"
+    reason, why = research.blocks(conn, r)
+    if reason:
+        return (
+            f"VERIFY stopped. The deployed build could not be confirmed. {reason} "
+            "Check [env] version_path and build_key. Run argus env check. "
+            f"Resume Run {r} only once the build is known."
+        )
+    if why and s in (S.PREPASS_RUNNING, S.DISPATCHED, S.EXPLORING):
         return f"{why} Check authentication and agency facts, then argus run prepass {r}"
     if (
         s in (S.HYDRATED, S.AWAITING_PLAN_APPROVAL, S.AWAITING_CLOSE_DECISION)
@@ -532,10 +541,6 @@ def next_step(
     opened.sort(key=lambda o: o.kind not in (K.DRIFT, K.BACKEND_SWEEP))
     if closing and opened:
         return f"argus run close {r} --waive {opened[0].obligation_id} <reason>"
-    if s is S.PREPASS_RUNNING and decisions.build_refused(
-        conn, run
-    ):  # the pre-pass refuses to go on: only abort is left
-        return f"argus run close --abort {r} <reason>"
     if s is S.CLOSED and fixtures.live(conn, r):  # T13 refuses the report while a fixture is LIVE
         return f"argus seed teardown {r}"
     go = {S.CREATED: "plan hydrate", S.HYDRATED: "run plan", S.PREPASS_RUNNING: "run prepass", S.CLOSED: "run report"}

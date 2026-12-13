@@ -2,9 +2,8 @@
 the pages still without a result for the Run's Build, record() stores one page's outcome, finish() takes T6 with
 the dispatch policy. run() drives them, awaiting the injected check outside any write.
 
-Only an unhealthy app holds a Run (T7 on a run-scoped blocking question). An env check warning, such as a version
-path that holds no Build, does not: the pre-pass goes on with the Build unknown (build tracking off) and logs
-env.warning. A yes to an env hold lets the next check with the same failure on the same Build go on the same way.
+VERIFY needs a fresh Build before tenant preparation or page checks. EXPLORE can continue without one.
+Only an unhealthy app takes T7. A yes to that hold applies to the same failure on the same Build.
 
 The Build the env check read goes to build_change.seen: what another Build than the Run's means is its to say.
 
@@ -17,7 +16,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from types import EllipsisType
 
-from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunStatus
+from argus.core.enums import ObligationKind, ObligationStatus, PrepassResult, RunMode, RunStatus
 from argus.core.models import (
     JsonValue,
     NavMacro,
@@ -80,21 +79,30 @@ def _left_in_error(conn: sqlite3.Connection, run_id: str) -> list[int]:
 
 
 def apply_env(conn: sqlite3.Connection, run_id: str, env: EnvReport, *, now: int | None = None) -> bool:
-    """Take `env check` in one write; True when the pre-pass may check pages. Unhealthy during the pre-pass: T7,
+    """Return True to prepare the tenant for page checks or recovery. Unhealthy during the pre-pass: T7,
     unless a human said yes to the last pause on the same failure and Build. Then the Build it read goes to
     build_change.seen, which may make the Run wait, or start the pre-pass over on it; outside PREPASS_RUNNING
     that is all. Else prepass_started_ms is stamped, once, and a warning is logged."""
     now = now or now_ms()
+    run = fsm.require(conn, run_id, missing=PrepassError)
+    recovering = run.status in (S.DISPATCHED, S.EXPLORING) and research.issue(conn, run_id)
+    if run.mode is RunMode.VERIFY and (run.status is S.PREPASS_RUNNING or recovering):
+        # A later Build-change refusal must not roll back a successful detection.
+        reason = "" if (env.build or "").strip() else env.build_error or "The version check returned no Build."
+        with db.write(conn):
+            research.set_block(conn, run_id, build=reason)
+        if reason:
+            return False
     with db.write(conn):
         run = fsm.require(conn, run_id, missing=PrepassError)
         running = run.status is S.PREPASS_RUNNING
-        if running:
-            conn.execute("UPDATE investigation SET blocked=NULL WHERE run_id=?", (run_id,))
         if running and not (env.healthy or decisions.env_waved_on(conn, run, env)):
             _env_failed(conn, run, env, now)
             return False
-        if not (build_change.seen(conn, run_id, env.build, now) and running):
+        if not build_change.seen(conn, run_id, env.build, now):
             return False
+        if not running:
+            return bool(recovering)
         if signed_out := _left_in_error(conn, run_id):  # after a start over these are in the queue already
             run_pages.reset_prepass(conn, run_id, signed_out)
         _warn(conn, run, env, now)
@@ -265,12 +273,19 @@ async def run(
     # on the daemon's event loop, so while another connection holds the lock, every command the daemon is serving
     # waits with them, up to the 5 s busy timeout. Writes are short; if the wait shows, open them with awrite.
     if not apply_env(conn, run_id, env):
+        if research.blocks(conn, run_id)[0]:
+            raise PrepassError("A known build is required before testing.")
         return fsm.require(conn, run_id, missing=PrepassError)
+    if not prepare and research.issue(conn, run_id):
+        raise PrepassError("Restore the configured QA agency before resuming")
     if prepare:
         await prepare()
+    current = fsm.require(conn, run_id, missing=PrepassError)
+    if current.status is not S.PREPASS_RUNNING or research.issue(conn, run_id):
+        return current
     gate, stop = asyncio.Semaphore(max(1, concurrency)), asyncio.Event()
 
-    ticket_key = fsm.require(conn, run_id, missing=PrepassError).ticket_key
+    ticket_key = current.ticket_key
     history: asyncio.Task[None] | None = None
 
     async def one(task: PageTask) -> None:

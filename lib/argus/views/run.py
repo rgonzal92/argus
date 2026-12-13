@@ -31,6 +31,10 @@ def status(data: StatusSummary, *, head: str = "") -> str:
     run_id = run.run_id
     what = f"{run.mode} {run.ticket_key or 'explore'}, {run.budget}, build {run.build or '-'}"
     lines = [*([head] if head else []), f"run {run_id} {run.status} ({what})"]
+    if data.tenant_confirmed is not None:
+        lines.append(
+            "QA tenant configured. " + ("Confirmed on this Run." if data.tenant_confirmed else "Confirmation required.")
+        )
     lines += [f"QA Status: {run.qa_status}"] if run.qa_status else []
     lines += data.verdict.unlinked
     lines += [f"env warning: {fence(w)}"] if (w := data.env_warning) else []

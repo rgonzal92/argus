@@ -147,7 +147,7 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
         )
         request_research(ctx, run_id, ticket)
         return view.status(
-            summary.status(conn, run_id, max_explorers=_most(ctx)),
+            ctx.run_summary(run_id),
             head=(
                 f"research mapper: {ctx.agent('mapper')}"
                 + " (include tenant discovery)" * bool(ctx.config.app.qa_tenant_id)
@@ -184,10 +184,10 @@ def run_start(ctx: Ctx, args: Args) -> str:
         )
         if resumed:
             return view.status(
-                summary.status(conn, run.run_id, max_explorers=_most(ctx)),
+                ctx.run_summary(run.run_id),
                 head=f"resumed {run.run_id}: an open Run for {key}",
             )
-        return view.status(summary.status(conn, run.run_id), head=f"started {run.run_id}")
+        return view.status(ctx.run_summary(run.run_id), head=f"started {run.run_id}")
 
 
 def _park(ctx: Ctx, args: Args, question: str) -> str:
@@ -276,7 +276,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 )
             elif planning and not errors:
                 request_research(ctx, run_id, ticket)
-            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)), head="\n".join(errors[:5]))
+            return view.status(ctx.run_summary(run_id), head="\n".join(errors[:5]))
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif (
@@ -285,7 +285,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 "SELECT 1 FROM investigation WHERE run_id=? AND pending NOT LIKE 'done:%'", (run_id,)
             ).fetchone()
         ):
-            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
+            return view.status(ctx.run_summary(run_id))
         elif approve:
             fsm.approve(conn, run_id, fsm.HUMAN)
         elif replan:
@@ -293,7 +293,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
             ticket = ctx.ticket(run.ticket_key or "")
             if request_research(ctx, run_id, ticket):
                 return view.status(
-                    summary.status(conn, run_id, max_explorers=_most(ctx)),
+                    ctx.run_summary(run_id),
                     head="\n".join(f"{a.id} {a.text}" for a in ticket.acs),
                 )
             planner.replan(
@@ -314,7 +314,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 extra_routes=extra,
                 sweep=ctx.config.grafana.sweep,
             )
-        return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
+        return view.status(ctx.run_summary(run_id))
 
 
 def run_claim_page(ctx: Ctx, args: Args) -> str:
@@ -328,7 +328,7 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
         got = leases.claim(
             conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g, route_params=known
         )
-        return view.claimed(got, note, summary.status(conn, run_id, max_explorers=most), agent)
+        return view.claimed(got, note, ctx.run_summary(run_id), agent)
 
 
 def run_brief(ctx: Ctx, args: Args) -> str:
@@ -404,7 +404,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
                 raise Refused(f"lease {lease} is not held")
             head = f"lease {lease}: released, page {page.status}"
             return Reply(
-                out=view.status(summary.status(conn, page.run_id, max_explorers=_most(ctx)), head=head),
+                out=view.status(ctx.run_summary(page.run_id), head=head),
                 meta={"lease": lease, "run": page.run_id, "ac_macros": {}},
             )
         finding = None
@@ -447,7 +447,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         head = view.recorded(
             lease, rec.page, bugs.get(conn, rec.bug_id or ""), rec.own_change, rec.downgraded, rec.retried
         )
-        return Reply(out=view.status(summary.status(conn, page.run_id, max_explorers=_most(ctx)), head=head), meta=meta)
+        return Reply(out=view.status(ctx.run_summary(page.run_id), head=head), meta=meta)
 
 
 def run_close(ctx: Ctx, args: Args) -> str:
@@ -471,7 +471,7 @@ def run_close(ctx: Ctx, args: Args) -> str:
     with _engine(ctx, run_id) as conn:
         if amend:
             fsm.amend(conn, run_id, int(amend.lstrip("#")), " ".join(reason))
-            return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)))
+            return view.status(ctx.run_summary(run_id))
         g, facts = ctx.config.grafana, MapFacts(conn)
         run = fsm.require(conn, run_id)
         kind, error = hydrator.check_drift_for(conn, ctx.cas, run, ctx.ticket)
@@ -486,9 +486,7 @@ def run_close(ctx: Ctx, args: Args) -> str:
             if plan is None:
                 if not missing:
                     return view.sweep_calls(run_id, None, [], g, plan_id="")
-                return view.status(
-                    summary.status(conn, run_id, max_explorers=_most(ctx)), head=unverified.NO_LOG_SOURCE
-                )
+                return view.status(ctx.run_summary(run_id), head=unverified.NO_LOG_SOURCE)
             return view.sweep_calls(run_id, plan.commands, plan.left, g, plan_id=plan.id)
         if sweep:
             try:
@@ -500,18 +498,15 @@ def run_close(ctx: Ctx, args: Args) -> str:
             fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
         else:
             fsm.requeue(conn, run_id) if requeue else fsm.close(conn, run_id, fsm.HUMAN)
-        return view.status(summary.status(conn, run_id, max_explorers=_most(ctx)), head=note.strip())
+        return view.status(ctx.run_summary(run_id), head=note.strip())
 
 
 def run_status(ctx: Ctx, args: Args) -> str:
     with_events, ids = args.flag("--events"), args.finish(0, 1)
     with _engine(ctx) as conn:
         newest = [r.run_id for r in runs.open_runs(conn)][-1:]
-        return view.status(
-            summary.status(
-                conn, (ids or newest or ["(no open run)"])[0], with_events=with_events, max_explorers=_most(ctx)
-            )
-        )
+        rid = (ids or newest or ["(no open run)"])[0]
+        return view.status(ctx.run_summary(rid, with_events=with_events))
 
 
 def run_report(ctx: Ctx, args: Args) -> str:

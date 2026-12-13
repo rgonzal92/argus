@@ -34,7 +34,7 @@ from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.envcheck import Answer, assess
 from argus.integrations.netlayer import Blocked, StoreSink, is_auth_call, origin_of
 from argus.integrations.session import RENDERED, LeaseBrowser, Session, SessionError
-from argus.store import events, fixtures, research, run_pages, runs
+from argus.store import db, events, fixtures, research, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.write_queue import awrite
@@ -198,11 +198,8 @@ class PoolDriver:
             return await env_via(lease, base_url, self._settings.config.env)
 
     def block(self, rid: str, why: str) -> LeaseRefused:
-        self.conn.execute(
-            """INSERT INTO investigation(run_id,blocked) VALUES(?,?)
-         ON CONFLICT(run_id) DO UPDATE SET blocked=excluded.blocked""",
-            (rid, why),
-        )
+        with db.write(self.conn):
+            research.set_block(self.conn, rid, tenant=why)
         return LeaseRefused(why, next_step=f"Check sign-in and agency facts, then argus run prepass {rid}")
 
     def prepare(self, rid: str, state: StorageState) -> StorageState:
@@ -274,11 +271,13 @@ class PoolDriver:
                     raise self.block(
                         run_id, "Cannot confirm QA agency. Check sign-in, key precedence and identifying request."
                     )
-                self.conn.execute(
-                    """INSERT INTO investigation(run_id,agency) VALUES(?,?)
-                    ON CONFLICT(run_id) DO UPDATE SET agency=excluded.agency,blocked=NULL""",
-                    (run_id, research.scope(app.qa_tenant_id)),
-                )
+                async with awrite(self.conn):
+                    research.set_block(self.conn, run_id, tenant="")
+                    self.conn.execute(
+                        """INSERT INTO investigation(run_id,agency) VALUES(?,?)
+                        ON CONFLICT(run_id) DO UPDATE SET agency=excluded.agency""",
+                        (run_id, research.scope(app.qa_tenant_id)),
+                    )
             except Error:
                 raise self.block(run_id, "Cannot confirm QA agency at startup. Check sign-in.") from None
             finally:

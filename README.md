@@ -164,6 +164,16 @@ reason. Older Runs retain their original results and available evidence.
 
 ### Verify, review and report
 
+Before testing, VERIFY reads the deployed Build through your signed-in session.
+Set `[env] version_path` in `.argus/config.toml` to the app's version endpoint.
+Set `build_key` to the field in its JSON response, for example `meta.build`.
+The default field is `build`. It must hold a nonblank string or a number.
+
+If VERIFY stops because the Build is unknown, check those settings and run
+`argus env check`. Look for the Build itself, even if the service says healthy.
+Once it appears, resume with `/argus:verify <run>` to retry the Pre-pass on the same Run.
+EXPLORE can continue without a Build.
+
 1. Start with `/argus:verify PROJ-123`. Add `--review` to pause for plan approval and decisions at close.
 2. Check `argus run status <run>` in a shell. Follow the last `next:` command. Resume in Claude Code with
    `/argus:verify <run>` or `/argus:explore <run>`.

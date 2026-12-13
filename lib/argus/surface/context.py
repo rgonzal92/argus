@@ -21,7 +21,7 @@ from argus.core.enums import TokenKind
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import JsonValue
 from argus.core.sanitize import est_tokens, mask
-from argus.engine import hydrator
+from argus.engine import hydrator, summary
 from argus.integrations import jira
 from argus.integrations.vault import Vault
 from argus.store import agents, db, events
@@ -264,6 +264,16 @@ class Ctx:
             raise hydrator.HydrateError(str(e)) from e
         self.notices.extend(notices)
         return ticket
+
+    def run_summary(self, run_id: str, *, with_events: bool = False) -> summary.StatusSummary:
+        cfg = self.config
+        return summary.status(
+            self.db(),
+            run_id,
+            with_events=with_events,
+            max_explorers=cfg.browser.max_explorers,
+            qa_tenant_id=cfg.app.qa_tenant_id,
+        )
 
     def db(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)

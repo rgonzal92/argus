@@ -368,18 +368,20 @@ async def test_the_prepass_env_check_goes_through_the_run_session(
 
 
 @BROWSER
-@pytest.mark.parametrize("version_path", ["/no-such-version", "/"])  # signed in: HTML pages, no JSON
-async def test_a_version_path_that_holds_no_build_lets_the_run_go_on_with_build_unknown(
-    ctx: Ctx, version_path: str
-) -> None:
+@pytest.mark.parametrize("version_path", ["", "/no-such-version", "/"])
+async def test_verify_stops_until_the_version_path_is_corrected(ctx: Ctx, version_path: str) -> None:
     _reconfigure(ctx, env=EnvConfig(version_path=version_path))
     conn = ctx.db()
     run_id = e2e._plan(conn, ctx.cas, MapFacts(conn))
-    out = await _ok(browser.run_prepass, ctx, run_id)
+    reply = await _call(browser.run_prepass, ctx, run_id)
+    assert reply.exit == EXIT_FAILED and "VERIFY stopped" in reply.err
     run = runs.get(conn, run_id)
-    assert run is not None and (run.status, run.build) == (RunStatus.DISPATCHED, None), out
-    assert "build tracking (Build-change drift) is off for this Run" in out
-    assert "build tracking" in await _ok(browser.run_prepass, ctx, run_id)  # still said, in the Run's status
+    assert run is not None and (run.status, run.build) == (RunStatus.PREPASS_RUNNING, None)
+    assert all(p.prepass is None for p in run_pages.for_run(conn, run_id))
+    _reconfigure(ctx, env=EnvConfig(version_path="/version"))
+    assert "build a" in await _ok(browser.env_check, ctx)
+    out = await _ok(browser.run_prepass, ctx, run_id)
+    assert "DISPATCHED" in out and "build a" in out and "VERIFY stopped" not in out
 
 
 @BROWSER

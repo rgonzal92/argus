@@ -23,7 +23,7 @@ from argus.core.models import JsonValue
 from argus.engine import build_change, fsm, leases, prepass, unverified
 from argus.engine import decisions as policy
 from argus.engine.ports import EnvReport, PageOutcome
-from argus.store import coverage, db, decisions, events, run_pages, runs
+from argus.store import coverage, db, decisions, events, research, run_pages, runs
 from twin_workspace import reusable_check
 
 S, K, OB, Q = RunStatus, ObligationKind, ObligationStatus, PageQueueStatus
@@ -162,6 +162,12 @@ def test_a_refused_build_change_changes_nothing_and_leaves_only_an_abort(conn: s
     before = pre._log(conn, run_id)
     with pytest.raises(fsm.FsmError, match="abort"):
         _seen(conn, run_id, "b")
+    assert not prepass.apply_env(conn, run_id, EnvReport(None, True))
+    assert fsm.next_step(conn, run_id) == f"argus run close --abort {run_id} <reason>"
+    with pytest.raises(fsm.FsmError, match="abort"):
+        prepass.apply_env(conn, run_id, EnvReport("b", True))
+    assert not research.issue(conn, run_id)
+    assert fsm.next_step(conn, run_id) == f"argus run close --abort {run_id} <reason>"
     assert (pre._get(conn, run_id).build, pre._log(conn, run_id)) == ("a", before)
     assert run_pages.for_run(conn, run_id)[0].prepass is PrepassResult.CLEAN
 

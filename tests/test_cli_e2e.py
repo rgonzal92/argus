@@ -330,11 +330,11 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
 
 
 @BROWSER
-async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
+async def test_a_minimal_config_reaches_a_report_after_the_build_is_configured(
     minimal: Workspace, twin: Twin, personas: dict[str, StorageState], tmp_path: Path, acli: Path
 ) -> None:
-    """Acceptance: only base_url, a saved login and the source checkouts. The Run reaches its report with
-    no config edit, no sandbox retry and no route value typed in, its ':groupId' page opened on a learned value."""
+    """Start with only base_url, a saved login and the source checkouts. Supply the missing version path
+    on the same Run. The ':groupId' page opens on a learned value without any route configuration."""
     ws = minimal
     ticket = json.loads(json.dumps(tw.TICKET))  # DEMO-7 names no page with a route parameter: AC3 adds one
     ticket["fields"]["description"] += "\nAC3: the overview tab on /devices/groups/:groupId/overview lists its units"
@@ -353,6 +353,14 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
     ws.out("plan", "hydrate", run_id)
     ws.out("run", "plan", run_id, "--research", "[]")
     ws.out("run", "plan", run_id)
+    failure = ws.argus("run", "prepass", run_id, exit=1)
+    assert "VERIFY stopped" in failure.stderr and "version_path" in failure.stderr
+    assert "VERIFY stopped" in ws.out("run", "status", run_id)
+    config = ws.root / ".argus" / "config.toml"
+    assert config.read_text() == before
+    before += '\n[env]\nversion_path = "/version"\n'
+    config.write_text(before)
+    assert "build a" in ws.out("env", "check")
     out = ws.out("run", "prepass", run_id)
     assert f"run {run_id} DISPATCHED" in out, out
     assert "no value for :" not in out, out  # every ':name' page was opened on a learned value

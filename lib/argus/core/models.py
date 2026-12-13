@@ -521,3 +521,4 @@ class EnvReport(Struct, frozen=True):
     warning: str = ""
     no_reply: bool = False  # unhealthy because a request got no reply, not because the app answered badly
     signed_out: bool = False  # a request with the session was sent to sign-in: a refresh may save it
+    build_error: str = ""  # safe for recovery instructions, without URLs or response text
