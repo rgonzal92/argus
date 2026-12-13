@@ -5,8 +5,8 @@ import sqlite3
 from collections.abc import Callable, Mapping
 
 import pytest
-from msgspec.structs import replace
 
+import sweep_support as logs
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -25,12 +25,13 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import fsm, triage, unverified
+from argus.engine import fsm, sweeps, triage, unverified
 from argus.engine.fsm import TRANSITIONS, FsmError, GuardRefused, IllegalTransition, StaleStatus
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.views import run as run_view
 from argus.views import tables
+from test_prepass import Facts
 
 S = RunStatus
 BEFORE_CLOSED = [s for s in S if s not in (S.CLOSED, S.REPORTED, S.ABORTED)]
@@ -994,7 +995,7 @@ def test_next_step_at_the_close_gate_sweeps_before_a_waiver(conn: sqlite3.Connec
 def test_next_step_offers_a_waiver_once_a_sweep_found_no_log_source(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
     oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    triage._record_sweep(conn, run_id, None)
+    logs.submit(conn, run_id, None)
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
 
 
@@ -1006,17 +1007,11 @@ def test_a_sweep_with_no_log_source_ends_exploring_and_the_close_gate_offers_the
     _page(conn, run_id, "/dashboard", Q.DONE)
     oid = _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
     assert fsm.next_step(conn, run_id) == f"argus run close --sweep {run_id}"
-    triage._record_sweep(conn, run_id, None)
+    logs.submit(conn, run_id, None)
     assert _reasons(conn, "exploration_done", run_id) == []
     run = runs.get(conn, run_id)
     assert run is not None and run.status is S.AWAITING_CLOSE_DECISION
     assert fsm.next_step(conn, run_id) == f"argus run close {run_id} --waive {oid} <reason>"
-
-
-def _traced(conn: sqlite3.Connection, run_id: str, n: int) -> None:
-    with db.write(conn):
-        for i in range(n):
-            events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}", ts_ms=1_000 + i)
 
 
 def test_a_sweep_the_call_cap_cut_short_is_partial_and_the_run_closes_blocked(conn: sqlite3.Connection) -> None:
@@ -1024,9 +1019,9 @@ def test_a_sweep_the_call_cap_cut_short_is_partial_and_the_run_closes_blocked(co
     run_id = _run_at(conn, S.EXPLORING)
     _page(conn, run_id, "/dashboard", Q.DONE)
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    _traced(conn, run_id, 485)
-    assert triage._record_sweep(conn, run_id, [[], [], [], []], planned=4, left_out=285) is OB.UNVERIFIED
-    (ev,) = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)
+    logs.trace(conn, run_id, 485)
+    assert logs.submit(conn, run_id, [[], [], [], []]) is OB.UNVERIFIED
+    (ev,) = events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run_id)
     assert (ev.payload["outcome"], ev.payload["swept"], ev.payload["left_out"]) == ("UNVERIFIED", 200, 285)
     run = runs.get(conn, run_id)
     assert run is not None and (run.status, run.qa_status) == (S.CLOSED, QAStatus.BLOCKED)
@@ -1034,12 +1029,11 @@ def test_a_sweep_the_call_cap_cut_short_is_partial_and_the_run_closes_blocked(co
 
 def test_error_lines_fail_a_sweep_whatever_the_cap_left_out(conn: sqlite3.Connection) -> None:
     run_id = _run_at(conn, S.EXPLORING)
-    page = _page(conn, run_id, "/dashboard", Q.DONE)
+    _page(conn, run_id, "/dashboard", Q.DONE)
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    _traced(conn, run_id, 10)
-    obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
-    found = [triage.Finding(page, obs, None, None, None)]
-    assert triage._record_sweep(conn, run_id, [["ERROR boom"]], planned=1, findings=found, left_out=5) is OB.FAILED
+    logs.trace(conn, run_id, 205)
+    assert logs.submit(conn, run_id, [["ERROR boom"], [], [], []]) is OB.FAILED
+    assert events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run_id)[-1].payload["left_out"] == 5
 
 
 def test_a_pause_says_why_the_run_waits_and_an_older_one_is_read_by_its_shape(conn: sqlite3.Connection) -> None:
@@ -1094,19 +1088,23 @@ def test_next_step_waits_on_a_lease_when_max_explorers_are_live(conn: sqlite3.Co
 # ---------------------------------------------------------------- a sweep's bugs at the close Gate
 
 
-def _sweep_finding(conn: sqlite3.Connection, error_class: str, own: bool | None) -> triage.Finding:
-    obs = BugObservation(route_pattern="/dashboard", title="Backend errors", symptom="boom", severity=Severity.HIGH)
-    return triage.Finding(ensure_page(conn, "/dashboard"), replace(obs, error_class=error_class), own, None, None)
-
-
 def _swept_at_the_close_gate(conn: sqlite3.Connection, *owns: bool) -> tuple[str, list[str]]:
     """A VERIFY Run whose pages were all cleared (T9), then a sweep that finds one new bug per `owns`, in order."""
     run_id = _run_at(conn, S.AWAITING_CLOSE_DECISION)
     _ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    classes = [f"{run_id}Error{i}" for i in range(len(owns))]
-    findings = [_sweep_finding(conn, c, own) for c, own in zip(classes, owns, strict=True)]
-    assert triage._record_sweep(conn, run_id, [["ERROR boom"]], planned=1, findings=findings) is OB.FAILED
-    found = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)[-1].payload["bug_ids"]
+    _page(conn, run_id, "/dashboard", Q.DONE)
+    classes = [f"Backend{run_id}{n}Error" for n in range(len(owns))]
+
+    class Placement(Facts):
+        def place(self, page_id: int, obs: BugObservation) -> tuple[set[str], str]:
+            assert obs.error_class
+            files = self.touched_files(KEY) if owns[classes.index(obs.error_class)] else {"other"}
+            return files, "its endpoint"
+
+    logs.trace(conn, run_id, len(owns))
+    lines = [f"ERROR trace_id={n:032x} {cls}" for n, cls in enumerate(classes)]
+    assert logs.submit(conn, run_id, [lines], Placement()) is OB.FAILED
+    found = events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run_id)[-1].payload["bug_ids"]
     assert isinstance(found, list)
     by_class = {b.error_class: b.bug_id for b in filter(None, (bugs.get(conn, str(i)) for i in found))}
     return run_id, [by_class[c] for c in classes]
@@ -1166,7 +1164,7 @@ def test_page_stays_open_for_sweep_and_bug_check(conn: sqlite3.Connection) -> No
         fsm.advance(conn, r)
     assert "--sweep" in fsm.next_step(conn, r)
     bug = _bug(conn, r)
-    triage._record_sweep(conn, r, [])
+    logs.submit(conn, r, [])
     assert [o.obligation_id for o in coverage.for_run(conn, r, status=OB.OPEN)] == [oid]
     triage.record_reverify(conn, r, bug, None)
     assert _run(conn, r).status is S.CLOSED

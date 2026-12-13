@@ -9,6 +9,7 @@ from collections.abc import Collection, Sequence
 import pytest
 from msgspec.structs import replace
 
+import sweep_support as logs
 from argus.core import observability
 from argus.core.enums import (
     BugStatus,
@@ -26,7 +27,7 @@ from argus.core.enums import (
 )
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import fsm, triage, unverified
+from argus.engine import fsm, sweeps, triage, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
 from argus.store.pages import ensure_page
@@ -437,6 +438,8 @@ def test_a_bug_the_backend_sweep_found_has_no_steps_and_says_why(conn: sqlite3.C
 
 def _sweep_obligation(conn: sqlite3.Connection, run_id: str) -> int:
     with db.write(conn):
+        conn.execute("UPDATE runs SET status='EXPLORING' WHERE run_id=?", (run_id,))
+        conn.execute("UPDATE run_pages SET status='DONE' WHERE run_id=?", (run_id,))
         return coverage.add(conn, run_id, ObligationKind.BACKEND_SWEEP, "backend", "Backend logs are clean")
 
 
@@ -445,12 +448,6 @@ def _net_trace(conn: sqlite3.Connection, run_id: str, route: str, trace_id: str,
         page_id = ensure_page(conn, route)
         body: dict[str, JsonValue] = {"trace_id": trace_id}
         events.append(conn, run_id, "prepass", NET_TRACE, body, page_id=page_id, trace_id=trace_id, ts_ms=ts_ms)
-
-
-def _record(
-    conn: sqlite3.Connection, run_id: str, results: list[list[str]] | None, facts: Facts = NOT_OWN
-) -> ObligationStatus:
-    return triage._record_sweep(conn, run_id, results, planned=len(results or ()), facts=facts)
 
 
 def test_sweep_plan_is_empty_without_ids(conn: sqlite3.Connection) -> None:
@@ -492,7 +489,9 @@ def test_sweep_plan_covers_the_hours_its_traces_were_captured_in(conn: sqlite3.C
 def test_clean_replies_verify_the_sweep(conn: sqlite3.Connection, results: list[list[str]]) -> None:
     run = _run(conn)
     ob = _sweep_obligation(conn, run.run_id)
-    assert _record(conn, run.run_id, results) is ObligationStatus.VERIFIED
+    for n in range(len(results)):
+        _net_trace(conn, run.run_id, "/dashboard", f"{n:032x}", 1000 + n * 7200000)
+    assert logs.submit(conn, run.run_id, results) is ObligationStatus.VERIFIED
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (o.obligation_id, o.status, o.resolved_by, o.bug_id) == (
         ob,
@@ -500,13 +499,14 @@ def test_clean_replies_verify_the_sweep(conn: sqlite3.Connection, results: list[
         ResolvedBy.COORDINATOR,
         None,
     )
-    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    [e] = events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run.run_id)
     assert e.payload == {
+        "plan_id": str(events.of_type(conn, sweeps.PLANNED, run_id=run.run_id)[-1].seq),
         "outcome": "VERIFIED",
         "queries": len(results),
         "lines": 0,
         "left_out": 0,
-        "swept": 0,
+        "swept": len(results),
         "bug_ids": [],
     }
 
@@ -514,10 +514,10 @@ def test_clean_replies_verify_the_sweep(conn: sqlite3.Connection, results: list[
 def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
-    _net_trace(conn, run.run_id, "/dashboard", TRACE_B)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_B, 1000)
     _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
     line = f"level=error trace={TRACE_A} NullReferenceException in ItemsController Authorization: Bearer abcdefgh123"
-    assert _record(conn, run.run_id, [[], [line]]) is ObligationStatus.FAILED
+    assert logs.submit(conn, run.run_id, [[], [line]]) is ObligationStatus.FAILED
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (o.status, o.resolved_by) == (ObligationStatus.FAILED, ResolvedBy.COORDINATOR)
     bug = _bug(conn, o.bug_id or "")
@@ -525,8 +525,9 @@ def test_error_lines_fail_the_sweep_with_a_bug_on_the_traces_page(conn: sqlite3.
     assert "abcdefgh123" not in bug.symptom and "NullReferenceException" in bug.symptom
     [s] = bugs.run_sightings(conn, run.run_id)
     assert s.trace_id == TRACE_A
-    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    [e] = events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run.run_id)
     assert e.payload == {
+        "plan_id": str(events.of_type(conn, sweeps.PLANNED, run_id=run.run_id)[-1].seq),
         "outcome": "FAILED",
         "queries": 2,
         "lines": 1,
@@ -559,13 +560,13 @@ def test_a_plain_text_stack_trace_stays_whole_on_the_page_of_its_inline_trace_id
     _sweep_obligation(conn, run.run_id)
     _net_trace(conn, run.run_id, "/dashboard", TRACE_B)
     _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
-    assert _record(conn, run.run_id, [DOTNET]) is ObligationStatus.FAILED
+    assert logs.submit(conn, run.run_id, [DOTNET]) is ObligationStatus.FAILED
     [bug] = [_bug(conn, s.bug_id) for s in bugs.run_sightings(conn, run.run_id)]
     assert bug.page_id == ensure_page(conn, "/items/:id")
     assert all(line.strip() in bug.symptom for line in DOTNET), "the frames stay with their header line"
     [s] = bugs.run_sightings(conn, run.run_id)
     assert s.trace_id == TRACE_A
-    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    [e] = events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run.run_id)
     assert e.payload["lines"] == len(DOTNET) and e.payload["bug_ids"] == [bug.bug_id]
 
 
@@ -573,8 +574,9 @@ def test_a_replys_first_line_does_not_join_the_record_of_the_reply_before_it(con
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
     _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
+    _net_trace(conn, run.run_id, "/dashboard", TRACE_B, 1000)
     replies = [[f"ERROR a trace_id={TRACE_A}"], ["   at other.Frame() from a page cut mid-trace", "ERROR b"]]
-    assert _record(conn, run.run_id, replies) is ObligationStatus.FAILED
+    assert logs.submit(conn, run.run_id, replies) is ObligationStatus.FAILED
     seen = {s.trace_id: _bug(conn, s.bug_id).symptom for s in bugs.run_sightings(conn, run.run_id)}
     assert TRACE_A in seen and "other.Frame" not in seen[TRACE_A]
     assert any("other.Frame" in text and "ERROR b" in text for tid, text in seen.items() if tid != TRACE_A)
@@ -588,7 +590,7 @@ def test_a_record_naming_a_trace_the_browser_never_saw_goes_to_the_top_page_with
     _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
     foreign = f"{0xC3:032x}"
     lines = [f"ERROR [worker,trace_id={foreign}] job failed", "\tat jobs.Sync.run(Sync.java:7)"]
-    assert _record(conn, run.run_id, [lines]) is ObligationStatus.FAILED
+    assert logs.submit(conn, run.run_id, [lines]) is ObligationStatus.FAILED
     [s] = bugs.run_sightings(conn, run.run_id)
     bug = _bug(conn, s.bug_id)
     assert s.trace_id == foreign and bug.page_id == ensure_page(conn, "/dashboard")
@@ -609,7 +611,7 @@ def test_a_record_naming_a_trace_the_browser_never_saw_goes_to_the_top_page_with
     ],
 )
 def test_log_lines_are_read_from_plain_text_json_lines_and_loki_streams(reply: JsonValue, lines: list[str]) -> None:
-    assert triage._log_lines(reply) == lines
+    assert sweeps._log_lines(reply) == lines
 
 
 def test_the_sweep_asks_the_code_map_before_the_write(conn: sqlite3.Connection) -> None:
@@ -617,7 +619,7 @@ def test_the_sweep_asks_the_code_map_before_the_write(conn: sqlite3.Connection) 
     _sweep_obligation(conn, run.run_id)
     _net_trace(conn, run.run_id, "/items/:id", TRACE_A)
     facts = WriteFreeFacts(conn, {"web:a.tsx"}, {"web:a.tsx"})
-    assert _record(conn, run.run_id, [[f"level=error trace={TRACE_A} boom"]], facts) is ObligationStatus.FAILED
+    assert logs.submit(conn, run.run_id, [[f"level=error trace={TRACE_A} boom"]], facts) is ObligationStatus.FAILED
     [s] = bugs.run_sightings(conn, run.run_id)
     assert (s.trace_id, s.own_change) == (TRACE_A, True)
 
@@ -625,8 +627,11 @@ def test_the_sweep_asks_the_code_map_before_the_write(conn: sqlite3.Connection) 
 def test_error_lines_without_their_findings_are_refused(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     ob = _sweep_obligation(conn, run.run_id)
-    with pytest.raises(ValueError, match="sweep_findings"):
-        triage._record_sweep(conn, run.run_id, [["level=error boom"]], planned=1, findings=[])
+    logs.trace(conn, run.run_id)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(triage, "sweep_findings", lambda *a, **kw: [])
+        with pytest.raises(ValueError, match="without their findings"):
+            logs.submit(conn, run.run_id, [["level=error boom"]])
     assert coverage.for_run(conn, run.run_id)[0].obligation_id == ob
     assert coverage.for_run(conn, run.run_id)[0].status is ObligationStatus.OPEN
 
@@ -634,17 +639,17 @@ def test_error_lines_without_their_findings_are_refused(conn: sqlite3.Connection
 def test_without_a_grafana_source_the_sweep_stays_open(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
-    assert _record(conn, run.run_id, None) is ObligationStatus.OPEN
+    assert logs.submit(conn, run.run_id, None) is ObligationStatus.OPEN
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert o.status is ObligationStatus.OPEN
-    [e] = events.of_type(conn, triage.SWEEP_RECORDED, run_id=run.run_id)
+    [e] = events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run.run_id)
     assert e.payload["outcome"] == "OPEN"
 
 
 def test_a_sweep_with_no_log_source_to_ask_is_unverified_with_its_reason(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
-    assert triage._record_sweep(conn, run.run_id, None, no_source=True) is ObligationStatus.UNVERIFIED
+    assert logs.submit(conn, run.run_id, None, no_source=True) is ObligationStatus.UNVERIFIED
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NO_LOG_SOURCE)
 
@@ -653,9 +658,9 @@ def test_a_sweep_that_had_nothing_to_query_is_unverified_never_verified(conn: sq
     """No backend service or no id to look up: no log was read, so the sweep cannot stand for a clean backend."""
     run = _run(conn)
     _sweep_obligation(conn, run.run_id)
-    with pytest.raises(ValueError, match="2 calls were planned"):
-        triage._record_sweep(conn, run.run_id, [[]], planned=2)  # a call with no reply was not read
-    assert triage._record_sweep(conn, run.run_id, [], planned=0) is ObligationStatus.UNVERIFIED
+    with pytest.raises(ValueError, match="0 calls were planned"):
+        logs.submit(conn, run.run_id, [[]])
+    assert logs.submit(conn, run.run_id, []) is ObligationStatus.UNVERIFIED
     [o] = coverage.for_run(conn, run.run_id, kind=ObligationKind.BACKEND_SWEEP)
     assert (o.status, o.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOTHING_TO_QUERY)
 
@@ -720,7 +725,7 @@ def test_stage_drafts_a_confirmed_bug_masked_and_capped_without_acli(
     ],
 )
 def test_a_structured_json_log_line_is_a_line_not_a_reply(reply: JsonValue, lines: list[str]) -> None:
-    assert triage._log_lines(reply) == lines
+    assert sweeps._log_lines(reply) == lines
 
 
 EMPTY_REPLY: dict[str, JsonValue] = {"data": [], "hints": ["widen the range"], "metadata": {"linesReturned": 0}}
@@ -741,13 +746,13 @@ ENTRIES: list[JsonValue] = [{"timestamp": "1", "line": "ERROR one", "labels": {"
     ],
 )
 def test_a_grafana_mcp_reply_is_read_as_an_object_and_as_json_text(reply: JsonValue, lines: list[str]) -> None:
-    assert triage._log_lines(reply) == lines
+    assert sweeps._log_lines(reply) == lines
 
 
 @pytest.mark.parametrize("reply", ['{"status":"success"}', {"hints": []}, '{"data":[{"labels":{}}]}', '{"data":7}'])
 def test_json_of_an_unknown_shape_is_refused_not_kept_as_a_line(reply: JsonValue) -> None:
     with pytest.raises(ValueError, match=r"--results: not a Loki reply: an object with keys \["):
-        triage._log_lines(reply)
+        sweeps._log_lines(reply)
 
 
 def test_sweep_bugs_are_told_apart_by_exception_class_and_top_frame(conn: sqlite3.Connection) -> None:
@@ -762,7 +767,7 @@ def test_sweep_bugs_are_told_apart_by_exception_class_and_top_frame(conn: sqlite
         "\tat com.acme.Items.load(Items.java:5)",
         "level=error db failed",
     ]
-    assert _record(conn, run.run_id, [lines]) is ObligationStatus.FAILED
+    assert logs.submit(conn, run.run_id, [lines]) is ObligationStatus.FAILED
     found = {(b.error_class, b.top_frame) for b in (_bug(conn, s.bug_id) for s in bugs.run_sightings(conn, run.run_id))}
     assert found == {
         ("java.lang.IllegalStateException", "com.acme.Orders.save(Orders.java:10)"),

@@ -13,6 +13,7 @@ from typing import Any, cast
 import msgspec
 import pytest
 
+import sweep_support as logs
 from argus.core.enums import (
     BudgetMode,
     MacroOp,
@@ -28,7 +29,7 @@ from argus.core.enums import (
     SignalKind,
 )
 from argus.core.models import JsonValue, MacroStep, MonitorHit, ReproPlan
-from argus.engine import leases, triage
+from argus.engine import leases
 from argus.engine.ports import BROWSER_EVIDENCE, BROWSER_STEP
 from argus.integrations import macros, monitors
 from argus.integrations.macros import path_of
@@ -203,7 +204,7 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
     with db.write(conn):
         for i in range(485):
             events.append(conn, run_id, "prepass", "net.trace", {}, trace_id=f"{i:032x}")
-    assert triage._record_sweep(conn, run_id, [[], [], [], []], planned=4, left_out=285) is OB.UNVERIFIED
+    assert logs.submit(conn, run_id, [[], [], [], []]) is OB.UNVERIFIED
     partial = "backend sweep PARTIAL: 200 of 485 ids swept, 285 left out past the 4-call cap"
     assert view.partial(conn, run_id) == partial
     assert view.doubts(conn, run_id) == {ac: "no check recorded (--checked)", sweep: partial}
@@ -222,7 +223,10 @@ def test_a_partial_line_needs_an_unverified_sweep(conn: sqlite3.Connection) -> N
     run_id, _, _, _ = _run(conn)
     assert view.partial(conn, run_id) == ""
     coverage.add(conn, run_id, K.BACKEND_SWEEP, "backend", "No backend errors")
-    triage._record_sweep(conn, run_id, [[]], planned=1)
+    conn.execute("UPDATE runs SET status='EXPLORING', review=1 WHERE run_id=?", (run_id,))
+    conn.execute("UPDATE run_pages SET status='DONE' WHERE run_id=?", (run_id,))
+    logs.trace(conn, run_id)
+    logs.submit(conn, run_id, [[]])
     assert view.partial(conn, run_id) == "" and view.doubts(conn, run_id) == {}
 
 

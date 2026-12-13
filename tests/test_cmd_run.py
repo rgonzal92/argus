@@ -912,7 +912,7 @@ def test_a_sweep_whose_replies_hold_no_lines_passes_and_files_no_bug(ctx: Ctx) -
     assert sweep.status is ObligationStatus.OPEN, "a refused input records nothing"
 
     replies = [empty if n % 2 else json.dumps(empty) for n in range(13)]
-    assert triage.parse_loki_results(json.dumps(replies).encode()) == [[]] * 13
+    assert sweeps.parse_loki_results(json.dumps(replies).encode()) == [[]] * 13
     pid = printed_id(ctx, run_id)
     call(
         ctx,
@@ -1300,7 +1300,7 @@ def test_sweep_results_read_raw_mcp_replies() -> None:
     entries = json.dumps([{"line": "a", "timestamp": "t", "labels": {"x": "y"}}, {"line": "b"}])
     loki = {"status": "success", "data": {"result": [{"stream": {"s": "1"}, "values": [["17", "c"], ["18", "d"]]}]}}
     replies = [mcp("[]"), mcp(entries), mcp("error one\n\nerror two"), loki, [], None, "e"]
-    assert triage.parse_loki_results(json.dumps(replies).encode()) == [
+    assert sweeps.parse_loki_results(json.dumps(replies).encode()) == [
         [],
         ["a", "b"],
         ["error one", "error two"],
@@ -1309,10 +1309,10 @@ def test_sweep_results_read_raw_mcp_replies() -> None:
         [],
         ["e"],
     ]
-    assert triage.parse_loki_results(b"null") is None
+    assert sweeps.parse_loki_results(b"null") is None
     for bad in (b'{"lines": 1}', b'[{"status": "success"}]', b"not json"):
         with pytest.raises(ValueError):
-            triage.parse_loki_results(bad)
+            sweeps.parse_loki_results(bad)
     q = LogQuery('{svc="api"}', 1_000, 61_000, 20)
     custom = GrafanaTools(datasource="uid", logql="q", start="from", end="to", limit="max", direction="dir")
     assert bind_loki(q, custom, "loki-1") == {

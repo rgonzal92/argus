@@ -142,9 +142,10 @@ async def _close(
     config = GrafanaConfig(service_label=SERVICE_LABEL)
     with db.write(conn):
         grafana.put_sources(conn, [GrafanaSource(kind="loki", datasource_uid="logs", service_label=SERVICE_LABEL)])
-        sweep = sweeps.pending(conn, run_id, config, facts)
+    sweep = sweeps.prepare(conn, run_id, config, facts)
+    assert sweep
     results = [query_loki(logs, q.logql, q.start_ms, q.end_ms, q.limit) for q in sweep.calls]
-    triage.record_sweep(conn, run_id, results, facts=facts, config=config, plan_id=sweep.id)
+    sweeps.record(conn, run_id, results, facts=facts, config=config, plan_id=sweep.id)
 
 
 def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, briefs: list[str]) -> None:
@@ -156,7 +157,7 @@ def _assert_closed_failed_and_reported(conn: sqlite3.Connection, run_id: str, br
     (sighting, again) = bugs.run_sightings(conn, run_id)
     assert (sighting.bug_status, sighting.own_change, again.strike) == (BugStatus.CONFIRMED, True, 2)
     assert [e.payload["reproduced"] for e in events.of_type(conn, triage.BUG_REVERIFIED, run_id=run_id)] == [True]
-    assert [e.payload["outcome"] for e in events.of_type(conn, triage.SWEEP_RECORDED, run_id=run_id)] == ["VERIFIED"]
+    assert [e.payload["outcome"] for e in events.of_type(conn, sweeps.SWEEP_RECORDED, run_id=run_id)] == ["VERIFIED"]
     by_ref = {o.ref: o for o in coverage.for_run(conn, run_id)}
     assert (by_ref[f"AC-{1}"].status, by_ref[f"AC-{1}"].bug_id) == (ObligationStatus.FAILED, sighting.bug_id)
     assert by_ref[f"AC-{2}"].status is ObligationStatus.VERIFIED

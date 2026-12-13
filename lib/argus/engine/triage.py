@@ -1,4 +1,4 @@
-"""Triage: bug identity and ownership (spec 5.3, 6.5), the two strikes (6.6), the pre-close backend sweep (10) and
+"""Triage: bug identity and ownership (spec 5.3, 6.5), the two strikes (6.6), identifying backend Bugs (10) and
 the create_bug Draft (7). Nothing here runs acli: publishing is jira.publish, after a human's approval.
 
 Ledger contracts defined here:
@@ -6,20 +6,17 @@ Ledger contracts defined here:
   own_change: true | false | null (cannot be placed)}. lease_id is taken from an actor 'explorer:<lease_id>'.
 - "browser.step" (written by the browser command family) carries {lease_id, op, target, value}: op is a MacroOp
   value ('goto', 'click', ...), target an intent or a route, value never a secret. steps_for reads these.
-- "bug.reverified" {bug_id, reproduced: true | false | null}; "sweep.recorded" {outcome, queries, lines, bug_ids}.
+- "bug.reverified" {bug_id, reproduced: true | false | null}.
 - "net.trace" (the pre-pass) carries the trace id in its trace_id column or payload.trace_id, on its page.
 """
 
-import json
 import re
 import sqlite3
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import NamedTuple
 
 from argus.core import observability, sanitize
-from argus.core.config import GrafanaConfig
-from argus.core.enums import BugStatus, DraftAction, MacroOp, ObligationStatus, Severity
+from argus.core.enums import BugStatus, DraftAction, MacroOp, Severity
 from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import (
     EXPECT_OP,
@@ -33,12 +30,11 @@ from argus.core.models import (
     RunRecord,
     sample_path,
 )
-from argus.engine import fsm, obligations, sweeps, unverified
+from argus.engine import fsm, obligations
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, CodeFacts
 from argus.engine.ports import BUG_OBSERVED as BUG_OBSERVED
 from argus.engine.ports import BUG_REVERIFIED as BUG_REVERIFIED
-from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
-from argus.store import bugs, db, decisions, drafts, events, fixtures, grafana, pages, route_values, run_pages, runs
+from argus.store import bugs, db, decisions, drafts, events, pages, route_values, run_pages, runs
 
 EXPLORER_ACTOR = "explorer:"
 NEAR_MATCH = 0.8  # tier-3 score (half fused rank, half MinHash) a v1 bug needs to be taken as the same bug
@@ -51,7 +47,6 @@ DESCRIPTION_TOKENS = 1_500
 # such a bug is keyed by its class alone; read `File "...", in f` and goroutine frames when those backends are swept.
 _EXCEPTION = re.compile(r"\b(?:[A-Za-z_$][\w$]*\.)*[A-Z][\w$]*(?:Exception|Error)\b")
 _FRAME = re.compile(r"^\s+at\s+(.+?)(?:\s+in\s+\S+:line\s+\d+)?\s*$", re.M)
-_RECORD = frozenset({"level", "msg", "message"})  # a structured log record's fields: never a reply envelope's
 _FIELDS = ("severity", "endpoint", "http_status", "error_class", "top_frame", "first_build", "last_build", "bug_id")
 
 
@@ -251,56 +246,6 @@ class Finding(NamedTuple):
     trace_id: str | None
 
 
-def _log_lines(reply: JsonValue) -> list[str]:
-    """Extract log lines from one Grafana MCP Loki reply: plain text (its lines), or JSON as an object or as text:
-    a list, an MCP content item, the tool's {data: [entries]} (an empty or null `data` holds no lines), a line
-    entry, pairs, or Loki streams. A dict with a log record's level, msg or message is that record, whatever other
-    keys it has. JSON of any other shape is no reply: ValueError, never one "log line" a bug is filed from."""
-    if isinstance(reply, str):
-        try:
-            doc = json.loads(reply)
-        except ValueError:
-            return [line for line in reply.splitlines() if line.strip()]
-        return _log_lines(doc)
-    if isinstance(reply, list):
-        return [line for r in reply for line in _log_lines(r)]
-    if not isinstance(reply, dict):
-        return [] if reply is None else [str(reply)]
-    if reply.get("isError") or reply.get("status") == "error":
-        raise ValueError("log query failed")
-    if reply.get("type") == "text" and not isinstance(reply.get("text"), str):
-        raise ValueError("missing log text")
-    if _RECORD & reply.keys():
-        return [json.dumps(reply, separators=(",", ":"), ensure_ascii=False)]
-    if isinstance(line := reply.get("line"), str):
-        return [line]
-    if isinstance(pairs := reply.get("values"), list):
-        if any(not isinstance(v, list) or len(v) != 2 or not isinstance(v[1], str) for v in pairs):
-            raise ValueError("invalid Loki entry")
-        return [str(v[1]) for v in pairs]
-    if "data" in reply and isinstance(data := reply["data"], list | None):  # Go writes an empty list as null
-        return _log_lines(data)
-    text = "text" if reply.get("type") == "text" else None  # an MCP content item
-    if key := next((k for k in ("content", "result", "streams") if k in reply), text):
-        return _log_lines(reply[key])
-    if isinstance(data := reply.get("data"), dict) and "result" in data:
-        return _log_lines(data["result"])
-    keys = sorted(reply)[:8]
-    raise ValueError(f"--results: not a Loki reply: an object with keys {keys}; give each call's reply as returned")
-
-
-def parse_loki_results(data: bytes) -> list[list[str]] | None:
-    """Decode `run close --sweep --results -`: null (no log source), or a JSON list of raw MCP replies."""
-    raw = json.loads(data)
-    if raw is not None and not isinstance(raw, list):
-        raise ValueError("--results takes null or a JSON list, one reply per call")
-    return None if raw is None else [_log_lines(r) for r in raw]
-
-
-def _lines(results: Sequence[Sequence[str]] | None) -> list[str] | None:
-    return None if results is None else [line for r in results for line in r if line.strip()]
-
-
 def sweep_findings(
     conn: sqlite3.Connection, run_id: str, results: Sequence[Sequence[str]] | None, *, facts: CodeFacts
 ) -> list[Finding]:
@@ -335,106 +280,6 @@ def sweep_findings(
         )
         found.append(Finding(page_id, obs, *own_change(conn, run_id, page_id, obs, facts), tid))
     return found
-
-
-def record_sweep(
-    conn: sqlite3.Connection,
-    run_id: str,
-    results: Sequence[Sequence[str]] | None,
-    *,
-    facts: CodeFacts,
-    config: GrafanaConfig,
-    plan_id: str | None,
-    no_source: bool = False,
-) -> tuple[ObligationStatus, int]:
-    """Resolve a printed Sweep exactly once. A null reply explicitly reports no log source."""
-    if results is None:
-        if plan_id is not None:
-            raise ValueError("null takes no --plan-id")
-        with db.write(conn):
-            sweeps.open_run(conn, run_id)
-            if grafana.source(conn, "loki"):
-                raise ValueError("a Loki source is available; print the Sweep first")
-            return _record_sweep(conn, run_id, None, no_source=no_source), 0
-    if not plan_id:
-        raise ValueError("print the Sweep first and supply --plan-id")
-    findings = sweep_findings(conn, run_id, results, facts=facts)
-    with db.write(conn):
-        plan = sweeps.pending(conn, run_id, config, facts, submit=plan_id)
-        outcome = _record_sweep(
-            conn, run_id, results, findings=findings, planned=len(plan.calls), left_out=len(plan.left), plan_id=plan.id
-        )
-        return outcome, len(plan.left)
-
-
-def _record_sweep(
-    conn: sqlite3.Connection,
-    run_id: str,
-    results: Sequence[Sequence[str]] | None,
-    *,
-    facts: CodeFacts | None = None,
-    findings: Sequence[Finding] | None = None,
-    left_out: int = 0,
-    no_source: bool = False,
-    planned: int = 0,
-    plan_id: str | None = None,
-) -> ObligationStatus:
-    """Compute findings from `facts` before opening the write (when `findings` is not supplied), store the sweep's
-    answer in its own write transaction, and advance the Run's FSM. Returns the outcome. `left_out`: how many ids the
-    call cap kept out of the sweep: clean replies then make it UNVERIFIED (PARTIAL), never VERIFIED; error lines
-    still FAIL it. The payload holds how many ids were swept and left out. `no_source` (with no results): there is
-    no single Loki datasource to ask, so the sweep is UNVERIFIED at once with that reason and nobody is asked.
-    `planned`: how many calls the plan printed; a different reply count is refused, and
-    a plan of none (nothing to query) is UNVERIFIED, never VERIFIED: no log was read."""
-    if results is not None and len(results) != planned:
-        raise ValueError(f"{len(results)} replies, but {planned} calls were planned: give one reply per call, in order")
-    lines = _lines(results)
-    if findings is None:
-        if lines and facts is None:
-            raise ValueError(f"{run_id}: error lines without their findings; pass facts= or findings=")
-        findings = sweep_findings(conn, run_id, results, facts=facts) if facts is not None else ()
-    if lines and not findings:
-        raise ValueError(f"{run_id}: error lines without their findings; ask sweep_findings before the write")
-    with nullcontext() if conn.in_transaction else db.write(conn):
-        found: list[str] = []
-        if lines is None:
-            outcome = ObligationStatus.UNVERIFIED if no_source else ObligationStatus.OPEN
-        elif not lines:
-            outcome = ObligationStatus.UNVERIFIED if left_out or planned == 0 else ObligationStatus.VERIFIED
-        else:
-            outcome = ObligationStatus.FAILED
-            for page_id, obs, own, via, tid in sorted(findings, key=lambda f: f.own_change is not True):  # own 1st
-                found.append(
-                    observe(
-                        conn, run_id, obs, own_change=own, via=via, page_id=page_id, trace_id=tid, actor=SWEEP_ACTOR
-                    )
-                )
-            found = list(dict.fromkeys(found))
-        swept = len({i for i, _, _ in events.trace_spans(conn, run_id) + fixtures.remote_spans(conn, run_id) if i})
-        if outcome is not ObligationStatus.OPEN:  # an own-change bug, when the sweep found one
-            bug_id = found[0] if found else None
-            why = (
-                unverified.NO_LOG_SOURCE
-                if no_source
-                else unverified.partial(swept - left_out, left_out)
-                if left_out and not lines
-                else unverified.NOTHING_TO_QUERY
-                if planned == 0 and not lines
-                else None
-            )
-            obligations.swept(conn, run_id, outcome, why=why, bug_id=bug_id)
-        payload: dict[str, JsonValue] = {
-            "outcome": outcome.value,
-            "queries": len(results or ()),
-            "lines": len(lines or ()),
-            "left_out": left_out,
-            "swept": swept - left_out,
-        }
-        if plan_id:
-            payload["plan_id"] = plan_id
-        events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
-        fsm.advance(conn, run_id)
-        return outcome
 
 
 def filed(conn: sqlite3.Connection) -> dict[str, Bug]:

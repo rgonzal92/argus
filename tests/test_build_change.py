@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+import sweep_support as logs
 import test_fsm as machine
 import test_leases as leased
 import test_prepass as pre
@@ -19,7 +20,7 @@ from argus.core.enums import (
     RunStatus,
 )
 from argus.core.models import JsonValue
-from argus.engine import build_change, fsm, leases, prepass, triage, unverified
+from argus.engine import build_change, fsm, leases, prepass, unverified
 from argus.engine.ports import EnvReport, PageOutcome
 from argus.store import coverage, db, decisions, events, run_pages
 
@@ -238,9 +239,10 @@ def test_starting_over_does_not_lift_the_cap_on_a_hinted_criterion(conn: sqlite3
 def test_starting_over_owes_the_sweep_again(conn: sqlite3.Connection) -> None:
     """The sweep answered for the old Build's logs: that answer no longer counts, and the sweep is run again."""
     run_id = machine._run_at(conn, S.EXPLORING)
-    pages = [machine._page(conn, run_id, "/dashboard", Q.DONE), machine._page(conn, run_id, "/other", Q.QUEUED)]
+    pages = [machine._page(conn, run_id, "/dashboard", Q.DONE), machine._page(conn, run_id, "/other", Q.DONE)]
+    logs.trace(conn, run_id)
     machine._ob(conn, run_id, K.BACKEND_SWEEP, "backend")
-    assert triage._record_sweep(conn, run_id, [[]], planned=1) is OB.VERIFIED
+    assert logs.submit(conn, run_id, [[]]) is OB.VERIFIED
     conn.execute("UPDATE runs SET status = 'PREPASS_RUNNING', build = 'a' WHERE run_id = ?", (run_id,))  # re-planned
     assert _seen(conn, run_id, "b")
     with db.write(conn):  # checked and explored again, on b

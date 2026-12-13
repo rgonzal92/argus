@@ -23,6 +23,7 @@ from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
+import sweep_support as logs
 from argus.core.enums import (
     BudgetMode,
     BugStatus,
@@ -37,13 +38,13 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.models import BugObservation, Fixture, JsonValue, RunRecord
-from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, triage
+from argus.engine import dispatcher, fsm, hydrator, leases, planner, prepass, sweeps, triage
 from argus.engine.hydrator import HydrateError, PageRef
 from argus.engine.leases import StaleLease
 from argus.engine.planner import PlanError
 from argus.engine.ports import BROWSER_STEP, SWEEP_RECORDED, EnvReport, PageOutcome, PageTask
 from argus.engine.prepass import PrepassError
-from argus.store import bugs, coverage, db, decisions, events, fixtures, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, fixtures, grafana, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.db import now_ms
 from argus.store.pages import ensure_page
@@ -309,9 +310,15 @@ class RunMachine(RuleBasedStateMachine):
         elif choice == "reverify" and unchecked:
             again = data.draw(st.sampled_from([True, False, None]))
             triage.record_reverify(self.conn, r, unchecked[0], again)
-        elif choice == "sweep":
-            lines = data.draw(st.sampled_from([None, [], [["ERROR t1 failed"]]]))
-            triage._record_sweep(self.conn, r, lines, planned=len(lines or ()), facts=self.facts)
+        elif choice == "sweep" and not fsm.busy(self.conn, run) and run.status is S.EXPLORING:
+            if not coverage.for_run(self.conn, r, status=OB.OPEN, kind=ObligationKind.BACKEND_SWEEP):
+                return
+            if grafana.source(self.conn, "loki") is None and data.draw(st.booleans()):
+                logs.submit(self.conn, r, None, self.facts)
+                return
+            plan = logs.prepare(self.conn, r, self.facts)
+            lines = [data.draw(st.sampled_from([[], ["ERROR t1 failed"]])) for _ in plan.calls]
+            sweeps.record(self.conn, r, lines, facts=self.facts, config=logs.CONFIG, plan_id=plan.id)
 
     def _close_gate(self, run: RunRecord, data: st.DataObject) -> None:
         r = run.run_id
@@ -457,6 +464,7 @@ def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_pa
         return PageOutcome(result=PrepassResult.CLEAN, ac_passed=(f"AC-{1}", f"AC-{2}"))
 
     asyncio.run(prepass.run(conn, r, EnvReport(build="a", healthy=True), clean, facts=facts))
-    triage._record_sweep(conn, r, [[]], planned=1)
+    logs.trace(conn, r)
+    logs.submit(conn, r, [[]])
     reported, _ = fsm.report(conn, r, "human")
     assert (reported.status, reported.qa_status) == (S.REPORTED, QAStatus.PASSED)
