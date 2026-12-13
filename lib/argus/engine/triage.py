@@ -14,6 +14,7 @@ import re
 import sqlite3
 from collections.abc import Sequence
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from argus.core import observability, sanitize
 from argus.core.enums import BugStatus, DraftAction, MacroOp, Severity
@@ -25,6 +26,7 @@ from argus.core.models import (
     Event,
     JsonValue,
     MacroStep,
+    MonitorHit,
     ReproPlan,
     RouteParams,
     RunRecord,
@@ -52,13 +54,6 @@ _FIELDS = ("severity", "endpoint", "http_status", "error_class", "top_frame", "f
 def _in_write(conn: sqlite3.Connection, what: str) -> None:
     if not conn.in_transaction:
         raise RuntimeError(f"{what} runs inside the caller's write transaction")
-
-
-def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
-    run = runs.get(conn, run_id)
-    if run is None:
-        raise ValueError(f"no run {run_id}")
-    return run
 
 
 def _bug(conn: sqlite3.Connection, bug_id: str) -> Bug:
@@ -103,7 +98,7 @@ def own_change(
     and both parts are passed to observe."""
     if conn.in_transaction:
         raise RuntimeError("own_change asks the code map: call it before the write opens")
-    run = _run(conn, run_id)
+    run = fsm.require(conn, run_id, missing=ValueError)
     if run.ticket_key is None:
         return False, None
     placed = facts.place(page_id, obs)
@@ -124,6 +119,7 @@ def observe(
     trace_id: str | None = None,
     evidence_cas: str | None = None,
     actor: str,
+    hits: Sequence[MonitorHit] = (),
 ) -> str:
     """Record one finding of the Run on `page_id`, inside the caller's write; returns its bug id. The bug is the
     page's: its fingerprint takes the page's route, not the one the finding names. Tier 1: the exact fingerprint.
@@ -133,7 +129,7 @@ def observe(
     --review it asks a blocking run question that holds the close Gate; without, it adds an UNVERIFIED `anomaly`
     obligation naming the bug, so the Run ends BLOCKED, never PASSED and never FAILED on a guess."""
     _in_write(conn, "observe")
-    run, route = _run(conn, run_id), pages.route(conn, page_id)
+    run, route = fsm.require(conn, run_id, missing=ValueError), pages.route(conn, page_id)
     if route is None:
         raise ValueError(f"no page {page_id}")
     fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class, title=obs.title, endpoint=obs.endpoint)
@@ -159,6 +155,18 @@ def observe(
     if evidence_cas:
         payload["cas"] = [evidence_cas]
     payload["via"] = via
+    if (
+        len(
+            matching := [
+                h for h in hits if h.kind == "graphql_error" and obs.endpoint in h.sig_key.partition(": ")[0].split()
+            ]
+        )
+        == 1
+    ):
+        payload.update(
+            graphql=sanitize.mask(matching[0].sig_key),
+            path=sanitize.mask(urlsplit(matching[0].frame_url or matching[0].url).path),
+        )
     events.append(conn, run_id, actor, BUG_OBSERVED, payload, page_id=page_id, trace_id=trace_id)
     return bug_id
 
@@ -185,8 +193,13 @@ def repro_plan(
         return None
     if run.historical:
         raise ValueError("Historical sighting. Observe this Bug in a new Run before rechecking it.")
-    steps, texts, why = list[MacroStep](), list[str](), ""
-    observed_path = ""
+    steps, texts, why, observed_path, graphql = (
+        list[MacroStep](),
+        list[str](),
+        "",
+        str(ev.payload.get("path") or ""),
+        str(ev.payload.get("graphql") or ""),
+    )
     if lease_id := ev.payload.get("lease_id"):
         raw = [
             e.payload
@@ -199,7 +212,11 @@ def repro_plan(
             if op == EXPECT_OP:
                 texts.append(str(s.get("value")))
             elif op in _STEP_OPS:
-                observed_path = str((s.get("frame") if op == "wait" else s.get("path")) or "")
+                path = str((s.get("frame") if op == "wait" else s.get("path")) or "")
+                if path != observed_path:
+                    observed_path, graphql = path, ""
+                if isinstance(keys_seen := s.get("graphql"), list) and len(keys_seen) == 1:
+                    graphql = str(keys_seen[0])
                 steps.append(
                     MacroStep(op=MacroOp(op), target=str(s.get("target") or ""), value=str(s.get("value") or ""))
                 )
@@ -212,7 +229,9 @@ def repro_plan(
         names = ", ".join(f":{n}" for n in unset)
         why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
-    return ReproPlan(ev.run_id, bug_id, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why, observed_path)
+    return ReproPlan(
+        ev.run_id, bug_id, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why, observed_path, graphql
+    )
 
 
 def record_reverify(
@@ -227,7 +246,7 @@ def record_reverify(
     """Record the second-strike attempt in its own write transaction and advance the Run's FSM. True confirms a
     SUSPECTED bug with a strike-2 sighting; False or None keeps it SUSPECTED ("to check"). Returns the bug's status."""
     with db.write(conn):
-        run, bug = _run(conn, run_id), _bug(conn, bug_id)
+        run, bug = fsm.require(conn, run_id, missing=ValueError), _bug(conn, bug_id)
         payload: dict[str, JsonValue] = {"bug_id": bug_id, "reproduced": reproduced}
         events.append(conn, run_id, actor, BUG_REVERIFIED, payload, page_id=bug.page_id)
         if reproduced is True:

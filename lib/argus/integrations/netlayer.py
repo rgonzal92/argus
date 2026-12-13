@@ -412,8 +412,7 @@ class Net:
         self._faulted: weakref.WeakSet[Request] = weakref.WeakSet()
         self._blocked: weakref.WeakSet[Request] = weakref.WeakSet()
         self._shapes: weakref.WeakKeyDictionary[Request, Shape] = weakref.WeakKeyDictionary()
-        self._allowed_writes = 0
-        self._last_activity = time.monotonic()
+        self._allowed_writes, self._last_activity = 0, time.monotonic()
         self.sink_error = ""  # the last error writing to the sink, if any
 
     def _next_hop(
@@ -468,7 +467,7 @@ class Net:
             await session.send("Fetch.enable", {"patterns": patterns})
         except Error:
             return  # keep the bounded route.fetch check
-        page.on("framenavigated", lambda _: self.lookup.streams.clear())
+        page.on("framenavigated", lambda _: self.lookup.invalidate_records())
         self._protected.add(page)
 
     def _protected_stream(self, request: Request) -> bool:

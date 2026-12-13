@@ -210,13 +210,6 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = 
     return obligations.planned(conn, run_id, plan.obligations, plan.unsettled, plan.steps, replan=replan)
 
 
-def _run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
-    run = runs.get(conn, run_id)
-    if run is None:
-        raise PlanError(f"no run {run_id}")
-    return run
-
-
 def plan(
     conn: sqlite3.Connection,
     cas: CAS,
@@ -228,7 +221,7 @@ def plan(
 ) -> RunRecord:
     """T3 then the plan Gate in one write: queue the pages, add the obligations, take T4, and T5 when the Gate
     has nothing to decide (6.4)."""
-    run = _run(conn, run_id)
+    run = fsm.require(conn, run_id, missing=PlanError)
     p = build(conn, run, hydrator.load(cas, run), facts, extra_routes, sweep)
     with db.write(conn):
         _apply(conn, run_id, p)
@@ -252,7 +245,7 @@ def replan(
     state, a changed one reopens, an OPEN criterion that left the ticket is deleted (and logged), the drift
     obligation is VERIFIED, and the new ticket hash is stored. Pre-pass results stay: new pages get checked. A
     reopened criterion's step is re-queued here; with --review the human re-queues it at the close Gate."""
-    run = _run(conn, run_id)
+    run = fsm.require(conn, run_id, missing=PlanError)
     if ticket.key != run.ticket_key:
         raise PlanError(f"{run_id} is about {run.ticket_key}, not {ticket.key}")
     dossier = hydrator.discover(conn, run, facts, ticket)
@@ -261,7 +254,9 @@ def replan(
     h = cas.put(encode_json(dossier))
     with db.write(conn):
         hydrator.learn_routes(conn, ticket, base_url, run_id)
-        if (now := _run(conn, run_id).status) not in GATES:  # HYDRATED -> PLANNED is T3, not a re-plan
+        if (
+            now := fsm.require(conn, run_id, missing=PlanError).status
+        ) not in GATES:  # HYDRATED -> PLANNED is T3, not a re-plan
             raise PlanError(f"{run_id} is {now}; re-plan from a Gate")
         fsm.transition(conn, run_id, RunStatus.PLANNED, actor=ACTOR, payload={"cas": [h]})
         runs.set_fields(conn, run_id, {"dossier_cas": h, "ticket_hash": hydrator.ticket_hash(ticket)})

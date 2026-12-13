@@ -13,7 +13,7 @@ from argus.codemap.facts import file_key
 from argus.codemap.sources import git, regular
 from argus.core.config import WorkspaceConfig
 from argus.core.fingerprint import content_hash
-from argus.core.models import Struct, encode_json
+from argus.core.models import Struct, encode_json, ticket_result
 from argus.core.sanitize import for_model, mask
 from argus.store import db, research
 
@@ -63,7 +63,7 @@ def static_screen(conn: sqlite3.Connection, f: Fact, goal: str, lines: list[str]
                 )
             )
             and m[2].strip()
-            and re.search(r"(?<!\w)" + re.escape(m[2].strip()) + r"(?!\w)", goal)
+            and ticket_result(goal, m[2].strip())
         ):
             return {"static": str(route), "literal": m[2].strip()}
     raise ValueError("Cite the route and its static renderer. Otherwise supply a rule and current values.")
@@ -120,9 +120,21 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
         lines.append(data.splitlines()[line - 1].decode(errors="replace"))
         sources.append((repo, path, line, sha, digest))
     src = encode_json(sources).decode()
-    evidence = "\n".join(lines)
+    evidence = "".join(
+        ("\n" if i and sources[i - 1][:3] == (repo, path, line - 1) else "\n;\n") + text
+        for i, ((repo, path, line, *_), text) in enumerate(zip(sources, lines, strict=True))
+    )
     if tenant and (a := f.agency):
         validate_agency(a, evidence)
+        if a.operation:
+            field = re.escape(a.field)
+            argument = r"(?=\s*[(\{])" if a.header else rf"\s*\([^);]*\b{field}\s*:\s*\${field}\b"
+            roots = re.findall(
+                r"\bquery\s+" + re.escape(a.operation) + r"\s*(?:\([^);]*\))?\s*\{\s*(\w+)" + argument, evidence
+            )
+            if len(set(roots)) != 1 or (a.root and a.root != roots[0]):
+                raise ValueError("Cite the selected GraphQL operation and its root field")
+            a = msgspec.structs.replace(a, root=roots[0])
         return [(research.scope(""), "tenant", encode_json(a).decode(), src, "{}")]
     if f.settings and (
         f.kind != "rule"
@@ -143,7 +155,10 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             raise ValueError("Cite one literal overlay heading")
         route = msgspec.structs.replace(route, marker=research.scope(markers[0]))
     settings = sorted(set(f.settings).union(re.findall(r"\bsettings\??\.(\w+)", evidence)))
-    detail = encode_json({"settings": settings} if f.kind == "rule" else route).decode()
+    record_settings = sorted(set(re.findall(r"\b(?:row|item|record)\??\.settings\??\.(\w+)", evidence)))
+    detail = encode_json(
+        {"settings": settings, "record_settings": record_settings} if f.kind == "rule" else route
+    ).decode()
     if f.kind == "independent":
         detail = encode_json(static_screen(conn, f, criteria[f.ac], lines)).decode()
     rows: list[tuple[str, ...]] = [

@@ -19,6 +19,7 @@ class Agency(Struct, frozen=True):
     field: str
     user_key: str = ""
     operation: str = ""
+    root: str = ""
     header: str = ""
     subscription: str = ""
 
@@ -135,13 +136,13 @@ def notes(conn: sqlite3.Connection, text: str) -> list[str]:
     ]
 
 
-def settings(conn: sqlite3.Connection, text: str) -> set[str]:
+def settings(conn: sqlite3.Connection, text: str, *, per_record: bool = False) -> set[str]:
     return {
         r[0]
         for r in conn.execute(
-            f"""SELECT j.value FROM research, json_each(details,'$.settings') j
+            f"""SELECT j.value FROM research, json_each(details,?) j
         WHERE scope=? AND kind='rule' AND NOT {STALE}""",
-            (scope(text),),
+            ("$.record_settings" if per_record else "$.settings", scope(text)),
         )
     }
 

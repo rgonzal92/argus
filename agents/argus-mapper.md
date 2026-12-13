@@ -27,7 +27,7 @@ For tenant discovery, omit `ac` and use `kind` of `tenant`. Cite startup reads i
 
 `{"storage":["sessionStorage","localStorage"],"key":"activeAgency:{user}","user_key":"user","path":"/current","field":"agencyId"}`
 
-Use only the stores actually read. Omit `user_key` for a literal key. Cite how the signed-in user key is read. Include `header` or GraphQL `operation` when relevant. Include an exact `subscription` document only for a confirmed first-party subscription with an agency variable. Omit unsafe or uncertain switches. Never supply scripts, login data or live IDs.
+Use only the stores actually read. Omit `user_key` for a literal key. Cite how the signed-in user key is read. Include `header` or GraphQL `operation` when relevant. For GraphQL, cite the selected operation and root field with its agency argument. Include an exact `subscription` document only for a confirmed first-party subscription with an agency variable. Omit unsafe or uncertain switches. Never supply scripts, login data or live IDs.
 
 ## Work
 1. If the prompt holds no rows, `argus map sync --status` lists the batch (at most 100 rows). Work on that one batch only; the skill asks for the next ones (`--kind <kind>`, `--after <id>`). Target texts longer than 120 characters are cut with `…`: Grep for the part shown.

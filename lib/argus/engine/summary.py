@@ -86,7 +86,7 @@ def _verdict(conn: Conn, run: RunRecord, rows: list[Obligation]) -> RunVerdict:
 
 def screen_results(conn: Conn, rid: str, rows: list[Obligation]) -> tuple[str, ...]:
     groups: dict[str, set[str]] = {}
-    satisfied = obligations.alternatives(conn, rid)
+    satisfied = obligations.alternatives(conn, rid, rows)
     lines = []
     checks_by_ref = {o.ref: o for o in rows if o.kind is K.ACCEPTANCE_CRITERION}
     for ac, group, ref, params in conn.execute(

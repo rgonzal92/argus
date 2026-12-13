@@ -37,7 +37,7 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     git(tmp_path, "init", "-q")
     src = tmp_path / "Screen.tsx"
     src.write_text(
-        "export const Badge = ({settings,row}) => <span>{settings.color && row.fault ? 'red' : 'grey'}</span>;"
+        "export const Badge = ({settings,row}) => <span>{row.settings.color && row.fault ? 'red' : 'grey'}</span>;"
     )
     commit(tmp_path, "first")
     repos = [RepoConfig(id="web", role="frontend", root=".")]
@@ -48,6 +48,7 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     key = research.criterion("DEMO-7", AC1, FAULT)
     assert research.needs_live(conn, key)
     assert research.settings(conn, key) == {"color"}
+    assert research.settings(conn, key, per_record=True) == {"color"}
     assert not research.notes(conn, research.criterion("DEMO-8", AC1, FAULT))
     rid, pid, ac, _ = _run(conn)
     lease = _claim(conn, rid)
@@ -288,6 +289,13 @@ async def test_subscription_protocol() -> None:
     assert not net.lookup.live((research.scope("u7"),))
     receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7"}]}}}')
     assert net.lookup.live((research.scope("u7"),))
+    net.lookup.used.add(research.scope("u7"))
+    assert not net.lookup.live((research.scope("u7"),), fresh=True)
+    net.lookup.invalidate_records()
+    assert not net.lookup.live((research.scope("u7"),))
+    receive('{"type":"next","id":"1","payload":{"data":{"rows":[{"id":"u7"}]}}}')
+    assert net.lookup.live((research.scope("u7"),))
+    assert net.lookup.live((research.scope("u7"),), fresh=True)
     assert not net.lookup.live((research.scope("u9"),))
     receive('{"type":"complete","id":"1"}')
     assert not net.lookup.live((research.scope("u7"),))
@@ -526,6 +534,9 @@ def test_research_payloads_and_graphql_proof() -> None:
     reply = b'{"data":{"me":{"id":1}}}'
     state.observe("POST", url, json.dumps(doc | {"query": "query Me{me{id}}"}).encode(), 200, reply, {})
     assert not state.proven
+    wrong = doc | {"query": "query Me($agencyId:ID!){unrelated(agencyId:$agencyId){id}}"}
+    state.observe("POST", url, json.dumps(wrong).encode(), 200, b'{"data":{"unrelated":{"id":1}}}', {})
+    assert not state.proven
     state.observe("GET", url + "?" + urlencode(doc | {"variables": json.dumps(doc["variables"])}), None, 200, reply, {})
     assert state.proven
     state.observe("POST", url, json.dumps(doc | {"variables": {"agencyId": "south"}}).encode(), 200, reply, {})
@@ -534,6 +545,10 @@ def test_research_payloads_and_graphql_proof() -> None:
     assert not state.proven
     state.observe("POST", url, None, 200, b"[", {})
     assert state.failures["incomplete response"]
+    state.observe(
+        "POST", url, json.dumps(doc).encode(), 200, b'{"data":{"units":{"pageInfo":{"hasNextPage":true}}}}', {}
+    )
+    assert state.failures["incomplete response"] == 2
 
 
 @pytest.mark.asyncio
@@ -1118,6 +1133,8 @@ def test_incomplete_or_unrelated_search_cannot_claim_no_match(conn: sqlite3.Conn
         ("select", "Fault", "/units | Fault"),
         ("wait", "1 of 5", "/units | Fault"),
         ("wait", "No results", "/units | Online"),
+        ("select", "Online", "/units | Online"),
+        ("wait", "No results", "/units | Online"),
     ]:
         _step(conn, rid, lid, pid, op, frame="/units", value=value)
         with pytest.raises(ValueError, match="--missing"):
@@ -1272,6 +1289,7 @@ async def test_saved_checks_require_a_visible_result_in_the_right_frame_after_a_
     ("operation", "message", "path", "expected"),
     [
         ("UnitDetail", "invalid field", "/units/u7", True),
+        ("UnitDetail", "different error", "/units/u7", None),
         ("Other", "invalid field", "/units/u7", None),
         ("UnitDetail", "permission denied", "/units/u7", None),
         ("UnitDetail", "invalid field", "/units/u9", None),
@@ -1303,9 +1321,12 @@ async def test_only_the_recorded_response_error_can_reproduce_the_bug(
         pid,
         (MacroStep(op=MacroOp.GOTO, target="/units/u7"),),
         match_keys=("UnitDetail",),
+        graphql="200 POST /graphql UnitDetail: invalid field",
         path="/units/u7",
     )
-    hit = MonitorHit(SignalKind.GRAPHQL_ERROR, "200 POST /graphql " + operation + ": error", message, BASE + path, 1)
+    hit = MonitorHit(
+        SignalKind.GRAPHQL_ERROR, "200 POST /graphql " + operation + ": " + message, message, BASE + path, 1
+    )
     adapter = page_check.LeaseRepro(
         conn, Lease("L", Mock(pages=[page]), net, Mock()), Mock(collect=AsyncMock(return_value=[hit])), BASE, plan
     )
@@ -1343,12 +1364,16 @@ def test_ticket_does_not_support_arbitrary_text(conn: sqlite3.Connection) -> Non
     assert ac in rec.downgraded
 
 
-def test_wrong_record_setting_cannot_prove_result(conn: sqlite3.Connection) -> None:
+@pytest.mark.parametrize("records", [[], [research.scope("other")]])
+def test_wrong_record_setting_cannot_prove_result(conn: sqlite3.Connection, records: list[str]) -> None:
     rid, pid, ac, _ = _run(conn)
     key = research.scope(research.criterion("DEMO-7", AC1, FAULT))
-    conn.execute("INSERT INTO research VALUES(?,'rule','color','[]',?)", (key, json.dumps({"settings": ["Color"]})))
+    conn.execute(
+        "INSERT INTO research VALUES(?,'rule','color','[]',?)",
+        (key, json.dumps({"settings": ["Color"], "record_settings": ["Color"]})),
+    )
     lid = _last_try(conn, rid)
-    _step(conn, rid, lid, pid, value="Color: On", records=[research.scope("other")])
+    _step(conn, rid, lid, pid, value="Color: On", records=records)
     _step(conn, rid, lid, pid)
     rec = leases.record_page(
         conn,
@@ -1412,3 +1437,11 @@ def test_wrong_path_without_serving(conn: sqlite3.Connection) -> None:
     pages.ensure_page(conn, "/orders")
     pages.ensure_page(conn, "/units")
     assert not route_values.on_screen(conn, "/orders", "r", "ac", "/units", "shell")
+
+
+def test_ticket_result_excludes_precondition() -> None:
+    from argus.core.models import ticket_result
+
+    goal = "a unit with status Fault shows a red chip"
+    assert not ticket_result(goal, "Fault")
+    assert ticket_result(goal, "red chip")

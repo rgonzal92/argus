@@ -292,11 +292,7 @@ async def reproduce(browser: ReproBrowser, plan: ReproPlan) -> tuple[bool | None
             return None, f"the step `{did}` failed: {macros.first_line(e)}", None
     try:
         shown = bool(plan.expect_texts) and await browser.wait_texts(plan.expect_texts)
-        matched = [
-            h
-            for h in await browser.hits()
-            if plan.match_keys and all(k in f"{h.sig_key} {h.message}" for k in plan.match_keys)
-        ]
+        matched = [h for h in await browser.hits() if plan.matches_hit(h)]
     except ReproStepError as e:
         return None, str(e), None
     return shown or bool(matched), "", next((c for h in matched for c in h.evidence_cas), None)

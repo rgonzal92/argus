@@ -393,6 +393,24 @@ def test_repro_plan_replays_explorer_steps_since_last_goto_with_expect_and_match
     assert seen is not None and seen.run_id == run.run_id
 
 
+def test_graphql_evidence_does_not_follow_navigation(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    with db.write(conn):
+        events.append(
+            conn,
+            run.run_id,
+            "explorer:a",
+            BROWSER_STEP,
+            {"lease_id": "a", "op": "goto", "path": "/items", "graphql": ["500 List: error"]},
+        )
+        events.append(
+            conn, run.run_id, "explorer:a", BROWSER_STEP, {"lease_id": "a", "op": "click", "path": "/dashboard"}
+        )
+    bug_id = _observe(conn, run.run_id, actor="explorer:a")
+    plan = triage.repro_plan(conn, bug_id, run_id=run.run_id)
+    assert plan and plan.path == "/dashboard" and not plan.graphql
+
+
 def test_historical_sighting_needs_a_new_observation(conn: sqlite3.Connection) -> None:
     run = _run(conn)
     bug = _observe(conn, run.run_id)
