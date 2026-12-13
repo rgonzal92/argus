@@ -207,7 +207,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
     assert next_step(out) == f"argus plan hydrate {run_id}"
     assert next_step(ws.out("plan", "hydrate", run_id)) == f"argus run plan {run_id} --research @<private-file>"
     facts = ws.root.parent / "research.json"
-    facts.write_text("[]")
+    with closing(db.connect(ws.root / ".argus" / "argus.db")) as conn:
+        facts.write_text(tw.screen_facts(conn))
     facts.chmod(0o600)
     assert next_step(ws.out("run", "plan", run_id, "--research", "@" + str(facts))) == f"argus run plan {run_id}"
     assert next_step(ws.out("run", "plan", run_id)) == f"argus run prepass {run_id}"
@@ -231,8 +232,8 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
             assert re.search(r": Sensor drift\n\s*- paragraph \[ref=\w+\]: NaN\n", snap), snap
             ws.out("browser", "click", tw.ref(snap, r'heading "Zone reports"'), "--lease", lease)
             fail = [
-                "--failed",
-                ids,
+                "--missing" if "criterion step" in out else "--failed",
+                "drift settings unavailable" if "criterion step" in out else ids,
                 "--rule",
                 "Drift is numeric",
                 "--expected",
@@ -350,6 +351,7 @@ async def test_a_minimal_config_runs_a_ticket_to_a_report_with_no_edit(
     out = ws.out("run", "start", KEY)
     run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
     ws.out("plan", "hydrate", run_id)
+    ws.out("run", "plan", run_id, "--research", "[]")
     ws.out("run", "plan", run_id)
     out = ws.out("run", "prepass", run_id)
     assert f"run {run_id} DISPATCHED" in out, out
@@ -413,6 +415,7 @@ def test_store_ops_run_without_a_daemon(tmp_path: Path, mapped: tw.Mapped, acli:
     out = ws.out("--no-daemon", "run", "start", KEY)
     run_id = re.search(r"started (run_\w+)", out)[1]  # type: ignore[index]
     ws.out("--no-daemon", "plan", "hydrate", run_id)
+    ws.out("--no-daemon", "run", "plan", run_id, "--research", "[]")
     out = ws.out("run", "plan", run_id, "--no-daemon")  # the flag may come anywhere before `--`
     assert f"run {run_id} PREPASS_RUNNING" in out and next_step(out) == f"argus run prepass {run_id}"
     status = ws.out("--no-daemon", "run", "status")  # no run named: the newest open one

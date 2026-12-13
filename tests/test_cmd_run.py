@@ -170,7 +170,9 @@ def _run_id(out: str) -> str:
 def planned(ctx: Ctx) -> str:
     """run start, plan hydrate (the ticket through acli), run plan: the plan Gate has nothing to decide."""
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
-    ok(ctx, cmd_run.plan_hydrate, run_id)
+    hydrated = ok(ctx, cmd_run.plan_hydrate, run_id)
+    ok(ctx, cmd_run.run_plan, run_id, "--research", tw.screen_facts(ctx.db(), fault="AC-3:" in hydrated))
+    ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     assert last(ok(ctx, cmd_run.run_plan, run_id)) == f"next: argus run prepass {run_id}"
     return run_id
 
@@ -337,6 +339,7 @@ def test_a_verify_run_is_started_hydrated_and_planned(ctx: Ctx) -> None:
     assert "<untrusted_evidence" in out and f"{AC1}: the drift badge on /zone-reports" in out
     assert last(out) == f"next: argus run plan {run_id} --research @<private-file>"
 
+    ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     out = ok(ctx, cmd_run.run_plan, run_id)
     assert f"run {run_id} PREPASS_RUNNING" in out and "/zone-reports QUEUED" in out
     assert f"acceptance_criterion {AC1}" in out and "backend_sweep backend" in out
@@ -355,6 +358,7 @@ def test_hydrate_reads_the_mapped_jira_fields_and_drift_watches_them(ctx: Ctx, a
     out = ok(ctx, cmd_run.plan_hydrate, run_id)
     assert f"{AC1}: the badge is red when overdue" in out and "Steps to reproduce: Open it" in out
     assert "the drift badge on /zone-reports shows a number" in out  # the description's criteria still count
+    ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     ok(ctx, cmd_run.run_plan, run_id)
     issue["fields"]["customfield_10002"] = "Open it twice"
     (acli / f"{KEY}.json").write_text(json.dumps(issue), encoding="utf-8")
@@ -390,6 +394,7 @@ def test_without_review_a_tbd_criterion_is_unverified_and_the_plan_gate_passes(c
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY))
     paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
     ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
+    ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     out = ok(ctx, cmd_run.run_plan, run_id)
     assert f"run {run_id} PREPASS_RUNNING" in out and last(out) == f"next: argus run prepass {run_id}"
     (ac,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)
@@ -405,6 +410,7 @@ def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:
     assert "Show the drift minutes" in out
     assert "--paste takes the ticket text" in call(ctx, cmd_run.plan_hydrate, run_id, "--paste", "x", exit=2).err
 
+    ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     out = ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
     asked = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
     assert f"run {run_id} AWAITING_PLAN_APPROVAL" in out and "is not settled" in out
@@ -481,6 +487,7 @@ def test_the_run_form_and_the_standalone_form_coexist(ctx: Ctx) -> None:
     run_id = _run_id(ok(ctx, cmd_run.run_start, KEY, "--review"))
     paste = b"Show the drift minutes\nAC1: the drift badge on /zone-reports shows a number TBD\n"
     ok(ctx, cmd_run.plan_hydrate, run_id, "--paste", "-", stdin=paste)
+    ok(ctx, cmd_run.run_plan, run_id, "--research", "[]")
     ok(ctx, cmd_run.run_plan, run_id)  # the TBD criterion is a blocking question: the plan Gate waits
     blocking = decisions.open_blocking(ctx.db(), KEY, run_id)[0].decision_id
     free = int(ok(ctx, cmd_run.run_plan, "--ask", "Is the badge a link?").split()[1])
@@ -1720,6 +1727,12 @@ def test_research_before_planning(ctx: Ctx) -> None:
     assert "--research" in last(feedback)
     raw = json.dumps([route])
     assert "HYDRATED" in ok(ctx, cmd_run.run_plan, rid, "--research", raw)
+    assert "--research" in last(ok(ctx, cmd_run.run_plan, rid))
+    ok(ctx, cmd_run.run_plan, rid, "--research", "[]")
     assert "PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, rid)
+    assert all(
+        o.status is ObligationStatus.UNVERIFIED
+        for o in coverage.for_run(ctx.db(), rid, kind=ObligationKind.ACCEPTANCE_CRITERION)
+    )
     for late in (raw, "[]"):
         assert "after planning" in call(ctx, cmd_run.run_plan, rid, "--research", late, exit=2).err

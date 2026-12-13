@@ -129,8 +129,12 @@ def build(
     existing = {(p.step, p.page_id) for p in run_pages.for_run(conn, run.run_id) if p.step}
     screens = []
     required = set(named) | set(ranked)
+    pending = conn.execute("SELECT pending FROM investigation WHERE run_id=?", (run.run_id,)).fetchone()
+    if pending and pending[0] and not pending[0].startswith("done:"):
+        raise PlanError("Finish research before planning")
     for ac in acs:
-        assignments = research.screens(conn, research.criterion(run.ticket_key, ac.id, ac.text))
+        key = research.criterion(run.ticket_key, ac.id, ac.text)
+        assignments = research.screens(conn, key)
         problem = unsettled.pop(ac.id, "")
         for route, group, params in assignments or [("", "", "{}")]:
             page_id = pages.page_id(conn, route) if route else _ac_page(conn, ac, table, ranked or list(named))
@@ -149,7 +153,19 @@ def build(
             named.setdefault(page_id, PageReason.TICKET)
             if not group:
                 required.add(page_id)
-            if old and old.page_id == page_id:
+            if (
+                pending
+                and pending[0]
+                and (
+                    not route
+                    or research.facts(conn, key, stale=True)
+                    or (
+                        research.needs_live(conn, key) and not any(k == "rule" for k, _, _ in research.facts(conn, key))
+                    )
+                )
+            ):
+                unsettled[ref] = problem or "missing source-backed rule or screen"
+            elif old and old.page_id == page_id:
                 # Later decisions apply on the next Run.
                 if (ref, page_id) in existing:
                     steps.append((ref, page_id))
