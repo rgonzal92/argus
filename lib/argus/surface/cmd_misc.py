@@ -97,7 +97,7 @@ def map_sync(ctx: Ctx, args: Args) -> str:
             after=after,
             show_excluded=show,
         )
-        return tables.map_status(snap)
+        return tables.map_status(snap, ctx.agent("mapper") if snap.rows and not show else "")
     if resolve is not None:
         with _refused('stdin: [{"id": ROW, "file": "REPO:PATH", "name": ""}]'), db.write(conn):
             return tables.resolved(*resolve_pairs(conn, msgspec.json.decode(args.stdin(), type=list[ResolvePair])))

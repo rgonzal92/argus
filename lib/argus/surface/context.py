@@ -24,7 +24,7 @@ from argus.core.sanitize import est_tokens, mask
 from argus.engine import hydrator
 from argus.integrations import jira
 from argus.integrations.vault import Vault
-from argus.store import db, events
+from argus.store import agents, db, events
 from argus.store.cas import CAS
 from argus.store.fs import atomic_write
 from argus.store.preflight import Unfinished
@@ -248,6 +248,12 @@ class Ctx:
             notes = []
             self._notices.set(notes)
         return notes
+
+    def agent(self, role: str) -> str:
+        try:
+            return agents.applied(self.workspace, role)
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
 
     def ticket(self, key: str) -> hydrator.Ticket:
         try:

@@ -41,6 +41,34 @@ over discovery. Run `argus admin setup --discover` to refresh the proposals afte
 | Deny rules | Review routes, HTTP methods and paths, and GraphQL operations that tests must never call. These rules also apply during login. |
 | Test data | Check what each recipe creates and how it cleans up. Only after review, approve with `argus admin setup --deny-reviewed`. |
 
+### Choose subagent models and effort
+
+Edit `.argus/config.toml` and run `/argus:update` after finishing open runs. Review the file changes before applying.
+
+```toml
+[subagents]
+model = "sonnet"
+effort = "medium"
+
+[subagents.explorer]
+model = "claude-opus-4-7"
+effort = "high"
+
+[subagents.mapper]
+effort = "low"
+```
+
+Verify and explore use the explorer. Map uses the mapper, which keeps `sonnet` in this example.
+Each omitted field uses the workspace default, then Claude Code's normal choice. The Coordinator stays unchanged.
+Use a model alias, full model ID or `inherit` for the parent model. Effort takes `low`, `medium`, `high`, `xhigh` or `max`.
+Claude Code and your account determine availability.
+Check the running agent in `/tasks`.
+
+Update generates local definitions under `.claude/agents/` even with `--no-settings`. Keep the plugin enabled
+for the guard. Use the Argus skills to select these agents. Direct calls to plugin names keep the plugin defaults.
+Remove the settings and update again to restore those defaults. Run `argus admin doctor` to find unapplied changes
+or edited files. Move conflicting files aside before updating.
+
 ## Sign in and recover a session
 
 Each Workspace uses **one test account**. Choosing a tenant cannot prove another role's permissions.

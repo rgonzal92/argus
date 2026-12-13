@@ -6,6 +6,7 @@ shutil.which and wheels with find_spec."""
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -29,8 +30,9 @@ from argus.core.config import SESSION, WorkspaceConfig, channel_installed, parse
 from argus.core.models import DoctorCheck
 from argus.core.observability import grafana_sources
 from argus.core.sanitize import mask
+from argus.core.subagents import ROLES
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, fs, grafana, navigation, pages
+from argus.store import agents, bugs, db, fs, grafana, navigation, pages
 from argus.surface import cli, context, workspace
 from argus.surface.context import Args, Ctx, Failure, Refused, Reply, Usage, write_file
 from argus.views import setup
@@ -51,24 +53,29 @@ def _git(ws: Path, *argv: str) -> subprocess.CompletedProcess[str] | None:
         return None
 
 
-def _exclude(ws: Path) -> Path | None:
-    """Add `.argus/` to the repo's own info/exclude (shared by its worktrees; never .gitignore) when the workspace
+def _exclude(ws: Path, pattern: str = ".argus/") -> Path | None:
+    """Add a Workspace path to the repo's info/exclude (shared by its worktrees; never .gitignore) when the workspace
     is in a git work tree that does not ignore it yet. The file it added the line to, or None."""
     where = _git(ws, "rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude")
     lines = where.stdout.splitlines() if where and where.returncode == 0 else []
-    if lines[:1] != ["true"] or len(lines) != 2 or _ignored(ws):
+    if lines[:1] != ["true"] or len(lines) != 2 or _ignored(ws, pattern):
         return None
+    if pattern != ".argus/":
+        prefix = _git(ws, "rev-parse", "--show-prefix")
+        if not prefix or prefix.returncode or len(prefix.stdout.splitlines()) != 1:
+            raise ValueError("Cannot determine workspace path for Git exclusions")
+        pattern = "/" + re.sub(r"([*?\[\\])", r"\\\1", prefix.stdout.rstrip("\n")) + pattern
     path = ws / lines[1]  # relative to the workspace, unless git printed an absolute path
     path.parent.mkdir(parents=True, exist_ok=True)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     with path.open("a", encoding="utf-8") as f:
-        f.write(("\n" if text and not text.endswith("\n") else "") + ".argus/\n")
+        f.write(("\n" if text and not text.endswith("\n") else "") + pattern + "\n")
     return path
 
 
-def _ignored(ws: Path) -> bool | None:
-    """Whether git ignores the workspace's .argus/; None outside a git work tree (or without git)."""
-    r = _git(ws, "check-ignore", "-q", ".argus/")
+def _ignored(ws: Path, pattern: str = ".argus/") -> bool | None:
+    """Whether git ignores the workspace path; None outside a git work tree (or without git)."""
+    r = _git(ws, "check-ignore", "-q", pattern)
     return None if r is None or r.returncode not in (0, 1) else r.returncode == 0
 
 
@@ -163,6 +170,10 @@ def apply_workspace(plan: workspace.Plan, cli: Path) -> None:
         flags = ["--discover"] * plan.discover + ["--write-settings"] * plan.settings
         report = admin_setup(ctx, context.Args(flags), selected=plan.selected, reset_review=legacy)
         print(mask(report))
+        for change in plan.agent_changes:
+            if change.content:
+                _exclude(root, str(change.path.relative_to(root)))
+            change.apply()
         plan.state.update(workspace.snapshot(root, plan.settings))
         fs.atomic_write(folder / "setup.json", (json.dumps(plan.state, indent=2) + "\n").encode())
     except Exception:
@@ -391,6 +402,11 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
             ),
             chk(K.DENY_LIST, policy.deny.reviewed_ms > 0, "reviewed" if policy.deny.reviewed_ms else "not reviewed"),
         ]
+        for role in ROLES:
+            try:
+                agents.applied(ctx.workspace, role, cfg.subagents.get(role, {}))
+            except ValueError as exc:
+                cfg_rows.append(chk(K.CONFIG, False, str(exc)))
     else:
         cfg_rows = [chk(K.CONFIG, False, cfg_err)]
     ch = cfg.browser.channel if cfg else None

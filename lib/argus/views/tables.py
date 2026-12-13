@@ -80,7 +80,7 @@ def _mapper_rows(rows: Sequence[MapperRow]) -> list[str]:
     return kept
 
 
-def map_status(s: MapStatus) -> str:
+def map_status(s: MapStatus, agent: str = "argus:argus-mapper") -> str:
     """Totals, the unresolved share and table, imports of git-ignored files, then the mapper's batch: id, source,
     kind, text, reason. The header counts the rows printed. The mapper may run on a batch whatever the share
     (spec 9.4)."""
@@ -104,7 +104,7 @@ def map_status(s: MapStatus) -> str:
     head = f"mapper batch: {len(found)} of {s.total} rows, {order}"
     head += f" (the token cap left out {cut} more of the batch)" if cut else ""
     tail = 'next: argus map sync --resolve \'[{"id": ROW, "file": "REPO:PATH", "name": ""}]\''
-    return "\n".join([*lines, head, fence("\n".join(found)), tail])
+    return "\n".join([*lines, f"subagent: {agent}", head, fence("\n".join(found)), tail])
 
 
 def resolved(added: int, refused: Sequence[tuple[int, str]]) -> str:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -241,3 +242,80 @@ def test_preview_shows_nested_source_keys_and_rejects_equal_roots(root: Path) ->
     sources[1]["root"] = "api/web/.."
     with pytest.raises(ValueError, match="same folder"):
         workspace.plan(root, "r", "i", "", url=URL, sources=sources, settings=False)
+
+
+@pytest.mark.parametrize("bad", ['model="bad name"', 'effort="huge"', "other={}", "mapper={foo=1}", "explorer=1"])
+def test_invalid_subagents(bad: str) -> None:
+    with pytest.raises(ValueError, match="subagents"):
+        parse_config(f'[app]\nbase_url="{URL}"\n[subagents]\n{bad}')
+
+
+def test_agent_updates(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from argus.store import agents
+
+    cli = Path("/bin/true")
+    subprocess.run(["git", "init", "-q", str(root.parent)], check=True)
+    first = preview(root, new=True, settings=False)
+    admin.apply_workspace(first, cli)
+    cfg = root / ".argus/config.toml"
+    cfg.write_text(
+        first.config
+        + """
+[subagents]
+model="sonnet"
+effort="medium"
+[subagents.explorer]
+model="claude-opus-4-7"
+[subagents.mapper]
+effort="low"
+"""
+    )
+    desired = parse_config(cfg.read_text()).subagents
+    assert desired == {
+        "explorer": {"model": "claude-opus-4-7", "effort": "medium"},
+        "mapper": {"model": "sonnet", "effort": "low"},
+    }
+    plan = preview(root)
+    folder = root / ".claude/agents"
+    explorer = folder / "argus-explorer.md"
+    assert not folder.exists() and not plan.discover
+    assert agents.applied(root, "explorer") == "argus:argus-explorer"
+    with pytest.raises(ValueError, match="Pending"):
+        agents.applied(root, "mapper", desired["mapper"])
+    admin.apply_workspace(plan, cli)
+    assert preview(root).preview["changes"] == []
+    for role, fields in desired.items():
+        path = folder / f"argus-{role}.md"
+        assert agents.applied(root, role, fields) == f"argus-{role}"
+        assert admin._ignored(root, str(path.relative_to(root)))
+        text = path.read_text()
+        for key, value in fields.items():
+            text = text.replace(f'\n{key}: "{value}"', "")
+        assert text == (ROOT / "agents" / path.name).read_text()
+    if shutil.which("claude"):
+        subprocess.run(["claude", "plugin", "validate", str(folder)], check=True)
+    templates = root / "templates"
+    shutil.copytree(ROOT / "agents", templates)
+    monkeypatch.setattr(agents, "TEMPLATES", templates)
+    template = templates / explorer.name
+    template.write_text(template.read_text() + "\nUpdated\n")
+    admin.apply_workspace(preview(root), cli)
+    assert explorer.read_text().endswith("Updated\n")
+    explorer.unlink()
+    with pytest.raises(ValueError, match="Missing"):
+        agents.applied(root, "explorer")
+    admin.apply_workspace(preview(root), cli)
+    cfg.write_text(first.config)
+    assert agents.applied(root, "explorer") == "argus-explorer"
+    admin.apply_workspace(preview(root), cli)
+    assert not list(folder.iterdir())
+    assert agents.applied(root, "explorer") == "argus:argus-explorer"
+    cfg.write_text(first.config + '\n[subagents.explorer]\nmodel="inherit"\n')
+    explorer.symlink_to(template)
+    with pytest.raises(ValueError):
+        preview(root)
+    explorer.unlink()
+    explorer.write_text("user file")
+    with pytest.raises(ValueError, match="conflict"):
+        preview(root)
+    assert explorer.read_text() == "user file"
