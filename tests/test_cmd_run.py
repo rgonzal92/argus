@@ -539,6 +539,7 @@ def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> 
     run_id = dispatched(ctx)
     lease, _ = claim(ctx, run_id)
     assert last(ok(ctx, cmd_run.run_status, run_id)) == f"next: argus run record-page {lease}"
+    assert last(ok(ctx, cmd_run.run_start, KEY, "--persona", "admin")) == f"next: argus run record-page {lease}"
     out = ok(ctx, cmd_run.run_claim_page, run_id)
     assert "no page claimed" in out and last(out) == f"next: argus run record-page {lease}"
     out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")

@@ -12,7 +12,7 @@ from typing import Literal
 import msgspec
 
 from argus.core.config import GrafanaConfig
-from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, PageQueueStatus, RunStatus
+from argus.core.enums import ObligationKind, ObligationStatus, PageQueueStatus, RunStatus
 from argus.core.models import BugObservation, JsonValue, Obligation, RouteParams, RunPage, Struct
 from argus.core.sanitize import mask
 from argus.engine import dispatcher, fsm, hydrator, obligations, triage
@@ -117,10 +117,7 @@ def claim(
             raise LookupError(f"no run {run_id}")
         if run.status not in _CLAIMABLE:
             return None
-        live = run_pages.live_leases(conn, now)
-        if len(live) >= max_explorers:
-            return None
-        if run.budget is BudgetMode.LEAN and any(p.run_id == run_id for p in live):
+        if fsm.limiting_lease(conn, run, now, max_explorers):
             return None
         if run.status is RunStatus.DISPATCHED:
             if not run_pages.for_run(conn, run_id, status=Q):

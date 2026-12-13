@@ -545,6 +545,15 @@ def _build_refused(conn: Conn, run: RunRecord) -> bool:
     return bool(last.get("pause") == "build" and asked and asked.answer and not affirmative(asked.answer))
 
 
+def limiting_lease(conn: Conn, run: RunRecord, now: int, limit: int) -> RunPage | None:
+    """The live Lease to wait for when a claim would exceed either limit."""
+    busy = run_pages.live_leases(conn, now)
+    own = next((p for p in busy if p.run_id == run.run_id), None)
+    if len(busy) >= limit:
+        return own or busy[0]
+    return own if run.budget is BudgetMode.LEAN else None
+
+
 def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) -> str:
     """The one command that moves the Run forward now (6.7). A claim that cannot succeed (max_explorers leases
     live across all Runs, or a lean Run holding one) is not offered: recording a live lease, the Run's own
@@ -563,10 +572,9 @@ def next_step(conn: Conn, run_id: str, *, max_explorers: int = MAX_EXPLORERS) ->
     claimed, now = _pages(conn, r, Q.CLAIMED), now_ms()
     live = [p for p in claimed if (p.lease_expires_ms or 0) > now]  # a claim re-queues the expired ones
     if s in (S.DISPATCHED, S.EXPLORING) and (_pages(conn, r, Q.QUEUED) or len(live) < len(claimed)):
-        busy = run_pages.live_leases(conn, now)  # every Run's: max_explorers is global
-        if len(busy) < max_explorers and not (run.budget is BudgetMode.LEAN and live):
-            return f"argus run claim-page {r}"
-        return f"argus run record-page {(live or busy)[0].lease_id}"
+        if held := limiting_lease(conn, run, now, max_explorers):
+            return f"argus run record-page {held.lease_id}"
+        return f"argus run claim-page {r}"
     if s is S.EXPLORING and live:
         return f"argus run record-page {live[0].lease_id}"
     if (closing or s is S.EXPLORING) and (unchecked := _unchecked(conn, run)):

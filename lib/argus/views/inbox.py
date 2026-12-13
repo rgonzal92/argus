@@ -37,6 +37,8 @@ def inbox(
     fixed: Sequence[Bug] | str,
     unchecked: str = "",
     missing: Sequence[str] = (),
+    *,
+    most: int = fsm.MAX_EXPLORERS,
 ) -> tuple[str, str]:
     """(INBOX.md, its one-line summary). `assigned` is the search's tickets, `fixed` the bugs that became FIXED;
     either is instead why Jira could not be read for it. `unchecked` says why some FILED bugs were not checked,
@@ -53,7 +55,9 @@ def inbox(
         rows = [f"- {t.key}: {t.summary} [{t.status}]" for t in assigned]
         lines.append(fence("\n".join(rows)) if rows else "None.")
     lines += ["", "## Open Runs", ""]
-    lines += [f"- {r.run_id} {r.status}: {fsm.next_step(conn, r.run_id)}" for r in open_runs] or ["None."]
+    lines += [f"- {r.run_id} {r.status}: {fsm.next_step(conn, r.run_id, max_explorers=most)}" for r in open_runs] or [
+        "None."
+    ]
     lines += ["", "## Staged drafts", ""]
     lines += [f"- {d.draft_id} {d.action} on {d.target_key}: argus bug publish --preview {d.draft_id}" for d in waiting]
     lines += [] if waiting else ["None."]
