@@ -37,13 +37,13 @@ from argus.core.enums import (
     Severity,
     SignalKind,
 )
-from argus.core.models import BugObservation, GrafanaSource, MonitorHit, RunRecord
+from argus.core.models import BugObservation, GrafanaSource, JsonValue, MonitorHit, RunRecord
 from argus.engine import build_change, fsm, hydrator, leases, obligations, planner, prepass, summary, sweeps, triage
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, EnvReport, PageOutcome, PageTask
 from argus.integrations import auth, jira, runtime
 from argus.integrations.browser_pool import Pool
 from argus.integrations.vault import Vault
-from argus.store import bugs, coverage, db, decisions, events, grafana, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, events, grafana, research, run_pages, runs
 from argus.store.cas import CAS
 from synthetic_twin.app.server import LIVE_UNIT, Twin
 from synthetic_twin.grafana_stub import query_loki
@@ -112,19 +112,21 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
     own, via = triage.own_change(conn, run_id, claim.page_id, NAN, facts) if broken else (None, None)
     with db.write(conn):
         events.append(conn, run_id, actor, BROWSER_STEP, dict(step), page_id=claim.page_id)
-        mode = {
+        mode: dict[str, JsonValue] = {
             "lease_id": claim.lease_id,
             "op": "wait",
             "target": "Mode",
             "value": "Mode: enabled",
+            "fields": [research.scope("Mode")],
             "frame": "/settings",
         }
         events.append(conn, run_id, actor, BROWSER_STEP, dict(mode), page_id=claim.page_id)
-        looked = {
+        looked: dict[str, JsonValue] = {
             "lease_id": claim.lease_id,
             "op": MacroOp.WAIT.value,
             "target": "",
             "value": "NaN" if broken else "Drift",
+            "fields": [research.scope("result")],
             "frame": claim.route,
         }
         events.append(conn, run_id, actor, BROWSER_STEP, dict(looked), page_id=claim.page_id)  # the check: a wait
@@ -150,7 +152,7 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
         resolutions=res,
         checked="the badge shows a number",
         no_preconditions=bare,
-        rule="Mode=enabled | Drift is numeric",
+        rule="Mode=enabled",
         expected="number" if bug else "Drift",
         assertions=dict.fromkeys(bare, "NaN" if bug else "Drift"),
     )

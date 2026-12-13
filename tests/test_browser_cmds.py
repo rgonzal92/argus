@@ -1443,9 +1443,7 @@ async def test_a_command_that_unwinds_after_its_lease_is_dropped_leaves_no_failu
 
 @BROWSER
 async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: Ctx, acli: Path) -> None:
-    """No test data was searched for. A criterion that needs a unit in Fault status: the explorer filters the units
-    list by status, finds the Fault unit, verifies on the target page, and records the unit and how it found it;
-    the unit's path is learned so a later step can open it."""
+    """Finding a Fault unit cannot establish an outcome inferred from an unrelated assignment."""
     ticket = json.loads(json.dumps(tw.TICKET))
     ac3 = f"AC-{3}"
     ticket["fields"]["description"] += f"\n{ac3[:2]}3: a unit with status Fault is listed on {UNITS}"
@@ -1481,8 +1479,9 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
         "note": "Read the active organization and status",
         "sources": [["web", "apps/main/src/devices/UnitsListPage.tsx", 56]],
     }
-    research.save(conn, json.dumps([fact]), {ac3: ac.text}, tw.KEY)
-    record += ["--rule", "Status=Fault | only matching rows"]
+    with pytest.raises(ValueError, match="rendering screen"):
+        research.save(conn, json.dumps([fact]), {ac3: ac.text}, tw.KEY)
+    record += ["--rule", "Status=Fault"]
     assert "--data" in invoke(cmd_run.run_record_page, ctx, record).err
     used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])

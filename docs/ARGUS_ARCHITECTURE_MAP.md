@@ -33,7 +33,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.core.enums`: Closed vocabularies.
   - public: `RunMode`, `RunStatus`, `BudgetMode`, `QAStatus`, `PageQueueStatus`, `ObligationKind`, `ObligationStatus`, `BugStatus`, `Severity`, `MacroOp`, `FixtureStatus`, `DraftAction`, `TokenKind`, `DraftStatus`, `SignalKind`, `PrepassResult`, `PageReason`, `ResolvedBy`
 - `argus.core.fingerprint`: BLAKE3 hashing and the tier-1 bug fingerprint.
-  - public: `ID_IN_TEXT`, `content_hash`, `normalize_route`, `normalize_frame`, `normalize_error_class`, `normalize_endpoint`, `bug_fingerprint`
+  - public: `ID_IN_TEXT`, `content_hash`, `scope`, `normalize_route`, `normalize_frame`, `normalize_error_class`, `normalize_endpoint`, `bug_fingerprint`
 - `argus.core.ids`: Typed ids.
   - public: `TOKEN_ID_RE`, `TICKET_KEY_RE`, `new_id`, `new_token_id`
 - `argus.core.jsondoc`: Reading JSON documents by dotted path and filling a restore recipe's '{baseline}' placeholders: pure, so the seed and probe code in integrations/ share it.
@@ -86,13 +86,13 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.observed`: What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each, never a name or free text).
   - public: `KEEP_MS`, `record`, `candidates`
 - `argus.store.pages`: Pages and Sections.
-  - public: `scale_risk`, `finish_risk`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `target_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
+  - public: `scale_risk`, `finish_risk`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `selectors`, `selected_path`, `target_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
 - `argus.store.preflight`: Checks safe to run before installing dependencies or changing an older store.
   - public: `Unfinished`, `check_idle`
 - `argus.store.research`: Source-backed facts.
-  - public: `Agency`, `Serving`, `criterion`, `key`, `live`, `issue`, `agency`, `servings`, `serving`, `screens`, `binding`, `scope`, `STALE`, `facts`, `notes`, `settings`, `requires_updates`, `needs_live`, `prediction`, `basis`
+  - public: `Agency`, `Serving`, `criterion`, `key`, `live`, `issue`, `agency`, `servings`, `serving`, `screens`, `binding`, `STALE`, `facts`, `notes`, `settings`, `requires_updates`, `needs_live`, `prediction`, `basis`
 - `argus.store.route_values`: Values for a route's ':name' parts learned from the app (spec 6.6), never invented: the item an explorer found for a criterion's preconditions (`discovered`), a path the browser ended on (`visited`), the href of a link on a page argus loaded (`link`), a URL or path the ticket names (`ticket`), a path a Playwright spec of the tests repo opens (`spec`), or an id an API reply of the app carried (`api`).
-  - public: `SOURCES`, `values`, `learn`, `learn_text`, `unset`, `forget`, `learned`, `known`, `resolve`, `direct`, `valid`, `on_screen`, `above`
+  - public: `SOURCES`, `values`, `learn`, `learn_text`, `unset`, `forget`, `learned`, `known`, `resolve`, `direct`, `valid`, `on_screen`, `live_keys`, `matches_record`, `above`
 - `argus.store.run_pages`: The run-page claim-lease queue (spec section 6.6).
   - public: `LEASE_TTL_MS`, `add`, `for_run`, `set_prepass`, `reset_prepass`, `set_status_many`, `expire`, `live_leases`, `live_lease`, `claim_next`, `heartbeat`, `finish`, `release`, `drop_steps`, `blocked_since`, `requeue`, `limiting_lease`
 - `argus.store.runs`: Runs.
@@ -121,7 +121,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.codemap.openapi`: The schema-openapi rule (spec 9.2): an OpenAPI 3.x or Swagger 2.0 document in JSON, read with the standard library.
   - public: `VERBS`, `is_openapi`, `extract`
 - `argus.codemap.outcomes`: Read a small set of display expressions from a cited renderer without running application code.
-  - public: `rendered`
+  - public: `selectors`, `rendered`
 - `argus.codemap.pwtest`: The pw-test rule (spec 9.2): Playwright suites and tests in the `.spec.ts` and `.test.ts` files of a repo whose role is 'tests'.
   - public: `TEST_MODIFIERS`, `SUITE_MODIFIERS`, `FUNCTIONS`, `SEPARATOR`, `LOCATES`, `ACTS`, `NAV_ROLES`, `NARROWS`, `Key`, `Ref`, `is_spec`, `parse_locator`, `harvest`, `seed`, `pom_refs`, `extract`, `inherit_page_objects`, `e2e_tests_for`
 - `argus.codemap.research`: Validate the Mapper's source references against the local index.
@@ -279,7 +279,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.engine.hydrator` | `argus.core.enums`, `argus.core.fingerprint`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.obligations`, `argus.engine.ports`, `argus.store.bugs`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.pages`, `argus.store.research`, `argus.store.route_values`, `argus.store.runs` |
 | `argus.engine.leases` | `argus.core.config`, `argus.core.enums`, `argus.core.models`, `argus.core.observability`, `argus.core.sanitize`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.triage`, `argus.store.bugs`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.grafana`, `argus.store.navigation`, `argus.store.observed`, `argus.store.pages`, `argus.store.research`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.obligations` | `argus.core.enums`, `argus.core.models`, `argus.engine.unverified`, `argus.store.coverage`, `argus.store.research`, `argus.store.run_pages` |
-| `argus.engine.planner` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.unverified`, `argus.store.cas`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.pages`, `argus.store.research`, `argus.store.run_pages`, `argus.store.runs` |
+| `argus.engine.planner` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.unverified`, `argus.store.cas`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.pages`, `argus.store.research`, `argus.store.route_values`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.ports` | `argus.core.models` |
 | `argus.engine.prepass` | `argus.core.enums`, `argus.core.models`, `argus.engine.build_change`, `argus.engine.decisions`, `argus.engine.fsm`, `argus.engine.hydrator`, `argus.engine.leases`, `argus.engine.obligations`, `argus.engine.ports`, `argus.engine.triage`, `argus.store.coverage`, `argus.store.db`, `argus.store.events`, `argus.store.navigation`, `argus.store.research`, `argus.store.run_pages`, `argus.store.runs` |
 | `argus.engine.spec_compiler` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.engine.ports`, `argus.store.cas`, `argus.store.navigation`, `argus.store.pages`, `argus.store.runs`, `argus.store.signals` |
@@ -303,7 +303,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.integrations.reach` | `argus.integrations.browser_pool`, `argus.integrations.netlayer`, `argus.store.pages`, `argus.store.route_values`, `argus.store.write_queue` |
 | `argus.integrations.recorder` | `argus.core.models`, `argus.core.sanitize`, `argus.integrations.netlayer`, `argus.store.cas`, `argus.store.db` |
 | `argus.integrations.runtime` | `argus.core.auth`, `argus.core.config`, `argus.core.enums`, `argus.core.jsondoc`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.env_seed`, `argus.integrations.envcheck`, `argus.integrations.macros`, `argus.integrations.monitors`, `argus.integrations.netlayer`, `argus.integrations.page_check`, `argus.integrations.probes`, `argus.integrations.session`, `argus.store.cas`, `argus.store.db`, `argus.store.events`, `argus.store.fixtures`, `argus.store.research`, `argus.store.run_pages`, `argus.store.runs`, `argus.store.write_queue` |
-| `argus.integrations.session` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.reach`, `argus.integrations.snapshot`, `argus.store.cas`, `argus.store.db`, `argus.store.navigation`, `argus.store.pages`, `argus.store.research`, `argus.store.write_queue` |
+| `argus.integrations.session` | `argus.core.enums`, `argus.core.models`, `argus.core.sanitize`, `argus.integrations.browser_pool`, `argus.integrations.locators`, `argus.integrations.macros`, `argus.integrations.netlayer`, `argus.integrations.reach`, `argus.integrations.snapshot`, `argus.store.cas`, `argus.store.db`, `argus.store.navigation`, `argus.store.pages`, `argus.store.research`, `argus.store.route_values`, `argus.store.write_queue` |
 | `argus.integrations.snapshot` | `argus.core.enums`, `argus.core.sanitize`, `argus.store.events` |
 | `argus.integrations.vault` | `argus.core.config`, `argus.store.fs` |
 | `argus.store.agents` | `argus.core.subagents`, `argus.store.fs` |

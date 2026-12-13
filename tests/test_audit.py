@@ -234,6 +234,7 @@ def test_expiry_during_ownership_lookup(conn: sqlite3.Connection, monkeypatch: p
 def test_route_learning_from_full_url(conn: sqlite3.Connection) -> None:
     route = "/orders/:id"
     run, ids, ac, lease = leased._verify(conn, {route: 1.0})
+    leased._did(conn, run, lease, ids[route], op="select", frame="/orders", value="123")
     leased._did(conn, run, lease, ids[route], frame="/orders/123")
     leases.record_page(
         conn,
@@ -242,7 +243,7 @@ def test_route_learning_from_full_url(conn: sqlite3.Connection) -> None:
         resolutions={ac: (m.OB.VERIFIED, None, None)},
         checked="order",
         assertions={leased.AC1: "Saved"},
-        data={leased.AC1: ("https://example.org/orders/123", "link")},
+        data={leased.AC1: ("https://example.org/orders/123", "/orders | 123")},
         now=1001,
     )
     assert conn.execute("SELECT path FROM route_values WHERE source='discovered'").fetchone()[0] == "/orders/123"

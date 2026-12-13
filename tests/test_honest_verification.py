@@ -105,6 +105,7 @@ def test_a_criterion_with_preconditions_is_not_verified_without_its_data(conn: s
     run_id, page, ac, _ = _run(conn)
     lease = _claim(conn, run_id)
     _step(conn, run_id, lease, page, "select", value="Fault", frame="/units")
+    _step(conn, run_id, lease, page, value="Fault", frame="/units")
     _step(conn, run_id, lease, page)
     verified = {ac: (OB.VERIFIED, None, None)}
     with pytest.raises(ValueError, match=rf"{AC1} has preconditions \(a unit with status Fault\): give --data"):
@@ -185,6 +186,7 @@ def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_u
     conn.execute("UPDATE coverage_obligations SET page_id = NULL WHERE obligation_id = ?", (other,))
     lease = _claim(conn, run_id)
     _step(conn, run_id, lease, page, "select", value="Fault", frame="/units")
+    _step(conn, run_id, lease, page, value="Fault", frame="/units")
     _step(conn, run_id, lease, page)
     data = {AC1: ("u-fault-7", "/units | Fault")}
     verified = {ac: (OB.VERIFIED, None, None)}
@@ -438,10 +440,11 @@ def test_an_engine_set_unverified_shows_its_reason_and_only_a_waiver_reads_waive
     assert "(waived: out of scope)" in text
 
 
-def test_an_invented_filter_does_not_qualify_a_record(conn: sqlite3.Connection) -> None:
+@pytest.mark.parametrize("value", ["Fault", "Other"])
+def test_an_invented_filter_does_not_qualify_a_record(conn: sqlite3.Connection, value: str) -> None:
     rid, pid, ac, _ = _run(conn)
     lease = _last_try(conn, rid)
-    _step(conn, rid, lease, pid, "select", frame="/units", value="Other")
+    _step(conn, rid, lease, pid, "select", frame="/units", value=value)
     _step(conn, rid, lease, pid)
     result = leases.record_page(
         conn,

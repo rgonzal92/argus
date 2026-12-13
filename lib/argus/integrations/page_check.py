@@ -124,7 +124,6 @@ async def check(
         if (found := navigation.macro_by_name(conn, name, task.run_id))
         and found.target_page_id == task.page_id
         and found.steps
-        and not found.steps[-1].target
         and not found.writes
         and matches_assertion(found.assert_text, found.steps[-1].op, found.steps[-1].value)
         and (await browser.replay(found, settle=False))[0]
@@ -247,7 +246,9 @@ class LeasePage:
             self.task.route,
             self.task.run_id,
             ref,
-            self.task.route if actual != self.task.page_id else urlsplit(self.page.url).path,
+            self.task.route
+            if actual != self.task.page_id
+            else pages.target_path(self.conn, self.page.url.partition("#")[0]),
             "shell",
         )
 
