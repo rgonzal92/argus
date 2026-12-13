@@ -17,7 +17,7 @@ from argus.core import policy as pol
 from argus.core.config import parse_policy
 from argus.integrations.env_seed import WriteEnv
 from argus.store import grafana
-from argus.surface import admin, cli
+from argus.surface import admin, cli, workspace
 from argus.surface.context import Ctx, Reply, invoke
 
 runtime = test_daemon.runtime  # a fixture: a short XDG_RUNTIME_DIR, for a socket path under 108 bytes
@@ -797,3 +797,32 @@ def test_doctor_detects_old_entrypoint(ctx: Ctx, home: Path, name: str) -> None:
     guard = _cached(home, "one", (admin.CHECKOUT / "hooks/guard.py").read_bytes())
     guard.with_name(name).write_bytes(b"old")
     assert _line(call(ctx, doctor=True).out, "plugin copy").startswith("WARN")
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_packaged_doctor(ctx: Ctx, home: Path, monkeypatch: pytest.MonkeyPatch, override: bool) -> None:
+    root = home / "runtime"
+    for key, raw in workspace.runtime_files(admin.CHECKOUT).items():
+        (root / key).parent.mkdir(parents=True, exist_ok=True)
+        (root / key).write_bytes(raw)
+    monkeypatch.setattr(admin, "CHECKOUT", root)
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    if override:
+        monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(root))
+    call(ctx)
+    out = call(ctx, doctor=True).out
+    assert "PASS guard self-test" in out and str(root) in _line(out, "runtime directory")
+    for role in ("explorer", "mapper"):
+        assert f"model=inherit effort=inherit applied=argus:argus-{role}" in _line(out, role)
+    guard = _cached(home, "broken", b"old")
+    guard.with_name("gate.sh").unlink()
+    line = _line(call(ctx, doctor=True).out, "plugin copy")
+    assert "not compared" in line and "update" not in line
+    for shell, expected in [
+        ("exit 1", "shell failure"),
+        ("exit 0", "silent approval"),
+        ("echo '{}{}'", "malformed"),
+        ("""echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'""", "incorrect"),
+    ]:
+        (root / "hooks/gate.sh").write_text(shell)
+        assert expected in _line(call(ctx, doctor=True).out, "guard self-test")

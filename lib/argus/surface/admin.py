@@ -317,12 +317,15 @@ def _sign_ins(ctx: Ctx, daemon: bool) -> list[DoctorCheck]:
 
 def _guard(ctx: Ctx) -> list[DoctorCheck]:
     """Run hooks/gate.sh on a synthetic explorer PreToolUse event: it must deny under agent.scope."""
-    roots = [Path(r) for r in (os.environ.get("CLAUDE_PLUGIN_ROOT"), CHECKOUT) if r]
-    scripts = [r / "hooks" / "guard.py" for r in roots]
-    script = next((g for g in scripts if g.is_file()), None)
+    root = Path(os.environ.get("CLAUDE_PLUGIN_ROOT") or CHECKOUT).resolve()
+    script = root / "hooks/guard.py"
     py = shutil.which("python3")
-    if script is None:
-        return [chk(K.GUARD_SCRIPT, False, "no hooks/guard.py under " + " or ".join(map(str, roots)))]
+    try:
+        for name in workspace.HOOKS:
+            (root / "hooks" / name).read_bytes()
+    except OSError as exc:
+        kind = K.GUARD_SCRIPT if name == "guard.py" and isinstance(exc, FileNotFoundError) else K.GUARD_SELF_TEST
+        return [chk(kind, False, str(exc))]
     raw = (ctx.argus_dir / "guard_policy.json").read_bytes() if (ctx.argus_dir / "guard_policy.json").is_file() else b""
     if not raw or py is None:
         return [chk(K.GUARD_SCRIPT, True, str(script))]
@@ -335,35 +338,45 @@ def _guard(ctx: Ctx) -> list[DoctorCheck]:
         argv = ["sh", str(script.with_name("gate.sh").resolve())]
         try:
             r = subprocess.run(argv, input=json.dumps(ev), capture_output=True, text=True, env=env, cwd=tmp, timeout=10)
-            out = json.loads(r.stdout).get("hookSpecificOutput", {}) if not (r.returncode or r.stderr) else {}
-        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
-            out = {}
-    said = (
-        f"{out.get('permissionDecision')}: {out.get('permissionDecisionReason')}"
-        if isinstance(out, dict) and out
-        else "no decision"
-    )
-    ok = (
-        isinstance(out, dict)
-        and out.get("permissionDecision") == "deny"
-        and "[agent.scope]" in str(out.get("permissionDecisionReason"))
-    )
+            if r.returncode or r.stderr:
+                said = f"shell failure (exit {r.returncode}, stderr={bool(r.stderr)})"
+            elif not r.stdout.strip():
+                said = "silent approval"
+            else:
+                out = json.loads(r.stdout)["hookSpecificOutput"]
+                said = (
+                    _DENIED
+                    if (
+                        out["hookEventName"] == "PreToolUse"
+                        and out["permissionDecision"] == "deny"
+                        and out["permissionDecisionReason"].startswith("argus guard [agent.scope]: ")
+                    )
+                    else "incorrect decision"
+                )
+        except subprocess.TimeoutExpired:
+            said = "shell timed out"
+        except OSError as exc:
+            said = f"shell failure ({exc})"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            said = "malformed hook output"
+    ok = said == _DENIED
     return [chk(K.GUARD_SCRIPT, True, str(script)), chk(K.GUARD_SELF_TEST, ok, _DENIED if ok else said)]
 
 
 def _plugin_copy() -> DoctorCheck:
     cache = Path.home() / ".claude" / "plugins" / "cache"
-    copies = sorted(cache.glob("*/argus/*/hooks/guard.py"), key=lambda g: g.stat().st_mtime_ns)
-    if not copies:
-        msg = "no cached copy (a marketplace added from a local folder loads this checkout in place)"
-        return chk(K.PLUGIN_COPY, True, msg)
     try:
-        same = all(
-            copies[-1].with_name(name).read_bytes() == (CHECKOUT / "hooks" / name).read_bytes()
-            for name in ("guard.py", "gate.sh", "hooks.json")
-        )
+        copies = list(cache.glob("*/argus/*/hooks"))
+        if not copies:
+            msg = "no cached copy (a marketplace added from a local folder loads this checkout in place)"
+            return chk(K.PLUGIN_COPY, True, msg)
+        copies = [folder / "guard.py" for folder in copies]
+        copies.sort(key=lambda g: g.stat().st_mtime_ns)
+        same = [copies[-1].with_name(n).read_bytes() for n in workspace.HOOKS] == [
+            (CHECKOUT / "hooks" / n).read_bytes() for n in workspace.HOOKS
+        ]
     except OSError as e:
-        return chk(K.PLUGIN_COPY, False, f"not compared: {e}")
+        return chk(K.COPY_UNKNOWN, False, f"not compared: {e}", name=K.PLUGIN_COPY.value)
     return chk(K.PLUGIN_COPY, same, f"same as this checkout ({copies[-1]})" if same else str(copies[-1]))
 
 
@@ -416,9 +429,14 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
         ]
         for role in ROLES:
             try:
-                agents.applied(ctx.workspace, role, cfg.subagents.get(role, {}))
+                fields = cfg.subagents.get(role, {})
+                detail = f"model={fields.get('model', 'inherit')} effort={fields.get('effort', 'inherit')}"
+                definition = agents.applied(ctx.workspace, role)
+                detail += f" applied={definition}"
+                agents.applied(ctx.workspace, role, fields)
+                cfg_rows.append(chk(K.CONFIG, True, detail, name=role))
             except ValueError as exc:
-                cfg_rows.append(chk(K.CONFIG, False, str(exc)))
+                cfg_rows.append(chk(K.CONFIG, False, f"{detail} {exc}", name=role))
     else:
         cfg_rows = [chk(K.CONFIG, False, cfg_err)]
     ch = cfg.browser.channel if cfg else None
@@ -427,6 +445,7 @@ def _checks(ctx: Ctx) -> list[DoctorCheck]:
     boxed, out = cli.sandbox_state(str(ctx.workspace))
     box = '"argus *" is in sandbox.excludedCommands' if out else "Bash sandbox off in the settings files"
     return [
+        chk(K.CONFIG, True, str(CHECKOUT.resolve()), name="runtime directory"),
         chk(K.PYTHON, sys.version_info >= (3, 12), sys.version.split()[0]),
         chk(K.SQLITE, _sqlite_ok(), sqlite3.sqlite_version),
         chk(K.WHEELS, not missing, ", ".join(missing) or "all installed"),

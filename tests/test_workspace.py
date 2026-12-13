@@ -322,8 +322,12 @@ effort="low"
     assert explorer.read_text() == "user file"
 
 
-def test_matching_installation_is_required_to_resume(root: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_matching_installation_is_required_to_resume(root: Path, legacy: bool) -> None:
     content = workspace.runtime_files(ROOT)
+    assert {f"hooks/{n}" for n in ("guard.py", "gate.sh", "hooks.json")} <= content.keys()
+    if legacy:
+        del content["hooks/gate.sh"], content["hooks/hooks.json"]
     runtime = workspace.fingerprint(content)
     base = Path.home() / ".local/lib/argus" / runtime
     for key, raw in content.items():
@@ -349,6 +353,16 @@ def test_matching_installation_is_required_to_resume(root: Path) -> None:
     assert "run status run_old" in workspace.mismatch(str(root), "other", stopping=True)
     with pytest.raises(Unfinished, match="run status run_old"):
         workspace.inspect_store(path)
+    gate = base / "hooks/gate.sh"
+    if legacy:
+        gate.write_bytes(b"extra")
+    else:
+        gate.unlink()
+    assert workspace.previous_cli(runtime) is None
+    if legacy:
+        gate.unlink()
+    else:
+        gate.write_bytes(content["hooks/gate.sh"])
     (base / "uv.lock").write_text("modified")
     assert "Restore matching installation" in workspace.mismatch(str(root), runtime)
     with pytest.raises(Unfinished, match="Restore the matching"):

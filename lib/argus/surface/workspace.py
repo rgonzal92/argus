@@ -87,7 +87,10 @@ def convert(text: str) -> str:
     return updated
 
 
-def runtime_files(plugin: Path) -> dict[str, bytes]:
+HOOKS = ("guard.py", "gate.sh", "hooks.json")
+
+
+def runtime_files(plugin: Path, *, legacy: bool = False) -> dict[str, bytes]:
     lib = plugin / "lib/argus"
     paths = [
         plugin / p
@@ -95,7 +98,7 @@ def runtime_files(plugin: Path) -> dict[str, bytes]:
             "pyproject.toml",
             "uv.lock",
             ".python-version",
-            "hooks/guard.py",
+            *(f"hooks/{name}" for name in (HOOKS[:1] if legacy else HOOKS)),
             "lib/argus/store/schema.sql",
             "scripts/workspace.py",
         )
@@ -119,7 +122,10 @@ def previous_cli(runtime: str) -> Path | None:
             and cli.resolve() == cli
             and os.access(cli, os.X_OK)
             and read(dest / ".runtime-id") == runtime.encode()
-            and fingerprint(runtime_files(dest)) == runtime
+            and fingerprint(
+                runtime_files(dest, legacy=all(not os.path.lexists(dest / "hooks" / name) for name in HOOKS[1:]))
+            )
+            == runtime
         ):
             return cli
     except (OSError, ValueError):
