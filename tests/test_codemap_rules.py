@@ -609,3 +609,25 @@ def test_sync_persists_each_extractors_nodes_and_rules(tmp_path: Path) -> None:
     assert {("query.graphql", "name", "required"), ("openapi.json", "name", "max_length")} <= rows
     assert any(path == "api.cs" for path, _, _ in rows)
     conn.close()
+
+
+def test_static_routes_require_resolved_parents_and_router_reachability(tmp_path: Path) -> None:
+    (tmp_path / "App.tsx").write_text("""
+const root='/orders';
+const paths={details:'details'};
+const Page=()=> <p>Ok</p>;
+export const widget=[{path:'/unused',element:<Page/>}];
+const items=[{path:root+'/list',Component:Page}];
+useRoutes(items);
+const app=<Routes>
+<Route path={root}><Route path={paths.details} element={<Page/>}/></Route>
+<Route path={dynamic()}><Route path="wrong" element={<Page/>}/></Route>
+</Routes>;
+""")
+    conn = db.connect(tmp_path / "s.db")
+    sync.sync(conn, [RepoConfig(id="web", role="frontend", root=".")], tmp_path)
+    assert {r[0] for r in conn.execute("SELECT route_pattern FROM pages")} == {
+        "/orders",
+        "/orders/details",
+        "/orders/list",
+    }
