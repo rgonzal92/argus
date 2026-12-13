@@ -165,7 +165,7 @@ def prepass_checked(
     whose recorded macro passed (`passed`, by AC id) is VERIFIED, but for one with a hint: UNVERIFIED, as for any
     recorder."""
     for o in coverage.for_run(conn, run_id, status=O.OPEN):
-        page = clean and o.kind is K.IMPACTED_PAGE and o.page_id == page_id
+        page = clean and o.kind is K.IMPACTED_PAGE and o.page_id == page_id and not o.ref.startswith("target:")
         if page or (o.kind is K.ACCEPTANCE_CRITERION and o.page_id == page_id and o.ref in passed):
             _record(conn, o, O.VERIFIED, ResolvedBy.PREPASS, evidence_cas=evidence_cas, now=now)
     if passed:
@@ -180,7 +180,7 @@ def by_step(conn: Conn, run_id: str, *, status: O | None = None) -> dict[tuple[i
         if o.page_id is None:
             continue
         key = (o.page_id, o.ref)
-        if o.kind is not K.ACCEPTANCE_CRITERION or key not in steps:
+        if key not in steps or (o.kind is not K.ACCEPTANCE_CRITERION and not o.ref.startswith("target:")):
             key = (o.page_id, "")
         grouped.setdefault(key, []).append(o)
     return grouped

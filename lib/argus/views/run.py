@@ -35,8 +35,14 @@ def status(data: StatusSummary, *, head: str = "") -> str:
     lines += data.verdict.unlinked
     lines += [f"env warning: {fence(w)}"] if (w := data.env_warning) else []
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := data.gate_waits) else []
-    k = sum(bool(p.step) for p in pages)
-    lines.append(f"pages ({len(pages) - k}" + f", and {k} criterion steps [AC id]" * bool(k) + "):")
+    targets = sum(p.step.startswith("target:") for p in pages)
+    k = sum(bool(p.step) for p in pages) - targets
+    lines.append(
+        f"pages ({len(pages) - k - targets}"
+        + f", {targets} requested paths" * bool(targets)
+        + f", and {k} criterion steps [AC id]" * bool(k)
+        + "):"
+    )
     lines += _rows(
         [
             f"- {p.route}{f' [{p.step}]' * bool(p.step)} {p.status} prepass {p.prepass or '-'} tries {p.attempts}"

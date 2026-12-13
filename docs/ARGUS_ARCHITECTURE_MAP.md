@@ -86,7 +86,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.observed`: What argus saw of the app while it ran, kept for later Runs: the records API replies listed (a few traits each, never a name or free text).
   - public: `KEEP_MS`, `record`, `candidates`
 - `argus.store.pages`: Pages and Sections.
-  - public: `scale_risk`, `finish_risk`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
+  - public: `scale_risk`, `finish_risk`, `section_route`, `ensure_page`, `hosts`, `page_for_path`, `target_path`, `resolve_page`, `page_id`, `route`, `is_section`, `listing`, `map_counts`, `mutation_names`
 - `argus.store.preflight`: Checks safe to run before installing dependencies or changing an older store.
   - public: `Unfinished`, `check_idle`
 - `argus.store.research`: Source-backed facts.
