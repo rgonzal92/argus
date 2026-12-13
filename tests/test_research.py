@@ -1610,7 +1610,25 @@ async def test_rendered_panel_and_enclosing_record(pool: Pool) -> None:
 @pytest.mark.parametrize(
     "expression",
     [
+        "settings.enabled && device.enabled",
+        "{Fault:'red',Fault:'green'}[device.status]",
+        "!" * 18 + "device.enabled",
+        "device.count > 0",
+    ],
+)
+def test_ambiguous_or_unsupported_renderers_cannot_predict(expression: str) -> None:
+    from argus.codemap.outcomes import rendered
+
+    source = 'export const Badge = () => <span id="badge">{' + expression + "}</span>"
+    assert not rendered(source.encode(), "Badge.tsx", {1}, 1, "Badge", "badge")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
         "device.settings.enabled && device.status === 'Fault' ? 'red' : 'grey'",
+        "!(!(device.settings.enabled === true) || device.status !== 'Fault') ? 'red' : 'grey'",
+        "(device.status === 'Fault' && device.settings.enabled) ? 'red' : 'grey'",
         "device.settings.enabled ? {Fault:'red',Ok:'green'}[device.status] : 'grey'",
     ],
 )
@@ -1654,6 +1672,7 @@ def test_rule_predicts_result_and_expires_without_sync(
     assert research.prediction(conn, key, route, claims, "grey", fields)
     assert research.prediction(conn, key, route, claims, "red", [])
     assert not research.prediction(conn, key, route, claims, "red", fields)
+    assert research.prediction(conn, key, route, "enabled=unknown | status=Fault", "red", fields)
     rid, pid, ac, _ = _run(conn)
     lease = _claim(conn, rid)
     from argus.store import route_values
