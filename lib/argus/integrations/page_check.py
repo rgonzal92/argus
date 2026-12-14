@@ -93,6 +93,8 @@ async def check(
         reached, error = await browser.replay(macro, settle=True)
         if not reached and section:
             return PageOutcome(PrepassResult.ERROR, error=f"macro {macro.name} failed: {error}")
+    if not reached and (instruction := route_values.entry_instruction(conn, task.route)):
+        return PageOutcome(PrepassResult.ERROR, error=instruction)
     if up and not reach.declared(conn, up, task.run_id):
         up = None
     if not reached and unset and up is not None:  # a link on the page above may hold the values

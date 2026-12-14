@@ -79,6 +79,18 @@ def _anchors(root: Root, loc: Locator) -> list[tuple[str, Target]]:
         out.append((SELECTOR, root.locator(loc.stable_selector)))
     if loc.component_ref:
         out.append((COMPONENT, root.locator(f"[data-component={json.dumps(loc.component_ref)}]")))
+    if loc.aria_name:
+        # Intersect at action time too. A reused id must never select a differently named control.
+        named = dict(out).get(ROLE)
+        text = (
+            root.locator(":not([aria-label]):not([aria-labelledby])")
+            .filter(has_text=re.compile(r"^\s*" + re.escape(loc.aria_name) + r"\s*$"))
+            .or_(root.locator(f"[aria-label={json.dumps(loc.aria_name, ensure_ascii=False)}]:not([aria-labelledby])"))
+        )
+        return [
+            (kind, target if kind == ROLE else target.and_(named if kind == TEST_ID and named else text))
+            for kind, target in out
+        ]
     return out
 
 
@@ -150,14 +162,17 @@ async def _heal(
 ) -> Resolved:
     root = frame_root(page, loc.frame_chain)
     test_id, selector = await _dom_anchors(root, target)
-    regressed = ROLE in missed
+    regressed = ROLE in missed and await _count(dict(_anchors(root, loc))[ROLE]) == 0
     healed = msgspec.structs.replace(
         loc,
-        test_id=test_id,
-        stable_selector=selector or (None if SELECTOR in missed else loc.stable_selector),
+        test_id=test_id or loc.test_id,
+        stable_selector=selector or loc.stable_selector,
         aria_role=None if regressed else loc.aria_role,
-        aria_name=None if regressed else loc.aria_name,
     )
+    if healed == loc:
+        async with awrite(conn):
+            record_usage(conn, run_id, loc.page_id, healed=False)
+        return Resolved(target, matched, loc)
     payload: dict[str, JsonValue] = {
         "intent": loc.intent,
         "matched": matched,
@@ -217,7 +232,7 @@ def ref_role_name(snapshot_text: str, ref: str) -> tuple[str, str] | None:
     return None
 
 
-async def anchors_from_ref(page: Page, page_id: int, ref: str, snapshot_text: str = "") -> Locator | None:
+async def anchors_from_ref(page: Page, page_id: int | None, ref: str, snapshot_text: str = "") -> Locator | None:
     """Turn a ref from the latest snapshot into a locator for a new intent: its frame chain, its test id and id
     selector, and the role and name the snapshot printed for it, each kept when it matches that element alone.
     None when the ref no longer resolves or no anchor is unique."""
@@ -233,18 +248,21 @@ async def anchors_from_ref(page: Page, page_id: int, ref: str, snapshot_text: st
             chain.insert(0, await owner.evaluate(_FRAME_SELECTOR))
             await owner.dispose()
             frame = frame.parent_frame
+        frame_chain = FRAME_SEP.join(chain)
+        root = frame_root(page, frame_chain)
+        test_id, selector = await _dom_anchors(root, target)
+        role, name = ref_role_name(snapshot_text, ref) or (None, None)
+        if role and name:
+            role_arg: Any = role
+            named = root.get_by_role(role_arg, name=name, exact=True)
+            if not await named.evaluate_all("(els, ref) => els.includes(ref)", handle):
+                raise LocatorMiss("The control name changed. Take a new snapshot.")
+            if await _count(named) != 1:
+                role = None  # keep the name as a guard, never as a fallback to a different row
     finally:
         await handle.dispose()
-    frame_chain = FRAME_SEP.join(chain)
-    root = frame_root(page, frame_chain)
-    test_id, selector = await _dom_anchors(root, target)
-    role, name = ref_role_name(snapshot_text, ref) or (None, None)
-    if role and name:
-        role_arg: Any = role
-        if await _count(root.get_by_role(role_arg, name=name, exact=True)) != 1:
-            role = name = None
     label = f"{name} {role}" if role and name else test_id or selector
-    if not label:
+    if not label or page_id is None:
         return None
     return Locator(
         page_id=page_id,

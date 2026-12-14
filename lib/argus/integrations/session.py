@@ -140,7 +140,7 @@ class Browser(Protocol):
 def _errors(operation: str = "") -> Iterator[None]:
     try:
         yield
-    except (Error, TimeoutError) as e:
+    except (Error, TimeoutError, LocatorMiss) as e:
         raise SessionError(operation + first_line(e)) from None
 
 
@@ -193,7 +193,11 @@ class LeaseBrowser:
                 found = False
             if not found:
                 raise SessionError(f"ref {element} is not in the latest snapshot; take a new snapshot")
-            offered = await anchors_from_ref(page, page_id, element, text) if offer and page_id is not None else None
+            offered = (
+                await anchors_from_ref(page, page_id, element, text)
+                if offer and (page_id is not None or text)
+                else None
+            )
             return target, None, offered
         if page_id is None:
             raise SessionError(f"intent {element!r}: this page is not a stored page; name the element by ref")
@@ -287,7 +291,10 @@ class LeaseBrowser:
     async def open(self, url: str) -> None:
         self._response, self.requested = None, ""
         if not declared(self.conn, url, self.run_id, self.lease.network.cfg.route_params):
-            raise SessionError("No current route declaration. Follow a link from the app.")
+            raise SessionError(
+                route_values.entry_instruction(self.conn, url)
+                or "No current route declaration. Follow a link from the app."
+            )
         with _errors():
             self._response = await (await self.lease.page()).goto(url, timeout=self.timeout_ms)
 
