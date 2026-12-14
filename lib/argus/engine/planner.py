@@ -134,6 +134,7 @@ def build(
     gives what the code says about an unsettled criterion: it is added to the criterion's reason, nothing else."""
     table = _page_table(conn)
     page_ids = {row.route: pid for pid, row in table.items()}
+    approved = decisions.approved_pages(conn, run.run_id) if run.mode is RunMode.VERIFY else set()
     named: dict[int, PageReason] = {}
     targets = {t.target: t.page_id for t in dossier.targets if t.target}
     for route in extra:
@@ -219,7 +220,14 @@ def build(
                     steps.append((ref, page_id))
             else:
                 steps.append((ref, page_id))
-    chosen = list(dict.fromkeys([*named, *ranked]))
+    # Keep approved pages without turning an alternative into a separate requirement.
+    if approved:
+        required.update(
+            o.page_id
+            for o in coverage.for_run(conn, run.run_id, kind=K.IMPACTED_PAGE, active=True)
+            if o.page_id in approved and o.page_id is not None
+        )
+    chosen = list(dict.fromkeys([*named, *ranked, *sorted(approved)]))
     if not chosen:
         raise PlanError(f"{run.run_id}: no page to check; name one with --page <route>")
     plan_pages = {
@@ -256,6 +264,8 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = 
             plan.pages[page_id][1],
             step=ref,
         )
+    if fsm.require(conn, run_id).mode is RunMode.VERIFY:
+        decisions.confirm_pages(conn, run_id)
     return obligations.planned(conn, run_id, plan.obligations, plan.unsettled, plan.steps, replan=replan)
 
 

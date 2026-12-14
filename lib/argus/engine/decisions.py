@@ -11,6 +11,7 @@ from argus.engine.ports import BUILD_CHANGED, TRANSITION_EVENT
 from argus.store import bugs, coverage, db, decisions, events
 from argus.store.decisions import Gate as Gate
 from argus.store.decisions import answered_for as answered_for
+from argus.store.decisions import approved_pages as approved_pages
 from argus.store.decisions import get as get
 
 Conn = sqlite3.Connection
@@ -113,6 +114,32 @@ def ask_ticket(
     )
 
 
+def confirm_pages(conn: Conn, run_id: str) -> None:
+    """Check retained pages too. A restored declaration retires its question without inventing a reply."""
+    approved = approved_pages(conn, run_id)
+    rows = conn.execute(
+        """SELECT DISTINCT page_id,route_pattern FROM run_pages JOIN pages USING(page_id)
+        WHERE run_id=? AND NOT EXISTS (
+            SELECT 1 FROM page_nodes pn JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
+            WHERE pn.page_id=pages.page_id AND role='frontend' AND head_sha IS NOT NULL AND kind='route')""",
+        (run_id,),
+    )
+    pending = [
+        decisions.ask(
+            conn,
+            f"No current route declaration for {route}. Include this page in this Run? Reply yes to include it.",
+            assumption=decisions.PAGE_CONFIRM + route,
+            run_id=run_id,
+            page_id=pid,
+            gate=PLAN_GATE,
+            blocking=True,
+        )
+        for pid, route in rows
+        if pid not in approved
+    ]
+    decisions.pending_pages(conn, run_id, pending)
+
+
 def ask_unplaced_bug(
     conn: Conn, run_id: str, bug_id: str, question: str, *, page_id: int | None = None, ts_ms: int | None = None
 ) -> int:
@@ -135,6 +162,10 @@ def record_answer(
         if run_id is None:
             raise RunScopedDecision(decision_id, asked.run_id)
         raise DecisionError(f"decision {decision_id} is {asked.run_id}'s, not {run_id}'s")
+    if asked.run_id and asked.page_id and (asked.assumption or "").startswith(decisions.PAGE_CONFIRM):
+        if text.strip().lower() != "yes":
+            raise DecisionError("Page not approved. Reply yes to include it or abort this Run.")
+        text = "yes"
     decisions.answer(conn, decision_id, text, ts_ms=ts_ms)
     if asked.run_id and asked.bug_id:
         bugs.set_own_change(conn, bug_id=asked.bug_id, run_id=asked.run_id, own_change=affirmative(text))

@@ -70,7 +70,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.store.db`: SQLite connection, write transactions and forward migrations.
   - public: `PRAGMAS`, `MIN_SQLITE`, `MIGRATIONS`, `CODE_MAP`, `SchemaError`, `now_ms`, `connect`, `migrate`, `schema_drift`, `upgrade`, `write`
 - `argus.store.decisions`: Decisions: ambiguities and their answers, kept across Runs (`run_id IS NULL`, one row per page/question/tenant), and Run-scoped blocking questions (`run_id` + `gate` in 'plan'/'close', optional `bug_id` for unplaced bugs).
-  - public: `Gate`, `ask`, `get`, `answer`, `open_blocking`, `answered_for`, `about`, `for_bug`
+  - public: `Gate`, `ask`, `PAGE_CONFIRM`, `approved_pages`, `pending_pages`, `get`, `answer`, `open_blocking`, `answered_for`, `about`, `for_bug`
 - `argus.store.drafts`: Jira Drafts: the staged payload of a Jira write and its hash (spec section 7).
   - public: `payload_sha256`, `stage`, `get`, `for_bug`, `comment`, `staged`, `claim`, `release`, `mark_published`, `mark_failed`
 - `argus.store.events`: The append-only run_events ledger and the token_ledger.
@@ -140,7 +140,7 @@ A layer imports only from layers of a lower level, and surface also from views
 - `argus.engine.ci_triage`: `ci triage` (roadmap 3.F, protected): split a Playwright or pytest CI log, a JUnit XML report or an Xray JSON execution into classified failures with masked, capped evidence.
   - public: `EVIDENCE_TOKENS`, `MIN_OVERLAP`, `FailureKind`, `CiFailure`, `triage`, `suggest_patch`
 - `argus.engine.decisions`: Decisions, including which questions still hold a Gate and how a Run can resume.
-  - public: `Conn`, `Payload`, `UNSETTLED`, `Pause`, `PLAN_GATE`, `CLOSE_GATE`, `affirmative`, `DecisionError`, `RunScopedDecision`, `park`, `pauses`, `build_refused`, `criterion_question`, `ask_ticket`, `ask_unplaced_bug`, `ask_pause`, `record_answer`, `answer_standalone`, `bug_ruling`, `open_blocking`, `pause_decision`, `pause_approved`, `env_waved_on`
+  - public: `Conn`, `Payload`, `UNSETTLED`, `Pause`, `PLAN_GATE`, `CLOSE_GATE`, `affirmative`, `DecisionError`, `RunScopedDecision`, `park`, `pauses`, `build_refused`, `criterion_question`, `ask_ticket`, `confirm_pages`, `ask_unplaced_bug`, `ask_pause`, `record_answer`, `answer_standalone`, `bug_ruling`, `open_blocking`, `pause_decision`, `pause_approved`, `env_waved_on`
 - `argus.engine.feedback`: `feedback analyze` and `admin clean-diag` (spec 4.1, roadmap 3.F), the successors of v1's plugin-log.
   - public: `TOP`, `Report`, `analyze`, `render`, `clean_diag`
 - `argus.engine.fsm`: The Run FSM (spec section 6; plus T15: re-plan from a Gate back to PLANNED).
@@ -319,7 +319,7 @@ A layer imports only from layers of a lower level, and surface also from views
 | `argus.store.grafana` | `argus.core.models`, `argus.store.db` |
 | `argus.store.navigation` | `argus.core.models`, `argus.store.db`, `argus.store.research` |
 | `argus.store.observed` | `argus.store.db`, `argus.store.research` |
-| `argus.store.pages` | `argus.core.fingerprint`, `argus.core.models`, `argus.store.research` |
+| `argus.store.pages` | `argus.core.fingerprint`, `argus.core.models`, `argus.store.decisions`, `argus.store.research` |
 | `argus.store.research` | `argus.core.fingerprint`, `argus.core.models`, `argus.store.fs` |
 | `argus.store.route_values` | `argus.core.models`, `argus.store.db`, `argus.store.pages`, `argus.store.research` |
 | `argus.store.run_pages` | `argus.core.enums`, `argus.core.ids`, `argus.core.models` |

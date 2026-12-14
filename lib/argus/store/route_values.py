@@ -141,7 +141,7 @@ def learned(
     )
     out: dict[str, tuple[str, str, str]] = {}
     frontend = (
-        {route: serving for route, _, serving in hosts(conn, declared=True, rules=rules).values()}
+        {route: serving for route, _, serving in hosts(conn, declared=True, run_id=run_id, rules=rules).values()}
         if run_id and conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone()
         else None
     )
@@ -227,7 +227,7 @@ def direct(
     if not conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
         return True
     path = urlsplit(url).path
-    routes = hosts(conn, declared=True)
+    routes = hosts(conn, declared=True, run_id=run_id)
     if not (hit := best_route(path, routes)):
         return False
     route, _, serving = routes[hit]
@@ -279,7 +279,7 @@ def valid(
 
 def on_screen(conn: sqlite3.Connection, route: str, run_id: str, ref: str, path: str, mode: str) -> bool:
     strict = bool(conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone())
-    routes = hosts(conn, declared=strict)
+    routes = hosts(conn, declared=strict, run_id=run_id)
     if not (hit := best_route(urlsplit(path).path, routes)) or routes[hit][0] != route:
         return False
     serving, params = routes[hit][2], research.binding(conn, run_id, ref)

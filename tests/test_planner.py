@@ -22,11 +22,13 @@ from argus.core.enums import (
 )
 from argus.core.models import BugObservation, RunRecord, encode_json
 from argus.engine import fsm, hydrator, leases, planner, prepass, unverified
+from argus.engine.decisions import DecisionError
 from argus.engine.planner import PlanError
 from argus.engine.ports import EnvReport, PageOutcome
-from argus.store import coverage, db, decisions, events, run_pages, runs
+from argus.store import coverage, db, decisions, events, route_values, run_pages, runs
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
+from twin_workspace import declare_routes
 
 KEY = "DEMO-7"
 AC = [f"AC-{n}" for n in range(6)]  # indexed by number: AC[1] is the first criterion
@@ -114,6 +116,7 @@ def _transitions(conn: sqlite3.Connection, run_id: str) -> list[str]:
 
 def test_pages_get_reasons_and_priorities_and_an_empty_gate_passes(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/dashboard", "/inbox", "/settings", risk={"/dashboard": 0.25, "/settings": 0.5})
+    declare_routes(conn)
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 4.0), _hit(p["/inbox"], "/inbox", 2.0)])
     run = _hydrated(conn, cas, facts, "Badge\nAC1: the badge on /inbox shows the count")
     after = planner.plan(conn, cas, run.run_id, facts, extra_routes=["/settings"])
@@ -202,6 +205,58 @@ def test_a_refused_plan_guard_writes_nothing(
     assert coverage.for_run(conn, run.run_id) == []
 
 
+def test_page_approval_is_explicit_and_only_for_this_run(conn: sqlite3.Connection, cas: CAS) -> None:
+    ids = _pages(conn, "/home")
+    declare_routes(conn)
+    orphan = ensure_page(conn, "/archive")
+    facts = FakeFacts([_hit(ids["/home"], "/home", 1)])
+    run = _hydrated(conn, cas, facts, "Home\nAC1: /home shows the title", review=True)
+    rid = run.run_id
+    other = _hydrated(conn, cas, facts, "Home\nAC1: /home shows the title")
+    decisions.answer(conn, decisions.ask(conn, "Include /archive?", page_id=orphan), "yes")
+    after = planner.plan(conn, cas, rid, facts, extra_routes=["/archive"])
+    (question,) = fsm.open_ambiguities(conn, after, run_only=True)
+    assert question.page_id == orphan and "/archive" in question.question
+    assert not route_values.direct(conn, "/archive", rid)
+    with pytest.raises(fsm.GuardRefused):
+        fsm.approve(conn, rid, fsm.HUMAN)
+    with pytest.raises(DecisionError):
+        fsm.answer(conn, other.run_id, question.decision_id, "yes")
+    for answer in ("no", "yes but not this page", "ok"):
+        with pytest.raises(DecisionError):
+            fsm.answer(conn, rid, question.decision_id, answer)
+    fsm.answer(conn, rid, question.decision_id, "Yes")
+    assert route_values.direct(conn, "/archive", rid)
+    assert not route_values.direct(conn, "/archive", other.run_id)
+    ticket = hydrator.ticket_from_paste("Archive\nAC1: /home shows a link", KEY)
+    after = planner.replan(conn, cas, rid, facts, ticket)
+    assert not fsm.open_ambiguities(conn, after, run_only=True)
+    assert "/archive" in _obligations(conn, rid, K.IMPACTED_PAGE)
+    assert fsm.approve(conn, rid, fsm.HUMAN).status is RunStatus.PREPASS_RUNNING
+    assert (
+        planner.plan(conn, cas, other.run_id, facts, extra_routes=["/archive"]).status
+        is RunStatus.AWAITING_PLAN_APPROVAL
+    )
+
+
+def test_stale_page_needs_a_decision_until_its_route_returns(conn: sqlite3.Connection, cas: CAS) -> None:
+    pid = _pages(conn, "/home")["/home"]
+    declare_routes(conn)
+    facts = FakeFacts([_hit(pid, "/home", 1)])
+    text = "Home\nAC1: /home shows the title"
+    run = _hydrated(conn, cas, facts, text)
+    conn.execute("UPDATE repos SET head_sha=NULL")
+    after = planner.plan(conn, cas, run.run_id, facts)
+    assert after.status is RunStatus.AWAITING_PLAN_APPROVAL
+    assert "--answer" in fsm.next_step(conn, run.run_id)
+    conn.execute("UPDATE repos SET head_sha='fresh'")
+    assert (
+        planner.replan(conn, cas, run.run_id, facts, hydrator.ticket_from_paste(text, KEY)).status
+        is RunStatus.PREPASS_RUNNING
+    )
+    assert not decisions.approved_pages(conn, run.run_id)
+
+
 def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -> None:
     p = _pages(conn, "/items/:itemId", "/items/:itemId/detail")
     with db.write(conn):
@@ -215,7 +270,7 @@ def test_an_explore_run_queues_its_targets(conn: sqlite3.Connection, cas: CAS) -
         facts=facts,
         ticket=None,
     )
-    planner.plan(conn, cas, run.run_id, facts)
+    assert planner.plan(conn, cas, run.run_id, facts).status is RunStatus.PREPASS_RUNNING
     got = {rp.route: (rp.reason, rp.priority) for rp in run_pages.for_run(conn, run.run_id)}
     assert got == {
         "/items/:itemId": (PageReason.TARGET, 1.0),
@@ -235,13 +290,20 @@ def test_a_blocking_ambiguity_holds_the_plan_gate_only_with_review(conn: sqlite3
     assert _obligations(conn, run.run_id, K.ACCEPTANCE_CRITERION)[AC[1]][1] == "OPEN"  # the human is asked
 
 
+def _approve_dashboard(conn: sqlite3.Connection, run_id: str) -> RunRecord:
+    (question,) = decisions.open_blocking(conn, KEY, run_id, gate="plan", run_only=True)
+    assert question.page_id and "/dashboard" in question.question
+    return fsm.answer(conn, run_id, question.decision_id, "yes")
+
+
 def test_without_review_an_unsettled_criterion_is_unverified_at_plan_time_and_the_run_goes_on(
     conn: sqlite3.Connection, cas: CAS
 ) -> None:
     p = _pages(conn, "/dashboard")
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
     run = _hydrated(conn, cas, facts, "Badge\nAC1: the limit is TBD\nAC2: shows the count")
-    after = planner.plan(conn, cas, run.run_id, facts)
+    planner.plan(conn, cas, run.run_id, facts)
+    after = _approve_dashboard(conn, run.run_id)
     assert after.status is RunStatus.PREPASS_RUNNING and _transitions(conn, run.run_id) == ["T2", "T3", "T4", "T5"]
     found = {o.ref: o for o in coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)}
     assert (found[AC[1]].status, found[AC[2]].status) == (ObligationStatus.UNVERIFIED, ObligationStatus.OPEN)
@@ -347,6 +409,7 @@ def test_replan_keeps_unchanged_verified_criteria_and_drops_open_ones_that_left(
     old = "Badge\nAC1: shows the count\nAC2: hides at zero\nAC3: blinks\nAC4: is blue"
     run = _hydrated(conn, cas, facts, old)
     planner.plan(conn, cas, run.run_id, facts)
+    _approve_dashboard(conn, run.run_id)
     ids = {o.ref: o.obligation_id for o in coverage.for_run(conn, run.run_id)}
     with db.write(conn):
         for ref in (AC[1], AC[2], AC[4]):
@@ -477,6 +540,7 @@ def test_drift_keeps_pages_open_through_replan_and_build_change(conn: sqlite3.Co
     facts = FakeFacts([_hit(p["/dashboard"], "/dashboard", 1.0)])
     run_id = _hydrated(conn, cas, facts, "Badge\nAC1: shows the count\nAC2: is red").run_id
     planner.plan(conn, cas, run_id, facts)
+    _approve_dashboard(conn, run_id)
     assert prepass.apply_env(conn, run_id, EnvReport(build="a", healthy=True))
     for task in prepass.pending(conn, run_id):
         prepass.record(conn, run_id, task.page_id, PageOutcome(result=PrepassResult.CLEAN), facts=facts)
@@ -623,6 +687,7 @@ def test_replan_preserves_a_hinted_step_and_its_attempts(conn: sqlite3.Connectio
 
 def test_replan_refreshes_search_and_retires_old_question(conn: sqlite3.Connection, cas: CAS) -> None:
     ids = _pages(conn, "/one", "/two")
+    declare_routes(conn)
     facts = FakeFacts([_hit(ids["/one"], "/one", 1)])
     run = _hydrated(conn, cas, facts, "Badge\nAC1: TBD?", review=True)
     planner.plan(conn, cas, run.run_id, facts)
@@ -704,7 +769,7 @@ def test_an_alternative_does_not_create_an_extra_obligation(conn: sqlite3.Connec
 
     routes = _pages(conn, "/list", "/report")
     facts = FakeFacts([_hit(routes["/list"], "/list", 1)] if ranked else [])
-    run = _hydrated(conn, cas, facts, "Orders\nAC1: show all orders")
+    run = _hydrated(conn, cas, facts, "Orders\nAC1: show all orders", review=True)
     key = research.scope(research.criterion(KEY, AC[1], "show all orders"))
     for route in routes:
         conn.execute(
@@ -712,6 +777,11 @@ def test_an_alternative_does_not_create_an_extra_obligation(conn: sqlite3.Connec
             (key, route, encode_json(research.Serving(alternative="summary")).decode()),
         )
     planner.plan(conn, cas, run.run_id, facts, sweep=False)
+    for question in decisions.open_blocking(conn, KEY, run.run_id, run_only=True):
+        fsm.answer(conn, run.run_id, question.decision_id, "yes")
+    planner.replan(
+        conn, cas, run.run_id, facts, hydrator.ticket_from_paste("Orders\nAC1: show all orders", KEY), sweep=False
+    )
     checks = coverage.for_run(conn, run.run_id, kind=K.ACCEPTANCE_CRITERION)
     winner = next(o.ref for o in checks if o.page_id == routes["/report"])
     obligations.prepass_checked(conn, run.run_id, routes["/report"], clean=True, passed={winner: "Orders"})

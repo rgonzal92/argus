@@ -465,7 +465,12 @@ def test_clean_run_must_make_progress_to_report(conn: sqlite3.Connection, tmp_pa
         facts=facts,
         ticket=hydrator.ticket_from_paste(TICKET.replace("loads", "shows Items"), KEY),
     )
-    assert planner.plan(conn, cas, r, facts).status is S.PREPASS_RUNNING
+    waiting = planner.plan(conn, cas, r, facts)
+    questions = fsm.open_ambiguities(conn, waiting, gate="plan", run_only=True)
+    assert {q.page_id for q in questions} == {facts.ids["/dashboard"], facts.ids["/items"]}
+    for q in questions:
+        waiting = fsm.answer(conn, r, q.decision_id, "yes")
+    assert waiting.status is S.PREPASS_RUNNING
     prepass.apply_env(conn, r, EnvReport(build="a", healthy=True))
     results = {f"AC-{i}": text for i, text in enumerate(("count", "Items"), 1)}
     for ac in coverage.for_run(conn, r, kind=K.ACCEPTANCE_CRITERION):

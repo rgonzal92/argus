@@ -16,6 +16,8 @@ What the code or a Jira comment says about an open criterion is a hint. It is pr
 
 Still a human's, on purpose: every Jira write (`/argus:publish`, ADR 0001), `admin setup --deny-reviewed`, `auth login`, an unhealthy environment or a dead sign-in, a second drift or Build change, and fixtures that cannot be torn down. `--review` restores every pause. The Coordinator agent never answers, approves, waives, re-queues or aborts on its own; it only runs the command `next:` names.
 
+The approved VERIFY reliability changes require a Run-specific human Decision for each page without a current frontend route declaration. This exception applies even without `--review`. A general approval cannot replace the page Decision. EXPLORE keeps its target selection.
+
 ## Considered options
 
 - Let code evidence settle an open criterion: rejected. A field-name match can be wrong, and a wrong match would produce a wrong QA Status.
