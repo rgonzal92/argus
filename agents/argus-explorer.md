@@ -1,6 +1,6 @@
 ---
 name: argus-explorer
-description: Tests one claimed page of the staging web app through argus browser commands and records results against the brief's obligations. Spawned by the argus verify and explore skills with a claim-page brief as its whole prompt.
+description: Tests one claimed page of the staging web app through argus browser commands and records results against the brief's obligations. Spawned by /argus:test and /argus:explore with a claim-page brief as its whole prompt.
 tools: Bash, Read, mcp__grafana__list_datasources, mcp__grafana__query_loki_logs
 ---
 

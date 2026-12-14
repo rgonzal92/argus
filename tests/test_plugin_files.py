@@ -30,7 +30,7 @@ SKILL_NAMES = {
     "setup",
     "update",
     "inbox",
-    "verify",
+    "test",
     "explore",
     "map",
     "explain",

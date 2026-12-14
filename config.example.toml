@@ -104,7 +104,7 @@ build_key = "build"                  # dotted path to the Build id in the versio
 # health_path = "/health"            # set when the app has a health path
 
 [jira]                               # argus only reads Jira; `bug publish` is the one approved write
-project_key = "PROJ"                 # where `bug update --stage` files new bugs
+project_key = "PROJ"                 # project for new bugs and ticket numbers such as /test 123
 inbox_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
 
 # Optional: the Jira fields where your team keeps these, by field ID, never by name. Names are not unique
