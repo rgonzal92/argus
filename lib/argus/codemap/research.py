@@ -71,14 +71,24 @@ def static_screen(conn: sqlite3.Connection, f: Fact, goal: str, lines: list[str]
     raise ValueError("Cite the route and its static renderer. Otherwise supply a rule and current values.")
 
 
-def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket: str) -> list[tuple[str, ...]]:
-    if not f.sources or not f.note.strip() or len(f.note) > 500 or mask(f.note) != f.note:
-        raise ValueError("Supply a short non-sensitive fact and its source references")
+def validate(conn: sqlite3.Connection, value: object, criteria: dict[str, str], ticket: str) -> list[tuple[str, ...]]:
+    f = msgspec.convert(value, Fact)
+    assert isinstance(value, dict)
+    if not f.sources or any(not repo or not path or line < 1 for repo, path, line in f.sources):
+        raise ValueError("Supply sources as [[repo id, relative path, one-based line], ...]")
+    if not f.note.strip() or len(f.note) > 500 or mask(f.note) != f.note:
+        raise ValueError("Supply a non-sensitive note of 1 to 500 characters")
     tenant = f.kind == "tenant"
-    if tenant and (f.ac or not f.agency):
-        raise ValueError("Supply agency storage and identifying request")
-    if not tenant and f.ac not in criteria:
-        raise ValueError("Unknown criterion")
+    if tenant and ("ac" in value or not f.agency):
+        raise ValueError("Omit ac and supply agency storage and identifying request")
+    if not tenant and (not f.ac or f.ac not in criteria):
+        raise ValueError("Unknown criterion. Use the exact ac from hydration")
+    if not tenant and "agency" in value:
+        raise ValueError("Only tenant facts take agency")
+    if f.kind != "route" and "serving" in value:
+        raise ValueError("Only route facts take serving")
+    if f.kind != "rule" and value.keys() & {"settings", "field", "screen"}:
+        raise ValueError("Only rule facts take settings, field or screen")
     if f.kind == "route":
         declarations = conn.execute(
             """SELECT repo_id,rel_path,line FROM pages JOIN page_nodes USING(page_id)
@@ -122,8 +132,8 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
             raise ValueError("Stale source reference. Refresh the map.")
         files[repo, path] = data
         text = data.splitlines()[line - 1].decode(errors="replace")
-        if text.lstrip().startswith(("//", "/*", "*", "<!--")):
-            raise ValueError("Cite executable source, not a comment")
+        if not text.strip() or text.lstrip().startswith(("//", "/*", "*", "<!--")):
+            raise ValueError("Cite executable source. Skip blank lines and comments")
         lines.append(text)
         sources.append((repo, path, line, sha, digest))
     src = encode_json(sources).decode()
@@ -143,14 +153,11 @@ def validate(conn: sqlite3.Connection, f: Fact, criteria: dict[str, str], ticket
                 raise ValueError("Cite the selected GraphQL operation and its root field")
             a = msgspec.structs.replace(a, root=roots[0])
         return [(research.scope(""), "tenant", encode_json(a).decode(), src, "{}")]
-    if f.settings and (
-        f.kind != "rule"
-        or any(
-            not re.fullmatch(r"[\w. -]+", k)
-            or not re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", evidence)
-            or mask(k) != k
-            for k in f.settings
-        )
+    if any(
+        not re.fullmatch(r"[\w. -]+", k)
+        or not re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", evidence)
+        or mask(k) != k
+        for k in f.settings
     ):
         raise ValueError("Cite each setting name in the rule")
     route = f.serving or research.Serving()
@@ -279,27 +286,38 @@ def validate_agency(a: research.Agency, evidence: str) -> None:
         raise ValueError("Cite active agency reads in precedence order, persistence and identifying request")
 
 
-def save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: str = "") -> list[str]:
+def save(conn: sqlite3.Connection, raw: str | list[object], criteria: dict[str, str], ticket: str = "") -> list[str]:
     with db.write(conn):
-        return _save(conn, raw, criteria, ticket)
+        return _save(
+            conn, msgspec.json.decode(raw, type=list[object]) if isinstance(raw, str) else raw, criteria, ticket
+        )
 
 
-def _save(conn: sqlite3.Connection, raw: str, criteria: dict[str, str], ticket: str) -> list[str]:
+def _save(conn: sqlite3.Connection, items: list[object], criteria: dict[str, str], ticket: str) -> list[str]:
     rows = []
     errors = []
     known = research.servings(conn)
-    for i, value in enumerate(msgspec.json.decode(raw, type=list[msgspec.Raw]), 1):
+    for i, value in enumerate(items, 1):
         try:
-            additions = validate(conn, msgspec.json.decode(value, type=Fact), criteria, ticket)
+            additions = validate(conn, value, criteria, ticket)
             key, kind, note, *_ = additions[-1]
             if kind == "serving":
                 row = msgspec.json.decode(note, type=research.Serving)
                 known[key] = prior.merge(row) if (prior := known.get(key)) else row
             rows.extend(additions)
+        except msgspec.ValidationError as e:
+            # Unexpected keys and enum values are untrusted. Keep only schema names and type diagnostics.
+            reason, *location = str(e).rsplit(" - at ", 1)
+            if reason.startswith("Invalid enum"):
+                reason = "Unsupported value"
+            elif "unknown field" in reason:
+                reason = "Unexpected field"
+                location = []
+            errors.append(" ".join([f"#{i}", *location, reason]))
         except (ValueError, OSError) as e:
-            errors.append(f"#{i} " + (str(e) if type(e) is ValueError else "invalid fact or unavailable file"))
+            errors.append(f"#{i} " + (str(e) if type(e) is ValueError else "Source unavailable. Refresh the map."))
     if errors and not rows:
-        raise ValueError("; ".join(errors[:5]))
+        raise ValueError(f"0 accepted, {len(errors)} rejected. See `argus run plan --help`.\n" + "\n".join(errors))
     for key, kind, _, _, detail in rows:
         if kind == "rule" and '"screen"' in detail:
             conn.execute(

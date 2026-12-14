@@ -242,6 +242,9 @@ def handler_refusal(ctx: Ctx, command: str) -> str | None:
     op, rest = cli.split(argv)
     fn = cli.resolve(op)
     assert callable(fn)
+    if rest == ["--help"]:
+        assert cli.main(argv) == 0
+        return None
     rest = ["-" if w.startswith("@") else w for w in rest]  # a file the client reads: the handler sees '-'
     rest, _ = cli.bodies(op, rest, str(ctx.workspace))  # an inline body: likewise
     try:

@@ -7,6 +7,8 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 
+import msgspec
+
 from argus.codemap import research
 from argus.codemap.impact import MapFacts
 from argus.core.config import SESSION
@@ -253,30 +255,34 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 if planning and run.status in planner.GATES
                 else hydrator.load(ctx.cas, run).ticket
             )
-            raw = args.stdin().decode() if trace == "-" else trace
-            if not planning and not (
-                (items := json.loads(raw))
-                and isinstance(items, list)
-                and all(isinstance(x, dict) and x.get("kind") == "tenant" for x in items)
-            ):
+            try:
+                items = msgspec.json.decode(args.stdin() if trace == "-" else trace, type=list[object])
+            except ValueError:
+                raise Usage("Supply a JSON array of facts. See `argus run plan --help`.") from None
+            if not planning and not (items and all(isinstance(x, dict) and x.get("kind") == "tenant" for x in items)):
                 raise Usage(
                     "Only tenant recovery is allowed after planning. Submit other facts during a requested replan."
                 )
             research.refresh(conn, ctx.config, ctx.workspace)
             errors = research.save(
                 conn,
-                raw,
+                items,
                 {a.id: a.text for a in ticket.acs} if ticket else {},
                 run.ticket_key or "",
             )
-            if planning and not errors and not json.loads(raw):
+            if planning and (errors or not items):
+                digest = hydrator.ticket_hash(ticket) if ticket else "explore"
                 conn.execute(
-                    "UPDATE investigation SET pending=? WHERE run_id=?",
-                    ("done:" + (hydrator.ticket_hash(ticket) if ticket else "explore"), run_id),
+                    """INSERT INTO investigation(run_id,pending) VALUES(?,?)
+                    ON CONFLICT(run_id) DO UPDATE SET pending=excluded.pending""",
+                    (run_id, digest if errors else "done:" + digest),
                 )
-            elif planning and not errors:
+            elif planning:
                 request_research(ctx, run_id, ticket)
-            return view.status(ctx.run_summary(run_id), head="\n".join(errors[:5]))
+            head = f"{len(items) - len(errors)} accepted, {len(errors)} rejected."
+            if errors:
+                head += " Resubmit only corrected entries. See `argus run plan --help`.\n" + "\n".join(errors)
+            return view.status(ctx.run_summary(run_id), head=head)
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif (
