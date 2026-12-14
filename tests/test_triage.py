@@ -26,7 +26,7 @@ from argus.core.enums import (
     Severity,
 )
 from argus.core.fingerprint import bug_fingerprint
-from argus.core.models import Bug, BugObservation, Fixture, JsonValue, RunRecord
+from argus.core.models import Bug, BugObservation, Fixture, JsonValue, PartialHistory, RunRecord
 from argus.engine import fsm, summary, sweeps, triage, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
 from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
@@ -250,6 +250,13 @@ def test_own_change_when_the_placed_files_meet_the_touched_files(conn: sqlite3.C
     own = Facts(placed={"web:src/dashboard/DashboardPage.tsx"}, touched={"web:src/dashboard/DashboardPage.tsx"})
     _observe(conn, run.run_id, facts=own)
     assert [s.own_change for s in bugs.run_sightings(conn, run.run_id)] == [True]
+
+
+def test_partial_history_only_rules_out_readable_files(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    files = PartialHistory({"web:one"}, ("api",))
+    for placed, expected in (({"web:one", "api:two"}, True), ({"web:other"}, False), ({"api:two"}, None)):
+        assert triage.own_change(conn, run.run_id, 1, OBS, Facts(placed, files))[0] is expected
 
 
 def test_not_own_change_when_they_do_not_meet(conn: sqlite3.Connection) -> None:

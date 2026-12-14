@@ -120,7 +120,10 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
         "up to 20 goto/click/fill/select/press/wait steps (a JSON list, inline or in a file), one output",
     ),
     "map impact": ("[<ticket>] [--top <n>]", "the pages a ticket's change reaches, or the riskiest pages"),
-    "map dossier": ("[--route <route> | --find <term>]", "one page's dossier, or the app's (APP_DOSSIER.md)"),
+    "map dossier": (
+        "[--route <route> | --find <term> | --touched <run>]",
+        "show a page, indexed matches, a Run's touched files or the app dossier",
+    ),
     "map explain": ("<target> [--jira] [--tenant <t>]", "explain a ticket, a page or a code symbol"),
     "bug search": (
         "[<words>|<bug>] [--run <run>] [--status <status>] [--route <route>] [--signals] [--jira]",
@@ -174,6 +177,7 @@ Each source is [repo id, relative file, one-based line]. Use current indexed cod
 Use route for a declared pattern (optional serving), rule for a rendered result,
 data for candidate records or independent for a static literal. For tenant, omit ac
 and supply agency with storage, key, path and field. Resubmit only corrected entries.
+On a tool denial, send {"facts":[],"tool_denials":[{"tool":"Read"}]} with any valid facts.
 Submit [] when no more evidence is available.
 """
 }

@@ -14,6 +14,7 @@ Map: $ARGUMENTS
    - Stop after 5 mapper runs, when every kind has had its pass, or when the budget goes lean; say how many rows are left, how many were excluded and which refusals need a rule.
 3. **Answer the question asked:**
    - pages a ticket's change reaches: `argus map impact PROJ-123`
+   - a Run's saved file list and any gaps in Git history: `argus map dossier --touched <run>`
    - riskiest pages: `argus map impact --top 10`
    - one page's locators, bugs, signals, decisions and dependencies: `argus map dossier --route <route>`
 4. Show the printed result; files land under .argus/views/ and their paths are printed.

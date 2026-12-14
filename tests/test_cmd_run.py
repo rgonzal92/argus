@@ -21,6 +21,7 @@ from typing import Any, cast
 import pytest
 
 import twin_workspace as tw
+from argus.codemap import explain, impact
 from argus.codemap.impact import MapFacts
 from argus.core import sanitize
 from argus.core.config import GrafanaConfig, GrafanaTools
@@ -1728,6 +1729,53 @@ def test_local_agent_checked_before_claim(ctx: Ctx) -> None:
     assert not any(p.lease_id for p in run_pages.for_run(ctx.db(), run_id))
     change.path.write_bytes(change.content)
     assert ok(ctx, cmd_run.run_claim_page, run_id).startswith("subagent: argus-explorer\n")
+
+
+def test_partial_history_preserves_the_runs_files(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    def files(root: Path, key: str) -> set[str]:
+        if not (root / tw.ZONE_REPORTS).exists():
+            raise OSError("private path")
+        return {tw.ZONE_REPORTS, "deleted.ts"} if key == KEY else set()
+
+    monkeypatch.setattr(impact, "files_for_ticket", files)
+    rid = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    assert "hydrated" in call(ctx, cmd_misc.map_dossier, "--touched", rid, exit=1).err
+    summary_text = ok(ctx, cmd_run.plan_hydrate, rid)
+    report = ok(ctx, cmd_misc.map_impact, KEY)
+    for output in (summary_text, report):
+        assert "Partial Git history" in output and "gateway" in output and "private path" not in output
+        assert "1 of 2 touched files indexed, 1 with nodes" in output and "/zone-reports" in output
+    assert "No files found" in ok(ctx, cmd_misc.map_impact, "DEMO-92")
+    assert "Partial Git history" in explain.build(ctx.db(), KEY).warnings[0]
+    monkeypatch.setattr(impact, "files_for_ticket", lambda *_: set())
+    saved = ok(ctx, cmd_misc.map_dossier, "--touched", rid)
+    assert f"web:{tw.ZONE_REPORTS}" in saved and "web:deleted.ts" in saved and "Partial Git history" in saved
+    assert "untrusted_evidence" in saved
+    call(ctx, cmd_misc.map_dossier, "--touched", rid, "--find", "term", exit=2)
+
+    def unavailable(root: Path, key: str) -> set[str]:
+        raise OSError("private path")
+
+    monkeypatch.setattr(impact, "files_for_ticket", unavailable)
+    failure = call(ctx, cmd_misc.map_impact, KEY, exit=1).err
+    assert "Git history unavailable" in failure and "gateway" in failure and "web" in failure
+    missing = MapFacts(ctx.db()).touched_files(KEY)
+    assert missing is not None and "code search only" in pages.map_coverage(ctx.db(), missing)
+
+
+def test_denied_mapper_stays_pending_and_keeps_valid_facts(ctx: Ctx) -> None:
+    rid = _run_id(ok(ctx, cmd_run.run_start, KEY))
+    ok(ctx, cmd_run.plan_hydrate, rid)
+    body = {"facts": [], "tool_denials": [{"tool": "Read", "reason": "untrusted message"}]}
+    bad = call(ctx, cmd_run.run_plan, rid, "--research", json.dumps(body | {"facts": [{}]}), exit=1).err
+    assert "#1" in bad and "access denied for Read" in bad and "untrusted message" not in bad
+    batch: list[object]
+    for batch in ([], json.loads(tw.screen_facts(ctx.db()))):
+        out = ok(ctx, cmd_run.run_plan, rid, "--research", json.dumps(body | {"facts": batch}))
+        assert "access denied for Read" in out and "untrusted message" not in out and "--research" in last(out)
+    assert ctx.db().execute("SELECT COUNT(*) FROM research WHERE kind='route'").fetchone()[0] == 2
+    call(ctx, cmd_run.run_plan, rid, "--research", json.dumps(body | {"tool_denials": [{}]}), exit=2)
+    assert "--research" not in last(ok(ctx, cmd_run.run_plan, rid, "--research", tw.screen_facts(ctx.db())))
 
 
 def test_research_before_planning(ctx: Ctx) -> None:

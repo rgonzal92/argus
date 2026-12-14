@@ -39,6 +39,19 @@ class Struct(msgspec.Struct, frozen=True, forbid_unknown_fields=True, kw_only=Tr
     pass
 
 
+class PartialHistory(set[str]):
+    """A match is evidence. A miss in an unreadable repository is inconclusive."""
+
+    def __init__(self, files: Iterable[str] | None, unavailable: tuple[str, ...]) -> None:
+        super().__init__(files or ())
+        self.failed = files is None
+        self.unavailable = unavailable
+
+    def warning(self) -> str:
+        status = "Git history unavailable" if self.failed else "Partial Git history"
+        return status + ". Unavailable repositories: " + ", ".join(self.unavailable)
+
+
 class Event(Struct, frozen=True):
     seq: int
     run_id: str

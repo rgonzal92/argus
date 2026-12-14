@@ -5,8 +5,28 @@ from collections import Counter
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from argus.core.fingerprint import normalize_route
+from argus.core.models import PartialHistory, encode_json
 from argus.core.models import best_route as best_route
 from argus.store import research
+
+
+def map_coverage(conn: sqlite3.Connection, files: set[str]) -> str:
+    if isinstance(files, PartialHistory) and files.failed:
+        return files.warning() + ". Impact based on code search only."
+    warning = files.warning() + "\n" if isinstance(files, PartialHistory) else ""
+    if not files:
+        return warning + "No files found in available ticket history. Check the ticket key and repository coverage."
+    indexed, mapped = conn.execute(
+        """SELECT count(f.rel_path),sum(EXISTS(SELECT 1 FROM code_nodes n
+           WHERE n.repo_id=f.repo_id AND n.rel_path=f.rel_path))
+           FROM json_each(?) j LEFT JOIN indexed_files f
+           ON f.repo_id=substr(j.value,1,instr(j.value,':')-1) AND f.rel_path=substr(j.value,instr(j.value,':')+1)""",
+        (encode_json(files).decode(),),
+    ).fetchone()
+    return (
+        warning + f"Map coverage: {indexed} of {len(files)} touched files indexed, {mapped} with nodes."
+        " Some nodes reach no page."
+    )
 
 
 def scale_risk(conn: sqlite3.Connection) -> None:

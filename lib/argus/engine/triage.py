@@ -27,6 +27,7 @@ from argus.core.models import (
     JsonValue,
     MacroStep,
     MonitorHit,
+    PartialHistory,
     ReproPlan,
     RouteParams,
     RunRecord,
@@ -105,7 +106,16 @@ def own_change(
     if placed is None:
         return None, None
     touched = facts.touched_files(run.ticket_key)
-    return (None, None) if touched is None else (bool(placed[0] & touched), placed[1])
+    if touched is None:
+        return None, None
+    match = bool(placed[0] & touched)
+    if (
+        not match
+        and isinstance(touched, PartialHistory)
+        and (touched.failed or any(file.partition(":")[0] in touched.unavailable for file in placed[0]))
+    ):
+        return None, None
+    return match, placed[1]
 
 
 def observe(

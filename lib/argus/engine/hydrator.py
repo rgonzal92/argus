@@ -13,7 +13,7 @@ import msgspec
 
 from argus.core.enums import BugStatus, RunMode, RunStatus
 from argus.core.fingerprint import content_hash
-from argus.core.models import Bug, Decision, JsonValue, RawTicket, RunRecord, Struct, encode_json
+from argus.core.models import Bug, Decision, JsonValue, PartialHistory, RawTicket, RunRecord, Struct, encode_json
 from argus.core.sanitize import est_tokens, fence, for_model
 from argus.engine import decisions, fsm, obligations
 from argus.engine.ports import CodeFacts
@@ -91,6 +91,7 @@ class Dossier(Struct, frozen=True):
     targets: tuple[PageRef, ...] = ()
     research_notes: tuple[str, ...] = ()
     missing_history: bool = False
+    history_note: str = ""
     touched_files: tuple[str, ...] = ()
     impact: tuple[PageRef, ...] = ()  # best first: the commits' impact, then what the code search adds
     known_bugs: tuple[Bug, ...] = ()
@@ -315,12 +316,11 @@ def _impact(facts: CodeFacts, ticket: Ticket, touched: Sequence[str]) -> list[Pa
 def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket: Ticket | None) -> Dossier:
     targets: tuple[PageRef, ...] = ()
     run_id = run.run_id
-    missing = False
+    files: set[str] | None = set()
     if run.mode is RunMode.VERIFY:
         if ticket is None or ticket.key != run.ticket_key:
             raise HydrateError(f"{run_id} needs ticket {run.ticket_key}, read through acli or pasted")
         files = facts.touched_files(ticket.key)
-        missing = files is None
         touched = tuple(sorted(files or ()))
         impact, amb = tuple(_impact(facts, ticket, touched)), tuple(ambiguities(ticket))
     else:
@@ -332,7 +332,8 @@ def discover(conn: sqlite3.Connection, run: RunRecord, facts: CodeFacts, ticket:
     d = Dossier(run_id=run_id, mode=run.mode, ticket=ticket, targets=targets, touched_files=touched, impact=impact)
     return msgspec.structs.replace(
         d,
-        missing_history=missing,
+        missing_history=files is None or isinstance(files, PartialHistory),
+        history_note=pages.map_coverage(conn, files) if ticket and files is not None else "",
         research_notes=(
             *research.notes(conn, ""),
             *(
@@ -384,8 +385,8 @@ def render(dossier: Dossier) -> str:
     """The dossier as fenced evidence for a model, at most RENDER_CAP tokens, most important lines first."""
     t, d = dossier.ticket, dossier
     lines = [f"Ticket {t.key}: {t.summary}", "Acceptance criteria:"] if t else []
-    if d.missing_history:
-        lines.insert(0, "Git history unavailable. Impact based on code search only.")
+    if d.history_note or d.missing_history:
+        lines.insert(0, d.history_note or "Git history unavailable. Impact based on code search only.")
     lines += [f"  {a.id}: {a.text}" for a in t.acs] if t else []
     lines.extend(dossier.research_notes)
     lines += [f"Targets: {', '.join(p.target or p.route for p in d.targets)}"] if d.targets else []
