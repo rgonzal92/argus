@@ -302,6 +302,10 @@ _Avoid_: fixture app, mock app
 **Clean-room**:
 The rule that nothing specific to the work app enters this repo's tracked files.
 
+**Debrief**
+A prompt about problems with Argus in the visible conversation. It uses generic descriptions only.
+A human must review it before copying it to a private builder chat.
+
 **Guard**:
 The check that runs before and after every tool call and refuses the ones argus forbids.
 _Avoid_: hook (alone), firewall

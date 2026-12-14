@@ -6,6 +6,16 @@ Argus is built on a personal machine that cannot reach the work app, from facts 
 
 Anything app-specific that argus needs at runtime (the names code-map rules key on, the deny list, hosts, Jira fields) lives in untracked configuration on the work laptop.
 
+## Debriefs
+
+A human may copy a generic Debrief about Argus into a private builder chat only after reviewing every line.
+Keep public Argus command names and generic framework patterns. Remove all private work details.
+If in doubt, leave the observation out. The work laptop cannot check the private deny-term list.
+
+Keep the prompt and its observations out of tracked files. Reproduce problems with generic examples or the
+synthetic twin. All restrictions on tracked files still apply. The only diagnostic file for sharing remains
+`CLEAN_DIAG.json`, which contains integer counts only.
+
 ## Considered options
 
 - Commit anything the Brain already screened: rejected. Screening stops secrets and hostnames, not structural detail such as counts and layouts.

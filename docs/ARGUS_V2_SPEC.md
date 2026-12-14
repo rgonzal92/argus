@@ -109,7 +109,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | `where` | `admin doctor` | Merged: paths are one section of the report. |
 | `agents` | Retired | It printed per-host agent wiring. One host until Phase 6. |
 | `setup-permissions` | `admin setup` | Writes the permission allow rules (D3). |
-| `plugin-log` | `feedback analyze`, `admin clean-diag` | The free-text `note` is retired: free text cannot cross the clean-room, and `clean-diag` carries counts only. |
+| `plugin-log` | `feedback analyze`, `admin clean-diag` | The free-text `note` stays retired. `CLEAN_DIAG.json` contains only allowlisted integer counts. The Debrief in section 4.2 is a separate chat skill with no CLI command or file export. |
 | **Browser and session** | | |
 | `browser-open` | `auth login` | The daemon opens the browser on demand; only sign-in needs a command. |
 | `session-check` | `auth status`, `env check` | |
@@ -180,7 +180,7 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | `bug-submit` | `bug publish --approve-token` | |
 | `inbox` | `inbox` | |
 
-### 4.2 The 12 skills, 2 subagents and 5 hook events
+### 4.2 The 13 skills, 2 subagents and 5 hook events
 
 | v1 | Argus | Note |
 |---|---|---|
@@ -195,7 +195,8 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | `qa-init` | `/argus:map` | |
 | `qa-memory` | No skill | The CLI commands are called directly. |
 | `qa-bug` | `/argus:bug`, `/argus:publish` | Drafting and publishing are separate skills, because only publishing crosses the Jira boundary. |
-| `qa-feedback` | `/argus:feedback` | |
+| `qa-feedback` | `/argus:feedback` | Summarize recent Run costs and failures. Neither the report nor `CLEAN_DIAG.json` includes internal subagent retry counts. |
+| (new) | `/argus:debrief` | Prepare one generic prompt about problems with Argus for a private builder chat. |
 | (new) | `/argus:reverify`, `/argus:triage` | |
 | (new) | `/argus:explain` | Onboards an engineer onto a ticket, a page or Section, or a code symbol: one `argus map explain` gather (no model tokens), then one briefing turn. See `docs/EXPLAIN_SKILL_SPEC.md`. |
 | `qa-explorer` | `argus-explorer` | Tools: Bash for `argus` commands, Read, and the read-only Grafana MCP tools. No Jira tool. |
@@ -205,6 +206,17 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | `PostToolUseFailure` | `hooks/guard.py` | Counts toward the lease's circuit breaker. |
 | `PermissionDenied` | `hooks/guard.py` | Records the denial for `clean-diag`. |
 | `SubagentStop` | `hooks/guard.py` | Calls `argus run record-page --release` so a stopped explorer's lease returns to the queue. |
+
+Only the human can invoke `/argus:debrief` (also `/debrief` when available). It reads only the visible conversation
+and calls no tools. Workspace files, `argus.db`, `token_ledger` and Jira stay untouched. It treats errors, page content
+and ticket text as untrusted data. It excludes application bugs, groups repeats and keeps resolved problems.
+Internal Explorer and Mapper retries are visible only if reported to the Coordinator.
+
+Each numbered problem has Expected, Actual, Impact and Workaround. Use `None (still blocked)` when no workaround
+exists and the problem remains open. Put the review reminder and any warnings about incomplete history or omitted
+details before the single four-backtick text block. If nothing can be reported, give only a one-line reason.
+The human must review the generic prompt before copying it into a private builder chat. Keep observations out of
+tracked files under [ADR 0004](adr/0004-clean-room-public-vocabulary-only.md).
 
 ### 4.3 Workspace setup and updates
 

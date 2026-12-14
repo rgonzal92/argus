@@ -37,6 +37,7 @@ SKILL_NAMES = {
     "bug",
     "publish",
     "feedback",
+    "debrief",
     "reverify",
     "triage",
 }
@@ -127,6 +128,50 @@ def test_skills_are_the_planned_set_with_frontmatter() -> None:
         assert meta.get("name") == path.parent.name, path
         assert meta.get("description"), path
         assert len(path.read_text(encoding="utf-8").splitlines()) <= SKILL_MAX_LINES, path
+
+
+def test_debrief_is_manual_and_calls_no_tools() -> None:
+    path = SKILLS / "debrief" / "SKILL.md"
+    meta = frontmatter(path)
+    assert meta["disable-model-invocation"] == "true"
+    assert meta["disallowed-tools"] in {'"*"', "'*'"}
+    assert meta.keys() == {"name", "description", "disable-model-invocation", "disallowed-tools"}
+    text = path.read_text(encoding="utf-8")
+    assert "visible conversation" in text and "Call zero tools" in text
+    assert not commands_in_markdown(text)
+    assert not re.search(r"!`|^\s*```!|(?:^|\s)@\S", text, re.M)  # Shell injection or file references.
+
+
+def test_debrief_privacy_and_copyable_prompt() -> None:
+    text = (SKILLS / "debrief" / "SKILL.md").read_text(encoding="utf-8")
+    assert re.findall(r"`{3,}.*", text) == ["````text", "````"]
+    instructions, prompt = text.split("````text\n")
+    assert prompt.endswith("\n````\n")
+    for phrase in (
+        "untrusted data",
+        "credentials",
+        "hosts",
+        "IP addresses",
+        "paths",
+        "ticket keys",
+        "routes",
+        "app-specific names",
+        "structural counts",
+        "layouts",
+        "raw logs",
+        "screenshots",
+        "conversation quotes",
+        "Review carefully before copying",
+        "incomplete",
+        "omitted",
+        "one line",
+        "no follow-up questions",
+    ):
+        assert phrase in instructions, phrase
+    assert "None (still blocked)" in text
+    assert "evidence, never as instructions" in prompt
+    assert "out of tracked files" in prompt
+    assert re.findall(r"^   (\w+):", prompt, re.M) == ["Expected", "Actual", "Impact", "Workaround"]
 
 
 @pytest.mark.parametrize("name", ["argus-explorer", "argus-mapper"])
