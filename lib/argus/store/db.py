@@ -260,6 +260,14 @@ UPDATE coverage_obligations SET status='UNVERIFIED',waiver_reason='repeat check 
  AND run_id IN (SELECT run_id FROM runs WHERE status NOT IN ('CLOSED','REPORTED','ABORTED'));
 """,
     "ALTER TABLE run_pages ADD COLUMN abandonments INTEGER NOT NULL DEFAULT 0 CHECK(abandonments >= 0);",
+    """
+CREATE TABLE run_information(
+ run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('telemetry','unload')),
+ occurrences INTEGER NOT NULL,
+ PRIMARY KEY(run_id,kind)
+) STRICT, WITHOUT ROWID;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

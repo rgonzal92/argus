@@ -26,6 +26,11 @@ def _rows(lines: Sequence[str]) -> list[str]:
     return [*lines[:ROWS], *([f"... {len(lines) - ROWS} more"] if len(lines) > ROWS else [])]
 
 
+def _information(counts: dict[str, int]) -> list[str]:
+    names = {"telemetry": "blocked telemetry requests", "unload": "unload policy warnings"}
+    return [f"Information only · {n} {names[k]}" for k, n in counts.items()]
+
+
 def status(data: StatusSummary, *, head: str = "") -> str:
     run, pages, owed = data.verdict.run, data.pages, data.verdict.obligations
     run_id = run.run_id
@@ -36,6 +41,7 @@ def status(data: StatusSummary, *, head: str = "") -> str:
             "QA tenant configured. " + ("Confirmed on this Run." if data.tenant_confirmed else "Confirmation required.")
         )
     lines += [f"QA Status: {run.qa_status}"] if run.qa_status else []
+    lines += _information(data.verdict.information)
     lines += data.verdict.unlinked
     lines += [f"env warning: {fence(w)}"] if (w := data.env_warning) else []
     lines += ["the Gate waits on:", fence("\n".join(f"- {w}" for w in waits))] if (waits := data.gate_waits) else []
@@ -189,6 +195,7 @@ def report_md(data: ReportSummary) -> str:
     if draft:
         lines.append(f"- Draft {draft.draft_id}: {draft.action} on {draft.target_key} ({draft.status})")
     lines.extend(v.screens)
+    lines.extend(_information(v.information))
     groups: dict[str, list[str]] = {}
     why, saw = v.doubts, data.check_evidence
     for o in v.obligations:

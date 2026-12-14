@@ -32,6 +32,7 @@ class RunVerdict(Struct, frozen=True):
     sweep_partial: str
     sweep_left_out: int
     has_sweep_obligation: bool
+    information: dict[str, int]
     screens: tuple[str, ...] = ()
 
     @property
@@ -75,6 +76,7 @@ def _verdict(conn: Conn, run: RunRecord, rows: list[Obligation]) -> RunVerdict:
     partial, left = sweeps.outcome_note(conn, run.run_id)
     return RunVerdict(
         screens=screen_results(conn, run.run_id, rows),
+        information=events.information(conn, run.run_id),
         run=run,
         unlinked=tuple(fsm.unlinked_reason(conn, run)),
         obligations=tuple(rows),

@@ -115,6 +115,12 @@ class AppConfig(Struct, frozen=True):
     expected_redirects: tuple[Redirect, ...] = ()
     # values for a route's ':name' parts (see sample_path): name = "value", or '/a/route/:pattern' = its own table
     route_params: dict[str, str | dict[str, str]] = msgspec.field(default_factory=dict)
+    telemetry_hosts: tuple[str, ...] = ()
+
+    def check_telemetry(self, protected: tuple[str, ...]) -> None:
+        for host in self.telemetry_hosts:
+            if any(host_allowed(host, p) or host_allowed(p, host) for p in protected):
+                raise ValueError("app.telemetry_hosts must exclude staging, API and sign-in hosts")
 
     def __post_init__(self) -> None:
         if self.qa_tenant_id is not None and not self.qa_tenant_id.strip():
@@ -126,6 +132,15 @@ class AppConfig(Struct, frozen=True):
         _check_hosts("app.staging_hosts", self.staging_hosts)
         _check_hosts("app.auth_hosts", self.auth_hosts or ())
         _check_origins("app.api_origins", self.api_origins or ())
+        _check_hosts("app.telemetry_hosts", self.telemetry_hosts)
+        for host in self.telemetry_hosts:
+            if not re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::[0-9]+)?", host, re.I | re.ASCII
+            ):
+                raise ValueError("app.telemetry_hosts needs exact host names")
+        self.check_telemetry(
+            (*self.staging_hosts, *(self.auth_hosts or ()), *(urlsplit(o).netloc for o in self.api_origins or ()))
+        )
         for e in self.ignore_noise:
             verb, _, path = e.rpartition(" ")
             if _CONTROL.search(e) or not path.startswith("/") or verb.upper() not in {"", "*", *HTTP_METHODS}:
@@ -406,6 +421,7 @@ class WorkspaceConfig(Struct, frozen=True):
             raise ValueError("source_repos: repo ids must be unique")
         if not self.app.staging_hosts:
             raise ValueError("app.staging_hosts: at least one host is required (or set app.base_url)")
+        self.app.check_telemetry(tuple(urlsplit(o).netloc for o in self.auth.origins))
         if not 1 <= self.browser.max_explorers <= 8:
             raise ValueError("browser.max_explorers: must be 1 to 8")
         if self.retention_days < 1:

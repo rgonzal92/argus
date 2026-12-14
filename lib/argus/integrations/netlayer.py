@@ -67,6 +67,10 @@ _AUTH_WORDS += ("revoketoken", "authsession", "loginsession")
 _JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
+def refused_host(entry: str) -> str:
+    return entry.lower().removesuffix(":443").removesuffix(":80")
+
+
 class Block(msgspec.Struct, frozen=True, kw_only=True):
     """Why a request was refused. `rule` is the policy section, `entry` the deny entry or host that matched."""
 
@@ -75,6 +79,7 @@ class Block(msgspec.Struct, frozen=True, kw_only=True):
     method: str
     url: str  # masked
     resource: str = ""  # the request's resource type, 'document' for a navigation or form submission; '' direct
+    telemetry: bool = False
 
     def __str__(self) -> str:
         why = " (writes only while signing in)" if self.rule == "auth_hosts" else ""
@@ -98,6 +103,10 @@ class NetConfig(msgspec.Struct, frozen=True, kw_only=True):
     signing_in: bool = False
     learn: bool = False  # the `auth login` window, learning the sign-in hosts: see Net._excused
     ignore_noise: tuple[str, ...] = ()  # [app] ignore_noise
+    telemetry_hosts: tuple[str, ...] = ()
+
+    def telemetry(self, block: Block) -> bool:
+        return block.rule == "staging_hosts" and any(host_allowed(h, block.entry) for h in self.telemetry_hosts)
 
 
 def net_config(
@@ -107,6 +116,7 @@ def net_config(
     origins = None if ws.app.api_origins is None else frozenset(origin_of(o) for o in ws.app.api_origins)
     if ws.app.auth_hosts is None and learned:
         policy = msgspec.structs.replace(policy, auth_hosts=tuple(dict.fromkeys((*policy.auth_hosts, *learned))))
+    ws.app.check_telemetry((*policy.staging_hosts, *policy.auth_hosts))
     return NetConfig(
         policy=policy,
         redirects=ws.app.expected_redirects,
@@ -114,6 +124,7 @@ def net_config(
         api_origins=origins,
         mutations=mutations,
         ignore_noise=ws.app.ignore_noise,
+        telemetry_hosts=ws.app.telemetry_hosts,
     )
 
 
@@ -399,6 +410,7 @@ class Net:
         self.research, self.lookup = False, lookup.Lookup()
         self.ctx, self.cfg, self.sink = ctx, cfg, sink
         self.blocks: deque[Block] = deque(maxlen=200)
+        self.telemetry_count = 0
         # Hosts a write was refused to for not being a staging host (a page's telemetry, its feature flags), lower
         # case and without a default port. Kept for the lease's life: a console error about one may come late.
         self.refused_hosts: set[str] = set()
@@ -661,16 +673,15 @@ class Net:
         out when it is the page's own navigation (a form the human submits, and its redirects) or goes to the host the
         page is on (an identity provider's own sign-in calls). The deny rules ran first and still bind; a background
         write to any other host (telemetry) stays refused. The host is kept in `learned`."""
-        if not (self.cfg.learn and block.rule == "staging_hosts"):
+        if not (self.cfg.learn and block.rule == "staging_hosts") or self.cfg.telemetry(block):
             return False
-        host = block.entry.lower().removesuffix(":443").removesuffix(":80")  # host or host:port, as refused_hosts
         try:
             main = request.frame.page.main_frame
             ok = (request.is_navigation_request() and request.frame == main) or block.entry == urlsplit(main.url).netloc
         except Error:  # a service worker's request has no frame: not the page's
             return False
         if ok:
-            self.learned.add(host)
+            self.learned.add(refused_host(block.entry))
         return ok
 
     def _record_block(self, block: Block, request: Request | None) -> None:
@@ -678,7 +689,17 @@ class Net:
             self._blocked.add(request)
             block = msgspec.structs.replace(block, resource=_resource(request))
         if block.rule == "staging_hosts":
-            self.refused_hosts.add(block.entry.lower().removesuffix(":443").removesuffix(":80"))
+            self.refused_hosts.add(refused_host(block.entry))
+            if (
+                block.method == "POST"
+                and self.cfg.telemetry(block)
+                and block.resource in ("fetch", "xhr", "ping", "other")
+                and request is not None
+                and not self.shape(request).auth
+                and not is_auth_call(self.cfg.policy, block.url)
+            ):
+                block = msgspec.structs.replace(block, telemetry=True)
+                self.telemetry_count += 1
         if self.research and (
             request is None
             or (first_party(self.cfg, request.url) and not is_noise(self.cfg, request.method, request.url))
@@ -804,6 +825,10 @@ class Net:
     @property
     def pending_reads(self) -> bool:
         return bool(self._inflight)
+
+    def drain_telemetry(self) -> int:
+        count, self.telemetry_count = self.telemetry_count, 0
+        return count
 
     def drain_blocks(self) -> list[Block]:
         out = list(self.blocks)

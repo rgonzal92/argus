@@ -28,7 +28,7 @@ base_url = "https://app.staging.example.com"       # where routes are opened; th
 # The only hosts argus may write to ("host" or "host:port"). Unset: base_url's host and the host of each
 # [auth] origins entry (any port). Set it when the app writes to another staging host, such as a separate API host.
 # Leave telemetry, analytics and feature-flag hosts out: argus refuses the page's writes to them, names each such
-# host once per browser session, and files no console error that names one.
+# host once per browser session, and keeps unrelated console errors that mention a blocked host.
 # staging_hosts = ["app.staging.example.com", "api.staging.example.com"]
 # Sign-in hosts; writes there are allowed only during `auth login` (and its keep-alive). Unset: `auth login`
 # learns them, the hosts the sign-in window's own form submissions and its page's sign-in calls went to, keeps
@@ -42,6 +42,9 @@ base_url = "https://app.staging.example.com"       # where routes are opened; th
 # 'METHOD /path-glob' ('*' matches anything). HEAD polls and OpenTelemetry /v1/traces exports are left out anyway;
 # the guard's deny rules still apply to every one of them.
 # ignore_noise = ["GET /api/health", "POST /collect/*"]
+# List only external telemetry hosts you have reviewed. Their background POSTs stay blocked.
+# Status and reports count them separately. Never include app, API or sign-in hosts.
+# telemetry_hosts = ["beacon.example.com"]
 
 # Optional. Values for the ':name' parts of a route, one path segment each. Unset, argus learns them: from a URL
 # the account's browser was on, a link on a page it loaded (a list or the page above), or a URL or path the ticket

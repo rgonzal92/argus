@@ -22,9 +22,10 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as FetchTimeout
 
 from argus.core.config import AppConfig, DenyPolicy, GuardPolicy, HttpDeny, parse_config
-from argus.core.enums import SignalKind
+from argus.core.enums import RunMode, SignalKind
 from argus.core.models import ApiCall, encode_json
 from argus.core.sanitize import MASK
+from argus.engine import summary
 from argus.integrations import netlayer
 from argus.integrations.browser_pool import Lease, Pool
 from argus.integrations.monitors import Monitor, attach
@@ -43,9 +44,10 @@ from argus.integrations.netlayer import (
     origin_of,
 )
 from argus.integrations.recorder import Recorder
-from argus.store import db
+from argus.store import db, events, runs
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page, page_for_path
+from argus.views import run as view
 from redirect_server import Server, serving
 from synthetic_twin.app.server import LIVE_UNIT, PASSWORDS, Twin
 from twin_browser import (
@@ -1334,3 +1336,97 @@ async def test_monitor_reports_real_failures_only(
     assert [hit.kind for hit in hits] == ([] if fault else [SignalKind.HTTP_ERROR])
     assert net.calls[-1].faulted == bool(fault)
     assert conn.execute("SELECT count(*) FROM api_calls").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        "beacon.example.com/collect",
+        "*.example.com",
+        "auth@beacon.example.com",
+        "https://beacon.example.com",
+        "app.example.com",
+        "API.EXAMPLE.COM:8443",
+        "signin.example.com",
+        "bad host.example.com",
+        "bad.example.com:70000",
+        "-invalid.example.com",
+    ],
+)
+def test_telemetry_requires_a_reviewed_external_host(host: str) -> None:
+    with pytest.raises(ValueError, match="telemetry_hosts"):
+        AppConfig(
+            staging_hosts=("app.example.com",),
+            api_origins=("https://api.example.com:8443",),
+            auth_hosts=("signin.example.com",),
+            telemetry_hosts=(host,),
+        )
+
+
+def test_telemetry_must_exclude_learned_and_policy_sign_in_hosts() -> None:
+    with pytest.raises(ValueError, match="telemetry_hosts"):
+        parse_config(
+            '[app]\nstaging_hosts=["app.example.com"]\nbase_url="https://app.example.com"\n'
+            'telemetry_hosts=["beacon.example.com"]\n[auth]\norigins=["https://beacon.example.com"]'
+        )
+    ws = parse_config('[app]\nbase_url="https://app.staging.example.com"\ntelemetry_hosts=["beacon.example.com"]')
+    with pytest.raises(ValueError, match="telemetry_hosts"):
+        netlayer.net_config(ws, POLICY, learned=["BEACON.example.com:443"])
+    with pytest.raises(ValueError, match="telemetry_hosts"):
+        netlayer.net_config(ws, msgspec.structs.replace(POLICY, auth_hosts=("beacon.example.com",)))
+
+
+@pytest.mark.asyncio
+async def test_information_is_counted_by_run_without_allowing_requests(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    cas = CAS(tmp_path / "cas")
+    ws = parse_config('[app]\nbase_url="https://app.staging.example.com"\ntelemetry_hosts=["beacon.example.com"]')
+    cfg = netlayer.net_config(ws, POLICY)
+    first, second = [runs.create(conn, mode=RunMode.EXPLORE).run_id for _ in range(2)]
+    reviewed = "https://beacon.example.com"
+    for rid in (first, second):
+        sink = StoreSink(conn, run_id=rid if rid == first else None)
+        net = Net(Mock(), cfg, sink)
+        mon = attach(Mock(network=net, recorder=Mock(flush=AsyncMock(return_value=()))), conn, cas, run_id=rid)
+        for url, nav, info in [
+            (reviewed + "/collect", False, True),
+            (reviewed + "/collect", False, True),
+            (reviewed + "/collect", True, False),
+            (reviewed + "/api/commands/admin", False, False),
+            (reviewed + "/login", False, False),
+            (reviewed + "/graphql", False, False),
+            (reviewed + ".other.example.com/collect", False, False),
+        ]:
+            route = AsyncMock()
+            req = Mock(method="POST", url=url, resource_type="fetch", post_data_buffer=b"{}")
+            if url.endswith("/graphql"):
+                req.post_data_buffer = b'{"operationName":"Login"}'
+            req.is_navigation_request.return_value = nav
+            req.frame.page.url = APP + "/items"
+            await net._handle(route, req)
+            route.abort.assert_awaited_once_with("blockedbyclient")
+            route.continue_.assert_not_awaited()
+            route.fetch.assert_not_awaited()
+            (block,) = net.drain_blocks()
+            assert block.telemetry is info
+            if info:
+                login = Net(Mock(), msgspec.structs.replace(cfg, learn=True))
+                assert not login._excused(block, _request(url, APP, navigation=True))
+                assert not login.learned
+        warning = "Permissions policy violation: unload is not allowed in this document."
+        mon.observe_console(APP + "/items", kind="warning", text=warning)
+        if rid == first:
+            mon.observe_console(APP + "/items", kind="error", text="[Violation] " + warning)
+            mon.observe_console(APP + "/items", kind="error", text="[Report Only] " + warning)
+            mon.observe_console(APP + "/items", kind="error", text=warning + " Save failed")
+        hits = await mon.collect()
+        assert [h.message for h in hits] == ([warning + " Save failed"] if rid == first else [])
+        await mon.settle()
+        assert len(events.of_type(conn, "net.blocked", run_id=rid)) == (7 if rid == first else 0)
+    assert events.information(conn, first) == {"telemetry": 2, "unload": 3}
+    assert events.information(conn, second) == {"telemetry": 2, "unload": 1}
+    assert conn.execute("SELECT count(*) FROM signals").fetchone()[0] == 1
+    for text in [view.status(summary.status(conn, first)), view.report_md(summary.report_data(conn, first))]:
+        assert "2 blocked telemetry requests" in text and "3 unload policy warnings" in text
