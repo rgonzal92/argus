@@ -13,6 +13,31 @@ OK = Answer(url=H, status=200, body=b'{"ok": true}')
 SET = EnvConfig(version_path="/version", health_path="/health")
 
 
+def test_manual_builds_are_sorted_and_only_health_is_requested() -> None:
+    with serving("127.0.0.1") as srv:
+        versions = {"web": "1.4.2", "api": "2.1.0"}
+        report = env_report(srv.origin, EnvConfig(manual_builds=versions, health_path="/health"))
+        again = env_report(srv.origin, EnvConfig(manual_builds=dict(reversed(versions.items()))))
+    assert [h.path for h in srv.hits] == ["/health"]
+    assert report == again and report.build == "manual: api=2.1.0, web=1.4.2"
+    assert report.healthy and not report.build_error and not report.warning
+
+
+def test_manual_builds_do_not_override_health_or_sign_in() -> None:
+    env = EnvConfig(manual_builds={"web": "a"})
+    expired = assess(env, None, Answer(url=H, status=302, sign_in=True), session=True)
+    assert expired.build == "manual: web=a" and not expired.healthy and expired.signed_out
+    assert not assess(env, None, Answer(url=H, status=503), session=True).healthy
+
+
+def test_incomplete_manual_builds_name_every_blank_and_leave_health_alone() -> None:
+    env = EnvConfig(manual_builds={"web": "", "api": "2", "worker": "   "})
+    report = assess(env, None, OK, session=True)
+    assert report.healthy and report.build is None
+    assert "web, worker" in report.build_error and report.build_error in report.warning
+    assert "api" not in report.warning and "version_path" not in report.warning
+
+
 def test_a_redirect_without_a_session_is_not_checked_and_not_followed() -> None:
     """A single sign-on app redirects every cookie-less request to sign-in (a work PC, e5ca044): no hold."""
     with serving("127.0.0.1") as srv:

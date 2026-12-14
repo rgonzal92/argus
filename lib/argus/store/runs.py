@@ -32,6 +32,7 @@ def create(
     tenant: str | None = None,
     budget: BudgetMode = BudgetMode.STANDARD,
     review: bool = False,
+    build: str | None = None,
     ts_ms: int | None = None,
 ) -> RunRecord:
     """A new CREATED Run. A VERIFY Run has a ticket key; an EXPLORE Run has none."""
@@ -39,9 +40,9 @@ def create(
         raise ValueError("a VERIFY run needs a ticket key and an EXPLORE run takes none")
     ts = ts_ms or now_ms()
     row = conn.execute(
-        "INSERT INTO runs(run_id, mode, budget, review, ticket_key, tenant, created_ms, updated_ms)"
-        f" VALUES (?,?,?,?,?,?,?,?) RETURNING {_COLS}",
-        (new_id("run", ts), mode.value, budget.value, int(review), ticket_key, tenant, ts, ts),
+        "INSERT INTO runs(run_id, mode, budget, review, ticket_key, tenant, build, created_ms, updated_ms)"
+        f" VALUES (?,?,?,?,?,?,?,?,?) RETURNING {_COLS}",
+        (new_id("run", ts), mode.value, budget.value, int(review), ticket_key, tenant, build, ts, ts),
     ).fetchone()
     return _record(row)
 

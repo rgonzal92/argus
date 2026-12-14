@@ -29,6 +29,11 @@ def _uncommented(first: str) -> str:
     return text.replace("\n".join(block), "\n".join(line[2:] for line in block), 1)
 
 
+def test_the_commented_manual_builds_example_parses_when_uncommented() -> None:
+    env = parse_config(_uncommented("# [env.manual_builds]")).env
+    assert env.manual_builds == {"web": "1.4.2", "api": "2.1.0"} and not env.version_path
+
+
 def test_the_commented_jira_fields_example_parses_when_uncommented() -> None:
     fields = parse_config(_uncommented("# [jira.fields]")).jira.fields.mapped()
     assert set(fields) == {"acceptance_criteria", "steps_to_reproduce", "environment", "severity", "build"}

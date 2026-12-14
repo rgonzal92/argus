@@ -160,11 +160,11 @@ One of the separate sets of data the app keeps, which the test account can switc
 _Avoid_: customer, organization, account
 
 **Build**:
-The version of the app deployed on staging when something was observed.
+The version of the app on staging when something was observed. Argus reads it from a version endpoint or combines the versions entered in `[env.manual_builds]` in alphabetical order by name.
 _Avoid_: release, version, deploy
 
 **Build change**:
-The app serves another Build than the one a Run's results are from. During the Pre-pass the Run starts over on the new Build and owes again what the old one decided: the first time by itself, and a second time (or with `--review`) only after a human's yes at the plan Gate. After the Pre-pass the Run goes on, and it cannot end PASSED on results from two Builds.
+The current Build differs from the one a Run's results came from. Adding, removing or changing a manual version counts. Reordering entries has no effect. During the Pre-pass the Run starts over once on its own. A second change or `--review` requires a human's yes at the plan Gate. After the Pre-pass the Run continues but cannot end PASSED on results from two Builds.
 _Avoid_: redeploy, new release, version bump
 
 **Staging**:

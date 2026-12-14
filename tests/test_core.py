@@ -816,6 +816,7 @@ def test_config_reads_env_jira_grafana_and_deny() -> None:
 
 def test_phase5_sections_default() -> None:
     cfg = parse_config(CONFIG)
+    assert cfg.env.manual_builds is None
     assert (cfg.env.version_path, cfg.env.build_key, cfg.env.health_path) == ("", "build", "")
     assert cfg.jira.project_key == "" and "currentUser()" in cfg.jira.inbox_jql
     assert (cfg.grafana.server, cfg.grafana.service_label) == ("grafana", "service_name")
@@ -830,6 +831,43 @@ def test_phase5_sections_default() -> None:
         "direction",
     )
     assert cfg.deny.routes == () and cfg.deny.graphql_operations == () and cfg.deny.http == ()
+
+
+def test_manual_builds_accept_placeholders_and_ignore_the_json_key() -> None:
+    cfg = parse_config(
+        CONFIG + '\n[env]\nversion_path = ""\nbuild_key = ".."\nhealth_path = "/health"\n'
+        '[env.manual_builds]\n"Web.v2_1-x" = "1.2-rc+3"\napi = ""\nworker = "   "'
+    )
+    assert cfg.env.manual_builds == {"Web.v2_1-x": "1.2-rc+3", "api": "", "worker": "   "}
+    assert cfg.env.health_path == "/health"
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "manual_builds = {}",
+        'manual_builds = "web"',
+        "manual_builds = []",
+        'version_path = "/version"\nmanual_builds.web = "1"',
+        'manual_builds."" = "1"',
+        'manual_builds."bad name" = "1"',
+        'manual_builds."a/b" = "1"',
+        "manual_builds.web = 1",
+        "manual_builds.web = false",
+        'manual_builds.web = ["a"]',
+        'manual_builds.web.id = "1"',
+        'manual_builds.web = "x=y"',
+        'manual_builds.web = "x,y"',
+        r'manual_builds.web = "x\ny"',
+        r'manual_builds.web = "\t"',
+        r'manual_builds.web = "\u0085"',
+        r'manual_builds.web = "\u2028"',
+        r'manual_builds.web = "\u007f"',
+    ],
+)
+def test_bad_manual_build_config_names_the_setting(setting: str) -> None:
+    with pytest.raises(ValueError, match="manual_builds"):
+        parse_config(CONFIG + "\n[env]\n" + setting)
 
 
 def test_an_empty_env_path_skips_that_request() -> None:

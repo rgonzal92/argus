@@ -19,10 +19,11 @@ import msgspec
 from argus.core.config import GuardPolicy, WorkspaceConfig, host_allowed, parse_config, parse_policy
 from argus.core.enums import TokenKind
 from argus.core.ids import TICKET_KEY_RE
-from argus.core.models import JsonValue
+from argus.core.models import EnvReport, JsonValue
 from argus.core.sanitize import est_tokens, mask
 from argus.engine import hydrator, summary
 from argus.integrations import jira
+from argus.integrations.envcheck import assess
 from argus.integrations.vault import Vault
 from argus.store import agents, db, events
 from argus.store.cas import CAS
@@ -238,6 +239,11 @@ class Ctx:
     @property
     def config(self) -> WorkspaceConfig:
         return self._read("config.toml", self._config, "create .argus/config.toml")
+
+    def manual_build(self) -> EnvReport | None:
+        """Read the current manual entries before a write, without contacting the app."""
+        env = self.config.env
+        return assess(env, None, None, session=False) if env.manual_builds is not None else None
 
     @property
     def policy(self) -> GuardPolicy:

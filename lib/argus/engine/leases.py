@@ -26,6 +26,7 @@ from argus.core.enums import (
 )
 from argus.core.models import (
     BugObservation,
+    EnvReport,
     Event,
     JsonValue,
     Obligation,
@@ -40,7 +41,7 @@ from argus.core.models import (
 )
 from argus.core.observability import bind_loki, logs_for_trace, rfc3339
 from argus.core.sanitize import MASK, est_tokens, fence, for_model, mask
-from argus.engine import decisions, fsm, hydrator, obligations, triage
+from argus.engine import build_change, decisions, fsm, hydrator, obligations, triage
 from argus.engine.ports import (
     BROWSER_EVIDENCE,
     BROWSER_STEP,
@@ -462,12 +463,12 @@ def _abandoned(conn: sqlite3.Connection, lease_id: str, page: RunPage, now: int,
     return page
 
 
-def _expire(conn: sqlite3.Connection, now: int) -> None:
+def _expire(conn: sqlite3.Connection, now: int, manual: EnvReport | None) -> None:
     expired = run_pages.expire(conn, now)
     for lease_id, page in expired:
         _abandoned(conn, lease_id, page, now)
     for run_id in dict.fromkeys(p.run_id for _, p in expired):
-        fsm.advance(conn, run_id)
+        fsm.advance(conn, run_id, manual=manual)
 
 
 def claim(
@@ -477,6 +478,7 @@ def claim(
     max_explorers: int = MAX_EXPLORERS,
     now: int | None = None,
     ttl_ms: int = LEASE_TTL_MS,
+    manual: EnvReport | None = None,
     service_label: str | None = None,
     grafana: GrafanaConfig | None = None,
     route_params: RouteParams | None = None,
@@ -486,7 +488,7 @@ def claim(
     holds one. Raises LookupError for an unknown Run."""
     with db.write(conn):
         now = now or now_ms()
-        _expire(conn, now)
+        _expire(conn, now, manual)
         run = runs.get(conn, run_id)
         if run is None:
             raise LookupError(f"no run {run_id}")
@@ -501,6 +503,7 @@ def claim(
         page = run_pages.claim_next(conn, run_id, now=now, ttl_ms=ttl_ms)
         if page is None or page.lease_id is None or page.lease_expires_ms is None:
             return None
+        build_change.recheck(conn, run, manual)
         if (
             page.step
             or conn.execute(
@@ -548,7 +551,9 @@ def brief_again(
         return brief(conn, run, page, cap=cap, service_label=service_label, grafana=grafana, route_params=route_params)
 
 
-def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None) -> RunPage | None:
+def release(
+    conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None, manual: EnvReport | None = None
+) -> RunPage | None:
     """An unrecorded release restores the attempt and counts as an abandonment."""
     with db.write(conn):
         now = now or now_ms()
@@ -556,7 +561,7 @@ def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | 
         if page is None:
             return None
         page = _abandoned(conn, lease_id, page, now, reason)
-        fsm.advance(conn, page.run_id)
+        fsm.advance(conn, page.run_id, manual=manual)
         return page
 
 
@@ -716,6 +721,7 @@ def record_page(
     searches: Mapping[str, str] | None = None,
     no_preconditions: Collection[str] = (),
     assertions: Mapping[str, str] | None = None,
+    manual: EnvReport | None = None,
     now: int | None = None,
 ) -> Recorded:
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
@@ -1024,7 +1030,7 @@ def record_page(
             },
         }
         events.append(conn, page.run_id, actor, RECORDED, payload, page_id=page.page_id, ts_ms=now)
-        fsm.advance(conn, page.run_id)
+        fsm.advance(conn, page.run_id, manual=manual)
         run, ac = runs.get(conn, page.run_id), ObligationKind.ACCEPTANCE_CRITERION
         ticket_key = run.ticket_key if run else None
         verified = [mine[i] for i in said.verified if mine[i].kind is ac]

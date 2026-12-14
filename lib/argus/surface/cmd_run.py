@@ -194,6 +194,7 @@ def run_start(ctx: Ctx, args: Args) -> str:
             tenant=tenant,
             budget=BudgetMode(budget),
             review=review,
+            manual=ctx.manual_build(),
         )
         head = f"resumed {run.run_id}: an open Run for {key}" if resumed else f"started {run.run_id}"
         return view.status(ctx.run_summary(run.run_id), head=head)
@@ -311,7 +312,7 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 if reconsider:
                     decisions.confirm_sweep(conn, run_id, required)
         if answer is not None:
-            fsm.answer(conn, run_id, int(answer), " ".join(text))
+            fsm.answer(conn, run_id, int(answer), " ".join(text), manual=ctx.manual_build())
         elif (
             not replan
             and conn.execute(
@@ -361,7 +362,13 @@ def run_claim_page(ctx: Ctx, args: Args) -> str:
         most, g, known = _most(ctx), ctx.config.grafana, ctx.config.app.route_params
         agent = ctx.agent("explorer")
         got = leases.claim(
-            conn, run_id, max_explorers=most, service_label=g.service_label, grafana=g, route_params=known
+            conn,
+            run_id,
+            max_explorers=most,
+            service_label=g.service_label,
+            grafana=g,
+            route_params=known,
+            manual=ctx.manual_build(),
         )
         return view.claimed(got, note, ctx.run_summary(run_id), agent)
 
@@ -434,7 +441,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
         ids = {int(i.lstrip("#")): ObligationStatus.VERIFIED for i in verified}
         ids |= {int(i.lstrip("#")): ObligationStatus.FAILED for i in failed}
         if outcome == ["release"]:
-            page = leases.release(conn, lease, reason="released")
+            page = leases.release(conn, lease, reason="released", manual=ctx.manual_build())
             if page is None:
                 raise Refused(f"lease {lease} is not held")
             head = f"lease {lease}: released, page {page.status}"
@@ -476,6 +483,7 @@ def run_record_page(ctx: Ctx, args: Args) -> Reply:
             searches={ref: pairs[1][ref] for ref in no_match},
             no_preconditions=bare,
             assertions=assertions,
+            manual=ctx.manual_build(),
         )
         page = rec.page
         meta: dict[str, JsonValue] = {"lease": lease, "run": page.run_id, "ac_macros": rec.ac_macros}
@@ -511,12 +519,14 @@ def run_close(ctx: Ctx, args: Args) -> str:
         run = fsm.require(conn, run_id)
         kind, error = hydrator.check_drift_for(conn, ctx.cas, run, ctx.ticket)
         note = error or view.drift(run, kind)
-        with suppress(Refused):
-            # No session here, so a version page behind sign-in cannot be checked at close.
-            note += build_change.check_at_close(conn, run, lambda: env_report(checked_base(ctx), ctx.config.env))
+        manual = ctx.manual_build()
+        if manual is None:
+            with suppress(Refused):
+                # No session here, so a version page behind sign-in cannot be checked at close.
+                note += build_change.check_at_close(conn, run, lambda: env_report(checked_base(ctx), ctx.config.env))
         if sweep and results is None:
             plan, missing = sweeps.prepare_from_grafana(
-                conn, run_id, g, facts, grafana_reply=[] if listed and reply is None else reply
+                conn, run_id, g, facts, grafana_reply=[] if listed and reply is None else reply, manual=manual
             )
             if plan is None:
                 if not missing:
@@ -525,14 +535,18 @@ def run_close(ctx: Ctx, args: Args) -> str:
             return view.sweep_calls(run_id, plan.commands, plan.left, g, plan_id=plan.id)
         if sweep:
             try:
-                outcome, left_out = sweeps.record(conn, run_id, lines, facts=facts, config=g, plan_id=plan_id)
+                outcome, left_out = sweeps.record(
+                    conn, run_id, lines, facts=facts, config=g, plan_id=plan_id, manual=manual
+                )
             except ValueError as e:  # replies that do not match the printed calls: send them again
                 raise Usage(f"--results: {e}") from None
             note += "\n" + (sweeps.outcome_note(conn, run_id)[0] or f"sweep {outcome}" + view.left_out(left_out))
         elif waive:
-            fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN)
+            fsm.waive(conn, run_id, int(waive.lstrip("#")), " ".join(reason), fsm.HUMAN, manual=manual)
+        elif requeue:
+            fsm.requeue(conn, run_id, manual=manual)
         else:
-            fsm.requeue(conn, run_id) if requeue else fsm.close(conn, run_id, fsm.HUMAN)
+            fsm.close(conn, run_id, fsm.HUMAN, manual=manual)
         return view.status(ctx.run_summary(run_id), head=note.strip())
 
 
