@@ -25,16 +25,17 @@ from conftest import ROOT
 # Approved architecture rebalance transfers 100 surface and 50 views statements to engine.
 # Approved evidence verification work keeps the same total and file limits.
 # VERIFY reliability work may raise measured shortfalls by 600 in total, up to 15,984.
+# Manual Builds use 55 of the remaining 175 statements, measured per layer.
 BUDGETS = {
-    "core": 1317,
+    "core": 1328,
     "store": 1528,
     "codemap": 2903,
-    "integrations": 4731,
-    "engine": 2743,
+    "integrations": 4740,
+    "engine": 2770,
     "views": 592,
-    "surface": 1995,
+    "surface": 2003,
 }
-LIB_TOTAL = 15_809
+LIB_TOTAL = 15_864
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

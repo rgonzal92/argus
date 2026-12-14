@@ -12,8 +12,8 @@ from argus.core import observability
 from argus.core.config import GrafanaConfig
 from argus.core.enums import ObligationKind, ObligationStatus, RunStatus
 from argus.core.fingerprint import content_hash
-from argus.core.models import GrafanaSource, JsonValue, RunRecord, encode_json
-from argus.engine import fsm, obligations, triage, unverified
+from argus.core.models import EnvReport, GrafanaSource, JsonValue, RunRecord, encode_json
+from argus.engine import build_change, fsm, obligations, triage, unverified
 from argus.engine.ports import SWEEP_RECORDED as SWEEP_RECORDED
 from argus.engine.ports import CodeFacts
 from argus.store import coverage, db, events, fixtures, grafana, run_pages, runs
@@ -53,10 +53,12 @@ def prepare(
     facts: CodeFacts,
     *,
     source: GrafanaSource | None = None,
+    manual: EnvReport | None = None,
 ) -> Plan | None:
     """Print the saved calls, or request datasource discovery when no Loki source is known."""
     with db.write(conn):
         run = open_run(conn, run_id)
+        build_change.recheck(conn, run, manual)
         if source:
             grafana.put_sources(conn, [source])
         source = grafana.source(conn, "loki")
@@ -85,7 +87,7 @@ def _pending(
         invalid = any(
             e.event_type == SWEEP_RECORDED
             or (e.event_type == fsm.TRANSITION_EVENT and e.payload.get("transition") in ("T12", "T15"))
-            or e.event_type == "env.build_changed"
+            or e.event_type == build_change.CHANGED
             for e in events.for_run(conn, run_id, last.seq)
         )
         if not invalid and last.payload["key"] == key and (submit is None or submit == str(last.seq)):
@@ -174,6 +176,7 @@ def record(
     config: GrafanaConfig,
     plan_id: str | None,
     no_source: bool = False,
+    manual: EnvReport | None = None,
 ) -> tuple[ObligationStatus, int]:
     """Resolve a printed Sweep exactly once. A null reply explicitly reports no log source."""
     if results is None and plan_id is not None:
@@ -244,21 +247,27 @@ def record(
         if plan_id:
             payload["plan_id"] = plan_id
         events.append(conn, run_id, "coordinator", SWEEP_RECORDED, payload | {"bug_ids": list(found)})
-        fsm.advance(conn, run_id)
+        fsm.advance(conn, run_id, manual=manual)
         return outcome, left_out
 
 
 def prepare_from_grafana(
-    conn: sqlite3.Connection, run_id: str, config: GrafanaConfig, facts: CodeFacts, *, grafana_reply: JsonValue = None
+    conn: sqlite3.Connection,
+    run_id: str,
+    config: GrafanaConfig,
+    facts: CodeFacts,
+    *,
+    grafana_reply: JsonValue = None,
+    manual: EnvReport | None = None,
 ) -> tuple[Plan | None, bool]:
     source = None
     if grafana_reply is not None:
         with suppress(ValueError):
             source = observability.grafana_sources(grafana_reply, config.service_label, kinds=("loki",))[0][0]
-    plan = prepare(conn, run_id, config, facts, source=source)
+    plan = prepare(conn, run_id, config, facts, source=source, manual=manual)
     missing = plan is None and grafana_reply is not None
     if missing:
-        record(conn, run_id, None, facts=facts, config=config, plan_id=None, no_source=True)
+        record(conn, run_id, None, facts=facts, config=config, plan_id=None, no_source=True, manual=manual)
     return plan, missing
 
 

@@ -93,10 +93,18 @@ def _build(version: Answer, value: object) -> tuple[str | None, str]:
 
 def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, session: bool) -> EnvReport:
     """Report Build detection separately from health. VERIFY requires both checks before testing."""
-    down, warn, build, why = list[str](), list[str](), None, ""
+    down, warn, build = list[str](), list[str](), None
     out = any(a is not None and a.sign_in and a.status is not None and 300 <= a.status < 400 for a in (version, health))
     build_error = "The [env] version_path setting is empty."
-    if version is not None:
+    if env.manual_builds is not None:
+        entries = sorted(env.manual_builds.items())
+        missing = [name for name, value in entries if not value.strip()]
+        if missing:
+            build_error = "Fill in the blank versions in [env.manual_builds] for " + ", ".join(missing) + "."
+        else:
+            build = "manual: " + ", ".join(f"{name}={value}" for name, value in entries)
+            build_error = ""
+    elif version is not None:
         level, why = _judge(version, session)
         doc = _json(version) if level == "ok" else None
         value = raw_at(doc, env.build_key) if doc is not None else ...
@@ -107,6 +115,11 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
         why = why or ("" if build else f"{version.url}: HTTP {version.status} with {what}")
         if level == "down":
             down.append(why)
+        if not build:
+            warn.append(
+                f"build unknown ({why}): {OFF}. VERIFY requires a Build. Please set [env] version_path "
+                "and check build_key or fill in [env.manual_builds]"
+            )
     if health is not None:
         level, said = _judge(health, session)
         if level == "ok" and isinstance(doc := _json(health), dict) and doc.get("ok") is False:
@@ -115,10 +128,10 @@ def assess(env: EnvConfig, version: Answer | None, health: Answer | None, *, ses
             level, said = "warn", f'{said}: health not checked; set [env] health_path to the app\'s health path, or ""'
         if said:
             (warn if level == "warn" else down).append(said)
-    fix = ". VERIFY requires a Build. Please set [env] version_path and check build_key"
-    warn = ([] if build or version is None else [f"build unknown ({why}): {OFF}{fix}"]) + warn
     silent = any(a is not None and a.status is None for a in (version, health))
     detail, warning = "; ".join(down)[:400], "; ".join(warn)[:400]
+    if env.manual_builds and build_error:
+        warning = f"{build_error} VERIFY requires a Build. {warning}".rstrip()
     return EnvReport(
         build, not down, detail=detail, warning=warning, no_reply=silent, signed_out=out, build_error=build_error
     )

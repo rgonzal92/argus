@@ -368,6 +368,22 @@ async def test_the_prepass_env_check_goes_through_the_run_session(
 
 
 @BROWSER
+async def test_manual_builds_work_with_signed_in_health_and_recover_from_blanks(
+    ctx: Ctx, twin: Twin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twin, "env_gated", True)
+    _reconfigure(ctx, env=EnvConfig(manual_builds={"api": " ", "web": "1"}, health_path="/health"))
+    rid = e2e._plan(ctx.db(), ctx.cas, MapFacts(ctx.db()))
+    result = await _call(browser.run_prepass, ctx, rid)
+    assert result.exit == EXIT_FAILED and "VERIFY stopped" in result.err and "api" in result.err
+    assert "signed in" in await _ok(browser.auth_status, ctx)
+    _reconfigure(ctx, env=EnvConfig(manual_builds={"web": "1", "api": "2"}, health_path="/health"))
+    assert "manual: api=2, web=1, healthy" in await _ok(browser.env_check, ctx)
+    out = await _ok(browser.run_prepass, ctx, rid)
+    assert "DISPATCHED" in out and "manual: api=2, web=1" in out
+
+
+@BROWSER
 @pytest.mark.parametrize("version_path", ["", "/no-such-version", "/"])
 async def test_verify_stops_until_the_version_path_is_corrected(ctx: Ctx, version_path: str) -> None:
     _reconfigure(ctx, env=EnvConfig(version_path=version_path))

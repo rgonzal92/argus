@@ -301,11 +301,12 @@ def ticket_drifted(conn: Conn, run_id: str, text: str, *, criteria: bool) -> Non
         coverage.resolve(conn, added, O.VERIFIED, ResolvedBy.COORDINATOR)
 
 
-def builds_mixed(conn: Conn, run_id: str, old: str, new: str) -> None:
+def builds_mixed(conn: Conn, run_id: str, old: str, new: str | None, why: str = "") -> None:
     """Another Build than the Run's was seen after its pre-pass: a drift obligation left UNVERIFIED (one per Build),
     so the Run goes on but cannot pass on results from two Builds. Seen before: left as it is."""
-    added = coverage.add(conn, run_id, K.DRIFT, f"build {new}", f"the Build stays {old}")
-    coverage.resolve(conn, added, O.UNVERIFIED, None, waiver_reason=unverified.build_moved(old, new))
+    added = coverage.add(conn, run_id, K.DRIFT, f"build {new or 'unknown'}", f"the Build stays {old}")
+    reason = unverified.build_moved(old, new) if new else f"Cannot confirm the manual Build. {why}"
+    coverage.resolve(conn, added, O.UNVERIFIED, None, waiver_reason=reason)
 
 
 def build_changed(conn: Conn, run_id: str, *, now: int | None = None) -> None:

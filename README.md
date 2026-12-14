@@ -184,10 +184,32 @@ This setting also controls where Argus files new bugs. To test a different proje
 give the full key, such as `/test PROJ-123`. A number without a configured project stops before a Run starts.
 Only this skill and its shell command `argus run start 123` accept ticket numbers alone.
 
-Before testing, VERIFY reads the deployed Build through your signed-in session.
-Set `[env] version_path` in `.argus/config.toml` to the app's version endpoint.
-Set `build_key` to the field in its JSON response, for example `meta.build`.
-The default field is `build`. It must hold a nonblank string or a number.
+VERIFY needs a known Build before testing. Choose one source in your private `.argus/config.toml`.
+
+**Manual versions** work without a version endpoint. Leave `[env] version_path` empty or unset.
+Enter one or more versions and update them whenever a release changes.
+
+```toml
+[env.manual_builds]
+web = "1.4.2"
+api = "2.1.0"
+```
+
+Run `argus env check` and look for `manual: api=2.1.0, web=1.4.2`. Argus sorts the names
+and saves the full Build on each Run. Changing, adding or removing a version changes the Build.
+Argus cannot detect a deployment if you leave the entries unchanged. Blank versions stop VERIFY.
+Use letters, digits, dots, underscores or hyphens in names. Quote names containing dots.
+Keep each version on one line without commas, equals signs or control characters.
+
+**Automatic detection** uses your signed-in session. Omit `[env.manual_builds]` and set
+`[env] version_path` to the app's version endpoint. Set `build_key` to the field in its JSON
+response, for example `meta.build`. The default field is `build`. It must hold a nonblank
+string or a number. Argus ignores this field in manual mode.
+
+Both options support `[env] health_path`. During the Pre-pass, the first Build change restarts
+the checks. A second change or `--review` requires your decision. After the Pre-pass, a changed
+or missing manual Build prevents a pass, even when the Run closes automatically.
+Earlier reports keep their original Build.
 
 If VERIFY stops because the Build is unknown, check those settings and run
 `argus env check`. Look for the Build itself, even if the service says healthy.

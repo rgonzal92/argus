@@ -294,17 +294,28 @@ def _check_path(field: str, path: str) -> None:
 
 
 class EnvConfig(Struct, frozen=True):
-    """`env check`: GET these paths on app.base_url; an empty one (the default) is not requested."""
+    """Read the Build from manual entries or a version path. The health path is independent."""
 
     version_path: str = ""
     build_key: str = "build"  # dotted path to the Build id in the version response's JSON
     health_path: str = ""
+    manual_builds: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         for field, path in (("env.version_path", self.version_path), ("env.health_path", self.health_path)):
             if path:
                 _check_path(field, path)
-        if "" in self.build_key.split("."):
+        if self.manual_builds is not None:
+            if self.version_path:
+                raise ValueError("Use either [env.manual_builds] or env.version_path, not both.")
+            if not self.manual_builds:
+                raise ValueError("[env.manual_builds] needs at least one entry.")
+            for name, version in self.manual_builds.items():
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                    raise ValueError(f"Invalid [env.manual_builds] name {name!r}. Use letters, digits, dots, _ or -.")
+                if re.search(r"[,=\x00-\x1f\x7f-\x9f\u2028\u2029]", version):
+                    raise ValueError(f"env.manual_builds.{name} must be one line without commas, = or controls.")
+        elif "" in self.build_key.split("."):
             raise ValueError(f"env.build_key: {self.build_key!r} is not a dotted path such as 'build'")
 
 

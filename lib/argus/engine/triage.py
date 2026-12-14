@@ -23,6 +23,7 @@ from argus.core.models import (
     EXPECT_OP,
     Bug,
     BugObservation,
+    EnvReport,
     Event,
     JsonValue,
     MacroStep,
@@ -260,6 +261,7 @@ def record_reverify(
     *,
     evidence_cas: str | None = None,
     actor: str = "coordinator",
+    manual: EnvReport | None = None,
 ) -> BugStatus:
     """Record the second-strike attempt in its own write transaction and advance the Run's FSM. True confirms a
     SUSPECTED bug with a strike-2 sighting; False or None keeps it SUSPECTED ("to check"). Returns the bug's status."""
@@ -274,7 +276,7 @@ def record_reverify(
                 own = any(s.own_change for s in bugs.run_sightings(conn, run_id) if s.bug_id == bug_id)
             _sight(conn, run, bug_id, 2, own, None, evidence_cas)
         status = _bug(conn, bug_id).status
-        fsm.advance(conn, run_id)
+        fsm.advance(conn, run_id, manual=manual)
         return status
 
 

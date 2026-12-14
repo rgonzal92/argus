@@ -246,15 +246,17 @@ def record(
         return True
 
 
-def finish(conn: sqlite3.Connection, run_id: str) -> RunRecord:
+def finish(conn: sqlite3.Connection, run_id: str, *, manual: EnvReport | None = None) -> RunRecord:
     """T6, the dispatch policy, then advance (T9 when nothing is queued), in one write. A Run no longer
     PREPASS_RUNNING (another process moved it) is returned as it is."""
     with db.write(conn):
         if (run := fsm.require(conn, run_id, missing=PrepassError)).status is not S.PREPASS_RUNNING:
             return run
+        if not build_change.recheck(conn, run, manual):
+            return fsm.require(conn, run_id)
         fsm.transition(conn, run_id, S.DISPATCHED, actor=ACTOR)
         leases.apply(conn, run_id)
-        return fsm.advance(conn, run_id)
+        return fsm.advance(conn, run_id, manual=manual)
 
 
 async def run(
@@ -267,6 +269,7 @@ async def run(
     concurrency: int = 1,
     history_loader: Callable[[str], Callable[[], None]] | None = None,
     prepare: Callable[[], Awaitable[None]] | None = None,
+    manual_build: Callable[[], EnvReport | None] | None = None,
 ) -> RunRecord:
     """`run prepass`: the env check, then up to `concurrency` page checks at once, each awaited outside any write
     and recorded as it completes (a check that raises or runs past PAGE_CHECK_S records an error), then finish()
@@ -324,5 +327,8 @@ async def run(
     for wave in ([t for t in todo if ":" not in t.route], [t for t in todo if ":" in t.route]):
         await asyncio.gather(*(one(t) for t in wave))
     if fsm.require(conn, run_id, missing=PrepassError).status is S.PREPASS_RUNNING and not pending(conn, run_id):
-        return finish(conn, run_id)
+        result = finish(conn, run_id, manual=manual_build() if manual_build else None)
+        if research.blocks(conn, run_id)[0]:
+            raise PrepassError("A known build is required before testing.")
+        return result
     return fsm.require(conn, run_id, missing=PrepassError)

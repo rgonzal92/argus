@@ -199,6 +199,7 @@ async def run_prepass(ctx: Ctx, args: Args) -> str:
                     facts=facts,
                     concurrency=n,
                     history_loader=facts.history_loader,
+                    manual_build=ctx.manual_build,
                     prepare=(lambda: rt.confirm_run(run_id)) if cfg.app.qa_tenant_id else None,
                 )
     except TimeoutError:
@@ -279,7 +280,7 @@ async def bug_reverify(ctx: Ctx, args: Args) -> str:
         raise Refused(f"bug {bug_id} was not seen in any Run", next_step="argus bug search")
     with _errors():
         again, why, blob = await runtime_for(ctx).reproduce(plan) if plan.steps else (None, plan.skip_reason, None)
-    status = triage.record_reverify(conn, plan.run_id, bug_id, again, evidence_cas=blob)  # no verdict: Gate moves on
+    status = triage.record_reverify(conn, plan.run_id, bug_id, again, evidence_cas=blob, manual=ctx.manual_build())
     return view.reverified(bug_id, status, again, why, ctx.run_summary(plan.run_id))
 
 

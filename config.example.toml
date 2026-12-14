@@ -95,13 +95,20 @@ keep_warm_hours = 10                           # 1 to 24: how long the daemon ke
                                                # after its last sign-in or use; it stays up meanwhile
 
 # VERIFY requires a Build before testing. EXPLORE can continue without one.
-# Set version_path for your app. The signed-in request must return JSON with a nonblank
-# string or number at build_key. Check the result with `argus env check`.
-# The health check is optional. An empty path skips that request.
+# Use one Build source. Check it with `argus env check`.
+# For automatic detection, the signed-in request must return JSON with a nonblank
+# string or number at build_key. The optional health check works with either source.
 [env]
 # version_path = "/version"          # example only, use your app's actual path
 build_key = "build"                  # dotted path to the Build id in the version JSON
 # health_path = "/health"            # set when the app has a health path
+
+# For manual tracking, leave version_path empty or unset. Argus ignores build_key.
+# Uncomment the table and one or more entries. Update them whenever a release changes.
+# Quote names that contain dots. Blank versions stop VERIFY until you fill them in.
+# [env.manual_builds]
+# web = "1.4.2"
+# api = "2.1.0"
 
 [jira]                               # argus only reads Jira; `bug publish` is the one approved write
 project_key = "PROJ"                 # project for new bugs and ticket numbers such as /test 123

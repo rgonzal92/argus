@@ -12,9 +12,9 @@ from argus.core.enums import ObligationKind as K
 from argus.core.enums import ObligationStatus as O
 from argus.core.enums import PageQueueStatus as Q
 from argus.core.enums import RunStatus as S
-from argus.core.models import Decision, JsonValue, Obligation, RunPage, RunRecord, Struct
+from argus.core.models import Decision, EnvReport, JsonValue, Obligation, RunPage, RunRecord, Struct
 from argus.core.sanitize import clean, mask
-from argus.engine import decisions, obligations
+from argus.engine import build_change, decisions, obligations
 from argus.engine.decisions import CLOSE_GATE, PLAN_GATE, Gate, Pause
 from argus.engine.ports import BUG_OBSERVED, BUG_REVERIFIED, SWEEP_RECORDED
 from argus.engine.ports import TRANSITION_EVENT as TRANSITION_EVENT
@@ -304,13 +304,16 @@ def _close(conn: Conn, run: RunRecord, actor: str) -> RunRecord:
     )
 
 
-def advance(conn: Conn, run_id: str) -> RunRecord:
+def advance(conn: Conn, run_id: str, *, manual: EnvReport | None = None) -> RunRecord:
     """In the caller's write, take T4, T5 and T11 (Gate empty), T9 and T10 until none applies; return the Run."""
     if not conn.in_transaction:
         raise RuntimeError("advance runs inside the caller's write transaction")
+    run = require(conn, run_id)
+    if run.status in (S.DISPATCHED, S.EXPLORING, S.AWAITING_CLOSE_DECISION):
+        build_change.recheck(conn, run, manual)
     obligations.refresh_sweep(conn, run_id)
     while True:
-        s = (run := require(conn, run_id)).status
+        s = run.status
         if s is S.PLANNED:
             transition(conn, run_id, S.AWAITING_PLAN_APPROVAL, actor=AUTO)
         elif s is S.AWAITING_PLAN_APPROVAL and not plan_gate(conn, run):
@@ -324,6 +327,7 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
             _close(conn, run, AUTO)
         else:
             return run
+        run = require(conn, run_id)
 
 
 def start_or_resume(
@@ -336,6 +340,7 @@ def start_or_resume(
     tenant: str | None = None,
     budget: BudgetMode = BudgetMode.STANDARD,
     review: bool = False,
+    manual: EnvReport | None = None,
 ) -> tuple[RunRecord, bool]:
     """Serialize the open-Run lookup with creation so two starts cannot race."""
     with db.write(conn):
@@ -352,6 +357,7 @@ def start_or_resume(
             tenant=tenant,
             budget=budget,
             review=review,
+            build=manual.build if manual else None,
         ), False
 
 
@@ -365,13 +371,16 @@ def start(
     tenant: str | None = None,
     budget: BudgetMode,
     review: bool = False,
+    build: str | None = None,
 ) -> RunRecord:
     """T1. The surface says whether the account is signed in. EXPLORE targets live in the run.started event."""
     if mode is RunMode.EXPLORE and not targets:
         raise ValueError("an EXPLORE run needs at least one target page")
     t, body = TRANSITIONS[(None, S.CREATED)], {"signed_in": signed_in}
     with nullcontext() if conn.in_transaction else db.write(conn):
-        run = runs.create(conn, mode=mode, ticket_key=ticket_key, tenant=tenant, budget=budget, review=review)
+        run = runs.create(
+            conn, mode=mode, ticket_key=ticket_key, tenant=tenant, budget=budget, review=review, build=build
+        )
         _check(conn, t, run, COORDINATOR, body)
         moved: dict[str, JsonValue] = {**body, "transition": t.id, "from": None, "to": run.status.value}
         events.append(conn, run.run_id, COORDINATOR, TRANSITION_EVENT, moved, ts_ms=run.created_ms)
@@ -391,16 +400,18 @@ def approve(conn: Conn, run_id: str, actor: str) -> RunRecord:
         return advance(conn, run_id)
 
 
-def answer(conn: Conn, run_id: str, decision_id: int, text: str) -> RunRecord:
+def answer(conn: Conn, run_id: str, decision_id: int, text: str, *, manual: EnvReport | None = None) -> RunRecord:
     """Store a Decision's answer, then advance: a Gate with nothing left to decide passes on its own. The answer to
     an unplaced bug's question (triage) sets its sightings' own_change here: a yes makes it the ticket's own."""
     with db.write(conn):
         require(conn, run_id, live=True)
         decisions.record_answer(conn, decision_id, text, run_id=run_id)
-        return advance(conn, run_id)
+        return advance(conn, run_id, manual=manual)
 
 
-def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) -> RunRecord:
+def waive(
+    conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str, *, manual: EnvReport | None = None
+) -> RunRecord:
     """A human waives one of the Run's OPEN obligations with a reason, then advance."""
     with db.write(conn):
         require(conn, run_id, live=True)
@@ -408,7 +419,7 @@ def waive(conn: Conn, run_id: str, obligation_id: int, reason: str, actor: str) 
         if not obligations.waive(conn, run_id, obligation_id, reason):
             raise FsmError(f"{obligation_id} is not an OPEN obligation of {run_id}")
         events.append(conn, run_id, actor, WAIVED_EVENT, {"obligation_id": obligation_id, "reason": reason})
-        return advance(conn, run_id)
+        return advance(conn, run_id, manual=manual)
 
 
 def amend(conn: Conn, run_id: str, oid: int, reason: str) -> None:
@@ -424,7 +435,7 @@ def amend(conn: Conn, run_id: str, oid: int, reason: str) -> None:
         events.append(conn, run_id, HUMAN, "waiver.amended", {"obligation_id": oid, "old": old, "new": reason})
 
 
-def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
+def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN, manual: EnvReport | None = None) -> RunRecord:
     """T12: the pages of the OPEN obligations go back to QUEUED with their attempts reset."""
     with db.write(conn):
         require(conn, run_id, live=True)
@@ -434,14 +445,16 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
             raise FsmError(f"{run_id}: no OPEN obligation has a page to re-queue")
         obligations.exploration_resumed(conn, run_id)
         transition(conn, run_id, S.EXPLORING, actor=actor, payload={"pages": list(pages)})
-        return advance(conn, run_id)
+        return advance(conn, run_id, manual=manual)
 
 
-def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
+def close(conn: Conn, run_id: str, actor: str, *, manual: EnvReport | None = None) -> RunRecord:
     """T11 by a human: refused while an obligation is OPEN or the Run's close-Gate blocking question is unanswered."""
     obligations.refresh_sweep(conn, run_id)
     with db.write(conn):
         run = require(conn, run_id, live=True)
+        if run.status is S.AWAITING_CLOSE_DECISION:
+            build_change.recheck(conn, run, manual)
         return _close(conn, run, actor)
 
 
@@ -507,7 +520,7 @@ def next_step(
     if reason:
         return (
             f"VERIFY stopped. The deployed build could not be confirmed. {reason} "
-            "Check [env] version_path and build_key. Run argus env check. "
+            "Check [env.manual_builds] or [env] version_path and build_key. Run argus env check. "
             f"Resume Run {r} only once the build is known."
         )
     if why and s in (S.PREPASS_RUNNING, S.DISPATCHED, S.EXPLORING):

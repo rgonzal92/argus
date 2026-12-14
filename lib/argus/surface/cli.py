@@ -58,7 +58,7 @@ LOGIN_HINT = (
 )
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; the checkout is two folders up
 USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op> --help`; a test parses each synopsis
-    "env check": ("", "GET the app's Build and health paths on staging"),
+    "env check": ("", "show the Build from [env.manual_builds] or [env] version_path and check staging health"),
     "run start": (
         "<ticket key or number> [--budget <mode>] [--tenant <t>] [--review] | --explore --target <route>",
         "start or resume one ticket (PROJ-123 or 123 using jira.project_key), or explore pages",
