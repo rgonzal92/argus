@@ -142,6 +142,8 @@ def observe(
     run, route = fsm.require(conn, run_id, missing=ValueError), pages.route(conn, page_id)
     if route is None:
         raise ValueError(f"no page {page_id}")
+    if obs.endpoint or (obs.http_status or 0) >= 400:
+        events.backend(conn, run_id, "Backend finding recorded")
     fp = bug_fingerprint(route, obs.http_status, obs.top_frame, obs.error_class, title=obs.title, endpoint=obs.endpoint)
     tier, bug_id = 1, bugs.find_by_fingerprint(conn, fp)
     if bug_id is None:

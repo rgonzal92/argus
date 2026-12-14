@@ -136,8 +136,10 @@ def _graphql(body: bytes | None) -> tuple[JsonValue, str | None, str | None]:
         doc = json.loads(body)
     except ValueError:
         return None, None, "invalid-json"
-    drift = "missing-data" if isinstance(doc, dict) and not doc.keys() & {"data", "errors"} else None
-    return doc, _graphql_error(doc), drift
+    replies = doc if isinstance(doc, list) else [doc]
+    error = next((e for row in replies if (e := _graphql_error(row)) is not None), None)
+    drift = any(isinstance(row, dict) and not row.keys() & {"data", "errors"} for row in replies)
+    return doc, error, "missing-data" if drift else None
 
 
 Fields = dict[str, JsonValue]
@@ -537,6 +539,10 @@ class Monitor:
                 url, console_kind(text), normalize_message(text), text, frame_url=frame_url, flush_target=flush_target
             )
 
+    def _backend(self, reason: str) -> None:
+        if run_id := self.run_id:
+            self.writes.put(lambda c: events.backend(c, run_id, reason))
+
     def observe_failed_request(
         self,
         url: str,
@@ -545,10 +551,13 @@ class Monitor:
         error_text: str,
         resource_type: str,
         call: str = "",
+        relevant: bool = True,
         flush_target: Page | None = None,
     ) -> None:
         if any(a in error_text for a in OWN_ABORTS):
             return
+        if relevant and resource_type in HTTP_RESOURCE_TYPES:
+            self._backend("Backend request failed")
         call = call or f"{method} {normalize_route(urlsplit(url).path)}"
         self.observe_error(
             url,
@@ -588,15 +597,19 @@ class Monitor:
                 sensitive=False,
             )
         call = shape.call_key
+        if shape.backend_write:
+            self._backend("Backend write observed")
 
         def hit(kind: SignalKind, key: str, message: str) -> None:
+            if shape.backend and kind is not SignalKind.SLOW_CALL:
+                self._backend("Backend response error")
             self.observe_error(url, kind, key, message, flush_target=flush_target)
 
         if elapsed_ms >= self.slow_ms and resource_type in API_RESOURCE_TYPES:
             hit(SignalKind.SLOW_CALL, call, f"{call} took {elapsed_ms} ms")
         body = response_body
         is_json = "json" in content_type.lower()
-        if shape.operation and (
+        if (shape.operation or shape.graphql) and (
             is_json or (status < 300 and not content_type.startswith(("text/event-stream", "multipart/")))
         ):
             doc, error, drift = _graphql(body)
@@ -654,6 +667,8 @@ class Monitor:
             request_path=request_path,
             status=status,
         ):
+            if shape.backend:
+                self._backend("Backend contract error")
             self.observe_error(url, kind, key, message, flush_target=flush_target)
         if rows := [(k, rid, encode_json(f).decode()) for (k, rid), f in self.watch.seen.items()]:
             if isinstance(self, LeaseMonitor) and self.lease.network.research and status != 206:
@@ -804,6 +819,7 @@ class LeaseMonitor(Monitor):
             error_text=failure,
             resource_type=request.resource_type,
             call=shape.call_key,
+            relevant=shape.backend,
             flush_target=page,
         )
 
@@ -844,7 +860,7 @@ class LeaseMonitor(Monitor):
             report(body)
 
         size = response.headers.get("content-length", "")
-        if shape.operation and (
+        if (shape.operation or shape.graphql) and (
             "json" in ctype or (response.status < 300 and not ctype.startswith(("text/event-stream", "multipart/")))
         ):
             if not size or (size.isdecimal() and int(size) <= JSON_CAP):

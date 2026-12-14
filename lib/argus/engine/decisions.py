@@ -7,6 +7,7 @@ from typing import Literal
 
 from argus.core.enums import ObligationKind
 from argus.core.models import Decision, EnvReport, JsonValue, Obligation, RunRecord
+from argus.engine import obligations
 from argus.engine.ports import BUILD_CHANGED, TRANSITION_EVENT
 from argus.store import bugs, coverage, db, decisions, events
 from argus.store.decisions import Gate as Gate
@@ -21,6 +22,7 @@ Pause = Literal["env", "build", "sign-in"]  # why T7 was taken: an unhealthy app
 _YES = frozenset({"yes", "y", "own", "ok", "continue", "proceed"})
 PLAN_GATE: Gate = "plan"
 CLOSE_GATE: Gate = "close"
+SWEEP = "backend applicability"
 
 
 def affirmative(text: str) -> bool:
@@ -114,6 +116,25 @@ def ask_ticket(
     )
 
 
+def confirm_sweep(conn: Conn, run_id: str, required: bool | None, *, enabled: bool = True) -> None:
+    if not enabled:
+        obligations.disable_sweep(conn, run_id)
+    pending = enabled and obligations.plan_sweep(conn, run_id, required)
+    if pending:
+        decisions.ask(
+            conn,
+            "The changes do not establish whether the backend is involved. "
+            "Does this Run need a backend log check? Reply yes to check or no for N/A.",
+            assumption=SWEEP,
+            run_id=run_id,
+            gate=PLAN_GATE,
+            blocking=True,
+        )
+    conn.execute(
+        "UPDATE decisions SET blocking=? WHERE run_id=? AND assumption=? AND answer IS NULL", (pending, run_id, SWEEP)
+    )
+
+
 def confirm_pages(conn: Conn, run_id: str) -> None:
     """Check retained pages too. A restored declaration retires its question without inventing a reply."""
     approved = approved_pages(conn, run_id)
@@ -166,6 +187,13 @@ def record_answer(
         if text.strip().lower() != "yes":
             raise DecisionError("Page not approved. Reply yes to include it or abort this Run.")
         text = "yes"
+    if asked.run_id and asked.assumption == SWEEP:
+        text = text.strip().lower()
+        if not asked.blocking or asked.answer is not None:
+            raise DecisionError("This backend question is no longer pending")
+        if text not in {"yes", "no"}:
+            raise DecisionError("Reply yes to check backend logs or no for N/A")
+        obligations.plan_sweep(conn, asked.run_id, text == "yes", human=True)
     decisions.answer(conn, decision_id, text, ts_ms=ts_ms)
     if asked.run_id and asked.bug_id:
         bugs.set_own_change(conn, bug_id=asked.bug_id, run_id=asked.run_id, own_change=affirmative(text))

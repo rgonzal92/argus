@@ -285,6 +285,8 @@ async def _create(conn: sqlite3.Connection, lease: Lease, recipe: SeedRecipe, ba
         raise SeedError(f"seed {recipe.kind}: {e}") from None
     remote_id = value_at(parse_json(raw), recipe.id_path) if 200 <= status < 300 else None
     if remote_id is None:
+        async with awrite(conn):
+            events.backend(conn, run_id, "Test record creation failed")
         if accepted(status, raw):
             await _orphaned(conn, run_id, f"{recipe.kind}: {call.method} {urlsplit(url).path} returned no id")
         raise SeedError(f"seed {recipe.kind}: HTTP {status}, no id at {recipe.id_path!r}")

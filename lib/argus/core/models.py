@@ -247,7 +247,8 @@ class Obligation(Struct, frozen=True):
     resolved_by: ResolvedBy | None = None
     bug_id: str | None = None
     evidence_cas: str | None = None
-    waiver_reason: str | None = None  # why it is UNVERIFIED or WAIVED
+    waiver_reason: str | None = None  # why it is UNVERIFIED, WAIVED or N/A
+    sweep_reason: str | None = None  # why this Run requires a backend log check
     archived: bool = False
     hint: str | None = None  # on a criterion the ticket left unsettled: what it is explored against (GLOSSARY: Hint)
 

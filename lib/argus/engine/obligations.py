@@ -3,7 +3,8 @@ a Run; it decides which obligations move, to what status, who resolved them and 
 picks any of those. The SQL is store/coverage.py's, whose write functions nothing else in the lib may call
 (tests/test_obligations.py checks it); readers keep calling `coverage.for_run`.
 
-Every function runs inside the caller's write. Only an OPEN obligation is ever resolved: a result for one that is
+Sweep refresh can open a write when reporting. Other changes run inside the caller's write.
+Only an OPEN obligation is ever resolved: a result for one that is
 not OPEN changes nothing. A criterion the ticket left unsettled never ends VERIFIED or FAILED, whoever records it
 (ADR 0005)."""
 
@@ -15,7 +16,7 @@ from argus.core.enums import ObligationStatus as O
 from argus.core.enums import ResolvedBy
 from argus.core.models import JsonValue, Obligation, RunPage, Struct
 from argus.engine import unverified
-from argus.store import coverage, research, run_pages
+from argus.store import coverage, db, events, research, run_pages
 
 Conn = sqlite3.Connection
 _TICKET = "ticket"  # the ref of the drift obligation a changed ticket leaves; a Build seen late leaves `build <new>`
@@ -197,6 +198,81 @@ def step_blocked(conn: Conn, page: RunPage, *, now: int | None = None) -> None:
     """Only blocking the Page step invalidates its clean Pre-pass result."""
     if not page.step:
         coverage.reopen_page_check(conn, page.run_id, page.page_id, ts_ms=now)
+
+
+def _backend_reason(conn: Conn, run_id: str, oid: int) -> str:
+    if conn.execute("SELECT 1 FROM fixtures_ledger WHERE run_id=?", (run_id,)).fetchone() or events.of_type(
+        conn, "fixture.orphaned", run_id=run_id
+    ):
+        return "Test record used"
+    if seen := events.of_type(conn, "backend.observed", run_id=run_id):
+        return str(seen[0].payload["reason"])
+    prior = conn.execute("SELECT digest FROM verification_basis WHERE obligation_id=?", (oid,)).fetchone()
+    if prior and research.api_basis(conn, run_id) != prior[0]:
+        return "API dependencies changed"
+    return ""
+
+
+def _reopen_sweep(conn: Conn, run_id: str, why: str | None) -> None:
+    coverage.require_sweep(conn, run_id, why)
+    events.append(conn, run_id, "coordinator", "sweep.reopened", {"reason": why or "Changes need review"})
+
+
+def refresh_sweep(conn: Conn, run_id: str) -> bool:
+    """Check delayed observations before reporting or closing, including after a restart."""
+    row = conn.execute(
+        """SELECT obligation_id FROM coverage_obligations o JOIN runs r USING(run_id)
+        WHERE run_id=? AND kind='backend_sweep' AND o.status='N/A'
+        AND r.status NOT IN ('CLOSED','REPORTED','ABORTED')""",
+        (run_id,),
+    ).fetchone()
+    if not row or not (why := _backend_reason(conn, run_id, row[0])):
+        return False
+    if conn.in_transaction:
+        _reopen_sweep(conn, run_id, why)
+        return True
+    with db.write(conn):
+        return refresh_sweep(conn, run_id)
+
+
+def disable_sweep(conn: Conn, run_id: str) -> None:
+    """A replan with log checks disabled withdraws a pending check and retains earlier results."""
+    conn.execute(
+        "DELETE FROM coverage_obligations WHERE run_id=? AND kind='backend_sweep' AND status IN ('OPEN','N/A')",
+        (run_id,),
+    )
+
+
+def plan_sweep(conn: Conn, run_id: str, required: bool | None, *, human: bool = False) -> bool:
+    """True when the Run still needs a human answer. Positive evidence always wins."""
+    (o,) = coverage.for_run(conn, run_id, kind=K.BACKEND_SWEEP)
+    if o.sweep_reason or o.status not in (O.OPEN, O.NOT_APPLICABLE):
+        return False
+    reason = _backend_reason(conn, run_id, o.obligation_id)
+    if required or reason:
+        why = reason or ("Requested by the reviewer" if human else "Backend or API code involved")
+        if o.status is O.NOT_APPLICABLE:
+            _reopen_sweep(conn, run_id, why)
+        else:
+            coverage.require_sweep(conn, run_id, why)
+        return False
+    if o.status is O.NOT_APPLICABLE and (o.resolved_by is ResolvedBy.HUMAN or required is False):
+        return False
+    if o.status is O.NOT_APPLICABLE:
+        _reopen_sweep(conn, run_id, None)
+    conn.execute(
+        "INSERT OR REPLACE INTO verification_basis VALUES(?,?)", (o.obligation_id, research.api_basis(conn, run_id))
+    )
+    if required is None:
+        return True
+    coverage.resolve(
+        conn,
+        o.obligation_id,
+        O.NOT_APPLICABLE,
+        ResolvedBy.HUMAN if human else ResolvedBy.COORDINATOR,
+        waiver_reason="Reviewer confirmed no backend involvement" if human else "Only frontend stylesheets changed",
+    )
+    return False
 
 
 def exploration_resumed(conn: Conn, run_id: str) -> None:

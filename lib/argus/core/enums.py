@@ -53,6 +53,7 @@ class ObligationKind(StrEnum):
 
 class ObligationStatus(StrEnum):
     OPEN = "OPEN"
+    NOT_APPLICABLE = "N/A"
     VERIFIED = "VERIFIED"
     FAILED = "FAILED"
     WAIVED = "WAIVED"

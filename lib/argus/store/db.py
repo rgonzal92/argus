@@ -268,6 +268,42 @@ CREATE TABLE run_information(
  PRIMARY KEY(run_id,kind)
 ) STRICT, WITHOUT ROWID;
 """,
+    """
+-- Dropping the parent cascades through verification_basis even inside this transaction.
+CREATE TEMP TABLE saved_basis AS SELECT * FROM verification_basis;
+CREATE TEMP TABLE old_coverage AS SELECT * FROM coverage_obligations;
+DELETE FROM verification_basis;
+DROP TABLE coverage_obligations;
+CREATE TABLE coverage_obligations(
+  obligation_id INTEGER PRIMARY KEY,
+  run_id        TEXT NOT NULL REFERENCES runs(run_id),
+  kind          TEXT NOT NULL CHECK(kind IN (
+                  'acceptance_criterion','impacted_page','dark_feature','backend_sweep','anomaly','drift')),
+  ref           TEXT NOT NULL,
+  text          TEXT NOT NULL,
+  page_id       INTEGER REFERENCES pages(page_id),
+  status        TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','VERIFIED','FAILED','WAIVED','UNVERIFIED','N/A')),
+  resolved_by   TEXT CHECK(resolved_by IN ('prepass','explorer','coordinator','human')),
+  bug_id        TEXT,
+  evidence_cas  TEXT,
+  waiver_reason TEXT,
+  updated_ms    INTEGER NOT NULL,
+  hint          TEXT,
+  archived      INTEGER NOT NULL DEFAULT 0,
+  sweep_reason  TEXT CHECK(sweep_reason IS NULL OR kind='backend_sweep'),
+  UNIQUE(run_id, kind, ref),
+  CHECK(status <> 'WAIVED' OR (resolved_by = 'human' AND waiver_reason IS NOT NULL)),
+  CHECK(status <> 'N/A' OR (kind='backend_sweep' AND resolved_by IS NOT NULL
+      AND resolved_by IN ('coordinator','human') AND length(trim(coalesce(waiver_reason,'')))>0
+      AND bug_id IS NULL AND sweep_reason IS NULL))
+) STRICT;
+INSERT INTO coverage_obligations SELECT obligation_id,run_id,kind,ref,text,page_id,status,resolved_by,
+  bug_id,evidence_cas,waiver_reason,updated_ms,hint,archived,NULL FROM old_coverage;
+DROP TABLE old_coverage;
+CREATE INDEX coverage_open ON coverage_obligations(run_id, status);
+INSERT INTO verification_basis SELECT * FROM saved_basis;
+DROP TABLE saved_basis;
+""",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).
@@ -348,8 +384,14 @@ def migrate(conn: sqlite3.Connection) -> int:
                 return version
             if version == 10:
                 check_idle(conn)
+            if version == 17:
+                _, changed = schema_drift(conn, version)
+                if {"coverage_obligations", "verification_basis"}.intersection(changed):
+                    raise SchemaError("An older argus changed coverage or verification_basis. Keep the old store.")
             for statement in _statements(MIGRATIONS[version]):
                 conn.execute(statement)
+            if version == 17 and conn.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("foreign key violation while upgrading coverage evidence")
             conn.execute(f"PRAGMA user_version = {version + 1}")
 
 
@@ -363,19 +405,19 @@ def _owner(table: str) -> str:
 
 
 @cache
-def _schema() -> tuple[tuple[str, str, str, str], ...]:
+def _schema(version: int | None = None) -> tuple[tuple[str, str, str, str], ...]:
     """(type, name, table, sql) of every object the current schema creates, in creation order."""
     with closing(sqlite3.connect(":memory:", autocommit=True)) as mem:
-        for statement in (s for migration in MIGRATIONS for s in _statements(migration)):
+        for statement in (s for migration in MIGRATIONS[:version] for s in _statements(migration)):
             mem.execute(statement)
         sql = "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
         return tuple(tuple(row) for row in mem.execute(sql + " ORDER BY rowid"))
 
 
-def schema_drift(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
+def schema_drift(conn: sqlite3.Connection, version: int | None = None) -> tuple[list[str], list[str]]:
     """(code-map tables, other tables) with an object missing, extra or defined differently from the schema.
     Comments and whitespace do not count: an older argus edited the schema in place, at the same user_version."""
-    want = {name: (_owner(table), _norm(sql)) for _, name, table, sql in _schema()}
+    want = {name: (_owner(table), _norm(sql)) for _, name, table, sql in _schema(version)}
     rows = conn.execute(
         "SELECT name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'"
     )

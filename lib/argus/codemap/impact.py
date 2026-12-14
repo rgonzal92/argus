@@ -15,7 +15,7 @@ from pathlib import Path
 import msgspec
 
 from argus.codemap.facts import file_key, rest_key, ver_wildcard
-from argus.codemap.sources import nested_roots
+from argus.codemap.sources import git, nested_roots, regular
 from argus.core.fingerprint import normalize_frame
 from argus.core.models import BugObservation, PartialHistory
 from argus.store.pages import best_route, scale_risk
@@ -147,6 +147,7 @@ def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
                 str(root),
                 "log",
                 "--diff-merges=first-parent",
+                "--no-renames",
                 "-i",
                 "--extended-regexp",
                 f"--grep={pattern}",
@@ -507,6 +508,37 @@ class MapFacts:
             self.history_loader(ticket_key)()
         found, missing = self._touched[ticket_key]
         return PartialHistory(found, missing) if missing else set(found or ())
+
+    def sweep_required(self, ticket_key: str) -> bool | None:
+        files = self.touched_files(ticket_key)
+        if not files:
+            return None
+        repos = {
+            key: (Path(root), role, sha)
+            for key, root, role, sha in self.conn.execute("SELECT repo_id,root,role,head_sha FROM repos")
+        }
+        changed = [(repos[repo], path) for repo, _, path in (f.partition(":") for f in files)]
+        if any(role == "backend" for (_, role, _), _ in changed):
+            return True
+        seeds = seeds_for_file_keys(self.conn, files)
+        if seeds and any(
+            n.kind in ("api_client", "operation", "handler") for n in walk_nodes(self.conn, seeds).values()
+        ):
+            return True
+        if isinstance(files, PartialHistory) or not all(
+            role == "frontend"
+            and path.endswith((".css", ".scss", ".sass", ".less"))
+            and regular(root, path)
+            and not (root / path).is_symlink()
+            for (root, role, _), path in changed
+        ):
+            return None
+        for root, _, sha in repos.values():
+            if not sha or git(root, "rev-parse", "HEAD", "--is-shallow-repository") != f"{sha}\nfalse\n":
+                return None
+            if git(root, "diff", "--quiet", "HEAD", "--", ".") != "":
+                return None
+        return False
 
     def contract(self, method: str, path: str, status: int = 200) -> Sequence[str]:
         """The top-level fields a 2xx reply of this REST call must carry, from its OpenAPI operation; none when no

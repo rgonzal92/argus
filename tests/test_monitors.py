@@ -644,7 +644,7 @@ async def _graphql_hits(conn: sqlite3.Connection, tmp_path: Path, body: bytes | 
 @pytest.mark.parametrize(
     ("body", "drift"),
     [
-        (b'[{"data": {}}, {"errors": [{"message": "x"}]}]', None),  # a batched answer is not looked into
+        (b'[{"data": {}}, {"errors": [{"message": "x"}]}]', None),  # a GraphQL error, not schema drift
         (b'{"data": null}', None),
         (b'{"errors": [{"message": "denied"}]}', None),
         (b'{"data": {"items": []}, "extensions": {}}', None),
@@ -676,6 +676,7 @@ async def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(
         ({"data": {"update": {"errors": [{"detail": "Forbidden", "status": 403}]}}}, "Forbidden"),
         ({"data": {"update": {"item": None, "errors": [{"message": "Name is taken"}]}}}, "Name is taken"),
         ({"data": {"update": {"errors": ["plain text"]}}}, "plain text"),
+        ([{"data": {"update": {"errors": [{"message": "a batched answer is a list"}]}}}], "a batched answer is a list"),
         (
             {
                 "data": {
@@ -690,7 +691,7 @@ async def test_graphql_drift_names_how_a_2xx_answer_breaks_the_contract(
 )
 @pytest.mark.asyncio
 async def test_a_field_level_error_in_a_200_answer_is_found(
-    conn: sqlite3.Connection, tmp_path: Path, body: dict[str, object], error: str
+    conn: sqlite3.Connection, tmp_path: Path, body: object, error: str
 ) -> None:
     (hit,) = await _graphql_hits(conn, tmp_path, json.dumps(body).encode())
     assert hit.kind == SignalKind.GRAPHQL_ERROR and error in hit.message
@@ -704,7 +705,7 @@ async def test_a_field_level_error_in_a_200_answer_is_found(
         {"data": {"order": {"status": "FAILED", "detail": "a domain field, not a problem status"}}},
         {"data": {"a": {"b": {"c": {"d": {"e": {"errors": [{"message": "too deep to look for"}]}}}}}}},
         {"data": {"rows": [{"id": n} for n in range(20)] + [{"errors": [{"message": "past the cap"}]}]}},
-        [{"data": {"update": {"errors": [{"message": "a batched answer is a list"}]}}}],
+        [{"data": {"update": {"errors": []}}}],
     ],
 )
 @pytest.mark.asyncio

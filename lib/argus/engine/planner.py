@@ -44,6 +44,7 @@ class Plan(NamedTuple):
     # result leases.record_page caps at UNVERIFIED; the rest are recorded UNVERIFIED at plan time
     unsettled: Mapping[str, str] = {}
     screens: tuple[tuple[str, str, str, str], ...] = ()
+    sweep_required: bool | None = True
 
 
 class _Page(NamedTuple):
@@ -243,7 +244,15 @@ def build(
             for kind, names in sorted(facts.dark_features(p).items()):
                 obligations += [(K.DARK_FEATURE, f"{route} {kind}:{n}", f"{kind} '{n}' on {route}", p) for n in names]
     obligations += [(K.BACKEND_SWEEP, BACKEND_REF, "No backend errors on the Run's traces", None)] * sweep
-    return Plan(pages=plan_pages, obligations=obligations, steps=steps, unsettled=unsettled, screens=tuple(screens))
+    backend = facts.sweep_required(run.ticket_key or "") if sweep and run.mode is RunMode.VERIFY else True
+    return Plan(
+        pages=plan_pages,
+        obligations=obligations,
+        steps=steps,
+        unsettled=unsettled,
+        screens=tuple(screens),
+        sweep_required=backend,
+    )
 
 
 def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = False) -> list[str]:
@@ -264,9 +273,13 @@ def _apply(conn: sqlite3.Connection, run_id: str, plan: Plan, *, replan: bool = 
             plan.pages[page_id][1],
             step=ref,
         )
+    dropped = obligations.planned(conn, run_id, plan.obligations, plan.unsettled, plan.steps, replan=replan)
     if fsm.require(conn, run_id).mode is RunMode.VERIFY:
         decisions.confirm_pages(conn, run_id)
-    return obligations.planned(conn, run_id, plan.obligations, plan.unsettled, plan.steps, replan=replan)
+        enabled = any(kind is K.BACKEND_SWEEP for kind, *_ in plan.obligations)
+        if enabled or replan:
+            decisions.confirm_sweep(conn, run_id, plan.sweep_required, enabled=enabled)
+    return dropped
 
 
 def plan(
@@ -325,7 +338,8 @@ def replan(
         unchanged = {
             ref for kind, ref, text, _ in p.obligations if kind is K.ACCEPTANCE_CRITERION and (ref, text) in previous
         }
-        obligations.exploration_resumed(conn, run_id)
+        if sweep:
+            obligations.exploration_resumed(conn, run_id)
         run_pages.drop_steps(
             conn, run_id, keep=[step for step in p.steps if step[0] in unchanged or step[0].startswith("target:")]
         )
