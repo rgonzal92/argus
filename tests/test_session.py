@@ -635,6 +635,21 @@ async def test_memory_browser_navigation_actions_and_harvest(conn: sqlite3.Conne
     assert "more writes" in await session.screenshot()
     assert session.cas.get(session.evidence[-1]) == b"image"
     assert "more writes" not in await session.snapshot()
+    browser.blocks = (
+        Block(
+            rule="staging_hosts",
+            entry="beacon.example.com",
+            method="POST",
+            url="https://beacon.example.com/collect",
+            telemetry=True,
+        ),
+    )
+    assert "reviewed telemetry to beacon.example.com was blocked" in await session.snapshot()
+    assert "reviewed telemetry" not in await session.snapshot()
+    browser.blocks = (
+        Block(rule="staging_hosts", entry="beacon.example.com", method="POST", url="https://beacon.example.com/login"),
+    )
+    assert "blocked by staging_hosts" in await session.snapshot()
     assert "goto failed" in await session.goto("https://other.example.test/error")
     assert "batch stopped" in await session.batch([("goto", "/error", "")])
     assert "1 of 1" in await session.batch([("goto", "/new", "")])

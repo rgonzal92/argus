@@ -78,6 +78,19 @@ def of_type(
     return [_event(r) for r in rows]
 
 
+def record_info(conn: sqlite3.Connection, run_id: str, kind: str, count: int = 1) -> None:
+    """Count repeated notices separately from findings and distinct Run counts."""
+    conn.execute(
+        "INSERT INTO run_information VALUES(?,?,?) ON CONFLICT(run_id,kind) "
+        "DO UPDATE SET occurrences=occurrences+excluded.occurrences",
+        (run_id, kind, count),
+    )
+
+
+def information(conn: sqlite3.Connection, run_id: str) -> dict[str, int]:
+    return dict(conn.execute("SELECT kind,occurrences FROM run_information WHERE run_id=? ORDER BY kind", (run_id,)))
+
+
 def trace_spans(conn: sqlite3.Connection, run_id: str) -> list[tuple[str, int, int]]:
     """(trace id, first ms, last ms) for each trace id the Run's events carry, in the order first seen."""
     rows = conn.execute(

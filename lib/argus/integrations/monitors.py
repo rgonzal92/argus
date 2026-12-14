@@ -29,8 +29,8 @@ from argus.core.sanitize import clean, mask, sensitive_key
 from argus.integrations import audits
 from argus.integrations.browser_pool import Lease, page_of
 from argus.integrations.locators import LOCATOR_WCAG_PREFIX
-from argus.integrations.netlayer import API_RESOURCE_TYPES, Shape, StoreSink
-from argus.store import db, observed, route_values
+from argus.integrations.netlayer import API_RESOURCE_TYPES, Shape, StoreSink, refused_host
+from argus.store import db, events, observed, route_values
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 from argus.store.signals import has_baseline, known_keys, record_signal
@@ -46,6 +46,9 @@ _HYDRATION = re.compile(
     r"(?i)hydrat|did not match\. server|server[- ]rendered (?:html|text)|does not match (?:the )?server"
 )
 _NETWORK_CONSOLE = re.compile(r"Failed to load resource\b")  # the browser's echo of a failed request
+_UNLOAD = re.compile(
+    r"(?:\[(?:Violation|Report Only)\] )?Permissions policy violation: unload is not allowed in this document\.?"
+)
 _URL = re.compile(r"\bhttps?://[^\s'\")]+")
 _NUMBER = re.compile(r"\d+")
 
@@ -524,6 +527,11 @@ class Monitor:
     def observe_console(
         self, url: str, *, kind: str, text: str, frame_url: str = "", flush_target: Page | None = None
     ) -> None:
+        if kind in ("warning", "error") and _UNLOAD.fullmatch(text.strip()):
+            if self.run_id and self._is_staging(url):
+                run_id = self.run_id
+                self.writes.put(lambda c: events.record_info(c, run_id, "unload"))
+            return
         if kind == "error" and not _NETWORK_CONSOLE.match(text):
             self.observe_error(
                 url, console_kind(text), normalize_message(text), text, frame_url=frame_url, flush_target=flush_target
@@ -688,6 +696,13 @@ class LeaseMonitor(Monitor):
         self.lease = lease
         self._started: dict[Request, float] = {}
 
+    async def settle(self) -> None:
+        # Pre-pass shares a network sink across Runs. Only this monitor knows which Run owns the count.
+        if self.run_id and (count := self.lease.network.drain_telemetry()):
+            run_id = self.run_id
+            self.writes.put(lambda c: events.record_info(c, run_id, "telemetry", count))
+        await super().settle()
+
     def _track(self, page: Page | None, url: str, stop: Callable[..., None]) -> Callable[[], bool]:
         if page is None:
             return lambda: False
@@ -749,7 +764,9 @@ class LeaseMonitor(Monitor):
         )
 
     def _on_console(self, msg: ConsoleMessage) -> None:
-        if any(host in msg.text.lower() for host in self.lease.network.refused_hosts):
+        text = msg.text.strip().lower()
+        echo = re.fullmatch(r"send to https?://([^/?#\s]+)\S* failed", text)
+        if (refused_host(echo[1]) if echo else text) in self.lease.network.refused_hosts:
             return  # the page's complaint about a write argus refused: the refusal is already reported
         page = msg.page
         where = msg.location.get("url", "") if msg.location else ""

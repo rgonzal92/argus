@@ -657,6 +657,11 @@ class Session:
         self.evidence += [c for h in hits for c in h.evidence_cas]
         lines = [f"monitor {h.kind}: {h.message}" + (f" (in {h.frame_url})" if h.frame_url else "") for h in hits]
         for b in self.browser.drain_blocks():  # a deny rule's block every time; a host that is no staging
+            if b.telemetry:
+                if "telemetry:" + b.entry not in self._told:
+                    lines.append(f"Info: reviewed telemetry to {b.entry} was blocked.")
+                    self._told.add("telemetry:" + b.entry)
+                continue
             if b.rule != "staging_hosts":  # host once, since a page's telemetry retries on every command
                 lines.append(str(b))
             elif b.entry not in self._told:

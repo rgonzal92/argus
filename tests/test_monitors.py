@@ -844,7 +844,7 @@ async def test_context_events_forward_frames_and_filter_refusals(conn: sqlite3.C
     emit = dict(c.args for c in lease.context.on.call_args_list)
     page = Mock(url="https://app.example.com/items")
     loc = {"url": page.url + "/frame"}
-    for msg in ("deny.test", "broken"):
+    for msg in ("deny.test", "send to https://deny.test/collect failed", "broken near deny.test"):
         emit["console"](Mock(type="error", text=msg, page=page, location=loc))
     error = Mock(stack="at file.js", message="oops")
     error.name = "Error"
@@ -854,5 +854,6 @@ async def test_context_events_forward_frames_and_filter_refusals(conn: sqlite3.C
     emit["request"](req)
     emit["requestfinished"](req)
     console, js, slow = await mon.collect()
+    assert console.message == "broken near deny.test"
     assert console.frame_url == js.frame_url == loc["url"]
     assert slow.kind == SignalKind.SLOW_CALL
