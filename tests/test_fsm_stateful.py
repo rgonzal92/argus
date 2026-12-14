@@ -301,19 +301,26 @@ class RunMachine(RuleBasedStateMachine):
                 elif pick == "fail":
                     resolutions[o.obligation_id] = (OB.FAILED, seen[-1] if seen else None, None)
             outcome = data.draw(st.sampled_from(["done", "done", "blocked"]))
-            checked = data.draw(st.sampled_from(["the row shows its status", ""]))  # '': a VERIFIED is UNVERIFIED
+            checked = data.draw(st.sampled_from(["the row shows its status", ""]))
             step: dict[str, JsonValue] = {"lease_id": page.lease_id, "op": "click", "target": "Row", "value": ""}
             with db.write(self.conn):
                 events.append(self.conn, r, f"explorer:{page.lease_id}", BROWSER_STEP, step, page_id=page.page_id)
-            leases.record_page(
-                self.conn,
-                page.lease_id,
-                outcome=outcome,  # type: ignore[arg-type]
-                resolutions=resolutions,
-                checked=checked,
-                no_preconditions=[o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION],
-                now=self.clock,
-            )
+            try:
+                leases.record_page(
+                    self.conn,
+                    page.lease_id,
+                    outcome=outcome,  # type: ignore[arg-type]
+                    resolutions=resolutions,
+                    checked=checked,
+                    no_preconditions=[o.ref for o in mine if o.kind is ObligationKind.ACCEPTANCE_CRITERION],
+                    now=self.clock,
+                )
+            except ValueError as error:
+                assert "use --done --missing" in str(error)
+                assert run_pages.live_lease(self.conn, page.lease_id, self.clock) == page
+                leases.record_page(
+                    self.conn, page.lease_id, outcome="done", resolutions={}, gap="no final check", now=self.clock
+                )
         elif choice == "reverify" and unchecked:
             again = data.draw(st.sampled_from([True, False, None]))
             triage.record_reverify(self.conn, r, unchecked[0], again)

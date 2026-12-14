@@ -4,6 +4,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
+import msgspec
 import pytest
 
 from argus.core.config import GrafanaConfig, GrafanaTools
@@ -165,7 +166,7 @@ def test_an_expired_lease_is_requeued_by_the_next_claim(conn: sqlite3.Connection
         "QUEUED",
     )
     (page,) = [p for p in run_pages.for_run(conn, run_id) if p.page_id == ids["/a"]]
-    assert page.attempts == 2
+    assert (page.attempts, page.abandonments) == (1, 1)
 
 
 def test_a_page_claimed_twice_without_a_result_is_blocked(conn: sqlite3.Connection) -> None:
@@ -342,6 +343,7 @@ def test_an_abort_ends_the_runs_leases(conn: sqlite3.Connection) -> None:
     assert _status(conn, run_id) == {ids["/a"]: P.QUEUED, ids["/b"]: P.QUEUED}
     (released,) = events.of_type(conn, "lease.released", run_id=run_id)
     assert released.payload["step"] == AC1
+    assert (released.payload["attempts"], released.payload["abandonments"]) == (0, 1)
     assert (released.page_id, released.payload["lease_id"]) == (ids["/a"], claim.lease_id)
 
 
@@ -370,22 +372,23 @@ def test_next_step_claims_again_when_the_claimed_page_lease_expired(conn: sqlite
 def _verify(
     conn: sqlite3.Connection, routes: dict[str, float], tries: int = leases.MAX_ATTEMPTS
 ) -> tuple[str, dict[str, int], int, str]:
-    """A Run with an acceptance criterion on its top page, claimed for its `tries`th time (by default its last, where
-    a doubted VERIFIED is recorded UNVERIFIED): (run, page ids, obligation, lease)."""
+    """A criterion on the top page, with explicit missing records before this try."""
     run_id, ids = _run(conn, routes)
     top = max(routes, key=lambda r: routes[r])
     ac = coverage.add(
         conn, run_id, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Saves and displays Saved", page_id=ids[top]
     )
     for _ in range(tries - 1):
-        leases.release(conn, _claim(conn, run_id, 1_000).lease_id, reason="SubagentStop", now=1_000)
+        leases.record_page(
+            conn, _claim(conn, run_id, 1_000).lease_id, outcome="done", resolutions={}, gap="not observed", now=1_000
+        )
     claim = _claim(conn, run_id, 1_000)
     held = run_pages.live_lease(conn, claim.lease_id, 1_000)
     assert held is not None and (held.route, held.attempts) == (top, tries)
     return run_id, ids, ac, claim.lease_id
 
 
-def test_a_doubted_verify_with_tries_left_queues_the_step_again_and_its_next_brief_says_why(
+def test_only_explicit_missing_evidence_queues_a_fresh_attempt(
     conn: sqlite3.Connection,
 ) -> None:
     """One wrong final page ended the criterion for the whole Run: UNVERIFIED does not hold the close Gate."""
@@ -399,7 +402,10 @@ def test_a_doubted_verify_with_tries_left_queues_the_step_again_and_its_next_bri
             conn, lease, outcome="done", resolutions=verified, checked=said, no_preconditions=[AC1], now=now
         )
 
-    rec = record(lease, 1_001)
+    with pytest.raises(ValueError, match="reached /b, leased /a"):
+        record(lease, 1_001)
+    assert run_pages.live_lease(conn, lease, 1_001)
+    rec = leases.record_page(conn, lease, outcome="done", resolutions={}, gap="reached /b, leased /a", now=1_001)
     assert (rec.page.status, rec.downgraded, rec.retried) == (P.QUEUED, {}, {ac: "reached /b, leased /a"})
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.OPEN
@@ -410,7 +416,12 @@ def test_a_doubted_verify_with_tries_left_queues_the_step_again_and_its_next_bri
     again = _claim(conn, run_id, 1_002)
     assert again.route == "/a" and "last try: reached /b, leased /a" in again.brief.splitlines()
     _did(conn, run_id, again.lease_id, ids["/b"])
-    rec = record(again.lease_id, 1_003)
+    with pytest.raises(ValueError, match="reached /b, leased /a"):
+        record(again.lease_id, 1_003)
+    assert run_pages.live_lease(conn, again.lease_id, 1_003)
+    rec = leases.record_page(
+        conn, again.lease_id, outcome="done", resolutions={}, gap="reached /b, leased /a", now=1_003
+    )
     assert (rec.page.status, rec.downgraded, rec.retried) == (P.DONE, {ac: "reached /b, leased /a"}, {})
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.UNVERIFIED
@@ -430,26 +441,25 @@ def test_a_no_match_is_an_answer_not_a_slip_and_is_not_retried(conn: sqlite3.Con
     assert run and f"{AC1}: " in summary.comment(conn, run) and "no matching item" in summary.comment(conn, run)
 
 
-def test_a_verify_that_ended_on_another_page_is_unverified_with_both_routes(conn: sqlite3.Connection) -> None:
+def test_a_verify_that_ended_on_another_page_is_refused_with_both_routes(conn: sqlite3.Connection) -> None:
     """Explorers verified a substitute page: the browser ended on /b, the lease was for /a."""
     run_id, ids, ac, lease = _verify(conn, {"/a": 2.0, "/b": 1.0})
     _did(conn, run_id, lease, ids["/b"])
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
-    rec = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions=verified,
-        reached=(ids["/b"], "/b"),
-        checked="the Save toast shows",
-        no_preconditions=[AC1],
-        now=1_001,
-    )
-    (ob,) = coverage.for_run(conn, run_id)
-    assert ob.status is ObligationStatus.UNVERIFIED and rec.ac_macros == {}
-    assert rec.downgraded == {ac: "reached /b, leased /a"}
-    (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
-    assert ev.payload["unverified"] == {str(ac): "reached /b, leased /a"}
+    with pytest.raises(ValueError, match="reached /b, leased /a"):
+        leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions=verified,
+            reached=(ids["/b"], "/b"),
+            checked="the Save toast shows",
+            no_preconditions=[AC1],
+            now=1_001,
+        )
+    assert coverage.for_run(conn, run_id)[0].status is ObligationStatus.OPEN
+    assert len(events.of_type(conn, "page.recorded", run_id=run_id)) == 1
+    assert run_pages.live_lease(conn, lease, 1_001)
 
 
 def test_with_no_reached_page_the_last_steps_page_decides(conn: sqlite3.Connection) -> None:
@@ -457,10 +467,10 @@ def test_with_no_reached_page_the_last_steps_page_decides(conn: sqlite3.Connecti
     _did(conn, run_id, lease, ids["/a"])
     _did(conn, run_id, lease, None, op="goto")  # then left for a page the store does not know
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
-    rec = leases.record_page(
-        conn, lease, outcome="done", resolutions=verified, checked="saved", no_preconditions=[AC1], now=1_001
-    )
-    assert rec.downgraded == {ac: "reached no page, leased /a"}
+    with pytest.raises(ValueError, match="reached no page, leased /a"):
+        leases.record_page(
+            conn, lease, outcome="done", resolutions=verified, checked="saved", no_preconditions=[AC1], now=1_001
+        )
 
 
 def test_a_session_on_a_page_the_store_does_not_know_is_off_the_map_not_on_the_last_steps_page(
@@ -470,19 +480,18 @@ def test_a_session_on_a_page_the_store_does_not_know_is_off_the_map_not_on_the_l
     run_id, ids, ac, lease = _verify(conn, {"/a": 1.0})
     _did(conn, run_id, lease, ids["/a"])
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
-    rec = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions=verified,
-        reached=(None, "/a/7/history"),
-        checked="the Save toast shows",
-        no_preconditions=[AC1],
-        now=1_001,
-    )
-    assert rec.downgraded == {ac: "reached /a/7/history (not a mapped page), leased /a"}
-    (ob,) = coverage.for_run(conn, run_id)
-    assert ob.status is ObligationStatus.UNVERIFIED
+    with pytest.raises(ValueError, match=r"reached /a/7/history .* leased /a"):
+        leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions=verified,
+            reached=(None, "/a/7/history"),
+            checked="the Save toast shows",
+            no_preconditions=[AC1],
+            now=1_001,
+        )
+    assert coverage.for_run(conn, run_id)[0].status is ObligationStatus.OPEN
 
 
 @pytest.mark.parametrize(
@@ -494,15 +503,18 @@ def test_a_page_needs_a_matching_final_content_check(conn: sqlite3.Connection, o
     for attempt in range(leases.MAX_ATTEMPTS):
         lid = _claim(conn, rid, 1000).lease_id
         _did(conn, rid, lid, ids["/a"], op=op, value=value)
-        rec = leases.record_page(
-            conn,
-            lid,
-            outcome="done",
-            resolutions={oid: (ObligationStatus.VERIFIED, None, None)},
-            checked="Saved appeared",
-            expected=value if value in ("idle", "Loading...") else "Saved",
-            now=1001,
-        )
+        with pytest.raises(ValueError, match="wait"):
+            leases.record_page(
+                conn,
+                lid,
+                outcome="done",
+                resolutions={oid: (ObligationStatus.VERIFIED, None, None)},
+                checked="Saved appeared",
+                expected=value if value in ("idle", "Loading...") else "Saved",
+                now=1001,
+            )
+        assert run_pages.live_lease(conn, lid, 1001)
+        rec = leases.record_page(conn, lid, outcome="done", resolutions={}, gap="missing content check", now=1001)
         if attempt == 0:
             assert rec.retried[oid] and coverage.for_run(conn, rid)[0].status is ObligationStatus.OPEN
     assert rec.downgraded[oid] and coverage.for_run(conn, rid)[0].status is ObligationStatus.UNVERIFIED
@@ -552,7 +564,7 @@ def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_che
     )
     (ob,) = coverage.for_run(conn, run_id)
     assert ob.status is ObligationStatus.VERIFIED and rec.downgraded == {}
-    (ev,) = events.of_type(conn, "page.recorded", run_id=run_id)
+    _gap, ev = events.of_type(conn, "page.recorded", run_id=run_id)
     stored = ev.payload["checked"]
     assert isinstance(stored, dict) and list(stored) == [str(ac)]
     text = str(stored[str(ac)])
@@ -567,7 +579,7 @@ def test_a_verify_on_the_leased_page_with_a_check_stands_and_stores_what_was_che
         (["goto", "click"], "", "no check recorded (--checked)"),
     ],
 )
-def test_a_verify_without_an_interaction_or_a_check_is_unverified(
+def test_a_verify_without_an_interaction_or_a_check_is_refused(
     conn: sqlite3.Connection, ops: list[str], checked: str, why: str
 ) -> None:
     """Pages were verified after one load: a goto alone, or no word on what was asserted, is no check."""
@@ -575,14 +587,13 @@ def test_a_verify_without_an_interaction_or_a_check_is_unverified(
     for op in ops:
         _did(conn, run_id, lease, ids["/a"], op=op)
     verified = {ac: (ObligationStatus.VERIFIED, None, None)}
-    rec = leases.record_page(
-        conn, lease, outcome="done", resolutions=verified, checked=checked, no_preconditions=[AC1], now=1_001
-    )
-    assert rec.downgraded == {ac: why}
-    (ob,) = coverage.for_run(conn, run_id)
-    assert ob.status is ObligationStatus.UNVERIFIED
-    run = runs.get(conn, run_id)
-    assert run and (run.status, run.qa_status) == (S.CLOSED, None)  # an explore Run: no QA Status, nothing held
+    with pytest.raises(ValueError, match="lease") as problem:
+        leases.record_page(
+            conn, lease, outcome="done", resolutions=verified, checked=checked, no_preconditions=[AC1], now=1_001
+        )
+    assert coverage.for_run(conn, run_id)[0].status is ObligationStatus.OPEN
+    assert run_pages.live_lease(conn, lease, 1_001)
+    assert why in str(problem.value)
 
 
 def test_record_page_resolves_obligations_finishes_the_page_and_advances(conn: sqlite3.Connection) -> None:
@@ -830,12 +841,12 @@ def test_record_page_refuses_a_run_wide_obligation_and_the_run_does_not_close(co
     assert run and run.status is S.EXPLORING and run.qa_status is None
 
 
-def test_a_criterion_step_out_of_attempts_blocks_only_itself(conn: sqlite3.Connection) -> None:
+def test_two_abandonments_of_a_criterion_block_only_its_step(conn: sqlite3.Connection) -> None:
     run_id, ids = _run(conn, {"/a": 1.0})
     page = coverage.add(conn, run_id, ObligationKind.IMPACTED_PAGE, "/a", "works", page_id=ids["/a"])
     coverage.resolve(conn, page, ObligationStatus.VERIFIED, ResolvedBy.PREPASS)
     run_pages.add(conn, run_id, ids["/a"], PageReason.TICKET, 2.0, step=AC1)
-    for n in range(leases.MAX_ATTEMPTS):
+    for n in range(leases.MAX_ABANDONMENTS):
         claim = _claim(conn, run_id, 1_000 + n)
         assert next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == claim.lease_id).step == AC1
         leases.release(conn, claim.lease_id, reason="SubagentStop", now=1_000 + n)
@@ -859,11 +870,12 @@ def test_criterion_blocks_are_independent_of_the_page_and_each_other(conn: sqlit
     assert coverage.for_run(conn, run_id)[0].status is ObligationStatus.VERIFIED
     with db.write(conn):
         run_pages.requeue(conn, run_id, [(pid, AC1)])
-    for n in range(leases.MAX_ATTEMPTS):
+    for n in range(leases.MAX_ABANDONMENTS):
         claim = _claim(conn, run_id, 2000 + n)
         leases.release(conn, claim.lease_id, reason="SubagentStop", now=2000 + n)
     out = view.status(summary.status(conn, run_id))
-    assert "first issue" not in out and f"/a [{AC1}]: Lease released on last attempt" in out
+    assert "first issue" not in out and f"/a [{AC1}]: Two consecutive abandonments. Last lease released" in out
+    assert "tries 0 abandoned 2" in out
 
 
 def test_close_requeues_only_the_blocked_criterion(conn: sqlite3.Connection) -> None:
@@ -1343,3 +1355,70 @@ def test_conflicting_answers_show_scope(conn: sqlite3.Connection) -> None:
         and f"ticket={run.ticket_key}" in text
         and "tenant=" in text
     )
+
+
+def test_corrections_keep_a_live_lease_and_do_not_book_a_result(conn: sqlite3.Connection) -> None:
+    rid, ids = _run(conn, {"/a": 1.0})
+    pid = ids["/a"]
+    oid = coverage.add(conn, rid, ObligationKind.IMPACTED_PAGE, "/a", "content", page_id=pid)
+    lid = _claim(conn, rid, 1_000).lease_id
+    for attempt in range(3):
+        with pytest.raises(ValueError, match="no result recorded"):
+            leases.record_page(conn, lid, outcome="done", resolutions={}, now=1_001 + attempt)
+        assert not events.of_type(conn, "page.recorded", run_id=rid)
+    with pytest.raises(ValueError, match="no results"):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={oid: (ObligationStatus.VERIFIED, None, None)},
+            gap="not seen",
+            now=1_004,
+        )
+    _did(conn, rid, lid, pid)
+    rec = leases.record_page(
+        conn,
+        lid,
+        outcome="done",
+        resolutions={oid: (ObligationStatus.VERIFIED, None, None)},
+        checked="toast",
+        expected="Saved",
+        now=1_005,
+    )
+    assert (rec.page.attempts, rec.page.abandonments, rec.page.status) == (1, 0, P.DONE)
+    assert coverage.for_run(conn, rid)[0].status is ObligationStatus.VERIFIED
+
+
+def test_recorded_missing_resets_abandonments_and_costs_one_attempt(conn: sqlite3.Connection) -> None:
+    rid, ids = _run(conn, {"/a": 1.0}, review=True)
+    oid = coverage.add(conn, rid, ObligationKind.IMPACTED_PAGE, "/a", "content", page_id=ids["/a"])
+    _claim(conn, rid, 1_000)
+    lid = _claim(conn, rid, 1_000 + TTL).lease_id
+    rec = leases.record_page(conn, lid, outcome="done", resolutions={}, gap="missing title", now=1_001 + TTL)
+    assert rec.retried == {oid: "missing title"}
+    assert (rec.page.attempts, rec.page.abandonments) == (1, 0)
+    lid = _claim(conn, rid, 1_002 + TTL).lease_id
+    released = leases.release(conn, lid, reason="stop", now=1_003 + TTL)
+    assert released and (released.status, released.attempts, released.abandonments) == (P.QUEUED, 1, 1)
+    assert "last try: missing title" in _claim(conn, rid, 1_004 + TTL).brief
+    assert not leases.claim(conn, rid, now=1_004 + 2 * TTL)
+    row = run_pages.for_run(conn, rid)[0]
+    assert (row.status, row.attempts, row.abandonments) == (P.BLOCKED, 1, 2)
+    expired = events.of_type(conn, "lease.expired", run_id=rid)[-1]
+    assert (expired.payload["attempts"], expired.payload["abandonments"]) == (1, 2)
+    historical = msgspec.structs.replace(expired, payload={"to": "BLOCKED"})
+    assert leases.blocked_reason(historical) == "Lease expired on last attempt"
+    run_pages.requeue(conn, rid, [(row.page_id, row.step)])
+    row = run_pages.for_run(conn, rid)[0]
+    assert (row.attempts, row.abandonments) == (0, 0)
+
+
+def test_explicit_missing_keeps_the_retry_for_a_hinted_step(conn: sqlite3.Connection) -> None:
+    rid, ids = _run(conn, {"/a": 1.0})
+    pid = ids["/a"]
+    oid = coverage.add(conn, rid, ObligationKind.ACCEPTANCE_CRITERION, AC1, "Limit TBD", page_id=pid)
+    coverage.note(conn, oid, "Limit uncertain")
+    run_pages.add(conn, rid, pid, PageReason.TICKET, 2.0, step=AC1)
+    lid = _claim(conn, rid, 1_000).lease_id
+    rec = leases.record_page(conn, lid, outcome="done", resolutions={}, gap="no limit", now=1_001)
+    assert rec.retried == {oid: "no limit"} and rec.page.status is P.QUEUED

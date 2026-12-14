@@ -145,6 +145,16 @@ async def wait_for_text(
                 return owner, found[0][1]
             return found[0]
         if time.monotonic() >= deadline:
+            if scope:
+                if await scope.count() != 1 or not await scope.is_visible():
+                    raise TimeoutError(
+                        "Scope is missing, hidden or ambiguous. Take a new snapshot and choose one visible record."
+                    )
+                if found:
+                    raise TimeoutError(f"{len(found)} exact matches in this scope. Choose a more specific element.")
+                raise TimeoutError(
+                    "No exact visible match in this scope. Check the text and the selected row in a new snapshot."
+                )
             raise TimeoutError(f"Wait for the exact rendered text {text!r} in one visible location")
         await asyncio.sleep(_POLL_S)
 

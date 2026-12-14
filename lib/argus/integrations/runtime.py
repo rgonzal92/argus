@@ -492,13 +492,31 @@ class BrowserRuntime:
             now = now_ms()
             return run_pages.heartbeat(self.conn, lease_id, now=now, ttl_ms=run_pages.LEASE_TTL_MS)
 
+    @contextlib.asynccontextmanager
+    async def _renew_during_command(self, lease_id: str) -> AsyncIterator[None]:
+        if self.fails.get(lease_id, 0) >= self.breaker:
+            why = f"{self.breaker} browser commands in a row failed on lease {lease_id}"
+            raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
+        if not await self._heartbeat(lease_id):
+            raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
+
+        async def renew() -> None:
+            while True:
+                await asyncio.sleep(run_pages.LEASE_TTL_MS / 3000)
+                if not await self._heartbeat(lease_id):
+                    return
+
+        timer = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            timer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await timer
+            await self._heartbeat(lease_id)
+
     async def _exec(self, lease_id: str, op: str, call: Callable[[Session], Awaitable[str]]) -> str:
-        async with self.record_lock(lease_id):
-            if self.fails.get(lease_id, 0) >= self.breaker:
-                why = f"{self.breaker} browser commands in a row failed on lease {lease_id}"
-                raise LeaseRefused(why, next_step=f"argus run record-page {lease_id} --blocked")
-            if not await self._heartbeat(lease_id):
-                raise LeaseRefused(f"lease {lease_id} is not live", next_step="argus run claim-page <run>")
+        async with self.record_lock(lease_id), self._renew_during_command(lease_id):
             if op == "lookup":
                 self.conn.execute("INSERT OR IGNORE INTO lookup_leases(lease_id) VALUES(?)", (lease_id,))
                 self.conn.execute(
@@ -640,6 +658,7 @@ class BrowserRuntime:
         return self._locks.setdefault(lease_id, asyncio.Lock())
 
     async def recheck(self, lease_id: str) -> None:
+        await self._heartbeat(lease_id)
         if (
             (s := self.sessions.get(lease_id))
             and isinstance(b := s.browser, LeaseBrowser)

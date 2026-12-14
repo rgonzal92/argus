@@ -226,6 +226,7 @@ class RunPage(Struct, frozen=True):
     status: PageQueueStatus
     step: str = ""  # '' a page step; else the acceptance criterion (AC id) this step checks
     attempts: int = 0
+    abandonments: int = 0
     prepass: PrepassResult | None = None
     lease_id: str | None = None
     lease_expires_ms: int | None = None

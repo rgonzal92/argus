@@ -445,11 +445,12 @@ def abort(conn: Conn, run_id: str, reason: str, actor: str) -> RunRecord:
     holds ends with it: the page goes back to QUEUED (unexplored, not BLOCKED), logged as lease.released."""
     with db.write(conn):
         for p in _pages(conn, run_id, Q.CLAIMED):
-            if p.lease_id and run_pages.release(conn, p.lease_id):
+            if p.lease_id and (released := run_pages.release(conn, p.lease_id)):
                 ended: dict[str, JsonValue] = {
                     "lease_id": p.lease_id,
                     "step": p.step,
-                    "attempts": p.attempts,
+                    "attempts": released.attempts,
+                    "abandonments": released.abandonments,
                     "to": Q.QUEUED.value,
                 }
                 events.append(conn, run_id, actor, RELEASED_EVENT, ended | {"reason": "aborted"}, page_id=p.page_id)

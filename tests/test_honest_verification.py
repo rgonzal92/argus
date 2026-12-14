@@ -85,8 +85,8 @@ def _claim(conn: sqlite3.Connection, run_id: str) -> str:
 
 
 def _last_try(conn: sqlite3.Connection, run_id: str) -> str:
-    """The criterion's step claimed for its last try (first on a tie each time): a doubted VERIFIED is UNVERIFIED."""
-    leases.release(conn, _claim(conn, run_id), reason="SubagentStop")
+    """Use the first attempt to report missing evidence."""
+    leases.record_page(conn, _claim(conn, run_id), outcome="done", resolutions={}, gap="not observed")
     return _claim(conn, run_id)
 
 
@@ -124,16 +124,16 @@ def test_one_match_cannot_establish_two_prerequisites(conn: sqlite3.Connection) 
     _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
     _step(conn, rid, lid, pid, value="Fault", frame="/units")
     _step(conn, rid, lid, pid)
-    rec = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="the chip is red",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "red"},
-    )
-    assert "filter" in rec.retried[ac]
+    with pytest.raises(ValueError, match="filter"):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="the chip is red",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "red"},
+        )
 
 
 def test_a_missed_precondition_cannot_be_waived_by_the_explorer(
@@ -146,18 +146,18 @@ def test_a_missed_precondition_cannot_be_waived_by_the_explorer(
     verified = {ac: (OB.VERIFIED, None, None)}
     with pytest.raises(ValueError, match=rf"give --data {AC1}=.* or --no-preconditions {AC1} when it needs no"):
         leases.record_page(conn, lease, outcome="done", resolutions=verified, checked="the chip is red")
-    rec = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions=verified,
-        checked="the chip is red",
-        no_preconditions=[AC1],
-        assertions={AC1: "red"},
-    )
-    assert rec.retried[ac] and coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.OPEN
-    (ev,) = events.of_type(conn, leases.RECORDED, run_id=run_id)
-    assert ev.payload["no_preconditions"] == [AC1]
+    with pytest.raises(ValueError, match=r"source|ticket"):
+        leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions=verified,
+            checked="the chip is red",
+            no_preconditions=[AC1],
+            assertions={AC1: "red"},
+        )
+    assert coverage.for_run(conn, run_id, kind=K.ACCEPTANCE_CRITERION)[0].status is OB.OPEN
+    assert not events.of_type(conn, leases.RECORDED, run_id=run_id)
 
 
 def test_no_preconditions_is_refused_for_a_criterion_whose_text_states_some(conn: sqlite3.Connection) -> None:
@@ -177,12 +177,10 @@ def test_no_preconditions_is_refused_for_a_criterion_whose_text_states_some(conn
 
 def test_status_lists_criterion_steps_and_why_an_obligation_is_unverified(conn: sqlite3.Connection) -> None:
     run_id, _, ac, _ = _run(conn, ac_text="the chip is red")
-    verified, why = {ac: (OB.VERIFIED, None, None)}, f"reached no page, leased {UNIT}"
+    why = f"reached no page, leased {UNIT}"
     for tries in (1, 2):
         lease = _claim(conn, run_id)  # the criterion's step: first on a tie
-        rec = leases.record_page(
-            conn, lease, outcome="done", resolutions=verified, checked="red", no_preconditions=[AC1]
-        )
+        rec = leases.record_page(conn, lease, outcome="done", resolutions={}, gap=why)
         head = view.recorded(lease, rec.page, None, None, rec.downgraded, rec.retried)
         if tries == 1:  # a try left: the step goes back to the queue, its criterion OPEN
             assert (rec.downgraded, rec.retried) == ({}, {ac: why})
@@ -202,16 +200,16 @@ def test_page_requires_success_in_the_current_browser(conn: sqlite3.Connection, 
     _claim(conn, rid)
     lease = _claim(conn, rid)
     _step(conn, rid, lease, pid, session="session1", asserted=asserted)
-    rec = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions={oid: (OB.VERIFIED, None, None)},
-        checked="chip",
-        expected="red",
-        reached=(pid, UNIT) if live else None,
-    )
-    assert "session" in rec.retried[oid]
+    with pytest.raises(ValueError, match="session"):
+        leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions={oid: (OB.VERIFIED, None, None)},
+            checked="chip",
+            expected="red",
+            reached=(pid, UNIT) if live else None,
+        )
 
 
 def test_the_report_says_what_each_verified_obligation_checked_and_the_data_it_used(conn: sqlite3.Connection) -> None:
@@ -258,7 +256,9 @@ def test_a_partial_sweep_and_an_unverified_criterion_say_why_in_status_and_repor
     for lease in (criterion, page_step):
         _step(conn, run_id, lease, page)
     verified = {ac: (OB.VERIFIED, None, None)}
-    leases.record_page(conn, criterion, outcome="done", resolutions=verified, no_preconditions=[AC1])  # no --checked
+    with pytest.raises(ValueError, match="no check recorded"):
+        leases.record_page(conn, criterion, outcome="done", resolutions=verified, no_preconditions=[AC1])
+    leases.record_page(conn, criterion, outcome="done", resolutions={}, gap="no check recorded (--checked)")
     leases.record_page(
         conn, page_step, outcome="done", resolutions={own: (OB.VERIFIED, None, None)}, checked="chip", expected="red"
     )
@@ -339,6 +339,8 @@ def test_record_page_through_the_cli_says_which_ids_were_recorded_unverified(ctx
         r = invoke(cmd_run.run_record_page, ctx, argv)
         assert r.exit == 1 and f"or --no-preconditions {AC1}" in r.err, r.err
         r = invoke(cmd_run.run_record_page, ctx, [*argv, "--no-preconditions", AC1])
+        assert r.exit == 1 and why in r.err
+        r = invoke(cmd_run.run_record_page, ctx, [lease, "--done", "--missing", why])
         assert r.exit == 0, r.err
         assert r.out.splitlines()[:2] == [f"lease {lease}: page {UNIT} {head}", f"#{ac} {said}: {why}"]
         assert r.meta["ac_macros"] == {}
@@ -485,13 +487,13 @@ def test_an_invented_filter_does_not_qualify_a_record(conn: sqlite3.Connection, 
     lease = _last_try(conn, rid)
     _step(conn, rid, lease, pid, "select", frame="/units", value=value)
     _step(conn, rid, lease, pid)
-    result = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="chip",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "red"},
-    )
-    assert "filter" in result.downgraded[ac]
+    with pytest.raises(ValueError, match="filter"):
+        leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="chip",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "red"},
+        )

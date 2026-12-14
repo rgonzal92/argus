@@ -272,6 +272,13 @@ async def test_a_verify_run_through_the_cli_and_the_daemon(
                     "--expected",
                     "Units",
                 ]
+                refused = ws.argus("run", "record-page", "--lease", lease, "--done", *said, exit=1)
+                assert "unsupported setting rule" in refused.stderr
+                said = ["--missing", "no rule for the grid"]
+            elif ids:
+                refused = ws.argus("run", "record-page", "--lease", lease, "--done", *said, exit=1)
+                assert "missing final browser text wait" in refused.stderr
+                said = ["--missing", "no scoped page check"]
             out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
 
@@ -376,10 +383,7 @@ async def test_a_minimal_config_reaches_a_report_after_the_build_is_configured(
         if "criterion step" not in out:
             ws.out("browser", "eval", "document.title.length > 0", "--lease", lease)
         ids = ",".join(re.findall(r"^- #(\d+) ", out, re.M))
-        said = ["--verified", ids, "--checked", "the page shows its heading and rows"] if ids else []
-        said += ["--no-preconditions", ",".join(acs)] if (acs := re.findall(BARE, out, re.M)) and ids else []
-        if acs:
-            said = ["--missing", "group details not asserted"]
+        said = ["--missing", "group details not asserted"] if ids else []
         out = ws.out("run", "record-page", "--lease", lease, "--done", *said)
         step = next_step(out)
     assert any(re.fullmatch(r"/devices/groups/[^/:]+/[^/:]+", p) for p in opened), opened

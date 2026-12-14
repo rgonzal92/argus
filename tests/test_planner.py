@@ -609,11 +609,15 @@ def test_a_criterion_is_its_own_step_and_a_page_step_cannot_resolve_it(conn: sql
         held_res = {impacted.obligation_id: (ObligationStatus.VERIFIED, None, None)}
         leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=held_res, now=1_004)
     failed = {ac.obligation_id: (ObligationStatus.FAILED, "bug_1", None)}
-    first = leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=failed, now=1_005)
+    with pytest.raises(ValueError, match="missing evidence"):
+        leases.record_page(conn, criterion.lease_id, outcome="done", resolutions=failed, now=1_005)
+    first = leases.record_page(
+        conn, criterion.lease_id, outcome="done", resolutions={}, gap="no observation", now=1_005
+    )
     assert ac.obligation_id in first.retried
     again = leases.claim(conn, run.run_id, now=1_006)
     assert again and AC[1] in again.brief
-    leases.record_page(conn, again.lease_id, outcome="done", resolutions=failed, now=1_007)
+    leases.record_page(conn, again.lease_id, outcome="done", resolutions={}, gap="no observation", now=1_007)
     assert next(o for o in coverage.for_run(conn, run.run_id) if o.ref == AC[1]).status is ObligationStatus.UNVERIFIED
 
 

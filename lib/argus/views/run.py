@@ -50,6 +50,7 @@ def status(data: StatusSummary, *, head: str = "") -> str:
     lines += _rows(
         [
             f"- {p.route}{f' [{p.step}]' * bool(p.step)} {p.status} prepass {p.prepass or '-'} tries {p.attempts}"
+            + f" abandoned {p.abandonments}" * bool(p.abandonments)
             for p in pages
         ]
     )

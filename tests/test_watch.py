@@ -26,7 +26,7 @@ from argus.integrations.monitors import Monitor, Watch, attach, paths, records, 
 from argus.integrations.netlayer import Shape
 from argus.integrations.runtime import BrowserRuntime
 from argus.integrations.session import Session, SessionError
-from argus.store import db, events, route_values
+from argus.store import db, events, route_values, run_pages
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 from argus.surface import browser
@@ -429,3 +429,36 @@ async def test_seed_refusal_releases_the_lease(offline: Ctx) -> None:
     with pytest.raises(runtime.LeaseRefused, match="review"):
         await rt.seed("run", "item")
     pool.release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_active_call_renews_while_waiting_and_leaves_time_for_a_correction(
+    offline: Ctx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = offline.db()
+    rid, _ = queue._run(conn, {"/a": 1.0})
+    now = 1_000
+    ttl = 90
+    monkeypatch.setattr(runtime, "now_ms", lambda: now)
+    monkeypatch.setattr(run_pages, "LEASE_TTL_MS", ttl)
+    lid = queue._claim(conn, rid, now).lease_id
+    rt = BrowserRuntime(Mock(spec=Pool), Mock(spec=Auth), conn, offline.cas, offline)
+
+    async def slow(*_args: object) -> str:
+        nonlocal now
+        for _ in range(3):
+            now += 60
+            async with asyncio.timeout(2):
+                while not run_pages.live_lease(conn, lid, now + ttl - 1):
+                    await asyncio.sleep(0.005)
+        now += 40
+        raise SessionError("wrong scope")
+
+    rt.sessions[lid] = Mock(spec=Session, last_steps=[], evidence=[], snapshot=AsyncMock(side_effect=slow))
+    with pytest.raises(runtime.LeaseRefused, match="wrong scope"):
+        await rt.command(lid, "snapshot")
+    assert run_pages.live_lease(conn, lid, now + ttl - 1)
+    assert rt.fails[lid] == 1
+    now += ttl
+    with pytest.raises(runtime.LeaseRefused, match="not live"):
+        await rt.command(lid, "snapshot")

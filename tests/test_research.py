@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock
@@ -56,8 +57,15 @@ def test_cold_rule(conn: sqlite3.Connection, tmp_path: Path) -> None:
     lease = _claim(conn, rid)
     assert "Check color and fault" in leases.brief_again(conn, lease)
     _step(conn, rid, lease, pid)
-    result = leases.record_page(conn, lease, outcome="done", resolutions={ac: (OB.VERIFIED, None, None)}, checked="red")
-    assert "missing live" in result.retried[ac]
+    with pytest.raises(ValueError, match="missing live"):
+        leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="red",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+        )
     (tmp_path / "other.ts").write_text("export const value=1")
     commit(tmp_path, "second")
     sync.sync(conn, repos, tmp_path)
@@ -794,13 +802,13 @@ def test_reject_unrelated_action_wrong_record_and_unobserved_search(conn: sqlite
             data={AC1: ("other-unit", "all units | Fault")},
         )
 
-    assert "final browser" in record("red").retried[ac]
-    lid = _claim(conn, rid)
+    with pytest.raises(ValueError, match="final browser"):
+        record("red")
     _step(conn, rid, lid, pid)
     with pytest.raises(ValueError, match="final browser wait"):
         record("Loading...")
-    rec = record("red")
-    assert "qualifying record" in rec.downgraded[ac]
+    with pytest.raises(ValueError, match="qualifying record"):
+        record("red")
 
 
 @pytest.mark.parametrize(
@@ -816,17 +824,17 @@ def test_unresolved_requirements_cannot_be_bypassed(conn: sqlite3.Connection, ki
     )
     lid = _claim(conn, rid)
     _step(conn, rid, lid, pid)
-    result = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="badge",
-        rule="color on",
-        assertions={AC1: "red"},
-        no_preconditions=[AC1] if kind == "data" else [],
-    )
-    assert reason in result.retried[ac]
+    with pytest.raises(ValueError, match=reason):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            rule="color on",
+            assertions={AC1: "red"},
+            no_preconditions=[AC1],
+        )
 
 
 @pytest.mark.parametrize(("target", "records"), [("", ["u-fault-7"]), ("row", []), ("row", ["u9"])])
@@ -836,16 +844,16 @@ def test_url_and_unrelated_text_cannot_identify_the_record(
     rid, pid, ac, _ = _run(conn)
     lid = _last_try(conn, rid)
     _step(conn, rid, lid, pid, target=target, records=[research.scope(x) for x in records])
-    result = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="badge",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "red"},
-    )
-    assert "qualifying record" in result.downgraded[ac]
+    with pytest.raises(ValueError, match="qualifying record"):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "red"},
+        )
 
 
 def test_expected_must_match_final_wait(conn: sqlite3.Connection) -> None:
@@ -917,20 +925,20 @@ def test_each_setting_needs_a_prior_scoped_observation(
             fields=[research.scope(value.split(":")[0])],
         )
     _step(conn, rid, lid, pid, fields=[research.scope("badge")])
-    result = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="badge",
-        rule=rule,
-        expected="red",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "red"},
-    )
-    assert (not result.downgraded and not result.retried) == passes
-    if not passes:
-        assert "setting" in result.retried[ac]
+    with nullcontext() if passes else pytest.raises(ValueError, match="setting"):
+        result = leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            rule=rule,
+            expected="red",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "red"},
+        )
+    if passes:
+        assert not result.downgraded and not result.retried
 
 
 def test_live_proof_is_for_this_record_and_wait(conn: sqlite3.Connection) -> None:
@@ -1012,16 +1020,18 @@ def test_final_wait_rechecks_screen_parameters_after_ui_navigation(
     _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
     _step(conn, rid, lid, pid, value="Fault", frame="/units")
     _step(conn, rid, lid, pid, frame="/units/" + tab, mode=mode)
-    result = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="badge",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "red"},
-    )
-    assert (not result.downgraded) == ok
+    with nullcontext() if ok else pytest.raises(ValueError, match=r"screen|record|parameters"):
+        result = leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "red"},
+        )
+    if ok:
+        assert not result.downgraded and not result.retried
 
 
 @pytest.fixture
@@ -1219,6 +1229,8 @@ def test_incomplete_or_unrelated_search_cannot_claim_no_match(conn: sqlite3.Conn
 def test_recording_reads_browser_steps_once(conn: sqlite3.Connection) -> None:
     rid, pid, ac, _ = _run(conn)
     lid = _claim(conn, rid)
+    _step(conn, rid, lid, pid, "select", value="Fault", frame="/units")
+    _step(conn, rid, lid, pid, value="Fault", frame="/units")
     _step(conn, rid, lid, pid)
     sql: list[str] = []
     conn.set_trace_callback(sql.append)
@@ -1428,16 +1440,16 @@ def test_ticket_does_not_support_arbitrary_text(conn: sqlite3.Connection) -> Non
     rid, pid, ac, _ = _run(conn)
     lid = _last_try(conn, rid)
     _step(conn, rid, lid, pid, value="green")
-    rec = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="chip",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "green"},
-    )
-    assert ac in rec.downgraded
+    with pytest.raises(ValueError, match="ticket"):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="chip",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "green"},
+        )
 
 
 @pytest.mark.parametrize("records", [[], [research.scope("other")]])
@@ -1451,25 +1463,25 @@ def test_wrong_record_setting_cannot_prove_result(conn: sqlite3.Connection, reco
     lid = _last_try(conn, rid)
     _step(conn, rid, lid, pid, value="Color: On", records=records)
     _step(conn, rid, lid, pid)
-    rec = leases.record_page(
-        conn,
-        lid,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="chip",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        rule="Color=On",
-        expected="red",
-        assertions={AC1: "red"},
-    )
-    assert ac in rec.downgraded
+    with pytest.raises(ValueError, match="setting"):
+        leases.record_page(
+            conn,
+            lid,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="chip",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            rule="Color=On",
+            expected="red",
+            assertions={AC1: "red"},
+        )
 
 
 def test_failure_without_observation(conn: sqlite3.Connection) -> None:
     rid, _, ac, _ = _run(conn)
     lid = _last_try(conn, rid)
-    rec = leases.record_page(conn, lid, outcome="done", resolutions={ac: (OB.FAILED, "bug", None)})
-    assert ac in rec.downgraded
+    with pytest.raises(ValueError, match="missing evidence"):
+        leases.record_page(conn, lid, outcome="done", resolutions={ac: (OB.FAILED, "bug", None)})
 
 
 def test_incomplete_pagination(conn: sqlite3.Connection) -> None:
@@ -1691,17 +1703,27 @@ def test_rule_predicts_result_and_expires_without_sync(
     for value in ("enabled: true", "status: Fault"):
         _step(conn, rid, lease, pid, value=value, fields=[research.scope(value.split(":")[0])])
     _step(conn, rid, lease, pid, fields=fields)
-    rec = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="badge",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        rule=claims,
-        expected="red",
-        assertions={AC1: "red"},
-    )
+
+    def record() -> leases.Recorded:
+        return leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="badge",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            rule=claims,
+            expected="red",
+            assertions={AC1: "red"},
+        )
+
+    original = src.read_text()
+    src.write_text(original.replace("red", "green"))
+    with pytest.raises(ValueError, match="source changed"):
+        record()
+    assert next(o.status for o in coverage.for_run(conn, rid) if o.ref == AC1) == OB.OPEN
+    src.write_text(original)
+    rec = record()
     assert not rec.downgraded and not rec.retried
     src.write_text(src.read_text().replace("red", "green"))
     obligations.invalidate_changed(conn, rid)
@@ -1914,13 +1936,15 @@ def test_filter_response_matches_the_observed_record(conn: sqlite3.Connection, k
     lease = _last_try(conn, rid)
     _step(conn, rid, lease, pid, "select", value="Fault", frame="/units")
     _step(conn, rid, lease, pid, traits=list(lookup.traits[research.scope("u-fault-7")][kind]))
-    rec = leases.record_page(
-        conn,
-        lease,
-        outcome="done",
-        resolutions={ac: (OB.VERIFIED, None, None)},
-        checked="chip",
-        data={AC1: ("u-fault-7", "/units | Fault")},
-        assertions={AC1: "red"},
-    )
-    assert (ac in rec.downgraded) == (kind != "units")
+    with nullcontext() if kind == "units" else pytest.raises(ValueError, match="filter"):
+        rec = leases.record_page(
+            conn,
+            lease,
+            outcome="done",
+            resolutions={ac: (OB.VERIFIED, None, None)},
+            checked="chip",
+            data={AC1: ("u-fault-7", "/units | Fault")},
+            assertions={AC1: "red"},
+        )
+    if kind == "units":
+        assert not rec.downgraded and not rec.retried

@@ -84,6 +84,8 @@ def _record(
         digest = research.basis(conn, o, {})
         if not digest:
             why = "source changed, trace rule again"
+            if by is ResolvedBy.EXPLORER:
+                raise ValueError(why + ". Keep this lease and repeat the check or use --done --missing")
     if why:
         status, bug_id = O.UNVERIFIED, None
     moved = coverage.resolve(
