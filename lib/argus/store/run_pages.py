@@ -1,4 +1,4 @@
-"""The run-page claim-lease queue (spec section 6.6). Each function is one or two statements with no
+"""The run-page claim-lease queue (spec section 6.6). These functions have no
 transaction of its own, so a caller can compose them inside one BEGIN IMMEDIATE: expire, count the live
 leases, then claim_next. Attempts are only counted here; blocking a page claimed too often is the engine's
 decision."""
@@ -15,10 +15,12 @@ from argus.core.models import RunPage
 LEASE_TTL_MS = 180_000
 _SELECT = (
     "SELECT rp.run_id, rp.page_id, rp.step, p.route_pattern AS route, rp.reason, rp.priority, rp.status, rp.attempts,"
-    " rp.prepass, rp.lease_id, rp.lease_expires_ms, rp.result_cas FROM run_pages rp JOIN pages p USING (page_id)"
+    " rp.abandonments, rp.prepass, rp.lease_id, rp.lease_expires_ms, rp.result_cas "
+    "FROM run_pages rp JOIN pages p USING (page_id)"
 )
 _ORDER = " ORDER BY rp.priority DESC, rp.page_id, rp.step = '', rp.step"  # a criterion before its page
 _CLEAR_LEASE = "lease_id = NULL, lease_expires_ms = NULL"
+_ABANDON = "attempts = max(0, attempts - 1), abandonments = abandonments + 1"
 
 
 def _page(row: sqlite3.Row) -> RunPage:
@@ -66,7 +68,8 @@ def reset_prepass(conn: sqlite3.Connection, run_id: str, page_ids: Collection[in
     the pages back in the queue: QUEUED, no lease, no attempts. Explorer results (result_cas) stay. Returns the
     number of pages."""
     cur = conn.execute(
-        f"UPDATE run_pages SET prepass = NULL, status = 'QUEUED', attempts = 0, {_CLEAR_LEASE} WHERE run_id = ?"
+        f"UPDATE run_pages SET prepass = NULL, status = 'QUEUED', attempts = 0, abandonments = 0, {_CLEAR_LEASE} "
+        "WHERE run_id = ?"
         " AND (? OR page_id IN (SELECT value FROM json_each(?)))",
         (run_id, page_ids is None, msgspec.json.encode(sorted(page_ids or ())).decode()),
     )
@@ -85,16 +88,15 @@ def set_status_many(
     return cur.rowcount
 
 
-def expire(conn: sqlite3.Connection, now: int) -> list[RunPage]:
-    """Re-queue every page whose lease expired at or before `now`, in every Run. Returns those pages as they were
-    (CLAIMED, with their lease ids and attempts), so the caller can block the ones claimed too often and log
-    each expiry. Reads then updates, so it must run inside a write transaction."""
+def expire(conn: sqlite3.Connection, now: int) -> list[tuple[str, RunPage]]:
+    """Release expired claims in order, returning the lease ID and updated step for each."""
     if not conn.in_transaction:
         raise RuntimeError("expire reads and re-queues the expired leases inside one write transaction")
-    where = "status = 'CLAIMED' AND lease_expires_ms <= ?"
-    expired = [_page(r) for r in conn.execute(f"{_SELECT} WHERE rp.{where} ORDER BY rp.lease_expires_ms", (now,))]
-    conn.execute(f"UPDATE run_pages SET status = 'QUEUED', {_CLEAR_LEASE} WHERE {where}", (now,))
-    return expired
+    rows = conn.execute(
+        "SELECT lease_id FROM run_pages WHERE status = 'CLAIMED' AND lease_expires_ms <= ? ORDER BY lease_expires_ms",
+        (now,),
+    ).fetchall()
+    return [(lid, page) for (lid,) in rows if (page := release(conn, lid)) is not None]
 
 
 def live_leases(conn: sqlite3.Connection, now: int) -> list[RunPage]:
@@ -141,10 +143,11 @@ def heartbeat(conn: sqlite3.Connection, lease_id: str, *, now: int, ttl_ms: int)
 
 
 def _end_lease(
-    conn: sqlite3.Connection, lease_id: str, status: PageQueueStatus, result_cas: str | None
+    conn: sqlite3.Connection, lease_id: str, status: PageQueueStatus, result_cas: str | None, *, recorded: bool
 ) -> RunPage | None:
+    accounting = "abandonments = 0" if recorded else _ABANDON
     row = conn.execute(
-        f"UPDATE run_pages SET status = ?, result_cas = coalesce(?, result_cas), {_CLEAR_LEASE}"
+        f"UPDATE run_pages SET status = ?, result_cas = coalesce(?, result_cas), {accounting}, {_CLEAR_LEASE}"
         " WHERE lease_id = ? AND status = 'CLAIMED' RETURNING run_id, page_id, step",
         (status.value, result_cas, lease_id),
     ).fetchone()
@@ -157,15 +160,16 @@ def finish(
     """An explorer's result: the page becomes DONE or BLOCKED and the lease ends. None when the lease is not held."""
     if status not in (PageQueueStatus.DONE, PageQueueStatus.BLOCKED):
         raise ValueError("a finished page is DONE or BLOCKED")
-    return _end_lease(conn, lease_id, status, result_cas)
+    return _end_lease(conn, lease_id, status, result_cas, recorded=True)
 
 
-def release(conn: sqlite3.Connection, lease_id: str, *, to: PageQueueStatus = PageQueueStatus.QUEUED) -> RunPage | None:
-    """Give a lease back without a result: the page returns to QUEUED, or BLOCKED. None when the lease is not
-    held. Attempts stay counted."""
+def release(
+    conn: sqlite3.Connection, lease_id: str, *, to: PageQueueStatus = PageQueueStatus.QUEUED, recorded: bool = False
+) -> RunPage | None:
+    """Return an attempt unless the Explorer explicitly recorded missing evidence for a retry."""
     if to not in (PageQueueStatus.QUEUED, PageQueueStatus.BLOCKED):
         raise ValueError("a released page is QUEUED or BLOCKED")
-    return _end_lease(conn, lease_id, to, None)
+    return _end_lease(conn, lease_id, to, None, recorded=recorded)
 
 
 def drop_steps(conn: sqlite3.Connection, run_id: str, *, keep: Collection[tuple[str, int]]) -> int:
@@ -192,7 +196,7 @@ def requeue(conn: sqlite3.Connection, run_id: str, steps: Iterable[tuple[int, st
     """Put (page id, step) rows back in the queue with their attempts reset (the close Gate's re-queue, T12).
     Returns rows changed."""
     cur = conn.executemany(
-        f"UPDATE run_pages SET status = 'QUEUED', attempts = 0, {_CLEAR_LEASE}"
+        f"UPDATE run_pages SET status = 'QUEUED', attempts = 0, abandonments = 0, {_CLEAR_LEASE}"
         " WHERE run_id = ? AND page_id = ? AND step = ?",
         [(run_id, p, s) for p, s in steps],
     )

@@ -1,8 +1,8 @@
 """Explorer leases on the run-page queue (spec 6.6). Each command is one BEGIN IMMEDIATE: a claim first
 re-queues expired leases in every Run, then honours max_explorers (global) and lean's one explorer per Run,
-takes T8 on the Run's first claim, and claims the highest-priority QUEUED page. A page claimed twice without a
-result is BLOCKED; its obligations stay OPEN for the close Gate. A VERIFIED that does not stand, with tries left,
-sends the step back to QUEUED with its obligations OPEN."""
+takes T8 on the Run's first claim, and claims the highest-priority QUEUED page.
+Two consecutive abandonments block the step.
+Incomplete records keep the lease live. Only explicit missing evidence can queue a second attempt."""
 
 import re
 import sqlite3
@@ -183,7 +183,9 @@ def step_results(conn: sqlite3.Connection, run_id: str, page_id: int | None = No
 
 def blocked_reason(event: Event | None) -> str:
     if event and event.payload.get("to") == "BLOCKED":
-        return "Lease expired on last attempt" if event.event_type == EXPIRED else "Lease released on last attempt"
+        if "abandonments" not in event.payload:
+            return "Lease expired on last attempt" if event.event_type == EXPIRED else "Lease released on last attempt"
+        return "Two consecutive abandonments. Last lease " + ("expired" if event.event_type == EXPIRED else "released")
     if event and event.payload.get("outcome") == "blocked" and event.payload.get("reason"):
         return str(event.payload["reason"])
     return "No reason recorded"
@@ -192,7 +194,8 @@ def blocked_reason(event: Event | None) -> str:
 def _last_try(conn: sqlite3.Connection, page: RunPage) -> list[str]:
     if page.attempts < 2:
         return []
-    last = step_results(conn, page.run_id, page.page_id).get((page.page_id, page.step))
+    records = events.of_type(conn, PAGE_RECORDED, run_id=page.run_id, page_id=page.page_id)
+    last = next((e for e in reversed(records) if e.payload.get("step", "") == page.step), None)
     retry = last.payload.get("retry") if last else None
     return [f"last try: {why}" for why in dict.fromkeys(retry.values())] if isinstance(retry, dict) else []
 
@@ -388,7 +391,8 @@ def _notes(payload: Mapping[str, JsonValue], key: str = "unverified") -> list[tu
 
 LEASE_TTL_MS = run_pages.LEASE_TTL_MS
 MAX_EXPLORERS = fsm.MAX_EXPLORERS
-MAX_ATTEMPTS = 2  # claims without a result before a page is BLOCKED
+MAX_ATTEMPTS = 2
+MAX_ABANDONMENTS = 2
 CLAIMED, EXPIRED, RECORDED, RELEASED = "lease.claimed", "lease.expired", PAGE_RECORDED, fsm.RELEASED_EVENT
 _CLAIMABLE = (RunStatus.DISPATCHED, RunStatus.EXPLORING)
 
@@ -437,24 +441,32 @@ def _explorer(lease_id: str) -> str:
     return f"explorer:{lease_id}"
 
 
-def _block(conn: sqlite3.Connection, p: RunPage, now: int) -> None:
-    """A step out of attempts is BLOCKED; a page step's clean pre-pass load no longer stands for the page."""
-    run_pages.set_status_many(conn, p.run_id, {p.page_id: BLOCKED}, step=p.step)
-    obligations.step_blocked(conn, p, now=now)
+def _abandoned(conn: sqlite3.Connection, lease_id: str, page: RunPage, now: int, reason: str | None = None) -> RunPage:
+    """Two consecutive abandonments block just this step and reopen any pre-pass result it covered."""
+    if page.abandonments >= MAX_ABANDONMENTS:
+        run_pages.set_status_many(conn, page.run_id, {page.page_id: BLOCKED}, step=page.step)
+        obligations.step_blocked(conn, page, now=now)
+        page = msgspec.structs.replace(page, status=BLOCKED)
+    payload: dict[str, JsonValue] = {
+        "lease_id": lease_id,
+        "step": page.step,
+        "attempts": page.attempts,
+        "abandonments": page.abandonments,
+        "to": page.status.value,
+    }
+    actor, kind = "daemon", EXPIRED
+    if reason is not None:
+        actor, kind = _explorer(lease_id), RELEASED
+        payload["reason"] = reason
+    events.append(conn, page.run_id, actor, kind, payload, page_id=page.page_id, ts_ms=now)
+    return page
 
 
 def _expire(conn: sqlite3.Connection, now: int) -> None:
-    """Re-queue every expired lease; a page out of attempts is BLOCKED instead (and the obligation its pre-pass
-    verified is owed again, as wherever a page ends BLOCKED). Logs lease.expired for each, then
-    advances each Run that lost a lease: a BLOCKED last page may end its exploring (T10)."""
     expired = run_pages.expire(conn, now)
-    for p in expired:
-        to = BLOCKED if p.attempts >= MAX_ATTEMPTS else Q
-        if to is BLOCKED:
-            _block(conn, p, now)
-        payload: dict[str, JsonValue] = {"step": p.step, "lease_id": p.lease_id, "attempts": p.attempts, "to": to.value}
-        events.append(conn, p.run_id, "daemon", EXPIRED, payload, page_id=p.page_id, ts_ms=now)
-    for run_id in dict.fromkeys(p.run_id for p in expired):
+    for lease_id, page in expired:
+        _abandoned(conn, lease_id, page, now)
+    for run_id in dict.fromkeys(p.run_id for _, p in expired):
         fsm.advance(conn, run_id)
 
 
@@ -537,27 +549,15 @@ def brief_again(
 
 
 def release(conn: sqlite3.Connection, lease_id: str, *, reason: str, now: int | None = None) -> RunPage | None:
-    """Give a lease back without a result (the SubagentStop hook): the page returns to QUEUED, or is BLOCKED when
-    it has been claimed MAX_ATTEMPTS times, then the Run advances (T10 when that was its last page). Returns the
-    updated page; None when the lease is not held."""
+    """An unrecorded release restores the attempt and counts as an abandonment."""
     with db.write(conn):
         now = now or now_ms()
         page = run_pages.release(conn, lease_id)
         if page is None:
             return None
-        to = BLOCKED if page.attempts >= MAX_ATTEMPTS else Q
-        if to is BLOCKED:
-            _block(conn, page, now)
-        payload: dict[str, JsonValue] = {
-            "lease_id": lease_id,
-            "step": page.step,
-            "attempts": page.attempts,
-            "to": to.value,
-            "reason": reason,
-        }
-        events.append(conn, page.run_id, _explorer(lease_id), RELEASED, payload, page_id=page.page_id, ts_ms=now)
+        page = _abandoned(conn, lease_id, page, now, reason)
         fsm.advance(conn, page.run_id)
-        return msgspec.structs.replace(page, status=to)
+        return page
 
 
 def _doubt(conn: sqlite3.Connection, page: RunPage, steps: list[Event], reached: Reached | None, checked: str) -> str:
@@ -721,8 +721,8 @@ def record_page(
     """An explorer's result, in one write: when `facts` is given, computes the finding's own_change from the Code map
     before opening the write; then files the finding, resolves the leased page's obligations, finishes the page DONE
     or BLOCKED, logs page.recorded, and advances the FSM. A VERIFIED stands only when the browser ended on the leased
-    page with a successful text assertion and a description. Missing evidence ends UNVERIFIED or,
-    on a done step with tries left, left OPEN while the step goes back to QUEUED and its next brief gives the why.
+    page with a successful text assertion and a description. Incomplete records leave the lease live.
+    Explicit missing evidence ends UNVERIFIED or, with tries left, stays OPEN for a fresh attempt.
     A criterion is verified only with the `data` used ({AC id: (item, how it was found)}), which is stored and its
     path learned as a `discovered` route value, or when the source and observed inputs establish that the
     result needs no record. A `no_match` criterion is UNVERIFIED."""
@@ -745,6 +745,8 @@ def record_page(
         mine = {o.obligation_id: o for o in obligations.by_step(conn, page.run_id).get((page.page_id, page.step), [])}
         if bad := sorted(set(resolutions) - set(mine)):
             raise ValueError(f"{bad[0]} is not an obligation of {page.run_id} on page {page.route}")
+        if gap and (not gap.strip() or outcome != "done" or resolutions or no_match):
+            raise ValueError("Use --done --missing with a specific reason and no results")
         found, actor = None, _explorer(lease_id)
         steps = [
             e for e in events.of_type(conn, BROWSER_STEP, run_id=page.run_id) if e.payload.get("lease_id") == lease_id
@@ -759,7 +761,7 @@ def record_page(
             and i not in resolutions
             and o.ref not in no_match
             and o.status is ObligationStatus.OPEN
-            and not o.hint
+            and (gap or not o.hint)
             and o.kind in (ObligationKind.IMPACTED_PAGE, ObligationKind.ACCEPTANCE_CRITERION)
         }
         lookup = conn.execute("SELECT failure,scope FROM lookup_leases WHERE lease_id=?", (lease_id,)).fetchone()
@@ -863,10 +865,10 @@ def record_page(
                 why = why or "missing evidence of a different observed result"
             if why:
                 missing[i] = mask(why[:EVIDENCE_CHARS])
-        if missing:
-            resolutions = {i: v for i, v in resolutions.items() if i not in missing}
-            assertions = {r: t for r, t in (assertions or {}).items() if r not in {mine[i].ref for i in missing}}
         _need_data(lease_id, mine, resolutions, data, no_preconditions)
+        if missing and not gap:
+            i = next(iter(missing))
+            raise ValueError(f"#{i} {missing[i]}. Correct the result on lease {lease_id} or use --done --missing")
         for i, o in mine.items():
             if (
                 o.kind is ObligationKind.ACCEPTANCE_CRITERION
@@ -932,16 +934,12 @@ def record_page(
                         doubt = "wrong qualifying record on detail page"
                     else:
                         confirmed[ref] = path if path.startswith("/") else frame
-        if doubt:
-            missing.update(
-                {
-                    i: doubt
-                    for i, v in resolutions.items()
-                    if v[0] is ObligationStatus.FAILED
-                    and mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION
-                    and not mine[i].hint
-                }
-            )
+        if doubt and any(
+            not mine[i].hint
+            and (v[0] is ObligationStatus.VERIFIED or mine[i].kind is ObligationKind.ACCEPTANCE_CRITERION)
+            for i, v in resolutions.items()
+        ):
+            raise ValueError(f"{doubt}. Repeat the check on lease {lease_id} or use --done --missing")
         if not doubt and not missing:
             for ref, path in confirmed.items():
                 route_values.learn(
@@ -964,7 +962,7 @@ def record_page(
                 evidence_cas=evidence,
                 actor=actor,
             )
-        tries_left = outcome == "done" and page.attempts < MAX_ATTEMPTS  # a doubted VERIFIED: the step queued again
+        tries_left = bool(gap) and page.attempts < MAX_ATTEMPTS
         said = obligations.explored(
             conn,
             mine.values(),
@@ -979,7 +977,7 @@ def record_page(
         if said.verified and page.step:
             obligations.satisfy_alternatives(conn, page.run_id)
         done = (
-            run_pages.release(conn, lease_id)
+            run_pages.release(conn, lease_id, recorded=True)
             if said.retry
             else run_pages.finish(
                 conn, lease_id, BLOCKED if outcome == "blocked" else PageQueueStatus.DONE, result_cas=result_cas

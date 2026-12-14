@@ -259,6 +259,7 @@ UPDATE coverage_obligations SET status='UNVERIFIED',waiver_reason='repeat check 
  WHERE kind='acceptance_criterion' AND status='VERIFIED' AND NOT archived
  AND run_id IN (SELECT run_id FROM runs WHERE status NOT IN ('CLOSED','REPORTED','ABORTED'));
 """,
+    "ALTER TABLE run_pages ADD COLUMN abandonments INTEGER NOT NULL DEFAULT 0 CHECK(abandonments >= 0);",
 )
 
 # `map sync` refills these from source, so an old definition of one is dropped and recreated (after a backup).

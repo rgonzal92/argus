@@ -93,7 +93,7 @@ def explorer_page_costs(conn: sqlite3.Connection, *, last_runs: int = 20) -> lis
     brief, browser and CLI output rows of that page. The median values a page the pre-pass cleared (6.3)."""
     rows = conn.execute(
         "SELECT sum(t.est_tokens) FROM token_ledger t WHERE EXISTS (SELECT 1 FROM run_pages rp"
-        " WHERE rp.run_id=t.run_id AND rp.page_id=t.page_id AND rp.attempts>0)"
+        " WHERE rp.run_id=t.run_id AND rp.page_id=t.page_id AND (rp.attempts>0 OR rp.abandonments>0))"
         " AND t.kind IN ('brief','browser_output','cli_output')"
         " AND t.run_id IN (SELECT run_id FROM runs ORDER BY created_ms DESC, id DESC LIMIT ?)"
         " GROUP BY t.run_id, t.page_id",

@@ -124,7 +124,7 @@ def _record(conn: sqlite3.Connection, run_id: str, facts: MapFacts, claim: lease
         looked: dict[str, JsonValue] = {
             "lease_id": claim.lease_id,
             "op": MacroOp.WAIT.value,
-            "target": "",
+            "target": "result",
             "value": "NaN" if broken else "Drift",
             "fields": [research.scope("result")],
             "frame": claim.route,

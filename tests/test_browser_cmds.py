@@ -470,7 +470,12 @@ async def test_bug_reverify_leaves_a_lease_without_steps_to_check(ctx: Ctx) -> N
     dash = claims[ZONE_REPORTS]  # an explorer that recorded a bug without ever going anywhere
     obs = msgspec.structs.replace(e2e.NAN, http_status=500, endpoint="ZoneReportStats")
     bug_id = leases.record_page(
-        conn, dash.lease_id, outcome="done", resolutions={}, finding=leases.Finding(obs, own_change=True)
+        conn,
+        dash.lease_id,
+        outcome="blocked",
+        reason="no navigation",
+        resolutions={},
+        finding=leases.Finding(obs, own_change=True),
     ).bug_id
     assert bug_id is not None
     out = await _ok(browser.bug_reverify, ctx, bug_id)
@@ -485,7 +490,9 @@ async def test_bug_reverify_confirms_a_bug_whose_expected_text_recurs(ctx: Ctx) 
     dash = claims[ZONE_REPORTS]
     await _ok(browser.browser_goto, ctx, dash.lease_id, ZONE_REPORTS)
     finding = leases.Finding(e2e.NAN, own_change=True, expect_text="NaN")  # `run record-page --expect-text NaN`
-    bug_id = leases.record_page(conn, dash.lease_id, outcome="done", resolutions={}, finding=finding).bug_id
+    bug_id = leases.record_page(
+        conn, dash.lease_id, outcome="blocked", reason="badge unavailable", resolutions={}, finding=finding
+    ).bug_id
     assert bug_id is not None
     (first,) = bugs.run_sightings(conn, run_id)  # the goto's Monitor hit (the visible NaN), logged for the lease
     assert first.evidence_cas is not None and ctx.cas.get(first.evidence_cas)
@@ -1488,12 +1495,14 @@ async def test_an_explorer_finds_the_data_a_criterion_needs_and_records_it(ctx: 
     used = ["--data", f"{ac3}={found[1]}", "--found-by", f"{ac3}=units list, status filter Fault"]
     r = invoke(cmd_run.run_record_page, ctx, [*record, *used])
     # The organization assignment at line 56 cannot predict a matching row's label.
-    assert r.exit == 0 and "unsupported setting rule" in r.out, r.out + r.err
-    assert "another try is queued" in r.out
+    assert r.exit == 1 and "unsupported setting rule" in r.err, r.out + r.err
+    assert run_pages.live_lease(conn, lease, now_ms())
+    assert not [e for e in events.of_type(conn, leases.RECORDED, run_id=run_id) if e.payload["lease_id"] == lease]
+    r = invoke(cmd_run.run_record_page, ctx, [lease, "--done", "--missing", "unsupported setting rule"])
+    assert r.exit == 0 and "another try is queued" in r.out
     assert next(o for o in coverage.for_run(conn, run_id) if o.ref == ac3).status is ObligationStatus.OPEN
     (ev,) = [e for e in events.of_type(conn, leases.RECORDED, run_id=run_id) if e.payload["lease_id"] == lease]
-    assert ev.payload["rule"] == record[-1]
-    assert ev.payload["data"] == {ac3: {"item": found[1], "found_by": "units list, status filter Fault"}}
+    assert ev.payload["retry"] == {str(ac.obligation_id): "unsupported setting rule"}
     assert route_values.learned(conn)[UNIT_PAGE][1] != "discovered"
 
 

@@ -485,3 +485,17 @@ async def test_refresh_config_on_an_isolated_lease(tmp_path: Path, cfg: NetConfi
     await pool.stop()
     await pool.stop()
     ctx.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "visible,count,reason", [(False, 0, "hidden"), (True, 0, "No exact visible match"), (True, 2, "2 exact matches")]
+)
+async def test_scoped_wait_explains_why_it_could_not_prove_a_result(visible: bool, count: int, reason: str) -> None:
+    page = Mock(frames=[Mock()])
+    scope = Mock(count=AsyncMock(return_value=1), is_visible=AsyncMock(return_value=visible))
+    matches = scope.get_by_text.return_value.or_.return_value.filter.return_value
+    matches.count = AsyncMock(return_value=count)
+    matches.first.evaluate = AsyncMock(return_value=1)
+    matches.nth.return_value.evaluate = AsyncMock(return_value=1)
+    with pytest.raises(TimeoutError, match=reason):
+        await macros.wait_for_text(page, "Saved", 0, exact=True, scope=scope)

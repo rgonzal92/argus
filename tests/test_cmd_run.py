@@ -626,7 +626,7 @@ def test_claim_page_at_the_configured_cap_points_at_the_live_lease(ctx: Ctx) -> 
     assert last(ok(ctx, cmd_run.run_start, KEY)) == f"next: argus run record-page {lease}"
     out = ok(ctx, cmd_run.run_claim_page, run_id)
     assert "no page claimed" in out and last(out) == f"next: argus run record-page {lease}"
-    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")
+    out = ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--missing", "no scoped result")
     assert last(out) == f"next: argus run claim-page {run_id}"
 
 
@@ -641,7 +641,7 @@ def test_run_brief_prints_the_leases_brief_again(ctx: Ctx) -> None:
     tries = {p.lease_id: p.attempts for p in run_pages.for_run(conn, run_id)}
     assert tries[lease] == 1, "no release, so no second try"
     assert "expected 1 arguments" in call(ctx, cmd_run.run_brief, exit=2).err
-    ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done")
+    ok(ctx, cmd_run.run_record_page, "--lease", lease, "--done", "--missing", "no scoped result")
     assert f"lease {lease} is not live" in call(ctx, cmd_run.run_brief, lease, exit=1).err
 
 
@@ -696,7 +696,7 @@ def _fault_step(ctx: Ctx, acli: Path) -> tuple[str, str, int, int]:
         held = next(p for p in run_pages.for_run(conn, run_id) if p.lease_id == lease)
         if held.step == f"AC-{3}":
             break
-        ok(ctx, cmd_run.run_record_page, lease, "--done")
+        ok(ctx, cmd_run.run_record_page, lease, "--done", "--missing", "no scoped result")
     stepped(ctx, run_id, lease, page_id, "wait")
     (ac,) = mine(conn, run_id, page_id)
     return run_id, lease, page_id, ac
@@ -766,21 +766,25 @@ def test_no_match_records_the_criterion_unverified(ctx: Ctx, acli: Path) -> None
     assert ob.status is ObligationStatus.UNVERIFIED
 
 
-def test_a_verify_with_no_browser_step_is_recorded_unverified_and_the_reply_says_why(ctx: Ctx) -> None:
+def test_a_verify_with_no_browser_step_keeps_the_lease_for_corrections(ctx: Ctx) -> None:
     """No daemon, no session, no step: nothing shows the explorer was on the page, so nothing is VERIFIED."""
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
     first, *_ = ids = mine(conn, run_id, page_id)
     route = next(p.route for p in run_pages.for_run(conn, run_id) if p.page_id == page_id)
     argv = ["--done", "--verified", ",".join(map(str, ids)), "--checked", "it looked fine", *bare(conn, run_id, ids)]
-    out = ok(ctx, cmd_run.run_record_page, lease, *argv)  # a try left: the step is queued again
+    error = call(ctx, cmd_run.run_record_page, lease, *argv, exit=1)
+    assert f"reached no page, leased {route}" in error.err and lease in error.err
+    out = ok(ctx, cmd_run.run_record_page, lease, "--done", "--missing", f"reached no page, leased {route}")
     assert f"#{first} not VERIFIED yet, another try is queued: reached no page, leased {route}" in out
     assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.OPEN}
     out = ok(ctx, cmd_run.run_claim_page, run_id)
     assert f"last try: reached no page, leased {route}" in out.splitlines()
     lease, again = claim_of(ctx, run_id, out)
     assert again == page_id
-    out = ok(ctx, cmd_run.run_record_page, lease, *argv)
+    error = call(ctx, cmd_run.run_record_page, lease, *argv, exit=1)
+    assert f"reached no page, leased {route}" in error.err and lease in error.err
+    out = ok(ctx, cmd_run.run_record_page, lease, "--done", "--missing", f"reached no page, leased {route}")
     assert f"#{first} recorded UNVERIFIED, not VERIFIED: reached no page, leased {route}" in out
     assert {o.status for o in coverage.for_run(conn, run_id) if o.obligation_id in ids} == {ObligationStatus.UNVERIFIED}
     ref = next(o.ref for o in coverage.for_run(conn, run_id) if o.obligation_id == first)
@@ -895,7 +899,18 @@ def test_record_page_keeps_a_failed_calls_status_endpoint_frame_class_and_trace(
     run_id, conn = dispatched(ctx), ctx.db()
     lease, page_id = claim(ctx, run_id)
     trace = f"{0xA1:032x}"
-    argv = [lease, "--done", "--bug", "Saving an item fails", "--symptom", "Save answers 500", "--http-status", "500"]
+    argv = [
+        lease,
+        "--blocked",
+        "--reason",
+        "Save failed",
+        "--bug",
+        "Saving an item fails",
+        "--symptom",
+        "Save answers 500",
+        "--http-status",
+        "500",
+    ]
     argv += ["--endpoint", "post /api/items/42?draft=1", "--error-class", "HttpError", "--trace-id", trace.upper()]
     ok(
         ctx,

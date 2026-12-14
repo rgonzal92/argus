@@ -210,19 +210,19 @@ def test_expire_requeues_and_reports_the_expired_leases(conn: sqlite3.Connection
         run_pages.expire(conn, 200)  # select-then-update: only inside a write transaction
     with db.write(conn):
         expired = run_pages.expire(conn, 200)
-    assert [(e.page_id, e.lease_id, e.status, e.attempts) for e in expired] == [
-        (la.page_id, la.lease_id, PageQueueStatus.CLAIMED, 1)
+    assert [(e.page_id, lid, e.status, e.attempts) for lid, e in expired] == [
+        (la.page_id, la.lease_id, PageQueueStatus.QUEUED, 0)
     ]
     rows = {r.page_id: r for r in run_pages.for_run(conn, run_id)}
     assert (rows[la.page_id].status, rows[la.page_id].lease_id, rows[la.page_id].attempts) == (
         PageQueueStatus.QUEUED,
         None,
-        1,
+        0,
     )
     assert rows[lb.page_id].status is PageQueueStatus.CLAIMED
     assert la.lease_id and not run_pages.heartbeat(conn, la.lease_id, now=210, ttl_ms=100)
     again = run_pages.claim_next(conn, run_id, now=300, ttl_ms=100)
-    assert again and again.page_id == la.page_id and again.attempts == 2  # the engine blocks at two attempts
+    assert again and again.page_id == la.page_id and (again.attempts, again.abandonments) == (1, 1)
 
 
 def test_finish_release_and_requeue(conn: sqlite3.Connection, run_id: str) -> None:
@@ -242,7 +242,7 @@ def test_finish_release_and_requeue(conn: sqlite3.Connection, run_id: str) -> No
     with pytest.raises(ValueError):
         run_pages.finish(conn, lb.lease_id, PageQueueStatus.QUEUED)
     released = run_pages.release(conn, lb.lease_id)
-    assert released and (released.status, released.lease_id, released.attempts) == (PageQueueStatus.QUEUED, None, 1)
+    assert released and (released.status, released.lease_id, released.attempts) == (PageQueueStatus.QUEUED, None, 0)
     blocked = run_pages.release(conn, lc.lease_id, to=PageQueueStatus.BLOCKED)
     assert blocked and blocked.status is PageQueueStatus.BLOCKED
     with pytest.raises(ValueError):
