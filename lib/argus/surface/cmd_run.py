@@ -12,7 +12,7 @@ import msgspec
 from argus.codemap import research
 from argus.codemap.impact import MapFacts
 from argus.core.config import SESSION
-from argus.core.enums import BudgetMode, ObligationStatus, RunMode, Severity
+from argus.core.enums import BudgetMode, ObligationStatus, RunMode, RunStatus, Severity
 from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, TicketSummary
@@ -292,6 +292,10 @@ def run_plan(ctx: Ctx, args: Args) -> str:
             if errors:
                 head += " Resubmit only corrected entries. See `argus run plan --help`.\n" + "\n".join(errors)
             return view.status(ctx.run_summary(run_id), head=head + warning)
+        if run.mode is RunMode.VERIFY and run.status is RunStatus.AWAITING_PLAN_APPROVAL and (approve or answer):
+            research.refresh(conn, ctx.config, ctx.workspace)
+            with db.write(conn):
+                decisions.confirm_pages(conn, run_id)
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif (
@@ -321,6 +325,8 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 base_url=ctx.config.app.base_url,
             )
         else:
+            if run.mode is RunMode.VERIFY:
+                research.refresh(conn, ctx.config, ctx.workspace)
             planner.plan(
                 conn,
                 ctx.cas,

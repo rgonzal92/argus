@@ -22,6 +22,7 @@ import pytest
 
 import twin_workspace as tw
 from argus.codemap import explain, impact
+from argus.codemap import research as mapper
 from argus.codemap.impact import MapFacts
 from argus.core import sanitize
 from argus.core.config import GrafanaConfig, GrafanaTools
@@ -424,6 +425,24 @@ def test_without_review_a_tbd_criterion_is_unverified_and_the_plan_gate_passes(c
     (ac,) = coverage.for_run(ctx.db(), run_id, kind=ObligationKind.ACCEPTANCE_CRITERION)
     assert (ac.status, ac.waiver_reason) == (ObligationStatus.UNVERIFIED, unverified.NOT_SETTLED)
     assert decisions.open_blocking(ctx.db(), KEY, run_id)  # still there for the human, after the Run
+
+
+def test_plan_approval_rechecks_the_map(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
+    rid = _run_id(ok(ctx, cmd_run.run_start, KEY, "--review"))
+    ok(ctx, cmd_run.plan_hydrate, rid)
+    ok(ctx, cmd_run.run_plan, rid, "--research", "[]")
+    assert "--approve" in last(ok(ctx, cmd_run.run_plan, rid))
+    pid = pages.page_id(ctx.db(), "/zone-reports")
+
+    def changed(*args: object) -> None:
+        ctx.db().execute("DELETE FROM page_nodes WHERE page_id=?", (pid,))
+
+    monkeypatch.setattr(mapper, "refresh", changed)
+    refused = call(ctx, cmd_run.run_plan, rid, "--approve", exit=1).err
+    assert "/zone-reports" in refused and "--answer" in refused
+    (question,) = decisions.open_blocking(ctx.db(), KEY, rid, run_only=True)
+    ok(ctx, cmd_run.run_plan, rid, "--answer", str(question.decision_id), "yes")
+    assert "PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, rid, "--approve")
 
 
 def test_a_pasted_ticket_hydrates_without_jira(ctx: Ctx, acli: Path) -> None:

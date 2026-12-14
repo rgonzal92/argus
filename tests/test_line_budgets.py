@@ -27,14 +27,14 @@ from conftest import ROOT
 # VERIFY reliability work may raise measured shortfalls by 600 in total, up to 15,984.
 BUDGETS = {
     "core": 1303,
-    "store": 1481,
+    "store": 1487,
     "codemap": 2884,
     "integrations": 4645,
-    "engine": 2637,
+    "engine": 2652,
     "views": 590,
-    "surface": 1985,
+    "surface": 1991,
 }
-LIB_TOTAL = 15_525
+LIB_TOTAL = 15_552
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

@@ -46,6 +46,18 @@ TICKET = {
 }
 
 
+def declare_routes(conn: sqlite3.Connection) -> None:
+    """Back the fixture's pages with a current frontend route index."""
+    conn.execute("INSERT INTO repos(repo_id,root,role,head_sha) VALUES('web','.','frontend','head')")
+    conn.execute(
+        "INSERT INTO indexed_files(repo_id,rel_path,blake3_hash,lang,last_synced_ms) "
+        "VALUES('web','routes.ts','a','ts',1)"
+    )
+    conn.execute("""INSERT INTO code_nodes(node_id,repo_id,rel_path,kind,name,terms)
+                    SELECT page_id,'web','routes.ts','route',route_pattern,route_pattern FROM pages""")
+    conn.execute("INSERT INTO page_nodes SELECT page_id,page_id FROM pages")
+
+
 def screen_facts(conn: sqlite3.Connection, *, fault: bool = False) -> str:
     facts = []
     for i, route in enumerate(["/zone-reports", "/devices/units"] + ["/devices/units/:unitId/:tabId"] * fault, 1):

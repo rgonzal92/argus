@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from argus.core.fingerprint import normalize_route
 from argus.core.models import PartialHistory, encode_json
 from argus.core.models import best_route as best_route
-from argus.store import research
+from argus.store import decisions, research
 
 
 def map_coverage(conn: sqlite3.Connection, files: set[str]) -> str:
@@ -67,9 +67,14 @@ def ensure_page(conn: sqlite3.Connection, route_pattern: str) -> int:
 
 
 def hosts(
-    conn: sqlite3.Connection, *, declared: bool = False, rules: dict[str, research.Serving | None] | None = None
+    conn: sqlite3.Connection,
+    *,
+    declared: bool = False,
+    run_id: str | None = None,
+    rules: dict[str, research.Serving | None] | None = None,
 ) -> dict[str, tuple[str, int, research.Serving | None]]:
     rules = research.servings(conn) if rules is None else rules
+    approved = decisions.approved_pages(conn, run_id) if declared and run_id else set()
     rows = conn.execute(
         """SELECT route_pattern,page_id,(SELECT count(DISTINCT CASE
             WHEN owner.value LIKE 'comp:@%#%' AND substr(owner.value,7,1) NOT IN ('.','/') THEN owner.value
@@ -77,9 +82,10 @@ def hosts(
         FROM page_nodes pn JOIN code_nodes r USING(node_id) JOIN json_each(r.attrs,'$.owners') owner
         WHERE pn.page_id=pages.page_id AND instr(r.name,'*')=0)
         FROM pages WHERE host_route IS NULL AND
-        (NOT ? OR EXISTS (SELECT 1 FROM page_nodes pn JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
+        (NOT ? OR page_id IN (SELECT value FROM json_each(?)) OR EXISTS (
+        SELECT 1 FROM page_nodes pn JOIN code_nodes USING(node_id) JOIN repos USING(repo_id)
         WHERE pn.page_id=pages.page_id AND role='frontend' AND head_sha IS NOT NULL AND kind='route'))""",
-        (declared,),
+        (declared, encode_json(approved).decode()),
     )
     candidates = [
         (

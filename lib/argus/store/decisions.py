@@ -80,6 +80,29 @@ def ask(
     return int(row[0])
 
 
+PAGE_CONFIRM = "page:"
+
+
+def approved_pages(conn: sqlite3.Connection, run_id: str) -> set[int]:
+    return {
+        pid
+        for (pid,) in conn.execute(
+            """SELECT page_id FROM decisions JOIN pages USING(page_id)
+            WHERE run_id=? AND gate='plan' AND blocking AND bug_id IS NULL
+            AND assumption=? || route_pattern AND answer='yes'""",
+            (run_id, PAGE_CONFIRM),
+        )
+    }
+
+
+def pending_pages(conn: sqlite3.Connection, run_id: str, pending: list[int]) -> None:
+    conn.execute(
+        """UPDATE decisions SET blocking=decision_id IN (SELECT value FROM json_each(?))
+        WHERE run_id=? AND gate='plan' AND page_id IS NOT NULL AND answer IS NULL AND instr(assumption,?)=1""",
+        (msgspec.json.encode(pending).decode(), run_id, PAGE_CONFIRM),
+    )
+
+
 def get(conn: sqlite3.Connection, decision_id: int) -> Decision | None:
     row = conn.execute(f"SELECT {_COLS} FROM decisions WHERE decision_id = ?", (decision_id,)).fetchone()
     return _decision(row) if row else None
