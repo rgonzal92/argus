@@ -89,7 +89,7 @@ last use. The server can expire the session sooner. A cookie expiry date alone c
 
 ## Choose a workflow
 
-Use these skills in Claude Code from the Workspace.
+Use these 13 skills in Claude Code from the Workspace.
 
 | Skill | Use it to |
 |---|---|
@@ -104,7 +104,21 @@ Use these skills in Claude Code from the Workspace.
 | `/argus:reverify <bug>` | Replay a suspected bug in a fresh browser context. |
 | `/argus:bug <bug>` | Review duplicates, manage a finding or stage a bug draft. |
 | `/argus:publish <draft>` | Preview and approve one Jira ticket or verification comment. |
-| `/argus:feedback --days 7` | Review delays, retries and costs using counts. |
+| `/argus:feedback --days 7` | Review recent blocked steps, failed replays and token costs. |
+| `/argus:debrief` | Turn problems with Argus in this chat into one prompt for your private builder chat. |
+
+### Report problems with Argus
+
+1. Run `/argus:debrief` in the work chat while the details are still visible. You can use `/debrief` if the name is free.
+2. **Review every line before copying.** Remove any remaining private details. The work laptop cannot check the private deny-term list.
+3. Paste only the reviewed block into your private builder chat. Keep the observations out of tracked files.
+
+The Debrief groups repeated problems and keeps successful workarounds. It leaves out bugs in the app.
+It calls no tools, changes no files and sends nothing to Jira. If nothing can be reported safely, you get one line explaining why.
+Earlier messages can drop out of view. Explorer and Mapper retries are visible only when reported to the Coordinator.
+
+For counts, use `/argus:feedback`. Its shareable file, `CLEAN_DIAG.json`, contains only integer counts.
+Neither the feedback report nor the file includes internal subagent retry counts.
 
 ### Read-only criterion research
 
