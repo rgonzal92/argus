@@ -234,12 +234,16 @@ def repro_plan(
     elif ev.actor == SWEEP_ACTOR:
         why = f"the backend sweep found it in the logs, which no page shows: read `argus bug show {bug_id}` and decide"
     elif ev.page_id is not None and (route := pages.route(conn, ev.page_id)):
-        path, unset = (
-            (observed_path, ()) if observed_path else route_values.resolve(conn, route, route_params or {}, ev.run_id)
-        )
-        steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
-        names = ", ".join(f":{n}" for n in unset)
-        why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""
+        why = route_values.entry_instruction(conn, route)
+        if not why:
+            path, unset = (
+                (observed_path, ())
+                if observed_path
+                else route_values.resolve(conn, route, route_params or {}, ev.run_id)
+            )
+            steps += [] if unset else [MacroStep(op=MacroOp.GOTO, target=path)]
+            names = ", ".join(f":{n}" for n in unset)
+            why = f"no value for {names} was learned and [app.route_params] sets none" if unset else ""
     keys = tuple(str(v) for v in (bug.http_status, bug.endpoint, bug.error_class) if v)
     return ReproPlan(
         ev.run_id, bug_id, run.build, bug.page_id, tuple(steps), tuple(texts), keys, why, observed_path, graphql

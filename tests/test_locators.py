@@ -13,9 +13,9 @@ import msgspec
 import pytest
 from playwright.async_api import Page
 
-from argus.core.enums import SignalKind
-from argus.core.models import FRAME_SEP, Locator
-from argus.integrations import locators
+from argus.core.enums import MacroOp, SignalKind
+from argus.core.models import FRAME_SEP, Locator, MacroStep
+from argus.integrations import locators, macros
 from argus.integrations.browser_pool import Lease
 from argus.integrations.locators import (
     LocatorMiss,
@@ -24,7 +24,7 @@ from argus.integrations.locators import (
     ref_role_name,
     resolve,
 )
-from argus.integrations.session import LeaseBrowser, Session
+from argus.integrations.session import LeaseBrowser, Session, SessionError
 from argus.integrations.snapshot import snapshot
 from argus.store import db, events
 from argus.store.navigation import get_locator, save_locator
@@ -127,6 +127,31 @@ async def test_an_unknown_intent_or_a_miss_on_every_anchor_raises(admin: Lease, 
 
 
 @BROWSER
+async def test_a_reused_id_and_selector_cannot_override_the_saved_name(admin: Lease, twin_store: TwinStore) -> None:
+    page = await admin.page()
+    pid = _page_id(twin_store, "/locator-reused")
+    original = Locator(
+        page_id=pid, intent="save", test_id="save-v1", aria_role="button", aria_name="Save", stable_selector="#save"
+    )
+    save_locator(twin_store.conn, original, "a")
+    await page.set_content(V1)
+    found = await resolve(twin_store.conn, page, pid, "save")
+    for changed in (V1.replace(">Save<", ">Delete<"), V1.replace("<button", '<button aria-label="Delete"'), "<main/>"):
+        await page.set_content(changed)
+        assert await found.target.count() == 0
+        with pytest.raises(LocatorMiss):
+            await resolve(twin_store.conn, page, pid, "save", settle_ms=10)
+        assert get_locator(twin_store.conn, pid, "save") == original
+    await page.set_content("<button>Save</button>")
+    fallback = await resolve(twin_store.conn, page, pid, "save", settle_ms=10)
+    assert fallback.stored == original and not fallback.healed
+    await page.set_content(V1)
+    again = await resolve(twin_store.conn, page, pid, "save")
+    assert again.anchor == "test_id" and not again.healed
+    assert _row(twin_store, pid, "save")["heal_count"] == 0
+
+
+@BROWSER
 async def test_a_lost_role_and_name_heals_once_and_marks_an_a11y_regression(
     admin: Lease, twin_store: TwinStore
 ) -> None:
@@ -148,7 +173,7 @@ async def test_a_lost_role_and_name_heals_once_and_marks_an_a11y_regression(
     assert (r.anchor, r.healed, r.a11y_regressed) == ("stable_selector", True, True)
     row = _row(twin_store, pid, "save button")
     assert (row["heal_count"], row["a11y_regressed"], row["test_id"]) == (1, 1, "save-v2")
-    assert (row["aria_role"], row["aria_name"]) == (None, None)  # the anchor that no longer matches is dropped
+    assert (row["aria_role"], row["aria_name"]) == (None, "Save")  # the saved name still guards future actions
     signal = twin_store.conn.execute(
         "SELECT kind, sig_key, sample FROM signals WHERE page_id = ? AND kind = ?", (pid, SignalKind.WCAG.value)
     ).fetchone()
@@ -319,6 +344,24 @@ async def test_a_ref_in_the_iframe_becomes_an_intent_with_its_frame_chain(
 
 
 @pytest.mark.asyncio
+async def test_temporary_id_miss_cannot_authorize_a_scoped_replay(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = ensure_page(conn, "/form")
+    original = Locator(page_id=pid, intent="save", aria_role="button", aria_name="Save", test_id="old")
+    save_locator(conn, original, "a")
+    page = Mock(spec=Page)
+    page.get_by_test_id.return_value.and_.return_value.count = AsyncMock(return_value=0)
+    page.get_by_role.return_value.count = AsyncMock(return_value=1)
+    page.get_by_role.return_value.evaluate = AsyncMock(return_value={})
+    monkeypatch.setattr(locators, "_attached", AsyncMock())
+    step = MacroStep(op=MacroOp.WAIT, target="save", value="Save")
+    with pytest.raises(LocatorMiss, match="fresh check"):
+        await macros.run_step(conn, Mock(page=AsyncMock(return_value=page)), step, base_url="", fallback_page_id=pid)
+    assert get_locator(conn, pid, "save") == original
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("matches", [0, 1, 2])
 async def test_only_a_unique_fallback_can_replace_a_missing_role(
     conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, matches: int
@@ -330,6 +373,8 @@ async def test_only_a_unique_fallback_can_replace_a_missing_role(
     page = Mock(spec=Page)
     page.get_by_role.return_value.count = AsyncMock(return_value=0)
     target = page.locator.return_value
+    target.and_.return_value = target
+    page.get_by_test_id.return_value.and_.return_value = page.get_by_test_id.return_value
     target.count = AsyncMock(return_value=matches)
     target.evaluate = AsyncMock(return_value={"testId": "new", "selector": "#save"})
     page.get_by_test_id.return_value.count = AsyncMock(return_value=1)
@@ -362,6 +407,7 @@ async def test_frame_ref_keeps_only_unique_anchors_and_disposes_handles(unique: 
     root.get_by_test_id.return_value.count = AsyncMock(return_value=2)
     root.locator.return_value.count = AsyncMock(return_value=2)
     root.get_by_role.return_value.count = AsyncMock(return_value=1 if unique else 2)
+    root.get_by_role.return_value.evaluate_all = AsyncMock(return_value=True)
     loc = await anchors_from_ref(page, 1, "e2", '- button "Save" [ref=e2]')
     owner.dispose.assert_awaited_once()
     handle.dispose.assert_awaited_once()
@@ -371,3 +417,45 @@ async def test_frame_ref_keeps_only_unique_anchors_and_disposes_handles(unique: 
         )
     else:
         assert loc is None
+
+
+@BROWSER
+@pytest.mark.parametrize("mapped", [True, False])
+async def test_a_name_moved_to_another_element_cannot_be_clicked(
+    admin: Lease, twin: Twin, twin_store: TwinStore, mapped: bool
+) -> None:
+    page = await admin.page()
+    if mapped:
+        await page.goto(app_url(twin, "/devices/units"))
+    await page.set_content(V1 + "<button>Other</button>")
+    snap = await snapshot(page)
+    match = re.search(r'button "Save" \[ref=(e\d+)\]', snap)
+    assert match
+    await page.locator("button").evaluate_all("els => { els[0].textContent='Delete'; els[1].textContent='Save' }")
+    await page.evaluate("document.addEventListener('click', () => document.title = 'clicked')")
+    browser = LeaseBrowser(admin, twin_store.conn, app_url(twin, "/"), None, None, "tester", None)
+    with pytest.raises(SessionError, match="name changed"):
+        await browser.act(MacroOp.CLICK, match[1], "", refs=snap)
+    assert await page.title() != "clicked"
+
+
+@BROWSER
+async def test_repeated_names_do_not_merge_save_buttons(admin: Lease, twin_store: TwinStore) -> None:
+    page = await admin.page()
+    pid = _page_id(twin_store, "/two-saves")
+    await page.set_content('<button id="one"><span>Save</span></button><button id="two"><span>Save</span></button>')
+    snap = await snapshot(page)
+    refs = re.findall(r'button "Save" \[ref=(e\d+)\]', snap)
+    assert len(refs) == 2
+    for ref in refs:
+        offered = await anchors_from_ref(page, pid, ref, snap)
+        assert offered
+        save_locator(twin_store.conn, locators.claim(twin_store.conn, offered), "a")
+    for intent in ("#one", "#two"):
+        match = await resolve(twin_store.conn, page, pid, intent)
+        await match.target.click()
+        assert await page.evaluate("document.activeElement.id") == intent[1:]
+        assert not match.a11y_regressed and not match.healed
+    await page.locator("#one").evaluate("el => el.remove()")
+    with pytest.raises(LocatorMiss):
+        await resolve(twin_store.conn, page, pid, "#one", settle_ms=10)

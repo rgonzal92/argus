@@ -29,7 +29,7 @@ from argus.core.fingerprint import bug_fingerprint
 from argus.core.models import Bug, BugObservation, Fixture, JsonValue, PartialHistory, RunRecord
 from argus.engine import fsm, summary, sweeps, triage, unverified
 from argus.engine.ports import BROWSER_STEP, NET_TRACE, Hit
-from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, run_pages, runs
+from argus.store import bugs, coverage, db, decisions, drafts, events, fixtures, research, run_pages, runs
 from argus.store.pages import ensure_page
 from argus.views import run as view
 from argus.views import tables
@@ -427,6 +427,18 @@ def test_historical_sighting_needs_a_new_observation(conn: sqlite3.Connection) -
     current = _run(conn)
     assert _observe(conn, current.run_id) == bug
     assert triage.repro_plan(conn, bug) is not None
+
+
+def test_indirect_replay_requires_a_recorded_entry(conn: sqlite3.Connection) -> None:
+    run = _run(conn)
+    bug = _observe(conn, run.run_id, actor="prepass")
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+        (research.scope("route:/dashboard"), '{"mode":"overlay","entry":"Details"}'),
+    )
+    plan = triage.repro_plan(conn, bug)
+    assert plan and not plan.steps and "Open the overlay through Details" in plan.skip_reason
+    assert "route_params" not in plan.skip_reason
 
 
 def test_repro_plan_falls_back_to_sample_route_for_prepass_and_is_empty_without_goto(conn: sqlite3.Connection) -> None:

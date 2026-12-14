@@ -22,10 +22,10 @@ from argus.core.enums import MacroOp
 from argus.core.models import JsonValue, MacroStep, NavMacro
 from argus.core.sanitize import mask
 from argus.integrations.browser_pool import Lease
-from argus.integrations.locators import LocatorMiss, resolve
+from argus.integrations.locators import TEST_ID, LocatorMiss, resolve
 from argus.integrations.netlayer import is_staging
 from argus.integrations.reach import declared, redirect
-from argus.store import events
+from argus.store import events, route_values
 from argus.store.navigation import record_replay, save_macro
 from argus.store.pages import page_for_path, route
 from argus.store.write_queue import awrite
@@ -187,7 +187,7 @@ async def run_step(
         if not declared(
             conn, step.target, run_id, lease.network.cfg.route_params if isinstance(lease, Lease) else None
         ):
-            raise LocatorMiss("No current route declaration")
+            raise LocatorMiss(route_values.entry_instruction(conn, step.target) or "No current route declaration")
         url = urljoin(base_url, step.target)
         await page.goto(url, timeout=timeout_ms)
         return url if isinstance(lease, Lease) else ""
@@ -200,7 +200,7 @@ async def run_step(
             scoped = None
             if step.target:
                 hit = await resolve(conn, page, fallback_page_id, step.target, build=build, run_id=run_id, actor=actor)
-                if hit.healed or not hit.stored.test_id:
+                if hit.healed or hit.anchor != TEST_ID:
                     raise LocatorMiss("Scoped waits require a fresh check")
                 scoped = hit.target
             await wait_for_text(

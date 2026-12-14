@@ -14,9 +14,11 @@ import pytest
 from argus.core.enums import MacroOp, PrepassResult, Severity, SignalKind
 from argus.core.models import BugObservation, MacroStep, MonitorHit, NavMacro, PageOutcome, PageTask, ReproPlan
 from argus.integrations import audits, macros, monitors, probes, reach, runtime
+from argus.integrations.locators import LocatorMiss
 from argus.integrations.netlayer import CallRecord
 from argus.integrations.page_check import LeaseRepro, check
-from argus.store import db, navigation, route_values
+from argus.integrations.session import LeaseBrowser, SessionError
+from argus.store import db, navigation, research, route_values
 from argus.store.cas import CAS
 from argus.store.pages import ensure_page
 
@@ -154,6 +156,41 @@ def test_a_sign_in_screen_ends_the_check_as_expired(conn: sqlite3.Connection, ca
     out = _check(conn, cas, browser, _task(conn, "/orders"))
     assert out.auth_expired and out.result is PrepassResult.ERROR and "sign-in expired" in out.error
     assert out.evidence_cas == (cas.put(SHOT),) and browser.probed == []  # nothing else ran on a sign-in screen
+
+
+@pytest.mark.parametrize("mode", ["popup", "frame", "overlay"])
+def test_indirect_navigation_needs_an_entry_not_a_parameter(conn: sqlite3.Connection, cas: CAS, mode: str) -> None:
+    task = _task(conn, "/orders/:id")
+    _pages(conn, "/orders")
+    detail = msgspec.json.encode({"mode": mode, "entry": "Details"}).decode()
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')", (research.scope("route:" + task.route), detail)
+    )
+    browser = Memory(conn)
+    out = _check(conn, cas, browser, task, id="42")
+    assert out.result is PrepassResult.ERROR and browser.opened == []
+    assert f"Open the {mode} through Details" in out.error and "route_params" not in out.error
+    assert not route_values.direct(conn, "/orders/42")
+    assert route_values.entry_instruction(conn, "/orders/42") == out.error
+
+
+@pytest.mark.asyncio
+async def test_live_and_replayed_goto_explain_the_entry(conn: sqlite3.Connection) -> None:
+    task = _task(conn, "/orders/:id")
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+        (research.scope("route:" + task.route), '{"mode":"popup","entry":"Details"}'),
+    )
+    page = Mock(goto=AsyncMock())
+    lease = Mock(page=AsyncMock(return_value=page))
+    live = LeaseBrowser(lease, conn, BASE, None, None, "tester", None)
+    with pytest.raises(SessionError, match="popup through Details"):
+        await live.open(BASE + "/orders/42")
+    with pytest.raises(LocatorMiss, match="popup through Details"):
+        await macros.run_step(
+            conn, lease, MacroStep(op=MacroOp.GOTO, target="/orders/42"), base_url=BASE, fallback_page_id=task.page_id
+        )
+    page.goto.assert_not_awaited()
 
 
 def test_a_route_part_with_no_value_is_learned_from_the_page_above_or_is_an_error(

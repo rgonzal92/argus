@@ -258,11 +258,11 @@ def brief(
     if not unset and not route_values.direct(conn, path, run.run_id, route_params):
         unset = ("current route declaration or confirmed parameters",)
     names, up = ", ".join(f":{n}" for n in unset), route_values.above(conn, page.route) or "/"
-    start = f"reach it through the app's links and test it there, from: argus browser goto {up} --lease {page.lease_id}"
-    if (serving := research.serving(conn, page.route)) and serving.mode in ("popup", "overlay", "frame"):
-        start = f"Open the {serving.mode} through {serving.entry}. Never open the target directly."
-    if "browser goto" in start:
-        start += " --lookup" * bool(page.step)
+    indirect = route_values.entry_instruction(conn, page.route)
+    start = route_values.entry_instruction(conn, up) or (
+        f"reach it through the app's links and test it there, from: argus browser goto {up} --lease {page.lease_id}"
+        + " --lookup" * bool(page.step)
+    )
     seen = events.of_type(conn, PREPASS_PAGE, run_id=run.run_id, page_id=page.page_id)
     last = seen[-1].payload if seen else {}
     found = [f"- {f}" for f in hits] if isinstance(hits := last.get("found"), list) else []
@@ -273,10 +273,13 @@ def brief(
         f" pre-pass {page.prepass.value if page.prepass else 'none'}",
         *(f"Required #{o.obligation_id} {o.ref}" for o in owed_rows if page.step),
         *_last_try(conn, page),
-        f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
-        if unset
-        else f"Open it: argus browser goto {path} --lease {page.lease_id}" + " --lookup" * bool(page.step),
-        *([] if unset else [f"If the goto fails or the page reads as not found, {start}"]),
+        indirect
+        or (
+            f"No path to open: no value for {names} was learned (a visited URL, a link, the ticket); {start}"
+            if unset
+            else f"Open it: argus browser goto {path} --lease {page.lease_id}" + " --lookup" * bool(page.step)
+        ),
+        *([] if unset or indirect else [f"If the goto fails or the page reads as not found, {start}"]),
         "Record --blocked only when that fails too, with --reason naming the step that failed.",
         f"Record: argus run record-page --lease {page.lease_id} --done | --blocked, resolving obligations by id;"
         ' use browser wait "<text>" --scope <ref>, then --verified <ids> --checked "<check>" --expected "<text>"'

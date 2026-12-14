@@ -1091,6 +1091,28 @@ def _rich_page(conn: sqlite3.Connection, budget: BudgetMode, *, huge: int = 1) -
     return run, _claimed(conn, run.run_id, page_id)
 
 
+def test_indirect_brief_does_not_invent_a_missing_parameter(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+        (research.scope("route:" + page.route), '{"mode":"popup","entry":"Details"}'),
+    )
+    with db.write(conn):
+        text = leases.brief(conn, run, page, cap=1200)
+    assert "Open the popup through Details" in text and "no value for" not in text and "browser goto" not in text
+
+
+def test_a_popup_is_not_a_direct_fallback_for_a_child_route(conn: sqlite3.Connection) -> None:
+    run, page = _rich_page(conn, B.STANDARD)
+    ensure_page(conn, "/items")
+    conn.execute(
+        "INSERT INTO research VALUES(?,'serving',?,'[]','{}')",
+        (research.scope("route:/items"), '{"mode":"overlay","entry":"Items"}'),
+    )
+    text = leases.brief(conn, run, page, cap=1200)
+    assert "Open the overlay through Items" in text and "browser goto /items" not in text
+
+
 def test_the_brief_gives_the_path_to_open_or_names_the_parts_without_a_value(conn: sqlite3.Connection) -> None:
     """A brief once named the route pattern only: an explorer that opened '/items/:itemId' as written got a 404."""
     run, page = _rich_page(conn, B.STANDARD)

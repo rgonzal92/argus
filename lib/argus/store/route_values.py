@@ -216,22 +216,35 @@ def resolve(
         return path, ("unconfirmed record combination",)
     if not serving.allows(fields):
         return path, ("unconfirmed screen parameters",)
-    if serving.mode in ("frame", "overlay", "popup"):
+    if serving.indirect:
         return path, (serving.mode + " via " + serving.entry,)
     return selected_path(serving.prefix(route) + path, fields), missing
+
+
+def entry_instruction(conn: sqlite3.Connection, target: str) -> str:
+    """A stored pattern or concrete URL that must be opened using the app's own controls."""
+    rules = research.servings(conn)
+    serving = rules.get(research.scope("route:" + target))
+    if not serving and rules:
+        routes = hosts(conn, rules=rules)
+        if hit := best_route(urlsplit(target).path, routes):
+            serving = routes[hit][2]
+    if serving and serving.indirect:
+        return f"Open the {serving.mode} through {serving.entry}. Never open the target directly."
+    return ""
 
 
 def direct(
     conn: sqlite3.Connection, url: str, run_id: str | None = None, configured: RouteParams | None = None
 ) -> bool:
     if not conn.execute("SELECT 1 FROM repos WHERE role='frontend'").fetchone():
-        return True
+        return not entry_instruction(conn, url)
     path = urlsplit(url).path
     routes = hosts(conn, declared=True, run_id=run_id)
     if not (hit := best_route(path, routes)):
         return False
     route, _, serving = routes[hit]
-    if not route or (serving and serving.mode not in ("module", "shell")):
+    if not route or (serving and serving.indirect):
         return False
     return valid(conn, route, url, run_id, serving, configured)
 

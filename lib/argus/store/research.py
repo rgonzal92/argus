@@ -37,6 +37,10 @@ class Serving(Struct, frozen=True):
     marker: str = ""
     groups: tuple[dict[str, tuple[str, ...]], ...] = ()
 
+    @property
+    def indirect(self) -> bool:
+        return self.mode in ("frame", "overlay", "popup")
+
     def allows(self, fields: dict[str, str]) -> bool:
         return any(all(fields.get(k) in vals for k, vals in group.items()) for group in self.groups or (self.tabs,))
 
