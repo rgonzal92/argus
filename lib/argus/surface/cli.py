@@ -60,8 +60,8 @@ PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # lib/argus; 
 USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op> --help`; a test parses each synopsis
     "env check": ("", "GET the app's Build and health paths on staging"),
     "run start": (
-        "<ticket> [--budget <mode>] [--tenant <t>] [--review] | --explore --target <route>",
-        "start a Run: verify a ticket, or explore pages",
+        "<ticket key or number> [--budget <mode>] [--tenant <t>] [--review] | --explore --target <route>",
+        "start or resume one ticket (PROJ-123 or 123 using jira.project_key), or explore pages",
     ),
     "run plan": (
         "<run> [--research <json|@path|->] [--page <route>] [--approve | --replan | --answer <id> <text>] "

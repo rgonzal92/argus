@@ -98,7 +98,7 @@ Use these 13 skills in Claude Code from the Workspace.
 | `/argus:inbox` | Find assigned tickets, open runs, questions and drafts. |
 | `/argus:map PROJ-123` | Refresh the code map and find affected pages. |
 | `/argus:explain /checkout` | Trace a page, symbol or ticket through the code. Add `--jira` for history. |
-| `/argus:verify PROJ-123` | Check a ticket against staging and report the QA status. |
+| `/argus:test PROJ-123` | Check one ticket against staging and report the QA status. Use `/test 123` for your configured project. |
 | `/argus:explore /checkout` | Investigate a page without a ticket. |
 | `/argus:triage ci.log` | Classify failures in a Playwright or pytest log. |
 | `/argus:reverify <bug>` | Replay a suspected bug in a fresh browser context. |
@@ -178,6 +178,12 @@ reason. Older Runs retain their original results and available evidence.
 
 ### Verify, review and report
 
+Use `/test 123` or `/argus:test 123` to test one ticket. Use the full command name if another skill uses `/test`.
+For example, with `project_key = "PROJ"` under `[jira]` in `.argus/config.toml`, both commands test `PROJ-123`.
+This setting also controls where Argus files new bugs. To test a different project or leave the setting empty,
+give the full key, such as `/test PROJ-123`. A number without a configured project stops before a Run starts.
+Only this skill and its shell command `argus run start 123` accept ticket numbers alone.
+
 Before testing, VERIFY reads the deployed Build through your signed-in session.
 Set `[env] version_path` in `.argus/config.toml` to the app's version endpoint.
 Set `build_key` to the field in its JSON response, for example `meta.build`.
@@ -185,12 +191,13 @@ The default field is `build`. It must hold a nonblank string or a number.
 
 If VERIFY stops because the Build is unknown, check those settings and run
 `argus env check`. Look for the Build itself, even if the service says healthy.
-Once it appears, resume with `/argus:verify <run>` to retry the Pre-pass on the same Run.
+Once it appears, resume with `/argus:test <run>` to retry the Pre-pass on the same Run.
 EXPLORE can continue without a Build.
 
-1. Start with `/argus:verify PROJ-123`. Add `--review` to pause for plan approval and decisions at close.
+1. Start with `/test 123`. Use `/test 123 --review` to pause for plan approval and decisions at close.
+   Use `/test 123 --budget deep` for deeper coverage. The number and full key resume the same open Run for that tenant.
 2. Check `argus run status <run>` in a shell. Follow the last `next:` command. Resume in Claude Code with
-   `/argus:verify <run>` or `/argus:explore <run>`.
+   `/argus:test <run>` or `/argus:explore <run>`.
 3. If prompted, sign in, restore a missing tool or supply a missing route value in `[app.route_params]`.
    At a review pause, answer questions, approve the plan or decide whether to retry or waive a check.
 4. Read the path printed by `argus run report <run>`. Default verification can finish **BLOCKED** with

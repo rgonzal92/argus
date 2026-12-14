@@ -397,9 +397,39 @@ def test_run_needs_login_and_refuses_account_selection(ctx: Ctx) -> None:
     call(ctx, cmd_run.run_start, KEY, "--persona", "anon", exit=2)
 
 
-@pytest.mark.parametrize("key", ["10248", KEY.lower(), f"{KEY} "])
+def test_ticket_number_uses_the_configured_project_and_resumes_by_full_key(ctx: Ctx) -> None:
+    with (ctx.argus_dir / "config.toml").open("a", encoding="utf-8") as config:
+        config.write('\n[jira]\nproject_key = "DEMO"\n')
+    out = ok(ctx, cmd_run.run_start, "7", "--review", "--budget", "deep", "--tenant", "acme")
+    run_id = _run_id(out)
+    run = runs.get(ctx.db(), run_id)
+    assert run and run.ticket_key == KEY and KEY in out
+    assert run.review and run.budget == BudgetMode.DEEP and run.tenant == "acme"
+    for ticket in (KEY, "7"):
+        again = ok(ctx, cmd_run.run_start, ticket, "--tenant", "acme")
+        assert again.startswith(f"resumed {run_id}: an open Run for {KEY}")
+    assert AC1 in ok(ctx, cmd_run.plan_hydrate, run_id)
+    other = ok(ctx, cmd_run.run_start, "PROJ-7", "--tenant", "acme")
+    assert "PROJ-7" in other and _run_id(other) != run_id
+
+
+def test_ticket_number_without_a_project_never_guesses_from_an_open_run(ctx: Ctx) -> None:
+    ok(ctx, cmd_run.run_start, KEY)
+    before = _runs(ctx)
+    r = call(ctx, cmd_run.run_start, "7", "--review", exit=2)
+    assert "project_key" in r.err and ".argus/config.toml" in r.err and "PROJ-123" in r.err
+    assert _runs(ctx) == before
+
+
+@pytest.mark.parametrize("args", [("7", "8"), (KEY, "7"), ("--explore", "--target", "/dashboard", "7")])
+def test_run_start_refuses_extra_tickets_before_writing(ctx: Ctx, args: tuple[str, ...]) -> None:
+    before = _runs(ctx)
+    assert "arguments" in call(ctx, cmd_run.run_start, *args, exit=2).err
+    assert _runs(ctx) == before
+
+
+@pytest.mark.parametrize("key", ["", "-7", "7.5", "7,8", "７", KEY.lower(), f"{KEY} "])
 def test_run_start_refuses_what_is_not_a_ticket_key_before_writing(ctx: Ctx, key: str) -> None:
-    """`run start 10248 --review` made a Run that only plan hydrate refused (a work PC, e5ca044)."""
     before = _runs(ctx)
     r = call(ctx, cmd_run.run_start, key, "--review", exit=2)
     assert r.err.startswith(f"argus: not a ticket key: {key!r} (expected PROJ-123)")

@@ -188,9 +188,9 @@ Not in the stack, although the roadmap names them: Zustand, Redux. Their rules a
 | (new) | `/argus:update` | Reconcile the Workspace with the installed plugin after a reload. |
 | `qa-login` | No skill | `argus auth login`. A human signs in. |
 | `qa-inbox` | `/argus:inbox` | |
-| `qa-verify` | `/argus:verify` | |
-| `qa-plan` | `/argus:verify --review` | The Run stops at plan approval. |
-| `qa-run` | `/argus:verify` on an existing Run | The FSM resumes; no separate skill. |
+| `qa-verify` | `/argus:test PROJ-123` | `/test 123` uses the configured Jira project when the short command name is free. |
+| `qa-plan` | `/argus:test PROJ-123 --review` | The Run stops at plan approval. |
+| `qa-run` | `/argus:test <run>` | The FSM resumes the existing Run. |
 | `qa-explore` | `/argus:explore` | |
 | `qa-init` | `/argus:map` | |
 | `qa-memory` | No skill | The CLI commands are called directly. |
@@ -789,6 +789,7 @@ One engine module writes obligations, `engine/obligations.py`, with one function
 ### 6.7 Resuming in another session
 
 - `run status` prints the Run's state and the one command that moves it forward. All state is in `runs` and the ledger; nothing depends on a session. It offers `run claim-page` only when a claim can succeed: with `max_explorers` leases live across all Runs, or a `lean` Run already holding one, it names `run record-page` for a live lease instead (the Run's own first), since recording one is what frees a slot.
+- Only `/argus:test` and its `run start` command accept one ticket number in place of a full key. The skill passes the argument unchanged. Before validation or lookup, `run start` prefixes ASCII digits with `jira.project_key` from `.argus/config.toml` and a hyphen. That same project is used for filing bugs. A missing project stops number-only input with instructions to set it or supply a full key. Explicit keys always win. The Run stores and displays the full key.
 - `run start <ticket>` resumes instead of starting when the ticket has an open Run for the same tenant that has not reached `CLOSED`: it prints `resumed <run>: an open Run for <ticket>` and that Run's status. A Run that was aborted, closed (whatever its QA Status) or reported is never resumed, so it leaves nothing a new start must go through. An EXPLORE start always makes a new Run.
 - An interrupted pre-pass is run again; pages that already hold a result for the Run's Build are skipped.
 - A blocked Criterion step keeps the Page’s clean pre-pass result. Only a blocked Page step can reopen that result. Status labels blocked Criterion steps with their IDs and shows the latest attempt’s reason, including a final release or expiry. Missing reasons show as `No reason recorded`.

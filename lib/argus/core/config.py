@@ -332,7 +332,7 @@ class JiraFields(Struct, frozen=True):
 
 
 class JiraConfig(Struct, frozen=True):
-    project_key: str = ""  # where `bug update --stage` files new bugs; empty until configured
+    project_key: str = ""  # project for new bugs and number-only tickets in `run start`
     inbox_jql: str = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
     fields: JiraFields = JiraFields()
 

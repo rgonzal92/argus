@@ -1,5 +1,5 @@
 """A whole VERIFY Run driven only through the real CLI: every step is `python -m argus.surface.cli ...` in a
-subprocess, on a temp workspace over the synthetic twin, as the verify skill and an explorer would type it.
+subprocess, on a temp workspace over the synthetic twin, as the /test skill and an explorer would type it.
 
 The workspace holds the twin's config (its ports filled in) and git copies of its sources with a commit naming the
 ticket; `admin setup` writes the guard policy, `admin setup --grafana @<file>` stores the Loki source and `map sync`

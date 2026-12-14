@@ -163,11 +163,18 @@ def plan_hydrate(ctx: Ctx, args: Args) -> str:
 
 def run_start(ctx: Ctx, args: Args) -> str:
     explore, review = args.flag("--explore"), args.flag("--review")
-    tg = args.many("--target")
+    targets = args.many("--target")
     budget = args.opt("--budget", ctx.config.budget)
-    tn = args.opt("--tenant")
+    tenant = args.opt("--tenant")
     keys = args.finish(int(not explore), int(not explore))
-    keys = [ticket_key(k) for k in keys]
+    if keys and re.fullmatch(r"[0-9]+", keys[0]):
+        if not (project := ctx.config.jira.project_key):
+            raise Usage(
+                "jira.project_key is not set",
+                next_step="set project_key under [jira] in .argus/config.toml or supply a full key such as PROJ-123",
+            )
+        keys[0] = f"{project}-{keys[0]}"
+    key = ticket_key(keys[0]) if keys else None
     if budget not in tuple(BudgetMode):
         raise Usage(f"--budget {budget} is not lean, standard or deep")
     try:
@@ -178,18 +185,18 @@ def run_start(ctx: Ctx, args: Args) -> str:
     ctx.agent("mapper")
     ctx.agent("explorer")  # repair a broken definition before opening a Run would block updates
     with _engine(ctx) as conn:
-        mode = RunMode.EXPLORE if explore else RunMode.VERIFY
-        b = BudgetMode(budget)
-        key = next(iter(keys), None)
         run, resumed = fsm.start_or_resume(
-            conn, mode=mode, signed_in=True, ticket_key=key, targets=tg, tenant=tn, budget=b, review=review
+            conn,
+            mode=RunMode.EXPLORE if explore else RunMode.VERIFY,
+            signed_in=True,
+            ticket_key=key,
+            targets=targets,
+            tenant=tenant,
+            budget=BudgetMode(budget),
+            review=review,
         )
-        if resumed:
-            return view.status(
-                ctx.run_summary(run.run_id),
-                head=f"resumed {run.run_id}: an open Run for {key}",
-            )
-        return view.status(ctx.run_summary(run.run_id), head=f"started {run.run_id}")
+        head = f"resumed {run.run_id}: an open Run for {key}" if resumed else f"started {run.run_id}"
+        return view.status(ctx.run_summary(run.run_id), head=head)
 
 
 def _park(ctx: Ctx, args: Args, question: str) -> str:
