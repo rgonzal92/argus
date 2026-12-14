@@ -126,6 +126,8 @@ def status(
 ) -> StatusSummary:
     run = fsm.require(conn, run_id)
     rows = coverage.for_run(conn, run_id)
+    if any(o.status == "N/A" for o in rows) and obligations.refresh_sweep(conn, run_id):
+        rows = coverage.for_run(conn, run_id)
     waits: list[str] = []
     if run.status is S.AWAITING_PLAN_APPROVAL:
         waits = fsm.plan_gate(conn, run, rows=rows)
@@ -189,7 +191,9 @@ def comment(conn: Conn, run: RunRecord) -> str:
         "Coverage:",
         *v.screens,
     ]
-    lines += [f"- {o.status} {o.kind} {o.ref}: {o.text} {o.waiver_reason or ''}".rstrip() for o in v.obligations]
+    for o in v.obligations:
+        detail = o.waiver_reason if o.status == "N/A" else f"{o.text} {o.waiver_reason or ''}".rstrip()
+        lines.append(f"- {o.status} {o.kind} {o.ref}: {detail}")
     lines += [NO_LOG_CHECK] * (not v.has_sweep_obligation)
     lines += ["Bugs seen:"] * bool(v.bugs)
     for item in v.bugs:

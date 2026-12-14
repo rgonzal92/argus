@@ -330,6 +330,43 @@ def test_v13_screen_and_source_facts_survive_without_trusting_old_exemptions(tmp
         conn.close()
 
 
+@pytest.mark.parametrize("problem", ["", "orphan", "drift", "other key"])
+def test_backend_upgrade_preserves_basis_or_rolls_back(tmp_path: Path, problem: str) -> None:
+    raw = sqlite3.connect(tmp_path / "before.db", autocommit=True)
+    try:
+        for migration in db.MIGRATIONS[:17]:
+            for stmt in db._statements(migration):
+                raw.execute(stmt)
+        raw.execute("PRAGMA user_version=17")
+        raw.execute(
+            "INSERT INTO runs(run_id,mode,status,ticket_key,created_ms,updated_ms)"
+            " VALUES('r','VERIFY','REPORTED','DEMO-7',1,1)"
+        )
+        raw.execute("""INSERT INTO coverage_obligations(
+            obligation_id,run_id,kind,ref,text,status,resolved_by,updated_ms,hint,archived)
+            VALUES(43,'r','acceptance_criterion','check','Ready','VERIFIED','explorer',3,'old hint',1)""")
+        raw.execute("INSERT INTO verification_basis VALUES(43,'evidence')")
+        if problem == "orphan":
+            raw.execute("INSERT INTO verification_basis VALUES(44,'orphan')")
+        if problem == "drift":
+            raw.execute("ALTER TABLE coverage_obligations ADD COLUMN retained TEXT")
+        if problem == "other key":
+            raw.execute("INSERT INTO pending_seeds VALUES('unknown','token')")
+        raw.execute("PRAGMA foreign_keys=ON")
+        if problem:
+            with pytest.raises(db.SchemaError if problem == "drift" else sqlite3.IntegrityError):
+                db.migrate(raw)
+            assert raw.execute("PRAGMA user_version").fetchone()[0] == 17
+        else:
+            db.migrate(raw)
+            assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert db.schema_drift(raw) == ([], [])
+        assert raw.execute("""SELECT obligation_id,status,hint,archived,digest FROM coverage_obligations
+            JOIN verification_basis USING(obligation_id)""").fetchall() == [(43, "VERIFIED", "old hint", 1, "evidence")]
+    finally:
+        raw.close()
+
+
 def test_upgrade_keeps_history_and_requires_fresh_evidence_for_open_runs() -> None:
     raw = sqlite3.connect(":memory:", autocommit=True)
     try:

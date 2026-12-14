@@ -272,6 +272,7 @@ def _result(conn: Conn, run: RunRecord) -> tuple[QAStatus | None, list[str]]:
     satisfied = obligations.alternatives(conn, run.run_id, owed)
     if missing or any(
         o.status is not O.VERIFIED
+        and not (o.kind is K.BACKEND_SWEEP and o.status is O.NOT_APPLICABLE)
         and not (o.kind is K.ACCEPTANCE_CRITERION and o.status is O.UNVERIFIED and o.ref in satisfied)
         for o in owed
     ):
@@ -280,6 +281,7 @@ def _result(conn: Conn, run: RunRecord) -> tuple[QAStatus | None, list[str]]:
 
 
 def qa_status(conn: Conn, run: RunRecord) -> QAStatus | None:
+    obligations.refresh_sweep(conn, run.run_id)
     return _result(conn, run)[0]
 
 
@@ -292,6 +294,7 @@ def unlinked_reason(conn: Conn, run: RunRecord) -> list[str]:
 
 
 def _close(conn: Conn, run: RunRecord, actor: str) -> RunRecord:
+    obligations.refresh_sweep(conn, run.run_id)
     obligations.invalidate_changed(conn, run.run_id)
     status, missing = _result(conn, run)
     if status is not None:
@@ -305,6 +308,7 @@ def advance(conn: Conn, run_id: str) -> RunRecord:
     """In the caller's write, take T4, T5 and T11 (Gate empty), T9 and T10 until none applies; return the Run."""
     if not conn.in_transaction:
         raise RuntimeError("advance runs inside the caller's write transaction")
+    obligations.refresh_sweep(conn, run_id)
     while True:
         s = (run := require(conn, run_id)).status
         if s is S.PLANNED:
@@ -435,6 +439,7 @@ def requeue(conn: Conn, run_id: str, *, actor: str = HUMAN) -> RunRecord:
 
 def close(conn: Conn, run_id: str, actor: str) -> RunRecord:
     """T11 by a human: refused while an obligation is OPEN or the Run's close-Gate blocking question is unanswered."""
+    obligations.refresh_sweep(conn, run_id)
     with db.write(conn):
         run = require(conn, run_id, live=True)
         return _close(conn, run, actor)

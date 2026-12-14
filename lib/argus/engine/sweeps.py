@@ -34,6 +34,7 @@ def commands(config: GrafanaConfig, uid: str, calls: list[observability.LogQuery
 
 
 def open_run(conn: sqlite3.Connection, run_id: str) -> RunRecord:
+    obligations.refresh_sweep(conn, run_id)
     run = runs.get(conn, run_id)
     if (
         not run

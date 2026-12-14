@@ -29,6 +29,9 @@ class FakeFacts:
     def dark_features(self, page_id: int) -> dict[str, list[str]]:
         return {"flag": ["showBeta"]}
 
+    def sweep_required(self, ticket_key: str) -> bool | None:
+        return True
+
     def services(self, page_id: int) -> list[str]:
         return ["lending"]
 

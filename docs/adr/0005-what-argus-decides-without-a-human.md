@@ -18,6 +18,8 @@ Still a human's, on purpose: every Jira write (`/argus:publish`, ADR 0001), `adm
 
 The approved VERIFY reliability changes require a Run-specific human Decision for each page without a current frontend route declaration. This exception applies even without `--review`. A general approval cannot replace the page Decision. EXPLORE keeps its target selection.
 
+The enabled backend sweep also requires a Run-specific Decision when verified changes leave applicability unclear, even without `--review`. Only verified frontend stylesheet changes qualify for automatic N/A. A human can confirm N/A for an uncertain change. Evidence of backend involvement reopens the sweep in either case.
+
 ## Considered options
 
 - Let code evidence settle an open criterion: rejected. A field-name match can be wrong, and a wrong match would produce a wrong QA Status.

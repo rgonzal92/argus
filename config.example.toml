@@ -122,7 +122,9 @@ inbox_jql = "assignee = currentUser() AND statusCategory != Done ORDER BY update
 [grafana]                            # the Grafana MCP server installed in Claude Code
 server = "grafana"                   # tools are called mcp__<server>__<tool>
 service_label = "service_name"       # the Loki label holding the service name
-# sweep = false                      # plan no backend log sweep; the report then says no log check ran
+# By default VERIFY checks backend logs for changes involving backend or API code.
+# Verified stylesheet-only changes qualify for N/A. Argus asks when the changes are unclear.
+# sweep = false                      # disable backend log checks and report that none ran
 
 [grafana.tools]                      # tool and argument names, if your server differs
 list_datasources = "list_datasources"

@@ -76,6 +76,8 @@ def status(data: StatusSummary, *, head: str = "") -> str:
     lines += _rows(
         [
             f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}"
+            + f": {o.waiver_reason}" * (o.status == "N/A")
+            + f": {o.sweep_reason}" * (o.status == "OPEN" and bool(o.sweep_reason))
             + f" bug {o.bug_id}" * bool(o.bug_id)
             + f": {unsure.get(o.obligation_id)}" * (o.status == "UNVERIFIED" and o.obligation_id in unsure)
             for o in owed
@@ -207,7 +209,8 @@ def report_md(data: ReportSummary) -> str:
         if o.evidence_cas:
             note += f" (evidence {o.evidence_cas})"
         group = "SKIPPED" if o.status == "WAIVED" or o.waiver_reason == "alternative verified" else o.status.value
-        groups.setdefault(group, []).append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {o.text}{note}")
+        text = o.waiver_reason if o.status == "N/A" else o.text
+        groups.setdefault(group, []).append(f"- #{o.obligation_id} {o.status} {o.kind} {o.ref}: {text}{note}")
     lines += ["", "## Coverage", ""]
     for group, checks in groups.items():
         lines += [f"### {group}", "", fence("\n".join(checks)), ""]

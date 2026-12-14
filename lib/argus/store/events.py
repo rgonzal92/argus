@@ -78,6 +78,19 @@ def of_type(
     return [_event(r) for r in rows]
 
 
+def backend(conn: sqlite3.Connection, run_id: str, reason: str) -> None:
+    """Retain the first relevant observation even after a page or a browser lease is released."""
+    if conn.execute(
+        """SELECT 1 FROM coverage_obligations
+        WHERE run_id=? AND kind='backend_sweep'
+        AND (status='N/A' OR (status='OPEN' AND obligation_id IN (SELECT obligation_id FROM verification_basis)))
+        AND sweep_reason IS NULL AND NOT EXISTS
+        (SELECT 1 FROM run_events WHERE run_id=? AND event_type='backend.observed')""",
+        (run_id, run_id),
+    ).fetchone():
+        append(conn, run_id, "monitor", "backend.observed", {"reason": reason})
+
+
 def record_info(conn: sqlite3.Connection, run_id: str, kind: str, count: int = 1) -> None:
     """Count repeated notices separately from findings and distinct Run counts."""
     conn.execute(

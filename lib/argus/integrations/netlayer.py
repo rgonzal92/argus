@@ -170,8 +170,8 @@ def _glob(pattern: str) -> re.Pattern[str]:
 
 
 def graphql_ops(path: str, body: bytes | None, query: str) -> list[tuple[str, bool]]:
-    """(operation name, is a mutation by its text) for each operation a GraphQL request names, the selected one
-    first; [] when the request is not GraphQL. A request is GraphQL when its JSON body (or its query string) has
+    """(operation name, is a mutation by its text) for the selected operation in each GraphQL request.
+    A request is GraphQL when its JSON body (or its query string) has
     `operationName`, or `query` text that reads as a GraphQL document, or its path ends in 'graphql'."""
     docs: list[object] = []
     if body and body.lstrip()[:1] in (b"{", b"["):
@@ -196,7 +196,6 @@ def graphql_ops(path: str, body: bytes | None, query: str) -> list[tuple[str, bo
         defs = {n: kind == "mutation" for kind, n in _OP_DEF.findall(text)}
         selected = name or next(iter(defs), "")
         out.append((selected, defs.get(selected, text.lstrip().startswith("mutation"))))
-        out += [(n, m) for n, m in defs.items() if n != selected]
     return out
 
 
@@ -248,6 +247,16 @@ class Shape(msgspec.Struct, frozen=True, kw_only=True):
     sensitive: bool
     staging: bool = False
     noise: bool = False
+    graphql: bool = False
+    application_ops: tuple[bool, ...] = ()  # write flag for each non-auth operation in a GraphQL batch
+
+    @property
+    def backend(self) -> bool:
+        return self.first_party and not self.noise and (not self.auth or bool(self.application_ops))
+
+    @property
+    def backend_write(self) -> bool:
+        return self.backend and (any(self.application_ops) if self.auth else self.is_write)
 
     @property
     def call_key(self) -> str:
@@ -276,8 +285,10 @@ def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape
     parts = urlsplit(url)
     ops = graphql_ops(parts.path, body, parts.query)
     operation = ops[0][0] if ops else ""
-    is_write = (operation in cfg.mutations or ops[0][1]) if ops else m not in READ_METHODS
-    auth = is_auth_call(cfg.policy, url, operation)
+    writes = [name in cfg.mutations or write for name, write in ops]
+    is_write = any(writes) if ops else m not in READ_METHODS
+    auth_ops = [is_auth_call(cfg.policy, url, name) for name, _ in ops]
+    auth = any(auth_ops) if ops else is_auth_call(cfg.policy, url)
     own = first_party(cfg, url)
     netloc = parts.netloc.rpartition("@")[2]
     staging = own or any(host_allowed(e, netloc) for e in cfg.policy.staging_hosts)
@@ -288,7 +299,9 @@ def classify(cfg: NetConfig, method: str, url: str, body: bytes | None) -> Shape
         is_write=is_write,
         auth=auth,
         first_party=own,
-        sensitive=own and is_write and not auth,
+        sensitive=own and is_write and not auth and len(ops) <= 1,
+        application_ops=tuple(w for w, a in zip(writes, auth_ops, strict=True) if not a) if len(ops) > 1 else (),
+        graphql=bool(ops),
         staging=staging,
         noise=is_noise(cfg, m, url),
     )

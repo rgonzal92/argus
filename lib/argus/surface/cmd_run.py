@@ -12,7 +12,7 @@ import msgspec
 from argus.codemap import research
 from argus.codemap.impact import MapFacts
 from argus.core.config import SESSION
-from argus.core.enums import BudgetMode, ObligationStatus, RunMode, RunStatus, Severity
+from argus.core.enums import BudgetMode, ObligationKind, ObligationStatus, RunMode, RunStatus, Severity
 from argus.core.fingerprint import normalize_endpoint
 from argus.core.ids import TICKET_KEY_RE
 from argus.core.models import Bug, BugObservation, JsonValue, TicketSummary
@@ -33,7 +33,7 @@ from argus.engine import (
 from argus.integrations import jira
 from argus.integrations.envcheck import env_report
 from argus.integrations.vault import VaultError
-from argus.store import bugs, db, pages, runs
+from argus.store import bugs, coverage, db, pages, runs
 from argus.store import research as cached
 from argus.surface.context import EXIT_FAILED, Args, Ctx, Refused, Reply, Usage, checked_base, ticket_key, write_file
 from argus.views import inbox as inbox_view
@@ -294,8 +294,15 @@ def run_plan(ctx: Ctx, args: Args) -> str:
             return view.status(ctx.run_summary(run_id), head=head + warning)
         if run.mode is RunMode.VERIFY and run.status is RunStatus.AWAITING_PLAN_APPROVAL and (approve or answer):
             research.refresh(conn, ctx.config, ctx.workspace)
+            reconsider = any(
+                not o.sweep_reason and o.status in (ObligationStatus.OPEN, ObligationStatus.NOT_APPLICABLE)
+                for o in coverage.for_run(conn, run_id, kind=ObligationKind.BACKEND_SWEEP)
+            )
+            required = facts.sweep_required(run.ticket_key or "") if reconsider else None
             with db.write(conn):
                 decisions.confirm_pages(conn, run_id)
+                if reconsider:
+                    decisions.confirm_sweep(conn, run_id, required)
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif (

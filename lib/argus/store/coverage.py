@@ -14,7 +14,7 @@ from argus.store.db import now_ms
 
 _COLS = (
     "obligation_id, run_id, kind, ref, text, page_id, status, resolved_by, bug_id, evidence_cas, waiver_reason,"
-    " updated_ms, hint, archived"
+    " updated_ms, hint, archived, sweep_reason"
 )
 # What a reopened obligation loses. Its hint stays: the ticket is as unsettled as it was.
 _REOPEN = "status = 'OPEN', resolved_by = NULL, bug_id = NULL, evidence_cas = NULL, waiver_reason = NULL"
@@ -88,12 +88,21 @@ def resolve(
     waiver_reason: str | None = None,
     ts_ms: int | None = None,
 ) -> bool:
-    """Move an OPEN obligation to VERIFIED, FAILED, UNVERIFIED (checked, but not truly) or WAIVED (a human). An
+    """Resolve an OPEN obligation. Only the backend sweep can be N/A, with a recorded reason. An
     UNVERIFIED or WAIVED one takes its reason in `waiver_reason`: every report reads it there. `resolved_by` None is
     for one that is UNVERIFIED from the start (set from the ticket or the map): nobody resolved it. False when not
     OPEN."""
     if status is ObligationStatus.OPEN:
         raise ValueError("resolve moves an obligation out of OPEN; reopen with reopen_for_build or a new text")
+    if status is ObligationStatus.NOT_APPLICABLE and (
+        not (waiver_reason or "").strip()
+        or resolved_by not in (ResolvedBy.HUMAN, ResolvedBy.COORDINATOR)
+        or bug_id is not None
+        or not conn.execute(
+            "SELECT 1 FROM coverage_obligations WHERE obligation_id=? AND kind='backend_sweep'", (obligation_id,)
+        ).fetchone()
+    ):
+        raise ValueError("N/A requires a backend sweep, a reason and a human or coordinator decision")
     if (status in (ObligationStatus.UNVERIFIED, ObligationStatus.WAIVED) and not waiver_reason) or (
         status is ObligationStatus.WAIVED and resolved_by is not ResolvedBy.HUMAN
     ):
@@ -114,6 +123,15 @@ def note(conn: sqlite3.Connection, obligation_id: int, hint: str) -> None:
     explored against this). It stays with the obligation whatever it ends as, until its text changes."""
     conn.execute(
         "UPDATE coverage_obligations SET hint = ? WHERE obligation_id = ? AND status = 'OPEN'", (hint, obligation_id)
+    )
+
+
+def require_sweep(conn: sqlite3.Connection, run_id: str, why: str | None) -> None:
+    """Keep the reason so later plans cannot erase evidence of backend involvement."""
+    conn.execute(
+        f"UPDATE coverage_obligations SET {_REOPEN}, sweep_reason=?, updated_ms=? WHERE run_id=? "
+        "AND kind='backend_sweep' AND status IN ('N/A','OPEN') AND sweep_reason IS NULL",
+        (why, now_ms(), run_id),
     )
 
 

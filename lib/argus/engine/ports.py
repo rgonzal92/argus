@@ -66,6 +66,10 @@ class Hit(Protocol):
 class CodeFacts(Protocol):
     """The code map, as the engine sees it. A file is named by its file key, '<repo_id>:<rel_path>'."""
 
+    def sweep_required(self, ticket_key: str) -> bool | None:
+        """True for backend or API involvement, False for verified presentation alone, None to ask."""
+        ...
+
     def touched_files(self, ticket_key: str) -> set[str] | None:
         """Files changed by the commits that name the ticket."""
         ...

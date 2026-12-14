@@ -747,7 +747,7 @@ At the plan Gate the human answers ambiguities (`run plan --answer`, which store
 Decided once, at T11, for a VERIFY Run. An EXPLORE Run has none; its report lists bugs and signals.
 
 1. `FAILED` when an obligation is `FAILED` by a `CONFIRMED` (or since `FILED`, or `REGRESSED`) bug whose sighting in this Run has `own_change = 1`. A `FAILED` `backend_sweep` obligation counts every bug the Run's sweeps found, not only the one it names.
-2. Otherwise `BLOCKED` when a confirmed bug caused by the ticket has no failed obligation, or any obligation is not `VERIFIED`: it was waived, it is `UNVERIFIED`, or it failed for a bug that is only `SUSPECTED` or is not the ticket's own.
+2. Otherwise `BLOCKED` when a confirmed bug caused by the ticket has no failed obligation, or any required obligation remains unverified, was waived or failed. A backend sweep marked `N/A` is exempt.
 3. Otherwise `PASSED`.
 
 The close transition records unlinked bug IDs. Status, the Markdown report and the Jira draft use that record. Older results stay fixed. Briefs label answers by ticket, page and tenant. Conflicts need human interpretation. An answer after planning applies on the next Run. An unchanged criterion already settled at plan time gets no new step.
@@ -1041,6 +1041,12 @@ The Sweep module prepares the plan and consumes its replies. Validation and reco
 
 The sweep is the `backend_sweep` coverage obligation: `VERIFIED` when every call returns no lines (extra or missing replies are refused, exit 2; a sweep with no call to make, no backend service or no trace or fixture id, reads no log and is `UNVERIFIED` with that reason), `FAILED` with a bug when one does: one bug per trace id the lines name, keyed by the first exception class and stack frame in its records (`BackendLogError` when no class shows), and the obligation names an own-change bug when the sweep found one. A JSON log record (one with `level`, `msg` or `message`) is a line, never unwrapped as a reply. `--results` takes one JSON list (inline or `@<path>`, 12.2) with one item per call, in the printed order: the call's reply as the tool returned it, as a JSON object or as the same JSON in a string (the Grafana tool's `{data: [entries]}`, where an empty or null `data` holds no lines; an MCP content item; Loki streams), or plain text, whose lines are the log lines. JSON of any other shape is refused (exit 2) and nothing is recorded: it is never taken for one log line. With no Loki datasource stored, `run close --sweep <run> --results null` records the sweep as not run: the obligation stays `OPEN`, the Run leaves `EXPLORING` (T10), and the close Gate's next step is to waive it. `bug attach-logs <bug> <body>` takes an MCP result (inline or `@<path>`), sanitizes it and stores it as evidence.
 
+#### Backend applicability in VERIFY
+
+With the sweep enabled, Argus checks Git changes associated with the ticket. Backend changes or changes to code connected to API clients, operations or handlers require a sweep. Automatic `N/A` requires complete current history, clean tracked sources and only regular frontend stylesheets (`.css`, `.scss`, `.sass`, `.less`). Unclear changes hold the plan Gate for a Run-specific Decision even without review. Reply `yes` to check logs or `no` for `N/A`. A general approval cannot answer this question.
+
+The Run records the reason and who decided. A normal successful read keeps `N/A`. A backend error, application write, test fixture or change to the planned pages' mapped API dependencies reopens the sweep before the Run can pass. This also applies after a human answer. Closed Runs keep their evidence. EXPLORE and an explicitly disabled sweep retain their usual behavior.
+
 ### 10.3 Tool binding
 
 The tool names and argument keys come from `[grafana.tools]` in configuration. The defaults are those of the official Grafana MCP server, which is the one installed (Gap Card 5 answered A). They match the tool listing of a session on the laptop (read 2026-12-10), where the server runs locally with writes disabled:
@@ -1240,7 +1246,7 @@ Lowered on 2026-12-12 to the measured use after the engine refactor (bug placeme
 
 Verification audit caps (approved ceiling 15,750). core 1,294, store 1,458, codemap 2,853, integrations 4,622, engine 2,610, views 590, surface 1,957. Library total 15,384. Guard 550. Each file 600.
 
-VERIFY reliability work has an approved maximum of 15,984 library statements. Increase each layer only by its measured shortfall. Current limits are core 1,315, store 1,503, codemap 2,884, integrations 4,709, engine 2,661, views 591 and surface 1,991. Library total 15,654. Guard 550. Each file 600.
+VERIFY reliability work has an approved maximum of 15,984 library statements. Increase each layer only by its measured shortfall. Current limits are core 1,317, store 1,528, codemap 2,903, integrations 4,731, engine 2,743, views 592 and surface 1,995. Library total 15,809. Guard 550. Each file 600.
 
 History (physical-line era, before 2026-12-10): the budgets counted physical lines. The total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface, each with the user's sign-off. The user then raised the total to 18,000, scaling every layer by 4/3. Three user-approved rebalances followed, each keeping the total at 18,000: the work-PC fixes (130 lines from integrations to views and surface), the whole mapper batch (10 lines from codemap to views), and moving Workspace sign-in, Warm profile, BrowserRuntime supervision and the cookie-less env check into `integrations/` (570 lines from surface and views). The last line budgets were core 1,615, store 2,735, codemap 2,655, integrations 4,840, engine 3,215, views 1,020, surface 1,920, and hooks 590. Line counting pushed code into crammed one-liners, so the user replaced it with statement counting.
 

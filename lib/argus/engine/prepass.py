@@ -226,6 +226,9 @@ def record(
             for f, (own, via) in zip(outcome.findings, owns, strict=True)
         ]
         failed = dict(outcome.failed_calls)
+        if failed:
+            events.backend(conn, run_id, "Pre-pass request failed")
+        obligations.refresh_sweep(conn, run_id)
         for t in traces:
             body: dict[str, JsonValue] = {
                 "trace_id": t,

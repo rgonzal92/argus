@@ -253,6 +253,36 @@ def prediction(conn: sqlite3.Connection, text: str, route: str, rule: str, expec
     return "expected result does not follow from the source setting rule"
 
 
+def api_basis(conn: sqlite3.Connection, rid: str) -> str:
+    """Stable across reindexing. Follow each planned page to the API files it uses, including cycles."""
+    rows = conn.execute(
+        """
+        WITH RECURSIVE deps(page_id,node_id) AS (
+          SELECT page_id,node_id FROM run_pages JOIN page_nodes USING(page_id) WHERE run_id=?
+          UNION
+          SELECT page_id,dst FROM deps JOIN code_edges ON src=node_id WHERE kind<>'covers'
+        )
+        SELECT DISTINCT page_id,repo_id,rel_path,kind,name,blake3_hash,root FROM deps
+        JOIN code_nodes USING(node_id) JOIN indexed_files USING(repo_id,rel_path)
+        JOIN repos USING(repo_id)
+        WHERE kind IN ('api_client','operation','handler','service','validator')
+        ORDER BY 1,2,3,4,5
+        """,
+        (rid,),
+    )
+    files: dict[tuple[str, str], str | None] = {}
+    basis = []
+    for page, repo, path, kind, name, digest, root in rows:
+        key = (repo, path)
+        if key not in files:
+            try:
+                files[key] = content_hash((Path(root) / path).read_bytes()) if regular(Path(root), path) else None
+            except OSError:
+                files[key] = None
+        basis.append((page, repo, path, kind, name, digest, files[key]))
+    return scope(json.dumps(basis))
+
+
 def basis(conn: sqlite3.Connection, o: Obligation, cache: dict[tuple[str, str], str]) -> str | None:
     """Hash current dependencies, checking each cited file and commit once per decision."""
     text = key(conn, o.run_id, o.ref, o.text)

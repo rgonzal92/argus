@@ -427,6 +427,28 @@ def test_without_review_a_tbd_criterion_is_unverified_and_the_plan_gate_passes(c
     assert decisions.open_blocking(ctx.db(), KEY, run_id)  # still there for the human, after the Run
 
 
+@pytest.mark.parametrize("initial", [False, None])
+def test_backend_commit_before_approval_supersedes_na(
+    ctx: Ctx, monkeypatch: pytest.MonkeyPatch, initial: bool | None
+) -> None:
+    rid = _run_id(ok(ctx, cmd_run.run_start, KEY, "--review"))
+    ok(ctx, cmd_run.plan_hydrate, rid)
+    ok(ctx, cmd_run.run_plan, rid, "--research", "[]")
+    monkeypatch.setattr(MapFacts, "sweep_required", lambda *_: initial)
+    ok(ctx, cmd_run.run_plan, rid)
+    conn = ctx.db()
+    monkeypatch.setattr(MapFacts, "sweep_required", lambda *_: True)
+    if initial is None:
+        (q,) = decisions.open_blocking(conn, KEY, rid, run_only=True)
+        assert "no longer pending" in call(ctx, cmd_run.run_plan, rid, "--answer", str(q.decision_id), "no", exit=1).err
+    else:
+        assert (
+            coverage.for_run(conn, rid, kind=ObligationKind.BACKEND_SWEEP)[0].status is ObligationStatus.NOT_APPLICABLE
+        )
+    out = ok(ctx, cmd_run.run_plan, rid, "--approve")
+    assert "OPEN backend_sweep" in out and "PREPASS_RUNNING" in out
+
+
 def test_plan_approval_rechecks_the_map(ctx: Ctx, monkeypatch: pytest.MonkeyPatch) -> None:
     rid = _run_id(ok(ctx, cmd_run.run_start, KEY, "--review"))
     ok(ctx, cmd_run.plan_hydrate, rid)

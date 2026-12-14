@@ -60,6 +60,10 @@ A **Page step** or **Criterion step** that could not be completed. Its reason be
 An obligation status: looked at, but not truly checked (the explorer ended on another page, made no check, found no matching data, or the sweep was cut short). A check that did not stand is first tried again while its step has tries left; only the last try is recorded Unverified. It does not hold the close Gate, and the Run's QA Status is then BLOCKED, never PASSED.
 _Avoid_: partial pass, soft pass
 
+**N/A**
+
+The backend sweep does not apply to this VERIFY Run. The decision records a reason. Relevant backend activity or a change to the page's API dependencies reopens the sweep.
+
 **Hint**:
 Guidance for an unsettled criterion from a Jira comment that names it or, if none does, from the code's validation rules for the one field the criterion names. A **Run** keeps the original Hint and any **Criterion step** across re-plans and **Build changes** until the criterion's text changes.
 _Avoid_: assumption, answer
