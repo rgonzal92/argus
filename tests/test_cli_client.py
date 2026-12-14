@@ -309,6 +309,13 @@ def test_a_group_help_lists_the_usage_of_each_of_its_ops(
     assert not (ws / ".argus" / "daemon.log").exists()
 
 
+def test_only_run_plan_help_includes_research_example() -> None:
+    help_text = cli.usage("run plan")
+    example = json.loads(help_text[help_text.index("\n[\n") : help_text.index("\n]\n") + 2])
+    assert example[0]["sources"] == [["web", "routes.ts", 12]]
+    assert all("one-based line" not in cli.usage(op) for op in (None, "run", "run status"))
+
+
 def test_an_incomplete_command_points_at_its_groups_help(ws: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for argv, said in ((["bug"], "unknown command: bug"), (["bug", "frob", "--help"], "unknown command: bug frob")):
         assert cli.main(argv) == 2

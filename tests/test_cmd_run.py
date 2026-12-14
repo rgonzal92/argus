@@ -1750,9 +1750,12 @@ def test_research_before_planning(ctx: Ctx) -> None:
             route | {"serving": {"mode": "popup"}},
             route | {"kind": "tenant"},
             route | {"kind": "rule", "sources": [[repo, path, 999999]]},
+            route | {"sources": [[repo, path, "1"]]},
         ]
     )
     feedback = ok(ctx, cmd_run.run_plan, rid, "--research", partial)
+    assert "1 accepted, 6 rejected" in feedback and "only corrected entries" in feedback
+    assert "#7 `$.sources[0][2]` Expected" in feedback
     for reason in (
         "Unknown criterion",
         "indexed route declaration",
@@ -1762,8 +1765,25 @@ def test_research_before_planning(ctx: Ctx) -> None:
     ):
         assert reason in feedback
     assert "--research" in last(feedback)
-    raw = json.dumps([route])
+    for invalid in ("{", "{}"):
+        assert "argus run plan --help" in call(ctx, cmd_run.run_plan, rid, "--research", invalid, exit=2).err
+    bad = [
+        route | {"kind": "other - at hidden_text"},
+        route | {"hidden_text": True},
+        route | {"sources": [[repo, path, 0]]},
+        route | {"field": ""},
+        route | {"kind": "data", "serving": {}},
+        route | {"agency": {"storage": [], "key": "", "path": "", "field": ""}},
+        route | {"note": " "},
+    ]
+    rejected = call(ctx, cmd_run.run_plan, rid, "--research", json.dumps(bad), exit=1).err
+    assert "0 accepted, 7 rejected" in rejected and "hidden_text" not in rejected
+    for i, reason in enumerate(("Unsupported", "Unexpected", "one-based", "rule", "route", "tenant", "note"), 1):
+        assert any(line.startswith(f"#{i} ") and reason in line for line in rejected.splitlines())
+    assert ctx.db().execute("SELECT note FROM research WHERE kind='route'").fetchone()[0] == route["note"]
+    raw = json.dumps([route | {"kind": "data", "note": "Filter the list"}])
     assert "HYDRATED" in ok(ctx, cmd_run.run_plan, rid, "--research", raw)
+    assert {r[0] for r in ctx.db().execute("SELECT kind FROM research")} == {"route", "data"}
     assert "--research" in last(ok(ctx, cmd_run.run_plan, rid))
     ok(ctx, cmd_run.run_plan, rid, "--research", "[]")
     assert "PREPASS_RUNNING" in ok(ctx, cmd_run.run_plan, rid)

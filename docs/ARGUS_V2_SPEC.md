@@ -675,6 +675,8 @@ Every transition appends a `run.transition` event in the same transaction that c
 
 `REPORTED` and `ABORTED` are terminal. A Run is never deleted.
 
+Before planning, `run plan --research` validates each entry against its kind and current indexed sources. Report accepted and rejected entry counts and every rejected position (starting at 1) with a safe reason. Keep accepted facts. Ask for just the corrections. Reject an entirely invalid batch without saving it. An explicit empty array ends research with unresolved dependencies still missing. Only `argus run plan --help` prints the multiline example.
+
 ### 6.2 The pre-pass
 
 Zero LLM tokens. It runs in every budget.
@@ -1150,7 +1152,7 @@ All values below are fictional.
 - `surface/cli.py` is the thin client: it imports `socket`, `struct`, `json`, `os` and `sys` and nothing from the rest of argus.
 - An operation is named by its own words: `argus bug publish` is two. One word that holds both (`argus "bug publish"`) names no operation: exit 2, and nothing runs. The guard (11.2) reads a command by its words, so it counts on this.
 - `--no-daemon`, or a daemon that cannot start: the client looks the operation up in a table of `"module:function"` strings and loads the handler with `importlib.import_module`. This is the only place that call is allowed; `tests/test_architecture_dag.py` treats it as an import everywhere else. Browser commands are refused on this path.
-- One row of the client's table holds everything the client and the daemon must know of an operation beside its handler, as flags: it needs the daemon's browser (`DAEMON_ONLY`), it takes a body on standard input (`READS_STDIN`), that body is a word of its own and not an option's value (`BODY_WORD`), its output gets no `cli_output` row in `token_ledger` (`UNBOOKED`), the daemon runs another form of it (`DAEMON_FORM`). The usage text stays in `USAGE`, by operation.
+- One row of the client's table holds everything the client and the daemon must know of an operation beside its handler, as flags: it needs the daemon's browser (`DAEMON_ONLY`), it takes a body on standard input (`READS_STDIN`), that body is a word of its own and not an option's value (`BODY_WORD`), its output gets no `cli_output` row in `token_ledger` (`UNBOOKED`), the daemon runs another form of it (`DAEMON_FORM`). Each operation keeps its one-line usage and summary in `USAGE` and any detailed example in `EXAMPLES`.
 - `argus --version` prints the package version (the checkout's `pyproject.toml`) and the checkout's commit, both read as files, as the daemon handshake reads the commit. `argus help` (or `--help`, `-h`) lists every operation with one line from the `USAGE` table next to `OPS`; `argus <op> --help` (or `-h`, before any `--`) prints that operation's usage line and exits 0. All three are answered by the client itself: no workspace, store, daemon or handler module is needed.
 - All output is plain text sized for a model to read, scrubbed and wrapped as in 8.3.
 
@@ -1233,7 +1235,7 @@ Lowered on 2026-12-12 to the measured use after the engine refactor (bug placeme
 
 Verification audit caps (approved ceiling 15,750). core 1,294, store 1,458, codemap 2,853, integrations 4,622, engine 2,610, views 590, surface 1,957. Library total 15,384. Guard 550. Each file 600.
 
-VERIFY reliability work has an approved maximum of 15,984 library statements. Increase each layer only by its measured shortfall. Current limits are core 1,295, store 1,472, codemap 2,853, integrations 4,645, engine 2,632, views 590 and surface 1,957. Library total 15,444. Guard 550. Each file 600.
+VERIFY reliability work has an approved maximum of 15,984 library statements. Increase each layer only by its measured shortfall. Current limits are core 1,295, store 1,472, codemap 2,870, integrations 4,645, engine 2,632, views 590 and surface 1,964. Library total 15,468. Guard 550. Each file 600.
 
 History (physical-line era, before 2026-12-10): the budgets counted physical lines. The total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface, each with the user's sign-off. The user then raised the total to 18,000, scaling every layer by 4/3. Three user-approved rebalances followed, each keeping the total at 18,000: the work-PC fixes (130 lines from integrations to views and surface), the whole mapper batch (10 lines from codemap to views), and moving Workspace sign-in, Warm profile, BrowserRuntime supervision and the cookie-less env check into `integrations/` (570 lines from surface and views). The last line budgets were core 1,615, store 2,735, codemap 2,655, integrations 4,840, engine 3,215, views 1,020, surface 1,920, and hooks 590. Line counting pushed code into crammed one-liners, so the user replaced it with statement counting.
 

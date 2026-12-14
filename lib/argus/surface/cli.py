@@ -162,6 +162,21 @@ USAGE = {  # op -> (synopsis, one-line summary), for `argus help` and `argus <op
     ),
     "admin daemon-stop": ("", "stop the daemon once its requests in flight are done"),
 }
+EXAMPLES = {
+    "run plan": """
+--research takes a JSON array. Use the exact criterion id (ac) and a short non-sensitive note.
+Each source is [repo id, relative file, one-based line]. Use current indexed code.
+[
+  {"kind":"route","ac":"AC1","note":"/orders","sources":[["web","routes.ts",12]]},
+  {"kind":"rule","ac":"AC1","note":"Show the status","screen":"/orders",
+   "field":"status","settings":["visible"],"sources":[["web","Orders.tsx",24]]}
+]
+Use route for a declared pattern (optional serving), rule for a rendered result,
+data for candidate records or independent for a static literal. For tenant, omit ac
+and supply agency with storage, key, path and field. Resubmit only corrected entries.
+Submit [] when no more evidence is available.
+"""
+}
 
 
 def daemon_only(op: str) -> bool:
@@ -310,7 +325,8 @@ def usage(op: str | None) -> str:
     if op is not None:
         mine = [op] if op in OPS else [o for o in OPS if o.startswith(f"{op} ")]
         said = [(o, *USAGE.get(o, ("", ""))) for o in mine]  # an op with no entry: its name alone
-        return "".join(f"usage: argus {o} {synopsis}".rstrip() + f"\n{summary}\n" for o, synopsis, summary in said)
+        help_text = "".join(f"usage: argus {o} {synopsis}".rstrip() + f"\n{summary}\n" for o, synopsis, summary in said)
+        return help_text + EXAMPLES.get(op, "")
     lines = [about(), "usage: argus <command> [options]; argus <command> --help shows its options", "commands:"]
     return "\n".join([*lines, *(f"  {op:<19}  {USAGE.get(op, ('', ''))[1]}" for op in OPS)]) + "\n"
 
