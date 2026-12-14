@@ -17,7 +17,7 @@ import msgspec
 from argus.codemap.facts import file_key, rest_key, ver_wildcard
 from argus.codemap.sources import nested_roots
 from argus.core.fingerprint import normalize_frame
-from argus.core.models import BugObservation
+from argus.core.models import BugObservation, PartialHistory
 from argus.store.pages import best_route, scale_risk
 
 AUTHORIZE = "Authorize"  # the code map's guard for a C# [Authorize] attribute: 'Authorize' or 'Authorize:<roles>'
@@ -160,7 +160,7 @@ def files_for_ticket(root: Path, ticket_key: str) -> set[str]:
             check=True,
             timeout=30,
         ).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise OSError(f"Git history unavailable for {root}") from exc
     return {f.strip("\n") for f in out.split("\0") if f.strip("\n")}
 
@@ -454,17 +454,18 @@ _CONTRACTS = (
 )
 
 
-def _ticket_files(repos: list[tuple[str, str]], ticket_key: str) -> set[str] | None:
-    try:
-        children = nested_roots({repo: Path(root) for repo, root in repos})
-        return {
-            file_key(repo, rel)
-            for repo, root in repos
-            for rel in files_for_ticket(Path(root), ticket_key)
-            if not rel.startswith(tuple(children[repo]))
-        }
-    except OSError:
-        return None
+def _ticket_files(repos: list[tuple[str, str]], ticket_key: str) -> tuple[set[str] | None, tuple[str, ...]]:
+    children = nested_roots({repo: Path(root) for repo, root in repos})
+    files: set[str] = set()
+    unavailable = []
+    for repo, root in repos:
+        try:
+            paths = files_for_ticket(Path(root), ticket_key)
+        except OSError:
+            unavailable.append(repo)
+            continue
+        files.update(file_key(repo, path) for path in paths if not path.startswith(tuple(children[repo])))
+    return (None if repos and len(unavailable) == len(repos) else files), tuple(unavailable)
 
 
 class MapFacts:
@@ -473,7 +474,7 @@ class MapFacts:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
-        self._touched: dict[str, set[str] | None] = {}
+        self._touched: dict[str, tuple[set[str] | None, tuple[str, ...]]] = {}
 
         self._revision: str | None = None
         self._contracts: dict[str, dict[str, dict[str, list[str]]]] = {}
@@ -504,8 +505,8 @@ class MapFacts:
             return set()
         if ticket_key not in self._touched:
             self.history_loader(ticket_key)()
-        found = self._touched[ticket_key]
-        return None if found is None else set(found)
+        found, missing = self._touched[ticket_key]
+        return PartialHistory(found, missing) if missing else set(found or ())
 
     def contract(self, method: str, path: str, status: int = 200) -> Sequence[str]:
         """The top-level fields a 2xx reply of this REST call must carry, from its OpenAPI operation; none when no

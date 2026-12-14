@@ -31,6 +31,16 @@ def refresh(conn: sqlite3.Connection, config: WorkspaceConfig, workspace: Path) 
         sync.sync(conn, repos, workspace, config.codemap.names, unavailable=absent | removed)
 
 
+class ToolDenial(Struct, frozen=True):
+    tool: Literal["Bash", "Read", "Grep", "Glob"]
+    reason: str = ""
+
+
+class MapperReport(Struct, frozen=True):
+    facts: list[object]
+    tool_denials: tuple[ToolDenial, ...]
+
+
 class Fact(Struct, frozen=True):
     kind: Literal["rule", "data", "route", "tenant", "independent"]
     note: str

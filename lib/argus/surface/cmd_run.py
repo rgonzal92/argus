@@ -256,33 +256,42 @@ def run_plan(ctx: Ctx, args: Args) -> str:
                 else hydrator.load(ctx.cas, run).ticket
             )
             try:
-                items = msgspec.json.decode(args.stdin() if trace == "-" else trace, type=list[object])
+                report = msgspec.json.decode(
+                    args.stdin() if trace == "-" else trace, type=list[object] | research.MapperReport
+                )
             except ValueError:
-                raise Usage("Supply a JSON array of facts. See `argus run plan --help`.") from None
-            if not planning and not (items and all(isinstance(x, dict) and x.get("kind") == "tenant" for x in items)):
+                raise Usage("Supply a JSON array of facts or a mapper report. See `argus run plan --help`.") from None
+            items, denials = (report, ()) if isinstance(report, list) else (report.facts, report.tool_denials)
+            warning = ""
+            if denials:
+                warning = "\nMapper access denied for " + ", ".join(sorted({d.tool for d in denials}))
+                warning += ". Review tool access before retrying."
+            if not planning and not (
+                (items or denials) and all(isinstance(x, dict) and x.get("kind") == "tenant" for x in items)
+            ):
                 raise Usage(
                     "Only tenant recovery is allowed after planning. Submit other facts during a requested replan."
                 )
             research.refresh(conn, ctx.config, ctx.workspace)
-            errors = research.save(
-                conn,
-                items,
-                {a.id: a.text for a in ticket.acs} if ticket else {},
-                run.ticket_key or "",
-            )
-            if planning and (errors or not items):
+            try:
+                errors = research.save(
+                    conn, items, {a.id: a.text for a in ticket.acs} if ticket else {}, run.ticket_key or ""
+                )
+            except ValueError as e:
+                raise ValueError(str(e) + warning) from e
+            if planning and (errors or denials or not items):
                 digest = hydrator.ticket_hash(ticket) if ticket else "explore"
                 conn.execute(
                     """INSERT INTO investigation(run_id,pending) VALUES(?,?)
                     ON CONFLICT(run_id) DO UPDATE SET pending=excluded.pending""",
-                    (run_id, digest if errors else "done:" + digest),
+                    (run_id, digest if errors or denials else "done:" + digest),
                 )
             elif planning:
                 request_research(ctx, run_id, ticket)
             head = f"{len(items) - len(errors)} accepted, {len(errors)} rejected."
             if errors:
                 head += " Resubmit only corrected entries. See `argus run plan --help`.\n" + "\n".join(errors)
-            return view.status(ctx.run_summary(run_id), head=head)
+            return view.status(ctx.run_summary(run_id), head=head + warning)
         if answer is not None:
             fsm.answer(conn, run_id, int(answer), " ".join(text))
         elif (

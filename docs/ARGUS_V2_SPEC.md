@@ -675,7 +675,9 @@ Every transition appends a `run.transition` event in the same transaction that c
 
 `REPORTED` and `ABORTED` are terminal. A Run is never deleted.
 
-Before planning, `run plan --research` validates each entry against its kind and current indexed sources. Report accepted and rejected entry counts and every rejected position (starting at 1) with a safe reason. Keep accepted facts. Ask for just the corrections. Reject an entirely invalid batch without saving it. An explicit empty array ends research with unresolved dependencies still missing. Only `argus run plan --help` prints the multiline example.
+Read Git history separately for each source. Keep matches from readable repositories and name the gaps. A miss in an unavailable source leaves ownership unknown. Show how many touched files are indexed and have nodes. A node is a starting point and may have no path to a page. `map dossier --touched <run>` returns the saved VERIFY file list, independent of later commits.
+
+Before planning, `run plan --research` validates each entry against its kind and current indexed sources. Report accepted and rejected entry counts and every rejected position (starting at 1) with a safe reason. Keep accepted facts. Ask for just the corrections. Reject an entirely invalid batch without saving it. An explicit empty array ends research with unresolved dependencies still missing. A mapper may send an object containing `facts` and `tool_denials` in place of a facts array. Report only the tool names. Keep research pending on a denial, including an empty facts list. Only `argus run plan --help` prints the multiline example.
 
 ### 6.2 The pre-pass
 
@@ -1235,7 +1237,7 @@ Lowered on 2026-12-12 to the measured use after the engine refactor (bug placeme
 
 Verification audit caps (approved ceiling 15,750). core 1,294, store 1,458, codemap 2,853, integrations 4,622, engine 2,610, views 590, surface 1,957. Library total 15,384. Guard 550. Each file 600.
 
-VERIFY reliability work has an approved maximum of 15,984 library statements. Increase each layer only by its measured shortfall. Current limits are core 1,295, store 1,472, codemap 2,870, integrations 4,645, engine 2,632, views 590 and surface 1,964. Library total 15,468. Guard 550. Each file 600.
+VERIFY reliability work has an approved maximum of 15,984 library statements. Increase each layer only by its measured shortfall. Current limits are core 1,303, store 1,481, codemap 2,884, integrations 4,645, engine 2,637, views 590 and surface 1,985. Library total 15,525. Guard 550. Each file 600.
 
 History (physical-line era, before 2026-12-10): the budgets counted physical lines. The total started at 13,500 (core 1,300, store 2,400, codemap 1,800, integrations 3,300, engine 2,700, views 800, surface 1,200). Phase 5 moved 550 lines to surface from store and engine, and `/argus:explain` moved 260 more to codemap and surface, each with the user's sign-off. The user then raised the total to 18,000, scaling every layer by 4/3. Three user-approved rebalances followed, each keeping the total at 18,000: the work-PC fixes (130 lines from integrations to views and surface), the whole mapper batch (10 lines from codemap to views), and moving Workspace sign-in, Warm profile, BrowserRuntime supervision and the cookie-less env check into `integrations/` (570 lines from surface and views). The last line budgets were core 1,615, store 2,735, codemap 2,655, integrations 4,840, engine 3,215, views 1,020, surface 1,920, and hooks 590. Line counting pushed code into crammed one-liners, so the user replaced it with statement counting.
 

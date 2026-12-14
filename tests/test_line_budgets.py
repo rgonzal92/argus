@@ -26,15 +26,15 @@ from conftest import ROOT
 # Approved evidence verification work keeps the same total and file limits.
 # VERIFY reliability work may raise measured shortfalls by 600 in total, up to 15,984.
 BUDGETS = {
-    "core": 1295,
-    "store": 1472,
-    "codemap": 2870,
+    "core": 1303,
+    "store": 1481,
+    "codemap": 2884,
     "integrations": 4645,
-    "engine": 2632,
+    "engine": 2637,
     "views": 590,
-    "surface": 1964,
+    "surface": 1985,
 }
-LIB_TOTAL = 15_468
+LIB_TOTAL = 15_525
 HOOKS_BUDGET = 550
 FILE_CAP = 600  # ceil(largest file, hooks/guard.py's 480, * 1.20 / 25) * 25: no file absorbs a layer's slack
 

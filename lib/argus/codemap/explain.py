@@ -20,7 +20,7 @@ from argus.codemap.impact import DARK_KINDS, ImpactHit, MapFacts
 from argus.codemap.impact import Node as Node
 from argus.core.enums import MacroOp
 from argus.core.ids import TICKET_KEY_RE
-from argus.core.models import Decision, Locator, MacroStep
+from argus.core.models import Decision, Locator, MacroStep, PartialHistory
 from argus.store import bugs, decisions, navigation, pages, signals
 from argus.store.signals import Signal
 
@@ -207,6 +207,8 @@ def build(
     touched = (commits_for or MapFacts(conn).touched_files)(target) if mode == "ticket" else []
     if touched is None:
         notes.append("Git history unavailable. Impact based on code search only.")
+    elif isinstance(touched, PartialHistory):
+        notes.append(touched.warning())
     files = sorted(touched or ())
     text = " ".join(ticket or ())
     if mode == "page":

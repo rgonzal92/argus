@@ -12,7 +12,8 @@ from argus.codemap.impact import MapFacts
 from argus.codemap.sync import ResolvePair, resolve_pairs, unresolved_by_repo_kind
 from argus.core.enums import BugStatus, DraftStatus, TokenKind
 from argus.core.ids import TICKET_KEY_RE
-from argus.core.sanitize import clean, est_tokens, mask_json
+from argus.core.models import PartialHistory
+from argus.core.sanitize import clean, est_tokens, fence, mask, mask_json
 from argus.engine import ci_triage as ci
 from argus.engine import feedback, hydrator, triage
 from argus.integrations import jira
@@ -117,13 +118,26 @@ def map_impact(ctx: Ctx, args: Args) -> str:
     touched = facts.touched_files(ticket_key(keys[0]))
     if touched is None:
         raise Refused("Git history unavailable", next_step="check source repositories")
+    if isinstance(touched, PartialHistory) and touched.failed:
+        raise Refused(touched.warning(), next_step="check source repositories")
     files = sorted(touched)
-    return tables.impact_hits(keys[0], files, facts.impact_of_files(files))
+    report = tables.impact_hits(keys[0], files, facts.impact_of_files(files))
+    return report + "\n" + pages.map_coverage(facts.conn, touched)
 
 
 def map_dossier(ctx: Ctx, args: Args) -> str:
     route, term = args.opt("--route"), args.opt("--find")
+    rid = args.opt("--touched")
     args.finish(0, 0)
+    if rid is not None:
+        if route is not None or term is not None:
+            raise Usage("Use --touched alone")
+        run = runs.get(ctx.db(), rid)
+        if not run or not run.dossier_cas or not run.ticket_key:
+            raise Refused("Supply a hydrated VERIFY Run")
+        d = hydrator.load(ctx.cas, run)
+        note = d.history_note or ("Git history unavailable" if d.missing_history else "")
+        return fence(mask("\n".join([note, f"Touched files ({len(d.touched_files)})", *d.touched_files])))
     if term:
         return research.find(ctx.db(), term)
     if route:
